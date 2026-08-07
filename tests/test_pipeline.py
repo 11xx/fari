@@ -123,3 +123,24 @@ def test_a_failure_marks_the_run_failed(setup, monkeypatch):
     latest = artifacts.data_root() / "latest"
     manifest = json.loads((latest.resolve() / "manifest.json").read_text())
     assert manifest["phase"] == "failed"
+
+
+def test_a_caller_can_own_the_run_directory(setup, tmp_path):
+    configured, _ = setup
+    destination = tmp_path / "region-run"
+    result = pipeline.speak("Some words.", configured, destination=destination)
+    assert result.run_path == destination
+    assert (destination / "source.txt").read_text() == "Some words."
+    assert (destination / "speech.txt").read_text() == result.speech
+    assert (destination / "audio.wav").exists()
+    # The embedding program keeps the record, so tts writes no run of its own.
+    assert not (artifacts.data_root() / "runs").exists()
+
+
+def test_the_report_carries_what_a_caller_needs_to_record(setup, tmp_path):
+    configured, _ = setup
+    result = pipeline.speak("Some words.", configured, destination=tmp_path / "run")
+    report = result.report()
+    assert report["synthesis"] == "fake"
+    assert report["preparation"][0]["applied_backend"] == "deterministic"
+    assert report["timings"]["first_audio_seconds"] is not None
