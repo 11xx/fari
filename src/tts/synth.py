@@ -92,6 +92,26 @@ def connect(path: Path) -> socket.socket | None:
     return connection
 
 
+def stop() -> bool:
+    """Ask a running daemon to exit, and report whether one was there.
+
+    The server owns its socket and removes it as it goes. Deleting the file
+    from outside would leave the process running and holding its lock, with no
+    way for a client either to reach it or to start a replacement.
+    """
+    connection = connect(socket_path())
+    if connection is None:
+        return False
+    try:
+        with connection, connection.makefile("rb") as stream:
+            send_request(connection, {"command": "stop"})
+            for _ in read_frames(stream):
+                pass
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return True
+
+
 def spawn(python: Path, path: Path, voice: Voice, idle_timeout: float) -> None:
     log = runtime_root() / "synthd.log"
     environment = dict(os.environ)

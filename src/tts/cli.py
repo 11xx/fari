@@ -97,15 +97,10 @@ def daemon(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
             return 0
         print("tts: the synthesis daemon did not start", file=sys.stderr)
         return 1
-    connection = synth.connect(path)
-    if connection is None:
+    if not synth.stop():
         print("no synthesis daemon is listening")
         return 1
-    connection.close()
-    # The server owns its socket and removes it on exit, so stopping means
-    # telling it to go rather than deleting the file underneath it.
-    path.unlink(missing_ok=True)
-    print("removed the socket; the daemon exits when it next goes idle")
+    print("stopped the synthesis daemon")
     return 0
 
 

@@ -21,6 +21,7 @@ import socket
 import sys
 import time
 import warnings
+from collections.abc import Iterator
 from pathlib import Path
 
 from .protocol import LENGTH, read_line, send_frame, send_trailer
@@ -44,7 +45,7 @@ class Voices:
             )
         return self._pipelines[key]
 
-    def synthesize(self, request: dict) -> "object":
+    def synthesize(self, request: dict) -> Iterator[bytes]:
         import numpy as np
 
         pipeline = self.pipeline(request["lang"], request["device"])
@@ -105,9 +106,13 @@ def serve(path: Path, idle_timeout: float, warm: dict | None) -> int:
                     request = read_line(source)
                 except (ConnectionError, ValueError):
                     continue
-                if request.get("command") == "ping":
+                command = request.get("command")
+                if command == "ping":
                     send_trailer(connection, None)
                     continue
+                if command == "stop":
+                    send_trailer(connection, None)
+                    return 0
                 error = None
                 try:
                     for frame in voices.synthesize(request):
