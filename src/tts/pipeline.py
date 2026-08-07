@@ -123,11 +123,14 @@ def speak(
     source: str = "text",
     play: bool | None = None,
     destination: Path | None = None,
+    retain_source: bool = True,
 ) -> Result:
     """Speak ``source_text``, returning once synthesis is complete.
 
     ``destination`` lets an embedding program own the run directory: artifacts
-    are written there and reported back, and no separate run is recorded.
+    are written there and reported back, and no separate run is recorded. Such a
+    caller often already keeps the input under a name of its own, and clears
+    ``retain_source`` rather than have the same text stored twice.
     """
     if not source_text.strip():
         raise ValueError("no text to speak")
@@ -160,9 +163,10 @@ def speak(
         directory = None
 
     audio_format = str(artifact_config["audio_format"])
-    source_path = _place(run, directory, "source", "source.txt")
-    if source_path is not None:
-        source_path.write_text(source_text, encoding="utf-8")
+    if retain_source:
+        source_path = _place(run, directory, "source", "source.txt")
+        if source_path is not None:
+            source_path.write_text(source_text, encoding="utf-8")
     audio_path = _place(run, directory, "audio", audio.audio_filename(audio_format))
 
     warming = _prewarm(synthesizer)
