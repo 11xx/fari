@@ -1,0 +1,125 @@
+import copy
+import json
+from contextlib import contextmanager
+
+import pytest
+
+from tts import artifacts, config, pipeline, prep, synth
+
+
+class FakeSynthesizer:
+    """Stands in for Kokoro: one frame per chunk, recorded in spoken order."""
+
+    def __init__(self):
+        self.spoken = []
+        self.source = "fake"
+        self.pinged = False
+
+    def ping(self):
+        self.pinged = True
+        return True
+
+    @contextmanager
+    def frames(self, text):
+        self.spoken.append(text)
+        yield iter([b"\x00\x01" * 12_000])
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    (tmp_path / "run").mkdir()
+    configured = copy.deepcopy(config.DEFAULTS)
+    configured["speech"]["play"] = False
+    fake = FakeSynthesizer()
+    monkeypatch.setattr(synth, "build", lambda speech, daemon: fake)
+    monkeypatch.setattr(pipeline.synth, "build", lambda speech, daemon: fake)
+    return configured, fake
+
+
+def test_empty_text_is_refused(setup):
+    configured, _ = setup
+    with pytest.raises(ValueError, match="no text to speak"):
+        pipeline.speak("   \n", configured)
+
+
+def test_a_run_retains_source_speech_and_audio(setup):
+    configured, _ = setup
+    result = pipeline.speak("One line.\n\nTwo lines.\n", configured)
+    assert result.run_path is not None
+    manifest = json.loads((result.run_path / "manifest.json").read_text())
+    assert manifest["phase"] == "complete"
+    assert (result.run_path / "source.txt").read_text() == "One line.\n\nTwo lines.\n"
+    assert (result.run_path / "speech.txt").read_text() == result.speech
+    assert (result.run_path / "audio.wav").exists()
+    assert manifest["artifacts"]["audio"] == "audio.wav"
+
+
+def test_chunks_are_spoken_in_order(setup):
+    configured, fake = setup
+    configured["prep"]["chunk_chars"] = 60
+    configured["prep"]["first_chunk_chars"] = 30
+    paragraphs = "\n\n".join(f"Paragraph number {n} of the document." for n in range(6))
+    pipeline.speak(paragraphs, configured)
+    assert len(fake.spoken) > 1
+    positions = [fake.spoken.index(text) for text in fake.spoken]
+    assert positions == sorted(positions)
+    assert "number 0" in fake.spoken[0]
+    assert "number 5" in fake.spoken[-1]
+    for index in range(6):
+        assert f"number {index}" in "".join(fake.spoken)
+
+
+def test_the_model_is_loaded_while_the_first_chunk_prepares(setup):
+    configured, fake = setup
+    pipeline.speak("Some words.", configured)
+    assert fake.pinged
+
+
+def test_timings_record_when_audio_actually_started(setup):
+    configured, _ = setup
+    result = pipeline.speak("Some words.", configured)
+    report = result.timings.report()
+    assert report["first_audio_seconds"] >= report["first_prepared_seconds"]
+    assert report["total_seconds"] >= report["first_audio_seconds"]
+    assert result.audio_seconds == pytest.approx(0.5, abs=0.01)
+
+
+def test_retention_can_be_switched_off(setup):
+    configured, _ = setup
+    configured["artifacts"]["retain"] = False
+    result = pipeline.speak("Some words.", configured)
+    assert result.run_path is None
+    assert not (artifacts.data_root() / "runs").exists()
+
+
+def test_a_fallback_is_recorded_against_the_chunk_that_caused_it(setup, monkeypatch):
+    configured, _ = setup
+    configured["prep"]["backend"] = "groq"
+    configured["prep"]["fallback_backend"] = "none"
+
+    def refuse(text, model, timeout):
+        raise OSError("rate limited")
+
+    monkeypatch.setitem(prep.CORRECTORS, "groq", refuse)
+    result = pipeline.speak("Some words.", configured)
+    assert result.fallbacks == ["rate limited"]
+    manifest = json.loads((result.run_path / "manifest.json").read_text())
+    assert manifest["preparation"][0]["applied_backend"] == "deterministic"
+
+
+def test_a_failure_marks_the_run_failed(setup, monkeypatch):
+    configured, fake = setup
+
+    @contextmanager
+    def explode(text):
+        raise RuntimeError("synthesis died")
+        yield
+
+    monkeypatch.setattr(fake, "frames", explode)
+    with pytest.raises(RuntimeError, match="synthesis died"):
+        pipeline.speak("Some words.", configured)
+    latest = artifacts.data_root() / "latest"
+    manifest = json.loads((latest.resolve() / "manifest.json").read_text())
+    assert manifest["phase"] == "failed"

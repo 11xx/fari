@@ -1,0 +1,209 @@
+"""Turn text into speech that starts before the text has finished preparing.
+
+The stages — chunking, preparation, synthesis, playback — run concurrently over
+a stream of ordered chunks rather than in sequence over the whole document. The
+listener waits only for the first chunk; everything after it is produced while
+earlier audio is still playing.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from . import artifacts, audio, prep, synth, text as textlib
+from .protocol import SAMPLE_RATE, SAMPLE_WIDTH
+
+
+@dataclass
+class Timings:
+    """Wall-clock marks relative to the start of the run, in seconds."""
+
+    started: float
+    first_prepared: float | None = None
+    first_audio: float | None = None
+    completed: float | None = None
+
+    def mark(self) -> float:
+        return time.monotonic() - self.started
+
+    def report(self) -> dict[str, float | None]:
+        return {
+            "first_prepared_seconds": _round(self.first_prepared),
+            "first_audio_seconds": _round(self.first_audio),
+            "total_seconds": _round(self.completed),
+        }
+
+
+def _round(value: float | None) -> float | None:
+    return None if value is None else round(value, 3)
+
+
+@dataclass
+class Result:
+    speech: str
+    run_path: Path | None
+    timings: Timings
+    synth_source: str
+    preparations: list[prep.Preparation] = field(default_factory=list)
+    audio_seconds: float = 0.0
+
+    @property
+    def fallbacks(self) -> list[str]:
+        return [p.error for p in self.preparations if p.error]
+
+
+def _prepared(configuration: dict[str, Any], chunks: list[str]):
+    prep_config = configuration["prep"]
+    return prep.prepare_stream(
+        chunks,
+        str(prep_config["backend"]),
+        str(prep_config["model"]),
+        concurrency=int(prep_config["concurrency"]),
+        should_unwrap=bool(prep_config["unwrap"]),
+        max_edit_ratio=float(prep_config["max_edit_ratio"]),
+        timeout=float(prep_config["timeout"]),
+        fallback_backend=str(prep_config["fallback_backend"]),
+        fallback_model=str(prep_config["fallback_model"]),
+    )
+
+
+def _prewarm(synthesizer: synth.Synthesizer) -> threading.Thread:
+    """Load the synthesis model while the first chunk is still being prepared.
+
+    A daemon that has never run pays several seconds to import its dependencies.
+    Overlapping that with preparation hides it entirely on the common path, and
+    on a warm daemon the ping costs a fraction of a millisecond.
+    """
+    thread = threading.Thread(target=synthesizer.ping, name="tts-prewarm", daemon=True)
+    thread.start()
+    return thread
+
+
+def speak(
+    source_text: str,
+    configuration: dict[str, Any],
+    source: str = "text",
+    play: bool | None = None,
+) -> Result:
+    if not source_text.strip():
+        raise ValueError("no text to speak")
+
+    prep_config = configuration["prep"]
+    artifact_config = configuration["artifacts"]
+    should_play = configuration["speech"]["play"] if play is None else play
+
+    units = textlib.chunks(source_text, int(prep_config["chunk_chars"]))
+    parts = textlib.ramp(
+        units,
+        int(prep_config["first_chunk_chars"]),
+        int(prep_config["chunk_chars"]),
+    )
+
+    timings = Timings(started=time.monotonic())
+    synthesizer = synth.build(configuration["speech"], configuration["daemon"])
+    run: artifacts.Run | artifacts.NullRun
+    if artifact_config["retain"]:
+        run = artifacts.Run.create(source, _settings(configuration, len(parts)))
+        source_path = run.artifact("source", "source.txt")
+        assert source_path is not None
+        source_path.write_text(source_text, encoding="utf-8")
+    else:
+        run = artifacts.NullRun()
+
+    audio_format = str(artifact_config["audio_format"])
+    audio_path = (
+        run.artifact("audio", audio.audio_filename(audio_format))
+        if artifact_config["retain"]
+        else None
+    )
+
+    warming = _prewarm(synthesizer)
+    player = None
+    sink = None
+    spoken: list[str] = []
+    results: list[prep.Preparation] = []
+    frames_written = 0
+    try:
+        run.phase("speaking")
+        # Started before the first chunk exists so its own startup overlaps
+        # preparation rather than delaying the first audible sample.
+        player = audio.Player(str(configuration["speech"]["player"])) if should_play else None
+        sink = audio.open_sink(audio_path, audio_format, int(artifact_config["opus_bitrate"]))
+
+        for prepared in _prepared(configuration, parts):
+            if timings.first_prepared is None:
+                timings.first_prepared = timings.mark()
+                warming.join(timeout=float(configuration["daemon"]["startup_timeout"]))
+            results.append(prepared)
+            spoken.append(prepared.text.strip())
+            with synthesizer.frames(prepared.text) as stream:
+                for frame in stream:
+                    if timings.first_audio is None:
+                        timings.first_audio = timings.mark()
+                    frames_written += len(frame)
+                    if player is not None:
+                        player.write(frame)
+                    if sink is not None:
+                        sink.write(frame)
+    except BaseException as error:
+        run.fail(error)
+        raise
+    finally:
+        if sink is not None:
+            sink.close()
+        if player is not None:
+            player.close()
+
+    speech = "\n\n".join(part for part in spoken if part) + "\n"
+    if artifact_config["retain"]:
+        speech_path = run.artifact("speech", "speech.txt")
+        assert speech_path is not None
+        speech_path.write_text(speech, encoding="utf-8")
+
+    timings.completed = timings.mark()
+    seconds = frames_written / (SAMPLE_RATE * SAMPLE_WIDTH)
+    run.phase(
+        "complete",
+        completed_at=datetime.now(UTC).isoformat(),
+        timings=timings.report(),
+        audio_seconds=round(seconds, 3),
+        synthesis=synthesizer.source,
+        preparation=[
+            {
+                "requested_backend": p.requested_backend,
+                "applied_backend": p.applied_backend,
+                "accepted": p.accepted,
+                "edit_ratio": round(p.edit_ratio, 5),
+                "error": p.error,
+            }
+            for p in results
+        ],
+    )
+    result = Result(
+        speech=speech,
+        run_path=run.path,
+        timings=timings,
+        synth_source=synthesizer.source,
+        preparations=results,
+        audio_seconds=seconds,
+    )
+    # Synthesis outruns playback by roughly sevenfold, so the pipeline finishes
+    # with most of the audio still unheard. Waiting keeps a foreground command
+    # honest about when the speech is over; detaching returns to the caller.
+    if player is not None and configuration["speech"]["wait"]:
+        player.wait()
+    return result
+
+
+def _settings(configuration: dict[str, Any], chunks: int) -> dict[str, Any]:
+    return {
+        "chunks": chunks,
+        "prep": dict(configuration["prep"]),
+        "speech": dict(configuration["speech"]),
+        "artifacts": dict(configuration["artifacts"]),
+    }
