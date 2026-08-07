@@ -56,6 +56,28 @@ class Result:
     def fallbacks(self) -> list[str]:
         return [p.error for p in self.preparations if p.error]
 
+    def report(self) -> dict[str, Any]:
+        """The run's outcome, shaped for an embedding program's manifest."""
+        return {
+            "timings": self.timings.report(),
+            "audio_seconds": round(self.audio_seconds, 3),
+            "synthesis": self.synth_source,
+            "preparation": preparation_report(self.preparations),
+        }
+
+
+def preparation_report(results: list[prep.Preparation]) -> list[dict[str, Any]]:
+    return [
+        {
+            "requested_backend": p.requested_backend,
+            "applied_backend": p.applied_backend,
+            "accepted": p.accepted,
+            "edit_ratio": round(p.edit_ratio, 5),
+            "error": p.error,
+        }
+        for p in results
+    ]
+
 
 def _prepared(configuration: dict[str, Any], chunks: list[str]):
     prep_config = configuration["prep"]
@@ -84,12 +106,29 @@ def _prewarm(synthesizer: synth.Synthesizer) -> threading.Thread:
     return thread
 
 
+def _place(
+    run: artifacts.Run | artifacts.NullRun,
+    directory: Path | None,
+    name: str,
+    filename: str,
+) -> Path | None:
+    """Register an artifact with the run and return where to write it."""
+    run.artifact(name, filename)
+    return None if directory is None else directory / filename
+
+
 def speak(
     source_text: str,
     configuration: dict[str, Any],
     source: str = "text",
     play: bool | None = None,
+    destination: Path | None = None,
 ) -> Result:
+    """Speak ``source_text``, returning once synthesis is complete.
+
+    ``destination`` lets an embedding program own the run directory: artifacts
+    are written there and reported back, and no separate run is recorded.
+    """
     if not source_text.strip():
         raise ValueError("no text to speak")
 
@@ -107,20 +146,24 @@ def speak(
     timings = Timings(started=time.monotonic())
     synthesizer = synth.build(configuration["speech"], configuration["daemon"])
     run: artifacts.Run | artifacts.NullRun
-    if artifact_config["retain"]:
+    if destination is not None:
+        # An embedding caller keeps its own record of the run, so this one
+        # writes its files into the caller's directory and claims no manifest.
+        destination.mkdir(parents=True, exist_ok=True)
+        run = artifacts.NullRun()
+        directory: Path | None = destination
+    elif artifact_config["retain"]:
         run = artifacts.Run.create(source, _settings(configuration, len(parts)))
-        source_path = run.artifact("source", "source.txt")
-        assert source_path is not None
-        source_path.write_text(source_text, encoding="utf-8")
+        directory = run.path
     else:
         run = artifacts.NullRun()
+        directory = None
 
     audio_format = str(artifact_config["audio_format"])
-    audio_path = (
-        run.artifact("audio", audio.audio_filename(audio_format))
-        if artifact_config["retain"]
-        else None
-    )
+    source_path = _place(run, directory, "source", "source.txt")
+    if source_path is not None:
+        source_path.write_text(source_text, encoding="utf-8")
+    audio_path = _place(run, directory, "audio", audio.audio_filename(audio_format))
 
     warming = _prewarm(synthesizer)
     player = None
@@ -160,9 +203,8 @@ def speak(
             player.close()
 
     speech = "\n\n".join(part for part in spoken if part) + "\n"
-    if artifact_config["retain"]:
-        speech_path = run.artifact("speech", "speech.txt")
-        assert speech_path is not None
+    speech_path = _place(run, directory, "speech", "speech.txt")
+    if speech_path is not None:
         speech_path.write_text(speech, encoding="utf-8")
 
     timings.completed = timings.mark()
@@ -173,20 +215,11 @@ def speak(
         timings=timings.report(),
         audio_seconds=round(seconds, 3),
         synthesis=synthesizer.source,
-        preparation=[
-            {
-                "requested_backend": p.requested_backend,
-                "applied_backend": p.applied_backend,
-                "accepted": p.accepted,
-                "edit_ratio": round(p.edit_ratio, 5),
-                "error": p.error,
-            }
-            for p in results
-        ],
+        preparation=preparation_report(results),
     )
     result = Result(
         speech=speech,
-        run_path=run.path,
+        run_path=directory,
         timings=timings,
         synth_source=synthesizer.source,
         preparations=results,
