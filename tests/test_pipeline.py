@@ -144,3 +144,14 @@ def test_the_report_carries_what_a_caller_needs_to_record(setup, tmp_path):
     assert report["synthesis"] == "fake"
     assert report["preparation"][0]["applied_backend"] == "deterministic"
     assert report["timings"]["first_audio_seconds"] is not None
+
+
+def test_a_caller_that_already_kept_the_input_is_not_given_a_copy(setup, tmp_path):
+    configured, _ = setup
+    destination = tmp_path / "region-run"
+    result = pipeline.speak(
+        "Some words.", configured, destination=destination, retain_source=False
+    )
+    assert not (destination / "source.txt").exists()
+    assert (destination / "speech.txt").read_text() == result.speech
+    assert (destination / "audio.wav").exists()
