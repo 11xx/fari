@@ -1,0 +1,135 @@
+# tts
+
+`tts` speaks arbitrary text. It prepares the text, synthesizes it with Kokoro,
+plays it, and retains the whole run — and it is built so the first words are
+audible in under a second rather than after the document has finished
+processing.
+
+```sh
+# Speak an argument, a file, or a pipe.
+tts speak "The harbour was still."
+tts speak -i chapter.txt
+pandoc -t plain paper.md | tts speak
+
+# Repair transcription damage first, with a model.
+tts speak --prep groq -i scan.txt
+
+# Report where the time went.
+tts speak --json -i chapter.txt
+
+# Check the configuration and the resident synthesizer.
+tts doctor
+tts daemon status
+```
+
+## Why it is fast
+
+Three things dominate the wait between asking for speech and hearing it, and
+each is removed rather than reduced.
+
+**The synthesis process does not start from cold.** Importing torch, importing
+Kokoro, and building the pipeline costs over four seconds — usually longer than
+the sentence being spoken. A resident daemon pays that once and then answers in
+the time synthesis actually takes. It starts on demand, holds the model, and
+exits after `daemon.idle_timeout` of silence. Where no daemon can run, synthesis
+falls back to a one-shot process and pays the cold start inline; the stages
+above it consume audio identically either way.
+
+**Preparation and speech overlap.** Text is split into ordered chunks. Each is
+prepared as its turn comes, and audio for a chunk is synthesized and played
+while later chunks are still with the model. The listener waits for the first
+chunk, never for the document. `prep.first_chunk_chars` deliberately makes that
+opening chunk small; `prep.chunk_chars` makes the rest large, because once
+playback is running the pipeline is far ahead of the ear.
+
+**Playback begins before synthesis ends.** Audio streams frame by frame to the
+player as it is produced. Synthesis runs several times faster than real time, so
+speech never starves once it has started.
+
+Measured on one machine, for a 1,300-word document producing about seven minutes
+of audio:
+
+| | time to first audio |
+| --- | --- |
+| deterministic preparation, warm daemon | 0.50 s |
+| model preparation, warm daemon | 0.99 s |
+| first run of the day, daemon still loading | 5.2 s |
+| one short sentence, warm daemon | 0.40 s |
+
+## Preparation
+
+Preparation is optional and off by default: the deterministic pass removes
+visual line wraps, keeps blank-line paragraph breaks, and changes nothing else.
+
+`--prep` turns on a model that may repair unambiguous transcription damage — the
+standalone `|` that should be `I`, an `0` that should be an `O` — while
+preserving names, numbers, punctuation, and archaic or nonstandard spellings.
+Every result is measured against the deterministic text and discarded when it
+drifts further than `prep.max_edit_ratio`, so a model that starts paraphrasing
+degrades to exact text rather than to fiction. That guard is proportional, which
+means a short chunk tolerates proportionally less repair than a long one.
+
+Backends are `groq`, `gemini`, and `luna`. The default pair is `groq` running
+`openai/gpt-oss-20b` with `gemini` running `gemini-3.5-flash-lite` behind it.
+Groq is the fastest and cheapest measured option but its on-demand tier caps
+tokens per minute, so a long document can exhaust it partway; when a chunk
+fails, that chunk alone goes to the fallback and the run continues. Failures are
+recorded per chunk in the manifest.
+
+Keys come from `~/.authinfo`, as GNU auth-source resolves them:
+
+```text
+machine api.groq.co login apikey password ...
+machine generativelanguage.googleapis.com login apikey password ...
+```
+
+## Runs
+
+Unless `--no-retain` is given, every run keeps a directory under
+`${XDG_DATA_HOME:-~/.local/share}/tts/runs/` holding the exact `source.txt`, the
+`speech.txt` that was actually spoken, the audio, and a `manifest.json` with
+settings, per-chunk preparation outcomes, and timings. `latest` points at the
+most recent run.
+
+## Configuration
+
+Configuration is read from `${XDG_CONFIG_HOME:-~/.config}/tts/config.toml`, or
+from `$TTS_CONFIG`. Command-line options take precedence.
+
+```toml
+[prep]
+backend = "groq"
+model = "openai/gpt-oss-20b"
+fallback_backend = "gemini"
+fallback_model = "gemini-3.5-flash-lite"
+first_chunk_chars = 600
+chunk_chars = 2400
+
+[speech]
+voice = "af_heart"
+speed = 1.0
+
+[daemon]
+idle_timeout = 900.0
+
+[artifacts]
+audio_format = "opus"
+opus_bitrate = 32
+```
+
+## Dependencies
+
+`tts` itself has no Python dependencies. It needs, from the system:
+
+- an interpreter that can import Kokoro. It is found from `TTS_SYNTH_PYTHON`,
+  then `daemon.python`, then the environment beside a `kokoro-speak`-compatible
+  command on `PATH`, then the running interpreter. `~/kokoro` provides the
+  reference installation.
+- `mpv` for playback
+- `ffmpeg` with `libopus`, only for Opus artifacts
+- `codex`, only for the `luna` preparation backend
+
+```sh
+uv sync
+uv tool install --editable .
+```
