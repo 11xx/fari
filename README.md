@@ -166,6 +166,12 @@ opus_bitrate = 32
 - `codex`, only for the `luna` preparation backend
 
 ```sh
-uv sync
-uv tool install --editable .
+make install     # install the tts command from this checkout
+make uninstall   # stop the daemon and remove it again
+make test        # run the test suite
 ```
+
+`make install` tracks this checkout as the command's source, so edits here take
+effect without reinstalling; `make reinstall` replaces an existing installation.
+Removing the command leaves configuration and retained runs alone — those are
+`~/.config/tts/` and `${XDG_DATA_HOME:-~/.local/share}/tts/` to delete by hand.
