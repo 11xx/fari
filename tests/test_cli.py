@@ -85,3 +85,71 @@ def test_the_default_prep_model_is_the_fast_cheap_one():
     """The default exists to be much faster than a coding model at this job."""
     assert config.DEFAULTS["prep"]["model"] == "openai/gpt-oss-20b"
     assert config.DEFAULTS["prep"]["fallback_backend"] == "gemini"
+
+
+def test_the_window_switch_is_distinguishable_from_unset():
+    configured = copy.deepcopy(config.DEFAULTS)
+    cli.apply_overrides(configured, parse("speak", "--window", "hi"))
+    assert configured["speech"]["window"] is True
+    configured = copy.deepcopy(config.DEFAULTS)
+    cli.apply_overrides(configured, parse("speak", "--no-window", "hi"))
+    assert configured["speech"]["window"] is False
+
+
+def test_the_cover_option_names_the_image_the_window_shows():
+    configured = copy.deepcopy(config.DEFAULTS)
+    cli.apply_overrides(configured, parse("speak", "--cover", "/art/sleeve.png", "hi"))
+    assert configured["speech"]["cover"] == "/art/sleeve.png"
+
+
+def test_the_environment_overrides_the_configuration_file(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("[speech]\nspeed = 1.5\nvoice = 'am_adam'\n")
+    configured, _ = config.load(path, {"TTS_SPEECH_SPEED": "2"})
+    assert configured["speech"]["speed"] == 2.0
+    assert configured["speech"]["voice"] == "am_adam"
+
+
+def test_command_line_options_override_the_environment(tmp_path):
+    configured, _ = config.load(tmp_path / "absent.toml", {"TTS_SPEECH_SPEED": "2"})
+    cli.apply_overrides(configured, parse("speak", "--speed", "1.25", "hi"))
+    assert configured["speech"]["speed"] == 1.25
+
+
+def test_the_environment_selects_the_configuration_file(tmp_path):
+    path = tmp_path / "elsewhere.toml"
+    path.write_text("[speech]\nspeed = 3.0\n")
+    configured, selected = config.load(None, {"TTS_CONFIG": str(path)})
+    assert selected == path
+    assert configured["speech"]["speed"] == 3.0
+
+
+def test_environment_values_take_the_type_of_the_setting():
+    configured, _ = config.load(
+        None,
+        {
+            "TTS_CONFIG": "/absent.toml",
+            "TTS_SPEECH_WINDOW": "yes",
+            "TTS_DAEMON_ENABLED": "0",
+            "TTS_PREP_CHUNK_CHARS": "900",
+            "TTS_ARTIFACTS_OPUS_BITRATE": "64",
+        },
+    )
+    assert configured["speech"]["window"] is True
+    assert configured["daemon"]["enabled"] is False
+    assert configured["prep"]["chunk_chars"] == 900
+    assert configured["artifacts"]["opus_bitrate"] == 64
+
+
+def test_a_setting_that_cannot_take_the_value_is_reported():
+    with pytest.raises(ValueError, match="speech.window must be true or false"):
+        config.load(None, {"TTS_CONFIG": "/absent.toml", "TTS_SPEECH_WINDOW": "sometimes"})
+    with pytest.raises(ValueError, match="speech.speed must be a number"):
+        config.load(None, {"TTS_CONFIG": "/absent.toml", "TTS_SPEECH_SPEED": "fast"})
+
+
+def test_a_mistyped_configuration_file_value_is_reported(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("[speech]\nspeed = 'quick'\n")
+    with pytest.raises(ValueError, match="speech.speed must be a number"):
+        config.load(path, {})
