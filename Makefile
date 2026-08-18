@@ -21,7 +21,8 @@ help: ## List the targets
 		done; \
 	printf '\n  %s%-9s%s%s\n' "$$dim" "config" "$$reset" "$${XDG_CONFIG_HOME:-$$HOME/.config}/tts/config.toml"; \
 	printf '  %s%-9s%s%s\n' "$$dim" "runs" "$$reset" "$${XDG_DATA_HOME:-$$HOME/.local/share}/tts/runs"; \
-	printf '  %s%-9s%s%s\n\n' "$$dim" "settings" "$$reset" "defaults, then that file, then TTS_<SECTION>_<KEY>, then flags"
+	printf '  %s%-9s%s%s\n' "$$dim" "settings" "$$reset" "defaults, then that file, then TTS_<SECTION>_<KEY>, then flags"; \
+	printf '  %s%-9s%s%s\n\n' "$$dim" "commands" "$$reset" "tts --help lists every command and flag beside its effective value"
 
 install: ## Install the tts command, tracking this checkout as its source
 	$(UV) tool install --editable .

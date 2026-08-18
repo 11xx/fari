@@ -114,6 +114,14 @@ tts speak --window --cover ~/pictures/sleeve.png -i chapter.txt
 every option itself: the player is handed unframed 24 kHz mono `s16le` on its
 standard input.
 
+## Commands
+
+`tts --help` is the reference. Every command and every option is listed there
+beside the value the layers below the command line currently resolve it to, so
+the listing describes the command as it is about to behave rather than as it was
+first written. This document explains why the options are there; the listing
+says what they are.
+
 ## Configuration
 
 Settings resolve in one order, each layer overriding the one before it:

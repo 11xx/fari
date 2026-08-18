@@ -1,3 +1,4 @@
+import argparse
 import copy
 
 import pytest
@@ -153,3 +154,51 @@ def test_a_mistyped_configuration_file_value_is_reported(tmp_path):
     path.write_text("[speech]\nspeed = 'quick'\n")
     with pytest.raises(ValueError, match="speech.speed must be a number"):
         config.load(path, {})
+
+
+def speak_options(configured):
+    parser = argparse.ArgumentParser(prog="tts speak", formatter_class=cli.Help)
+    cli.add_speech_options(parser, configured)
+    return parser
+
+
+def test_every_option_documents_itself():
+    """The listing is the reference for the command, so nothing may be silent."""
+    parser = speak_options(copy.deepcopy(config.DEFAULTS))
+    silent = [
+        action.option_strings[0]
+        for action in parser._actions
+        if action.option_strings and not action.help
+    ]
+    assert silent == []
+
+
+def test_the_listing_shows_what_each_setting_resolves_to():
+    configured = copy.deepcopy(config.DEFAULTS)
+    configured["speech"]["speed"] = 2.0
+    configured["speech"]["window"] = True
+    configured["speech"]["cover"] = "/art/sleeve.png"
+    configured["prep"]["backend"] = "groq"
+    listing = speak_options(configured).format_help()
+    assert "[2.0]" in listing
+    assert "[/art/sleeve.png]" in listing
+    assert "[groq]" in listing
+    # A switch names the state it turns off rather than reading as a value.
+    assert "[playing now: true]" in listing
+
+
+def test_an_unset_text_setting_is_named_rather_than_shown_blank():
+    configured = copy.deepcopy(config.DEFAULTS)
+    listing = speak_options(configured).format_help()
+    assert "[unset]" in listing
+
+
+def test_the_listing_says_where_settings_come_from(tmp_path):
+    epilog = cli._epilog(tmp_path / "config.toml")
+    assert str(tmp_path / "config.toml") in epilog
+    assert "TTS_<SECTION>_<KEY>" in epilog
+
+
+def test_the_parser_falls_back_to_the_defaults_when_given_no_configuration():
+    listing = cli.build_parser(config.default_path()).format_help()
+    assert "Prepare arbitrary text" in listing

@@ -7,10 +7,13 @@ import json
 import shutil
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from typing import Any
 
-from . import audio, config, pipeline, prep, synth
+from . import artifacts, audio, config, pipeline, prep, synth
+
+Settings = dict[str, dict[str, Any]]
 
 
 def read_input(source: str) -> str:
@@ -150,54 +153,244 @@ def _cover(configured: str) -> Path | None:
         return None
 
 
-def add_speech_options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--prep", choices=prep.BACKENDS)
-    parser.add_argument("--prep-model")
-    parser.add_argument("--unwrap", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--max-edit-ratio", type=float)
-    parser.add_argument("--chunk-chars", type=int, help="characters per prepared chunk")
-    parser.add_argument(
+class Help(argparse.RawDescriptionHelpFormatter):
+    """Lay out the listing: verbatim epilog, one help column, unbroken names."""
+
+    def __init__(self, prog: str) -> None:
+        super().__init__(prog, max_help_position=32)
+
+    def _split_lines(self, text: str, width: int) -> list[str]:
+        return textwrap.wrap(text, width, break_on_hyphens=False)
+
+
+def _shown(value: Any) -> str:
+    """One setting's effective value, as the help listing prints it."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value) if value != "" else "unset"
+
+
+def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> None:
+    """Declare every option that bends a setting, showing where it stands.
+
+    The help listing is the reference for the command: each option carries the
+    setting it overrides and, in brackets, what the layers below the command
+    line currently resolve that setting to.
+    """
+
+    def about(section: str, key: str, text: str) -> str:
+        return f"{text} [{_shown(settings[section][key])}]"
+
+    def switch(section: str, key: str, text: str, state: str) -> str:
+        return f"{text} [{state} now: {_shown(settings[section][key])}]"
+
+    preparation = parser.add_argument_group("preparation")
+    preparation.add_argument(
+        "--prep",
+        choices=prep.BACKENDS,
+        metavar="BACKEND",
+        help=about(
+            "prep",
+            "backend",
+            f"model that repairs transcription damage, one of {', '.join(prep.BACKENDS)}; "
+            "none keeps the exact deterministic text",
+        ),
+    )
+    preparation.add_argument(
+        "--prep-model",
+        metavar="NAME",
+        help=about("prep", "model", "model the preparation backend runs"),
+    )
+    preparation.add_argument(
+        "--unwrap",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=about("prep", "unwrap", "remove visual line wraps, keeping paragraph breaks"),
+    )
+    preparation.add_argument(
+        "--max-edit-ratio",
+        type=float,
+        metavar="RATIO",
+        help=about(
+            "prep",
+            "max_edit_ratio",
+            "discard a preparation that drifts further than this from the exact text",
+        ),
+    )
+    preparation.add_argument(
+        "--chunk-chars",
+        type=int,
+        metavar="N",
+        help=about("prep", "chunk_chars", "characters per prepared chunk"),
+    )
+    preparation.add_argument(
         "--first-chunk-chars",
         type=int,
-        help="characters in the opening chunk, which sets time to first audio",
+        metavar="N",
+        help=about(
+            "prep",
+            "first_chunk_chars",
+            "characters in the opening chunk, which sets time to first audio",
+        ),
     )
-    parser.add_argument("--voice")
-    parser.add_argument("--speed", type=float)
-    parser.add_argument("--lang")
-    parser.add_argument("--device", choices=("cpu", "cuda", "auto"))
-    parser.add_argument(
+
+    speech = parser.add_argument_group("speech")
+    speech.add_argument(
+        "--voice", metavar="NAME", help=about("speech", "voice", "Kokoro voice")
+    )
+    speech.add_argument(
+        "--speed",
+        type=float,
+        metavar="RATE",
+        help=about(
+            "speech",
+            "speed",
+            "rate Kokoro speaks at, applied while the voice is generated rather "
+            "than by resampling, so a faster setting stays clear",
+        ),
+    )
+    speech.add_argument("--lang", metavar="CODE", help=about("speech", "lang", "Kokoro language code"))
+    speech.add_argument(
+        "--device",
+        choices=("cpu", "cuda", "auto"),
+        help=about("speech", "device", "where synthesis runs"),
+    )
+
+    playback = parser.add_argument_group("playback")
+    playback.add_argument(
         "--window",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="play in an mpv window showing the cover art and its controls",
+        help=about(
+            "speech",
+            "window",
+            "play in an mpv window carrying the cover art, mpv's controls, and a timer",
+        ),
     )
-    parser.add_argument("--cover", metavar="IMAGE", help="image the window displays")
-    parser.add_argument("--audio-format", choices=("wav", "opus"))
-    parser.add_argument("--opus-bitrate", type=int, metavar="KBPS")
-    parser.add_argument("--no-play", action="store_true", help="synthesize without playing")
-    parser.add_argument("--detach", action="store_true", help="return before playback ends")
-    parser.add_argument("--no-retain", action="store_true", help="keep no run directory")
-    parser.add_argument("--no-daemon", action="store_true", help="synthesize in a one-shot process")
+    playback.add_argument(
+        "--cover",
+        metavar="IMAGE",
+        help=about(
+            "speech", "cover", "image the window displays; unset is the bundled artwork"
+        ),
+    )
+    playback.add_argument(
+        "--no-play",
+        action="store_true",
+        help=switch("speech", "play", "synthesize without playing", "playing"),
+    )
+    playback.add_argument(
+        "--detach",
+        action="store_true",
+        help=switch("speech", "wait", "return before playback ends", "waiting"),
+    )
+
+    retention = parser.add_argument_group("artifacts")
+    retention.add_argument(
+        "--audio-format",
+        choices=("wav", "opus"),
+        help=about("artifacts", "audio_format", "format the retained audio is written in"),
+    )
+    retention.add_argument(
+        "--opus-bitrate",
+        type=int,
+        metavar="KBPS",
+        help=about("artifacts", "opus_bitrate", "bitrate for Opus audio"),
+    )
+    retention.add_argument(
+        "--no-retain",
+        action="store_true",
+        help=switch("artifacts", "retain", "keep no run directory", "retaining"),
+    )
+
+    resident = parser.add_argument_group("daemon")
+    resident.add_argument(
+        "--no-daemon",
+        action="store_true",
+        help=switch(
+            "daemon",
+            "enabled",
+            "synthesize in a one-shot process, paying the cold start inline",
+            "resident",
+        ),
+    )
 
 
-def build_parser(config_path: Path) -> argparse.ArgumentParser:
-    root = argparse.ArgumentParser(prog="tts", description="Speak text with low latency")
-    root.add_argument("--config", type=Path, default=config_path, dest="config_path")
-    subcommands = root.add_subparsers(dest="command", required=True)
+def _epilog(config_path: Path) -> str:
+    """Where settings come from, printed under every listing that shows them."""
+    return f"""settings resolve in one order, each layer overriding the one before it:
+  1. the built-in defaults
+  2. the configuration file: {config_path}
+  3. the environment, one variable per setting, named TTS_<SECTION>_<KEY>:
+     TTS_SPEECH_SPEED=1.4  TTS_SPEECH_WINDOW=1  TTS_DAEMON_ENABLED=0
+  4. the options above
 
-    say = subcommands.add_parser("speak", help="speak text from arguments, a file, or stdin")
+a value in [brackets] is what the first three layers resolve that setting to
+now, so this listing describes the command as it is about to behave.
+
+runs are kept under {artifacts.data_root() / "runs"}, with `latest` pointing at
+the most recent one. `tts doctor` checks what a run needs before it starts."""
+
+
+def build_parser(config_path: Path, configured: Settings | None = None) -> argparse.ArgumentParser:
+    settings = config.DEFAULTS if configured is None else configured
+    root = argparse.ArgumentParser(
+        prog="tts",
+        description="Prepare arbitrary text and speak it with low latency.",
+        epilog=_epilog(config_path),
+        formatter_class=Help,
+    )
+    root.add_argument(
+        "--config",
+        type=Path,
+        default=config_path,
+        dest="config_path",
+        metavar="FILE",
+        help=f"configuration file to read [{config_path}]",
+    )
+    subcommands = root.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    say = subcommands.add_parser(
+        "speak",
+        help="speak text from arguments, a file, or stdin",
+        description="Speak text, returning once the speech has been played.",
+        epilog=_epilog(config_path),
+        formatter_class=Help,
+    )
     say.add_argument("words", nargs="*", help="text to speak; omit to read --input")
-    say.add_argument("-i", "--input", default="-", metavar="FILE")
-    say.add_argument("--source", default="text", help="label recorded in the manifest")
-    say.add_argument("--json", action="store_true", help="report timings as JSON")
-    add_speech_options(say)
+    say.add_argument(
+        "-i", "--input", default="-", metavar="FILE", help="file to read, or - for stdin [-]"
+    )
+    say.add_argument("--source", default="text", help="label recorded in the manifest [text]")
+    say.add_argument("--json", action="store_true", help="report timings and the run as JSON")
+    add_speech_options(say, settings)
     say.set_defaults(handler=speak)
 
-    service = subcommands.add_parser("daemon", help="inspect or control the synthesis daemon")
-    service.add_argument("action", choices=("status", "start", "stop"))
+    service = subcommands.add_parser(
+        "daemon",
+        help="inspect or control the synthesis daemon",
+        description=(
+            "Inspect or control the resident synthesizer, which holds the loaded "
+            "model so an utterance does not pay for importing it."
+        ),
+    )
+    service.add_argument(
+        "action",
+        choices=("status", "start", "stop"),
+        help="status reports the socket and interpreter, and exits non-zero when none is listening",
+    )
     service.set_defaults(handler=daemon, **_speech_defaults())
 
-    diagnostics = subcommands.add_parser("doctor", help="check the active configuration")
+    diagnostics = subcommands.add_parser(
+        "doctor",
+        help="check the active configuration",
+        description=(
+            "Check what the configuration asks for: the synthesis interpreter, the "
+            "player, the cover art, and the preparation backends."
+        ),
+        epilog=_epilog(config_path),
+        formatter_class=Help,
+    )
     diagnostics.set_defaults(handler=doctor, **_speech_defaults())
     return root
 
@@ -219,7 +412,7 @@ def main() -> None:
     known, _ = preliminary.parse_known_args()
     try:
         configured, config_path = config.load(known.config)
-        arguments = build_parser(config_path).parse_args()
+        arguments = build_parser(config_path, configured).parse_args()
         apply_overrides(configured, arguments)
         raise SystemExit(arguments.handler(arguments, configured))
     except KeyboardInterrupt:
