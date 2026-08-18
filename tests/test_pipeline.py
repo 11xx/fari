@@ -155,3 +155,16 @@ def test_a_caller_that_already_kept_the_input_is_not_given_a_copy(setup, tmp_pat
     assert not (destination / "source.txt").exists()
     assert (destination / "speech.txt").read_text() == result.speech
     assert (destination / "audio.wav").exists()
+
+
+def test_playback_stays_headless_until_a_window_is_asked_for():
+    speech = copy.deepcopy(config.DEFAULTS["speech"])
+    assert pipeline._playback(speech) == {"command": "", "window": False, "cover": None}
+
+
+def test_a_window_run_resolves_the_image_it_will_display():
+    speech = copy.deepcopy(config.DEFAULTS["speech"])
+    speech["window"] = True
+    settings = pipeline._playback(speech)
+    assert settings["window"] is True
+    assert settings["cover"] == pipeline.audio.bundled_cover()

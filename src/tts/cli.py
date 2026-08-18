@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import config, pipeline, prep, synth
+from . import audio, config, pipeline, prep, synth
 
 
 def read_input(source: str) -> str:
@@ -35,6 +35,8 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
             "speed": args.speed,
             "lang": args.lang,
             "device": args.device,
+            "window": args.window,
+            "cover": args.cover,
             "play": None if args.no_play is False else False,
             "wait": None if args.detach is False else False,
         },
@@ -109,9 +111,15 @@ def doctor(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
     backend = str(prep_config["backend"])
     fallback = str(prep_config["fallback_backend"])
     interpreter = synth.interpreter(str(configured["daemon"]["python"]))
+    cover = _cover(str(configured["speech"]["cover"]))
     checks = [
         ("synthesis interpreter", interpreter is not None, True),
         ("mpv", shutil.which("mpv") is not None, bool(configured["speech"]["play"])),
+        (
+            f"cover art: {cover}",
+            cover is not None,
+            bool(configured["speech"]["play"] and configured["speech"]["window"]),
+        ),
         (
             "ffmpeg",
             shutil.which("ffmpeg") is not None,
@@ -135,6 +143,13 @@ def doctor(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
     return int(failed)
 
 
+def _cover(configured: str) -> Path | None:
+    try:
+        return audio.cover_path(configured)
+    except OSError:
+        return None
+
+
 def add_speech_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--prep", choices=prep.BACKENDS)
     parser.add_argument("--prep-model")
@@ -150,6 +165,13 @@ def add_speech_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--speed", type=float)
     parser.add_argument("--lang")
     parser.add_argument("--device", choices=("cpu", "cuda", "auto"))
+    parser.add_argument(
+        "--window",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="play in an mpv window showing the cover art and its controls",
+    )
+    parser.add_argument("--cover", metavar="IMAGE", help="image the window displays")
     parser.add_argument("--audio-format", choices=("wav", "opus"))
     parser.add_argument("--opus-bitrate", type=int, metavar="KBPS")
     parser.add_argument("--no-play", action="store_true", help="synthesize without playing")
@@ -185,7 +207,8 @@ def _speech_defaults() -> dict[str, Any]:
     return {
         "prep": None, "prep_model": None, "unwrap": None, "max_edit_ratio": None,
         "chunk_chars": None, "first_chunk_chars": None, "voice": None, "speed": None,
-        "lang": None, "device": None, "audio_format": None, "opus_bitrate": None,
+        "lang": None, "device": None, "window": None, "cover": None,
+        "audio_format": None, "opus_bitrate": None,
         "no_play": False, "detach": False, "no_retain": False, "no_daemon": False,
     }  # fmt: skip
 

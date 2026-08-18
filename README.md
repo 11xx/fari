@@ -91,10 +91,44 @@ Unless `--no-retain` is given, every run keeps a directory under
 settings, per-chunk preparation outcomes, and timings. `latest` points at the
 most recent run.
 
+## Playback
+
+`speech.speed` is Kokoro's own rate, applied while the voice is generated rather
+than by resampling finished audio, so a faster setting stays as clear as the
+default one. Practised listeners run well above `1.0`; `--speed` bends a single
+run.
+
+Playback is headless by default. `speech.window` gives mpv a window instead:
+cover art held for the whole utterance, mpv's on-screen controller for pause and
+volume, and a permanent elapsed-time readout. A raw PCM stream carries no video
+of its own, so the image is attached as an external track — without it the
+window would be a black rectangle. `speech.cover` names that image; unset, it is
+the artwork shipped with the package.
+
+```sh
+tts speak --speed 1.0 "Say that again, slowly."
+tts speak --window --cover ~/pictures/sleeve.png -i chapter.txt
+```
+
+`speech.player` replaces the whole command when mpv is not wanted, and then owns
+every option itself: the player is handed unframed 24 kHz mono `s16le` on its
+standard input.
+
 ## Configuration
 
-Configuration is read from `${XDG_CONFIG_HOME:-~/.config}/tts/config.toml`, or
-from `$TTS_CONFIG`. Command-line options take precedence.
+Settings resolve in one order, each layer overriding the one before it:
+
+1. the built-in defaults
+2. the configuration file — `${XDG_CONFIG_HOME:-~/.config}/tts/config.toml`, or
+   whatever `$TTS_CONFIG` or `--config` names
+3. the environment, one variable per setting, named `TTS_<SECTION>_<KEY>`:
+   `TTS_SPEECH_SPEED=1.4`, `TTS_SPEECH_WINDOW=1`, `TTS_DAEMON_ENABLED=0`
+4. command-line options
+
+The file holds how you usually listen, the environment bends a shell session,
+and a flag bends one run. Every setting is reachable from every layer, and a
+value that cannot take the type its setting expects is reported by name rather
+than quietly ignored.
 
 ```toml
 [prep]
@@ -108,6 +142,8 @@ chunk_chars = 2400
 [speech]
 voice = "af_heart"
 speed = 1.0
+window = false
+cover = ""
 
 [daemon]
 idle_timeout = 900.0

@@ -1,4 +1,10 @@
-"""Configuration defaults, file loading, and validation."""
+"""Configuration defaults, file loading, and validation.
+
+Settings resolve in one order, each layer overriding the one before it:
+built-in defaults, the configuration file, the environment, then command-line
+options. Every setting is reachable from every layer, so anything the file
+establishes can be overridden for a single run without editing it.
+"""
 
 from __future__ import annotations
 
@@ -37,6 +43,12 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "player": "",
         "play": True,
         "wait": True,
+        # Playback is headless by default: speech is the output, and a window
+        # would steal focus from whatever the listener is actually doing.
+        "window": False,
+        # The image the window displays; empty uses the artwork shipped with
+        # the package, so a window is never a black rectangle.
+        "cover": "",
     },
     "daemon": {
         # A cold synthesis process spends over four seconds importing torch and
@@ -54,24 +66,87 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     },
 }
 
+ENVIRONMENT_PREFIX = "TTS_"
+
+TRUE = {"1", "true", "yes", "on"}
+FALSE = {"0", "false", "no", "off"}
+
 
 def default_path() -> Path:
     root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     return root / "tts" / "config.toml"
 
 
-def load(path: Path | None = None) -> tuple[dict[str, dict[str, Any]], Path]:
-    selected = path or Path(os.environ.get("TTS_CONFIG", default_path()))
-    config = deepcopy(DEFAULTS)
-    if not selected.exists():
-        return config, selected
-    incoming = tomllib.loads(selected.read_text(encoding="utf-8"))
+def variable(section: str, key: str) -> str:
+    """The environment variable that overrides one setting."""
+    return f"{ENVIRONMENT_PREFIX}{section}_{key}".upper()
+
+
+def coerce(section: str, key: str, value: Any, default: Any) -> Any:
+    """Return ``value`` as the type ``default`` establishes for the setting."""
+    name = f"{section}.{key}"
+    if isinstance(default, bool):
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().lower()
+        if text in TRUE:
+            return True
+        if text in FALSE:
+            return False
+        raise ValueError(f"{name} must be true or false, not {value!r}")
+    if isinstance(default, float):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} must be a number, not {value!r}") from None
+    if isinstance(default, int):
+        try:
+            return int(str(value), 10) if not isinstance(value, int) else value
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} must be a whole number, not {value!r}") from None
+    if isinstance(value, (dict, list)):
+        raise ValueError(f"{name} must be text, not {value!r}")
+    return str(value)
+
+
+def merge(config: dict[str, dict[str, Any]], section: str, values: dict[str, Any]) -> None:
+    """Fold one layer's values for a section into the resolved configuration."""
+    if section not in config:
+        raise ValueError(f"unknown configuration section: {section}")
+    unknown = set(values) - set(config[section])
+    if unknown:
+        names = ", ".join(sorted(unknown))
+        raise ValueError(f"unknown {section} configuration: {names}")
+    for key, value in values.items():
+        config[section][key] = coerce(section, key, value, DEFAULTS[section][key])
+
+
+def from_file(config: dict[str, dict[str, Any]], path: Path) -> None:
+    incoming = tomllib.loads(path.read_text(encoding="utf-8"))
     for section, values in incoming.items():
-        if section not in config or not isinstance(values, dict):
+        if not isinstance(values, dict):
             raise ValueError(f"unknown configuration section: {section}")
-        unknown = set(values) - set(config[section])
-        if unknown:
-            names = ", ".join(sorted(unknown))
-            raise ValueError(f"unknown {section} configuration: {names}")
-        config[section].update(values)
+        merge(config, section, values)
+
+
+def from_environment(config: dict[str, dict[str, Any]], environ: dict[str, str]) -> None:
+    """Apply ``TTS_<SECTION>_<KEY>`` variables, one setting each."""
+    for section, defaults in DEFAULTS.items():
+        for key in defaults:
+            value = environ.get(variable(section, key))
+            if value is not None:
+                merge(config, section, {key: value})
+
+
+def load(
+    path: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> tuple[dict[str, dict[str, Any]], Path]:
+    """Resolve defaults, then the configuration file, then the environment."""
+    environ = os.environ if environ is None else environ
+    selected = path or Path(environ.get("TTS_CONFIG", default_path()))
+    config = deepcopy(DEFAULTS)
+    if selected.exists():
+        from_file(config, selected)
+    from_environment(config, environ)
     return config, selected
