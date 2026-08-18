@@ -35,17 +35,24 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "timeout": 60.0,
     },
     "speech": {
-        "voice": "af_heart",
+        # Generation: what Kokoro is asked for. `gen_speed` is its own rate,
+        # which exists for a voice that needs correcting rather than for how
+        # fast one wants to listen — generating faster speech changes how words
+        # are pronounced, and the retained recording inherits it.
+        "gen_voice": "af_heart",
+        "gen_speed": 1.0,
+        "gen_lang": "a",
+        "gen_device": "cpu",
+        # Playback: the listening pace, which the player time-stretches with
+        # pitch correction, and the surface it plays on.
         "speed": 1.0,
-        "lang": "a",
-        "device": "cpu",
-        "command": "kokoro-speak",
         "player": "",
         "play": True,
         "wait": True,
-        # Playback is headless by default: speech is the output, and a window
-        # would steal focus from whatever the listener is actually doing.
-        "window": False,
+        # A window gives the speech somewhere to be: artwork, mpv's controls,
+        # and an elapsed-time readout. Callers that speak in the background
+        # turn it off rather than the other way round.
+        "window": True,
         # The image the window displays; empty uses the artwork shipped with
         # the package, so a window is never a black rectangle.
         "cover": "",

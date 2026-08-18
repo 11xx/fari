@@ -3,7 +3,9 @@ import stat
 
 import pytest
 
-from tts import audio, synth
+from pathlib import Path
+
+from tts import audio, config, synth
 
 
 def test_an_explicit_interpreter_wins(tmp_path, monkeypatch):
@@ -93,3 +95,25 @@ def test_an_unset_cover_falls_back_to_the_bundled_artwork():
 def test_a_cover_that_is_not_there_is_reported(tmp_path):
     with pytest.raises(FileNotFoundError, match="speech.cover"):
         audio.cover_path(str(tmp_path / "absent.png"))
+
+
+def test_the_synthesizer_is_asked_for_the_generation_rate(monkeypatch):
+    """The listening pace is the player's business, never Kokoro's."""
+    monkeypatch.setattr(synth, "interpreter", lambda configured="": Path("/usr/bin/python3"))
+    speech = dict(config.DEFAULTS["speech"], speed=2.0, gen_speed=1.25)
+    synthesizer = synth.build(speech, config.DEFAULTS["daemon"])
+    assert synthesizer.voice.speed == 1.25
+
+
+def test_the_player_is_told_the_listening_pace(monkeypatch):
+    monkeypatch.setattr(audio.shutil, "which", lambda name: "/usr/bin/mpv")
+    command = audio.default_player(False, None, 2.0)
+    assert "--speed=2.0" in command
+    # Time-stretching without it would raise the pitch as well as the pace.
+    assert "--audio-pitch-correction=yes" in command
+
+
+def test_a_playback_rate_of_zero_is_refused(monkeypatch):
+    monkeypatch.setattr(audio.shutil, "which", lambda name: "/usr/bin/mpv")
+    with pytest.raises(ValueError, match="playback speed"):
+        audio.default_player(False, None, 0.0)

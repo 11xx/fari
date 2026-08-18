@@ -66,8 +66,14 @@ class OpusSink:
 class Player:
     """Feed PCM to a player that starts speaking before synthesis finishes."""
 
-    def __init__(self, command: str = "", window: bool = False, cover: Path | None = None) -> None:
-        self.command = shlex_split(command) if command else default_player(window, cover)
+    def __init__(
+        self,
+        command: str = "",
+        window: bool = False,
+        cover: Path | None = None,
+        speed: float = 1.0,
+    ) -> None:
+        self.command = shlex_split(command) if command else default_player(window, cover, speed)
         self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE)
 
     def write(self, chunk: bytes) -> None:
@@ -137,16 +143,30 @@ def window_options(cover: Path) -> list[str]:
     ]  # fmt: skip
 
 
-def default_player(window: bool = False, cover: Path | None = None) -> list[str]:
+def default_player(
+    window: bool = False, cover: Path | None = None, speed: float = 1.0
+) -> list[str]:
+    """The mpv command that plays the stream.
+
+    Playback speed belongs here rather than in synthesis: mpv time-stretches
+    with pitch correction, leaving pronunciation and the retained recording as
+    they were spoken, while Kokoro generating faster speech changes both.
+    """
     mpv = shutil.which("mpv")
     if not mpv:
         raise FileNotFoundError("mpv is required to play speech; set speech.player")
+    if speed <= 0:
+        raise ValueError("playback speed must be greater than zero")
     presentation = (
         window_options(cover or bundled_cover())
         if window
         else ["--force-window=no", "--video=no", "--audio-display=no"]
     )
-    return [mpv, "--no-terminal", "--no-input-terminal", *presentation, *raw_input_options(), "-"]
+    return [
+        mpv, "--no-terminal", "--no-input-terminal",
+        f"--speed={speed}", "--audio-pitch-correction=yes",
+        *presentation, *raw_input_options(), "-",
+    ]  # fmt: skip
 
 
 def open_sink(path: Path | None, audio_format: str, opus_bitrate: int) -> Sink | None:

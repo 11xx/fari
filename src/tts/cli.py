@@ -36,10 +36,11 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
             "first_chunk_chars": args.first_chunk_chars,
         },
         "speech": {
-            "voice": args.voice,
+            "gen_voice": args.gen_voice,
+            "gen_speed": args.gen_speed,
+            "gen_lang": args.gen_lang,
+            "gen_device": args.gen_device,
             "speed": args.speed,
-            "lang": args.lang,
-            "device": args.device,
             "window": args.window,
             "cover": args.cover,
             "play": None if args.no_play is False else False,
@@ -271,29 +272,55 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
         ),
     )
 
-    speech = parser.add_argument_group("speech")
-    speech.add_argument(
-        "--voice", metavar="NAME", help=about("speech", "voice", "Kokoro voice")
+    generation = parser.add_argument_group("generation")
+    generation.add_argument(
+        "--gen-voice",
+        "--voice",
+        dest="gen_voice",
+        metavar="NAME",
+        help=about("speech", "gen_voice", "Kokoro voice"),
     )
-    speech.add_argument(
+    generation.add_argument(
+        "--gen-speed",
+        type=float,
+        metavar="RATE",
+        help=about(
+            "speech",
+            "gen_speed",
+            "rate Kokoro generates at; anything but 1.0 changes how words are "
+            "pronounced and the retained audio keeps it, so listen faster with "
+            "--player-speed instead",
+        ),
+    )
+    generation.add_argument(
+        "--gen-lang",
+        "--lang",
+        dest="gen_lang",
+        metavar="CODE",
+        help=about("speech", "gen_lang", "Kokoro language code"),
+    )
+    generation.add_argument(
+        "--gen-device",
+        "--device",
+        dest="gen_device",
+        choices=("cpu", "cuda", "auto"),
+        help=about("speech", "gen_device", "where synthesis runs"),
+    )
+
+    playback = parser.add_argument_group("playback")
+    playback.add_argument(
+        "--player-speed",
         "--speed",
+        dest="speed",
         type=float,
         metavar="RATE",
         help=about(
             "speech",
             "speed",
-            "rate Kokoro speaks at, applied while the voice is generated rather "
-            "than by resampling, so a faster setting stays clear",
+            "rate the player speaks at, time-stretched with pitch correction, "
+            "leaving pronunciation and the retained audio as they were spoken",
         ),
     )
-    speech.add_argument("--lang", metavar="CODE", help=about("speech", "lang", "Kokoro language code"))
-    speech.add_argument(
-        "--device",
-        choices=("cpu", "cuda", "auto"),
-        help=about("speech", "device", "where synthesis runs"),
-    )
-
-    playback = parser.add_argument_group("playback")
     playback.add_argument(
         "--window",
         action=argparse.BooleanOptionalAction,
@@ -445,8 +472,9 @@ def _speech_defaults() -> dict[str, Any]:
     """Neutral values so shared override folding works for every subcommand."""
     return {
         "prep": None, "prep_model": None, "unwrap": None, "max_edit_ratio": None,
-        "chunk_chars": None, "first_chunk_chars": None, "voice": None, "speed": None,
-        "lang": None, "device": None, "window": None, "cover": None,
+        "chunk_chars": None, "first_chunk_chars": None, "gen_voice": None,
+        "gen_speed": None, "gen_lang": None, "gen_device": None,
+        "speed": None, "window": None, "cover": None,
         "audio_format": None, "opus_bitrate": None,
         "no_play": False, "detach": False, "ephemeral": False, "no_daemon": False,
     }  # fmt: skip

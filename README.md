@@ -98,21 +98,25 @@ audio, no manifest — for the throwaway line that is not worth a record.
 
 ## Playback
 
-`speech.speed` is Kokoro's own rate, applied while the voice is generated rather
-than by resampling finished audio, so a faster setting stays as clear as the
-default one. Practised listeners run well above `1.0`; `--speed` bends a single
-run.
+Two rates exist, and they are not interchangeable. `speech.speed` is the
+listening pace: the player time-stretches with pitch correction, so words are
+pronounced exactly as they were generated and the retained audio keeps its
+natural length. `speech.gen_speed` is Kokoro's own rate, which changes how words
+are pronounced and bakes that into the recording — it is there for a voice that
+needs correcting, not for listening faster. Options follow the same split:
+`--player-speed` and `--gen-speed`, with `--speed` a spelling of the first.
 
-Playback is headless by default. `speech.window` gives mpv a window instead:
-cover art held for the whole utterance, mpv's on-screen controller for pause and
-volume, and a permanent elapsed-time readout. A raw PCM stream carries no video
-of its own, so the image is attached as an external track — without it the
-window would be a black rectangle. `speech.cover` names that image; unset, it is
-the artwork shipped with the package.
+Speech plays in an mpv window: cover art held for the whole utterance, mpv's
+on-screen controller for pause and volume, and a permanent elapsed-time readout.
+A raw PCM stream carries no video of its own, so the image is attached as an
+external track — without it the window would be a black rectangle.
+`speech.cover` names that image; unset, it is the artwork shipped with the
+package. A caller that speaks in the background passes `--no-window`.
 
 ```sh
-tts speak --speed 1.0 "Say that again, slowly."
-tts speak --window --cover ~/pictures/sleeve.png -i chapter.txt
+tts speak --player-speed 2 -i chapter.txt
+tts speak --no-window "Speak without taking the screen."
+tts speak --cover ~/pictures/sleeve.png -i chapter.txt
 ```
 
 `speech.player` replaces the whole command when mpv is not wanted, and then owns
@@ -153,9 +157,10 @@ first_chunk_chars = 600
 chunk_chars = 2400
 
 [speech]
-voice = "af_heart"
-speed = 1.0
-window = false
+gen_voice = "af_heart"
+gen_speed = 1.0
+speed = 2.0
+window = true
 cover = ""
 
 [daemon]

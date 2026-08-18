@@ -244,6 +244,7 @@ def _playback(speech: dict[str, Any]) -> dict[str, Any]:
         "command": str(speech["player"]),
         "window": window,
         "cover": audio.cover_path(str(speech["cover"])) if window else None,
+        "speed": float(speech["speed"]),
     }
 
 

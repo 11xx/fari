@@ -245,10 +245,10 @@ def build(speech: dict, daemon: dict) -> Synthesizer:
         )
     return Synthesizer(
         voice=Voice(
-            voice=str(speech["voice"]),
-            speed=float(speech["speed"]),
-            lang=str(speech["lang"]),
-            device=str(speech["device"]),
+            voice=str(speech["gen_voice"]),
+            speed=float(speech["gen_speed"]),
+            lang=str(speech["gen_lang"]),
+            device=str(speech["gen_device"]),
         ),
         python=python,
         use_daemon=bool(daemon["enabled"]),

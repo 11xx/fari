@@ -27,10 +27,10 @@ def test_options_override_the_configuration():
     configured = copy.deepcopy(config.DEFAULTS)
     cli.apply_overrides(
         configured,
-        parse("speak", "--prep", "gemini", "--voice", "am_adam", "--speed", "1.4", "hi"),
+        parse("speak", "--prep", "gemini", "--gen-voice", "am_adam", "--speed", "1.4", "hi"),
     )
     assert configured["prep"]["backend"] == "gemini"
-    assert configured["speech"]["voice"] == "am_adam"
+    assert configured["speech"]["gen_voice"] == "am_adam"
     assert configured["speech"]["speed"] == 1.4
 
 
@@ -112,10 +112,10 @@ def test_the_cover_option_names_the_image_the_window_shows():
 
 def test_the_environment_overrides_the_configuration_file(tmp_path):
     path = tmp_path / "config.toml"
-    path.write_text("[speech]\nspeed = 1.5\nvoice = 'am_adam'\n")
+    path.write_text("[speech]\nspeed = 1.5\ngen_voice = 'am_adam'\n")
     configured, _ = config.load(path, {"TTS_SPEECH_SPEED": "2"})
     assert configured["speech"]["speed"] == 2.0
-    assert configured["speech"]["voice"] == "am_adam"
+    assert configured["speech"]["gen_voice"] == "am_adam"
 
 
 def test_command_line_options_override_the_environment(tmp_path):
@@ -209,3 +209,24 @@ def test_the_listing_says_where_settings_come_from(tmp_path):
 def test_the_parser_falls_back_to_the_defaults_when_given_no_configuration():
     listing = cli.build_parser(config.default_path()).format_help()
     assert "Prepare arbitrary text" in listing
+
+
+def test_the_two_rates_are_separate_knobs():
+    """Kokoro's rate changes pronunciation; the player's only changes pace."""
+    configured = copy.deepcopy(config.DEFAULTS)
+    cli.apply_overrides(
+        configured, parse("speak", "--player-speed", "2.0", "--gen-speed", "1.1", "hi")
+    )
+    assert configured["speech"]["speed"] == 2.0
+    assert configured["speech"]["gen_speed"] == 1.1
+
+
+def test_the_older_spellings_still_reach_their_settings():
+    configured = copy.deepcopy(config.DEFAULTS)
+    cli.apply_overrides(
+        configured,
+        parse("speak", "--speed", "1.5", "--voice", "am_adam", "--lang", "b", "hi"),
+    )
+    assert configured["speech"]["speed"] == 1.5
+    assert configured["speech"]["gen_voice"] == "am_adam"
+    assert configured["speech"]["gen_lang"] == "b"

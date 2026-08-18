@@ -157,14 +157,27 @@ def test_a_caller_that_already_kept_the_input_is_not_given_a_copy(setup, tmp_pat
     assert (destination / "audio.wav").exists()
 
 
-def test_playback_stays_headless_until_a_window_is_asked_for():
+def test_a_run_resolves_the_image_its_window_will_display():
     speech = copy.deepcopy(config.DEFAULTS["speech"])
-    assert pipeline._playback(speech) == {"command": "", "window": False, "cover": None}
-
-
-def test_a_window_run_resolves_the_image_it_will_display():
-    speech = copy.deepcopy(config.DEFAULTS["speech"])
-    speech["window"] = True
     settings = pipeline._playback(speech)
     assert settings["window"] is True
     assert settings["cover"] == pipeline.audio.bundled_cover()
+
+
+def test_a_headless_run_resolves_no_image():
+    speech = copy.deepcopy(config.DEFAULTS["speech"])
+    speech["window"] = False
+    assert pipeline._playback(speech) == {
+        "command": "",
+        "window": False,
+        "cover": None,
+        "speed": 1.0,
+    }
+
+
+def test_the_listening_pace_reaches_the_player_and_not_the_synthesizer():
+    """Kokoro generating faster speech would change how words are pronounced."""
+    speech = copy.deepcopy(config.DEFAULTS["speech"])
+    speech["speed"] = 2.0
+    assert pipeline._playback(speech)["speed"] == 2.0
+    assert speech["gen_speed"] == 1.0
