@@ -46,6 +46,13 @@ def test_the_switches_that_only_ever_turn_things_off():
     assert configured["daemon"]["enabled"] is False
 
 
+def test_an_ephemeral_run_keeps_nothing():
+    for option in ("--ephemeral", "-e", "--no-retain"):
+        configured = copy.deepcopy(config.DEFAULTS)
+        cli.apply_overrides(configured, parse("speak", option, "hi"))
+        assert configured["artifacts"]["retain"] is False
+
+
 def test_no_unwrap_is_distinguishable_from_unset():
     configured = copy.deepcopy(config.DEFAULTS)
     cli.apply_overrides(configured, parse("speak", "--no-unwrap", "hi"))

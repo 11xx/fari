@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -44,7 +46,7 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
             "wait": None if args.detach is False else False,
         },
         "artifacts": {
-            "retain": None if args.no_retain is False else False,
+            "retain": None if args.ephemeral is False else False,
             "audio_format": args.audio_format,
             "opus_bitrate": args.opus_bitrate,
         },
@@ -151,6 +153,41 @@ def _cover(configured: str) -> Path | None:
         return audio.cover_path(configured)
     except OSError:
         return None
+
+
+HEADING = re.compile(r"^([a-z][a-z ]*):$", re.MULTILINE)
+OPTION = re.compile(r"^( {2,4})(-\S.*?)(\s{2,}|$)", re.MULTILINE)
+SUBCOMMAND = re.compile(r"^( {4})(\S+)(\s{2,})", re.MULTILINE)
+BRACKETED = re.compile(r"\[[^\[\]]*\]")
+
+
+def styles() -> tuple[str, str, str]:
+    """Bold, dim, and reset — empty unless the listing is going to a terminal."""
+    plain = os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb"
+    if plain or not sys.stdout.isatty():
+        return "", "", ""
+    return "\033[1m", "\033[2m", "\033[0m"
+
+
+def paint(listing: str) -> str:
+    """Set the listing: headings and names bold, resolved values dim."""
+    bold, dim, reset = styles()
+    if not bold:
+        return listing
+    usage, separator, body = listing.partition("\n\n")
+    usage = usage.replace("usage:", f"{dim}usage:{reset}", 1)
+    body = HEADING.sub(rf"{bold}\1:{reset}", body)
+    body = OPTION.sub(rf"\1{bold}\2{reset}\3", body)
+    body = SUBCOMMAND.sub(rf"\1{bold}\2{reset}\3", body)
+    body = BRACKETED.sub(lambda found: f"{dim}{found.group()}{reset}", body)
+    return usage + separator + body
+
+
+class Parser(argparse.ArgumentParser):
+    """An ``ArgumentParser`` whose listing is set for the terminal it prints to."""
+
+    def format_help(self) -> str:
+        return paint(super().format_help())
 
 
 class Help(argparse.RawDescriptionHelpFormatter):
@@ -298,9 +335,18 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
         help=about("artifacts", "opus_bitrate", "bitrate for Opus audio"),
     )
     retention.add_argument(
+        "-e",
+        "--ephemeral",
         "--no-retain",
         action="store_true",
-        help=switch("artifacts", "retain", "keep no run directory", "retaining"),
+        dest="ephemeral",
+        help=switch(
+            "artifacts",
+            "retain",
+            "speak without keeping anything: no run directory, no source, "
+            "speech, audio, or manifest",
+            "retaining",
+        ),
     )
 
     resident = parser.add_argument_group("daemon")
@@ -334,7 +380,7 @@ the most recent one. `tts doctor` checks what a run needs before it starts."""
 
 def build_parser(config_path: Path, configured: Settings | None = None) -> argparse.ArgumentParser:
     settings = config.DEFAULTS if configured is None else configured
-    root = argparse.ArgumentParser(
+    root = Parser(
         prog="tts",
         description="Prepare arbitrary text and speak it with low latency.",
         epilog=_epilog(config_path),
@@ -402,7 +448,7 @@ def _speech_defaults() -> dict[str, Any]:
         "chunk_chars": None, "first_chunk_chars": None, "voice": None, "speed": None,
         "lang": None, "device": None, "window": None, "cover": None,
         "audio_format": None, "opus_bitrate": None,
-        "no_play": False, "detach": False, "no_retain": False, "no_daemon": False,
+        "no_play": False, "detach": False, "ephemeral": False, "no_daemon": False,
     }  # fmt: skip
 
 

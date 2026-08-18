@@ -8,6 +8,7 @@ processing.
 ```sh
 # Speak an argument, a file, or a pipe.
 tts speak "The harbour was still."
+tts speak -e "Nothing worth keeping."
 tts speak -i chapter.txt
 pandoc -t plain paper.md | tts speak
 
@@ -85,11 +86,15 @@ machine generativelanguage.googleapis.com login apikey password ...
 
 ## Runs
 
-Unless `--no-retain` is given, every run keeps a directory under
+Unless the run is ephemeral, every run keeps a directory under
 `${XDG_DATA_HOME:-~/.local/share}/tts/runs/` holding the exact `source.txt`, the
 `speech.txt` that was actually spoken, the audio, and a `manifest.json` with
 settings, per-chunk preparation outcomes, and timings. `latest` points at the
 most recent run.
+
+`--ephemeral` (`-e`) keeps none of it — no directory, no source, no speech, no
+audio, no manifest — for the throwaway line that is not worth a record.
+`artifacts.retain = false` makes that the standing behaviour.
 
 ## Playback
 
