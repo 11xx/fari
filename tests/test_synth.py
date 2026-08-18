@@ -1,7 +1,9 @@
 import os
 import stat
 
-from tts import synth
+import pytest
+
+from tts import audio, synth
 
 
 def test_an_explicit_interpreter_wins(tmp_path, monkeypatch):
@@ -54,3 +56,40 @@ def test_a_voice_becomes_a_complete_request():
         "lang": "a",
         "device": "cpu",
     }
+
+
+def test_the_bundled_cover_ships_with_the_package():
+    assert audio.bundled_cover().is_file()
+
+
+def test_headless_playback_asks_for_no_window(monkeypatch):
+    monkeypatch.setattr(audio.shutil, "which", lambda name: "/usr/bin/mpv")
+    command = audio.default_player()
+    assert "--force-window=no" in command
+    assert "--video=no" in command
+    assert not [option for option in command if option.startswith("--external-file=")]
+    assert command[-1] == "-"
+
+
+def test_a_window_displays_the_cover_over_the_raw_stream(monkeypatch, tmp_path):
+    monkeypatch.setattr(audio.shutil, "which", lambda name: "/usr/bin/mpv")
+    art = tmp_path / "sleeve.png"
+    art.write_bytes(b"")
+    command = audio.default_player(True, art)
+    assert f"--external-file={art}" in command
+    assert "--vid=1" in command
+    assert "--force-window=immediate" in command
+    assert "--osd-level=2" in command
+    assert "--force-window=no" not in command
+    # The stream is still unframed PCM, whatever the window shows.
+    assert "--demuxer=rawaudio" in command
+    assert command[-1] == "-"
+
+
+def test_an_unset_cover_falls_back_to_the_bundled_artwork():
+    assert audio.cover_path("") == audio.bundled_cover()
+
+
+def test_a_cover_that_is_not_there_is_reported(tmp_path):
+    with pytest.raises(FileNotFoundError, match="speech.cover"):
+        audio.cover_path(str(tmp_path / "absent.png"))

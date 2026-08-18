@@ -179,7 +179,7 @@ def speak(
         run.phase("speaking")
         # Started before the first chunk exists so its own startup overlaps
         # preparation rather than delaying the first audible sample.
-        player = audio.Player(str(configuration["speech"]["player"])) if should_play else None
+        player = audio.Player(**_playback(configuration["speech"])) if should_play else None
         sink = audio.open_sink(audio_path, audio_format, int(artifact_config["opus_bitrate"]))
 
         for prepared in _prepared(configuration, parts):
@@ -235,6 +235,16 @@ def speak(
     if player is not None and configuration["speech"]["wait"]:
         player.wait()
     return result
+
+
+def _playback(speech: dict[str, Any]) -> dict[str, Any]:
+    """How to start the player: the command, and what the window shows."""
+    window = bool(speech["window"])
+    return {
+        "command": str(speech["player"]),
+        "window": window,
+        "cover": audio.cover_path(str(speech["cover"])) if window else None,
+    }
 
 
 def _settings(configuration: dict[str, Any], chunks: int) -> dict[str, Any]:

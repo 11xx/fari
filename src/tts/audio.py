@@ -66,8 +66,8 @@ class OpusSink:
 class Player:
     """Feed PCM to a player that starts speaking before synthesis finishes."""
 
-    def __init__(self, command: str = "") -> None:
-        self.command = shlex_split(command) if command else default_player()
+    def __init__(self, command: str = "", window: bool = False, cover: Path | None = None) -> None:
+        self.command = shlex_split(command) if command else default_player(window, cover)
         self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE)
 
     def write(self, chunk: bytes) -> None:
@@ -96,20 +96,57 @@ def shlex_split(command: str) -> list[str]:
     return parts
 
 
-def default_player() -> list[str]:
-    mpv = shutil.which("mpv")
-    if not mpv:
-        raise FileNotFoundError("mpv is required to play speech; set speech.player")
+def bundled_cover() -> Path:
+    return Path(__file__).resolve().parent / "assets" / "cover.png"
+
+
+def cover_path(configured: str) -> Path:
+    """The image a window displays, falling back to the bundled artwork."""
+    if not configured:
+        return bundled_cover()
+    path = Path(configured).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"speech.cover is not a file: {path}")
+    return path
+
+
+def raw_input_options() -> list[str]:
+    """Tell the player what the unframed PCM on its standard input is."""
     return [
-        mpv,
-        "--no-terminal", "--no-input-terminal", "--force-window=no",
-        "--video=no", "--audio-display=no",
         "--demuxer=rawaudio",
         "--demuxer-rawaudio-channels=" + str(CHANNELS),
         "--demuxer-rawaudio-format=s16le",
         "--demuxer-rawaudio-rate=" + str(SAMPLE_RATE),
-        "-",
+    ]
+
+
+def window_options(cover: Path) -> list[str]:
+    """Show mpv's own interface over a still image, rather than a black field.
+
+    A PCM stream carries no video, so the artwork is attached as an external
+    track and held for the whole utterance. The window opens before the first
+    sample arrives, and mpv's on-screen controller and its permanent timer make
+    it a playback surface the listener can pause and scrub the volume from.
+    """
+    return [
+        "--force-window=immediate", "--keep-open=no", "--idle=no",
+        "--external-file=" + str(cover), "--vid=1",
+        "--image-display-duration=inf", "--keepaspect",
+        "--autofit=480x480", "--title=tts", "--force-media-title=tts",
+        "--osd-level=2", "--osd-duration=1500", "--osd-bar", "--osc=yes",
     ]  # fmt: skip
+
+
+def default_player(window: bool = False, cover: Path | None = None) -> list[str]:
+    mpv = shutil.which("mpv")
+    if not mpv:
+        raise FileNotFoundError("mpv is required to play speech; set speech.player")
+    presentation = (
+        window_options(cover or bundled_cover())
+        if window
+        else ["--force-window=no", "--video=no", "--audio-display=no"]
+    )
+    return [mpv, "--no-terminal", "--no-input-terminal", *presentation, *raw_input_options(), "-"]
 
 
 def open_sink(path: Path | None, audio_format: str, opus_bitrate: int) -> Sink | None:
