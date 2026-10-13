@@ -6,7 +6,7 @@ UV ?= uv
 TOOL := tts
 
 .DEFAULT_GOAL := help
-.PHONY: help install reinstall uninstall test doctor status
+.PHONY: help install reinstall update uninstall test doctor status
 
 help: ## List the targets
 	@bold=; dim=; reset=; \
@@ -27,8 +27,11 @@ help: ## List the targets
 install: ## Install the tts command, tracking this checkout as its source
 	$(UV) tool install --editable .
 
-reinstall: ## Install over an existing installation
+reinstall: ## Replace the editable installation without upgrading dependencies
 	$(UV) tool install --editable --force .
+
+update: ## Replace the editable installation and upgrade dependencies
+	$(UV) tool install --editable --force --upgrade .
 
 uninstall: ## Stop the synthesis daemon and remove the tts command
 	-$(TOOL) daemon stop

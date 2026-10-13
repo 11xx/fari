@@ -199,11 +199,17 @@ opus_bitrate = 32
 
 ```sh
 make install     # install the tts command from this checkout
+make reinstall   # replace its environment without upgrading dependencies
+make update      # replace its environment and upgrade dependencies
 make uninstall   # stop the daemon and remove it again
 make test        # run the test suite
 ```
 
 `make install` tracks this checkout as the command's source, so edits here take
-effect without reinstalling; `make reinstall` replaces an existing installation.
+effect without reinstalling, including after a source pull. `make reinstall`
+replaces an existing editable installation without requesting dependency upgrades.
+`make update` refreshes the editable tool environment with `uv tool install
+--editable --force --upgrade .`, retaining this checkout as its source. Run
+`tts doctor` and `tts daemon status` afterward to inspect the installed command.
 Removing the command leaves configuration and retained runs alone — those are
 `~/.config/tts/` and `${XDG_DATA_HOME:-~/.local/share}/tts/` to delete by hand.
