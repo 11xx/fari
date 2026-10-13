@@ -18,15 +18,13 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     "prep": {
         # Preparation is opt-in: the deterministic pass alone is exact and free.
         "backend": "none",
-        # gpt-oss-20b on Groq prepares text at roughly 750 output tokens per
-        # second for $0.075 in / $0.30 out per million, the cheapest and fastest
-        # of the measured candidates that never dropped or paraphrased content.
-        "model": "openai/gpt-oss-20b",
+        # Empty lets the backend resolve its model; a value overrides it.
+        "model": "",
         # Groq's on-demand tier caps tokens per minute, so a long document can
         # exhaust it mid-run. Flash-Lite is slower and dearer but did not fail a
         # single trial, which makes it the right thing to finish a run on.
         "fallback_backend": "gemini",
-        "fallback_model": "gemini-3.5-flash-lite",
+        "fallback_model": "",
         "unwrap": True,
         "max_edit_ratio": 0.02,
         "chunk_chars": 2400,

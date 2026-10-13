@@ -109,6 +109,17 @@ def test_a_fallback_is_recorded_against_the_chunk_that_caused_it(setup, monkeypa
     assert manifest["preparation"][0]["applied_backend"] == "deterministic"
 
 
+def test_harness_preparation_is_recorded_with_chunk_timings(setup, monkeypatch):
+    configured, _ = setup
+    configured["prep"].update(backend="pi", fallback_backend="none")
+    monkeypatch.setitem(prep.CORRECTORS, "pi", lambda text, model, timeout: text)
+    result = pipeline.speak("Some words.", configured)
+    manifest = json.loads((result.run_path / "manifest.json").read_text())
+    assert manifest["preparation"][0]["requested_backend"] == "pi"
+    assert manifest["preparation"][0]["applied_backend"] == "pi"
+    assert manifest["timings"]["first_prepared_seconds"] is not None
+
+
 def test_a_failure_marks_the_run_failed(setup, monkeypatch):
     configured, fake = setup
 

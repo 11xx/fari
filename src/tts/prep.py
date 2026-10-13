@@ -1,9 +1,11 @@
-"""Optional model-assisted preparation of text for speech.
+"""Optional text-preparation capability providers for speech.
 
 Preparation is conservative by construction. A backend may only repair
 unambiguous transcription damage; every result is measured against the
 deterministic baseline and discarded when it drifts further than the configured
 edit ratio, so a talkative model degrades to exact text rather than to fiction.
+Harness providers use stdin and plain stdout, with a replacement system prompt
+and tools, context discovery, extensions, and session storage disabled.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import urllib.error
@@ -48,7 +51,15 @@ GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
 # Groq sits behind a filter that rejects the default urllib agent outright.
 USER_AGENT = "tts/0.1"
 
-BACKENDS = ("none", "groq", "gemini", "luna")
+BACKENDS = ("none", "groq", "gemini", "luna", "pi")
+
+DEFAULT_MODELS = {
+    "groq": "openai/gpt-oss-20b",
+    "gemini": "gemini-3.5-flash-lite",
+    "luna": "luna",
+}
+
+HARNESS_SYSTEM_PROMPT = "You are a text transformation script. Output only the requested result."
 
 RETRIABLE = (
     OSError,
@@ -68,6 +79,50 @@ class Preparation:
     accepted: bool
     edit_ratio: float
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class CLIProvider:
+    """A text-transform CLI that receives a chunk on stdin and returns stdout."""
+
+    command: str
+    arguments: tuple[str, ...]
+
+    def prepare(self, text: str, timeout: float) -> str:
+        executable = shutil.which(self.command)
+        if not executable:
+            raise FileNotFoundError(f"{self.command} is required for preparation")
+        with subprocess.Popen(
+            [executable, *self.arguments],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        ) as process:
+            try:
+                output, _ = process.communicate(text, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate()
+                raise
+            if process.returncode:
+                raise ValueError(f"{self.command} preparation exited with status {process.returncode}")
+        return clean(output)
+
+
+def pi(text: str, model: str, timeout: float) -> str:
+    arguments = (
+        "--print", "--no-tools", "--no-context-files", "--no-skills",
+        "--no-extensions", "--no-mcp", "--no-prompt-templates", "--no-session",
+        "--thinking", "off", "--system-prompt", HARNESS_SYSTEM_PROMPT,
+    )
+    if model:
+        arguments += ("--model", model)
+    return CLIProvider("pi", (*arguments, "--", INSTRUCTION)).prepare(text, timeout)
 
 
 def credential(host: str) -> str:
@@ -221,7 +276,7 @@ def luna(text: str, model: str, timeout: float) -> str:
     return clean(result["text"])
 
 
-CORRECTORS = {"groq": groq, "gemini": gemini, "luna": luna}
+CORRECTORS = {"groq": groq, "gemini": gemini, "luna": luna, "pi": pi}
 
 
 def available(backend: str) -> bool:
@@ -230,6 +285,10 @@ def available(backend: str) -> bool:
         return True
     if backend == "luna":
         return shutil.which("codex") is not None
+    if backend == "pi":
+        return shutil.which("pi") is not None
+    if backend not in CORRECTORS:
+        return False
     host = GROQ_HOST if backend == "groq" else GEMINI_HOST
     try:
         credential(host)
@@ -245,7 +304,7 @@ def _correct(
     max_edit_ratio: float,
     timeout: float,
 ) -> Preparation:
-    candidate = CORRECTORS[backend](baseline, model, timeout)
+    candidate = CORRECTORS[backend](baseline, model or DEFAULT_MODELS.get(backend, ""), timeout)
     if not candidate.strip():
         raise ValueError(f"{backend} returned empty text")
     ratio = edit_ratio(baseline, candidate)

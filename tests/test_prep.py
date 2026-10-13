@@ -1,4 +1,7 @@
 import json
+import os
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -143,3 +146,120 @@ def test_available_reports_a_missing_credential(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTHINFO", str(tmp_path / "absent"))
     assert prep.available("none")
     assert not prep.available("groq")
+
+
+@pytest.fixture
+def pi_cli(tmp_path, monkeypatch):
+    executable = tmp_path / "pi"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys, time\n"
+        "text = sys.stdin.read()\n"
+        "pathlib.Path(os.environ['TTS_TEST_PI_ARGS']).write_text(json.dumps(sys.argv[1:]))\n"
+        "pathlib.Path(os.environ['TTS_TEST_PI_INPUT']).write_text(text)\n"
+        "if os.environ.get('TTS_TEST_PI_FAIL'):\n"
+        "    print('private provider diagnostic', file=sys.stderr)\n"
+        "    sys.exit(7)\n"
+        "if text.startswith('chunk 0'):\n"
+        "    time.sleep(0.1)\n"
+        "print(os.environ.get('TTS_TEST_PI_OUTPUT', text), end='')\n"
+    )
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    arguments = tmp_path / "arguments.json"
+    source = tmp_path / "input.txt"
+    monkeypatch.setenv("TTS_TEST_PI_ARGS", str(arguments))
+    monkeypatch.setenv("TTS_TEST_PI_INPUT", str(source))
+    return arguments, source
+
+
+def test_pi_requests_preparation_with_no_required_model(pi_cli):
+    arguments, source = pi_cli
+    result = prep.prepare(SAMPLE, "pi", "")
+    assert result.accepted
+    assert result.requested_backend == result.applied_backend == "pi"
+    assert source.read_text() == prep.unwrap(SAMPLE)
+    command = json.loads(arguments.read_text())
+    for flag in (
+        "--print", "--no-tools", "--no-context-files", "--no-skills",
+        "--no-extensions", "--no-mcp", "--no-prompt-templates", "--no-session",
+    ):
+        assert flag in command
+    assert command[command.index("--thinking") + 1] == "off"
+    assert command[command.index("--system-prompt") + 1] == prep.HARNESS_SYSTEM_PROMPT
+    assert command[-2:] == ["--", prep.INSTRUCTION]
+    assert "--model" not in command
+
+
+def test_pi_accepts_an_explicit_model_override(pi_cli):
+    arguments, _ = pi_cli
+    prep.prepare(SAMPLE, "pi", "provider/model")
+    command = json.loads(arguments.read_text())
+    assert command[command.index("--model") + 1] == "provider/model"
+
+
+@pytest.mark.parametrize("candidate", ["", "a rewritten document"])
+def test_pi_rejected_output_preserves_the_deterministic_text(pi_cli, monkeypatch, candidate):
+    monkeypatch.setenv("TTS_TEST_PI_OUTPUT", candidate)
+    result = prep.prepare(SAMPLE, "pi", "")
+    assert result.text == prep.unwrap(SAMPLE)
+    assert not result.accepted
+    assert result.applied_backend == "deterministic"
+
+
+def test_pi_failure_and_failed_fallback_preserve_text_without_stderr(pi_cli, monkeypatch):
+    monkeypatch.setenv("TTS_TEST_PI_FAIL", "1")
+
+    def refuse(*args):
+        raise OSError("fallback unavailable")
+
+    monkeypatch.setitem(prep.CORRECTORS, "gemini", refuse)
+    result = prep.prepare(SAMPLE, "pi", "", fallback_backend="gemini")
+    assert result.text == prep.unwrap(SAMPLE)
+    assert result.applied_backend == "deterministic"
+    assert "status 7" in result.error
+    assert "fallback unavailable" in result.error
+    assert "private provider diagnostic" not in result.error
+
+
+def test_pi_stream_keeps_order_when_later_chunks_finish_first(pi_cli):
+    chunks = [f"chunk {n}" for n in range(4)]
+    results = list(prep.prepare_stream(chunks, "pi", "", concurrency=3))
+    assert [r.text.strip() for r in results] == chunks
+    assert all(r.applied_backend == "pi" for r in results)
+
+
+def test_harness_availability_uses_only_command_discovery(monkeypatch):
+    monkeypatch.setattr(prep.shutil, "which", lambda command: "/example/pi" if command == "pi" else None)
+    assert prep.available("pi")
+    assert not prep.available("luna")
+    assert not prep.available("unknown")
+    monkeypatch.setattr(prep.shutil, "which", lambda command: None)
+    assert not prep.available("pi")
+
+
+@pytest.mark.parametrize("backend, model", prep.DEFAULT_MODELS.items())
+def test_api_backends_keep_their_defaults_when_model_is_unset(monkeypatch, backend, model):
+    seen = []
+    monkeypatch.setitem(prep.CORRECTORS, backend, lambda text, selected, timeout: seen.append(selected) or text)
+    assert prep.prepare(SAMPLE, backend, "").accepted
+    assert seen == [model]
+
+
+def test_cli_timeout_terminates_child_processes(tmp_path, monkeypatch):
+    executable = tmp_path / "provider"
+    child = tmp_path / "child.pid"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid))\n"
+        "time.sleep(30)\n"
+    )
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    with pytest.raises(prep.subprocess.TimeoutExpired):
+        prep.CLIProvider("provider", (str(child),)).prepare("text", 0.5)
+    pid = int(child.read_text())
+    status = Path(f"/proc/{pid}/stat")
+    assert not status.exists() or status.read_text().split()[2] == "Z"

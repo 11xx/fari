@@ -230,14 +230,14 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
         help=about(
             "prep",
             "backend",
-            f"model that repairs transcription damage, one of {', '.join(prep.BACKENDS)}; "
+            f"preparation capability provider, one of {', '.join(prep.BACKENDS)}; "
             "none keeps the exact deterministic text",
         ),
     )
     preparation.add_argument(
         "--prep-model",
         metavar="NAME",
-        help=about("prep", "model", "model the preparation backend runs"),
+        help=about("prep", "model", "optional model override; unset uses the provider's model"),
     )
     preparation.add_argument(
         "--unwrap",

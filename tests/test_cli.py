@@ -3,7 +3,7 @@ import copy
 
 import pytest
 
-from tts import cli, config
+from tts import cli, config, prep
 
 
 def parse(*argv):
@@ -89,10 +89,31 @@ def test_a_configuration_file_overlays_the_defaults(tmp_path):
     assert configured["prep"]["model"] == config.DEFAULTS["prep"]["model"]
 
 
-def test_the_default_prep_model_is_the_fast_cheap_one():
-    """The default exists to be much faster than a coding model at this job."""
-    assert config.DEFAULTS["prep"]["model"] == "openai/gpt-oss-20b"
+def test_prep_models_are_optional_provider_overrides():
+    assert config.DEFAULTS["prep"]["model"] == ""
+    assert config.DEFAULTS["prep"]["fallback_model"] == ""
     assert config.DEFAULTS["prep"]["fallback_backend"] == "gemini"
+
+
+def test_pi_can_be_selected_without_a_model_override(tmp_path):
+    configured, _ = config.load(tmp_path / "absent.toml", {"TTS_PREP_BACKEND": "pi"})
+    assert configured["prep"]["model"] == ""
+    cli.apply_overrides(configured, parse("speak", "--prep", "pi", "hello"))
+    assert configured["prep"]["backend"] == "pi"
+    assert configured["prep"]["model"] == ""
+
+
+def test_doctor_reports_pi_without_running_the_provider(tmp_path, monkeypatch, capsys):
+    configured = copy.deepcopy(config.DEFAULTS)
+    configured["prep"].update(backend="pi", fallback_backend="none")
+    configured["speech"]["play"] = False
+    monkeypatch.setattr(cli.synth, "interpreter", lambda unused: tmp_path / "python")
+    monkeypatch.setattr(cli.synth, "socket_path", lambda: tmp_path / "socket")
+    monkeypatch.setattr(prep.shutil, "which", lambda command: "/example/pi" if command == "pi" else None)
+    monkeypatch.setattr(prep.subprocess, "Popen", lambda *a, **k: pytest.fail("doctor invoked a provider"))
+    args = argparse.Namespace(config_path=tmp_path / "config.toml")
+    assert cli.doctor(args, configured) == 0
+    assert "ok       prep backend: pi" in capsys.readouterr().out
 
 
 def test_the_window_switch_is_distinguishable_from_unset():
