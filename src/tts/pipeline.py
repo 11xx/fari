@@ -98,9 +98,9 @@ def _prepared(configuration: dict[str, Any], chunks: list[str]):
 def _prewarm(synthesizer: synth.Synthesizer) -> threading.Thread:
     """Load the synthesis model while the first chunk is still being prepared.
 
-    A daemon that has never run pays several seconds to import its dependencies.
-    Overlapping that with preparation hides it entirely on the common path, and
-    on a warm daemon the ping costs a fraction of a millisecond.
+    A daemon that is not running needs about a second to load the model.
+    Spawning it now overlaps that with preparation and the player's own start,
+    and on a warm daemon the ping costs a fraction of a millisecond.
     """
     thread = threading.Thread(target=synthesizer.ping, name="tts-prewarm", daemon=True)
     thread.start()

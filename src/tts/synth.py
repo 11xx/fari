@@ -202,7 +202,7 @@ class Synthesizer:
         Callers use this to overlap the daemon's cold start with work they have
         to do anyway. It reports whether a daemon is now serving; a false answer
         is not an error, only a signal that synthesis will take the one-shot
-        path and pay the import cost inline.
+        path and pay the loading cost inline.
         """
         if not self.use_daemon:
             return False

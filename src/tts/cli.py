@@ -447,7 +447,7 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         help="inspect or control the synthesis daemon",
         description=(
             "Inspect or control the resident synthesizer, which holds the loaded "
-            "model so an utterance does not pay for importing it."
+            "model so an utterance does not pay for loading it."
         ),
     )
     service.add_argument(

@@ -28,13 +28,15 @@ tts daemon status
 Three things dominate the wait between asking for speech and hearing it, and
 each is removed rather than reduced.
 
-**The synthesis process does not start from cold.** Importing torch, importing
-Kokoro, and building the pipeline costs over four seconds — usually longer than
-the sentence being spoken. A resident daemon pays that once and then answers in
-the time synthesis actually takes. It starts on demand, holds the model, and
-exits after `daemon.idle_timeout` of silence. Where no daemon can run, synthesis
-falls back to a one-shot process and pays the cold start inline; the stages
-above it consume audio identically either way.
+**The synthesis process starts in about a second, and then stays.** Kokoro
+runs on onnxruntime from an ONNX export of the model, without torch or
+transformers, whose imports alone would cost four seconds. A resident daemon
+loads the model and the pronunciation dictionaries side by side, answers every
+utterance after that in the time synthesis actually takes, and exits after
+`daemon.idle_timeout` of silence (two minutes), handing its memory back. The
+next utterance pays the one-second start again. Where no daemon can run,
+synthesis falls back to a one-shot process and pays it inline; the stages above
+it consume audio identically either way.
 
 **Preparation and speech overlap.** Text is split into ordered chunks. Each is
 prepared as its turn comes, and audio for a chunk is synthesized and played
@@ -54,7 +56,7 @@ of audio:
 | --- | --- |
 | deterministic preparation, warm daemon | 0.50 s |
 | model preparation, warm daemon | 0.99 s |
-| first run of the day, daemon still loading | 5.2 s |
+| daemon not running | 2.0 s |
 | one short sentence, warm daemon | 0.40 s |
 
 ## Preparation
@@ -179,7 +181,7 @@ window = true
 cover = ""
 
 [daemon]
-idle_timeout = 900.0
+idle_timeout = 120.0
 
 [artifacts]
 audio_format = "opus"
@@ -190,10 +192,11 @@ opus_bitrate = 24
 
 `tts` itself has no Python dependencies. It needs, from the system:
 
-- an interpreter that can import Kokoro. It is found from `TTS_SYNTH_PYTHON`,
-  then `daemon.python`, then the environment beside a `kokoro-speak`-compatible
-  command on `PATH`, then the running interpreter. `~/kokoro` provides the
-  reference installation.
+- the synthesis environment, which `make synth` builds: a pinned Python 3.12
+  environment with onnxruntime and misaki under
+  `${XDG_DATA_HOME:-~/.local/share}/tts/synth`, and the Kokoro model fetched into
+  `${XDG_CACHE_HOME:-~/.cache}/tts`. `TTS_SYNTH_PYTHON` or `daemon.python` names
+  another interpreter instead.
 - `mpv` for playback
 - `ffmpeg` with `libopus` for Opus audio; without it the audio is kept as WAV
 - `codex`, only for the `luna` preparation backend
@@ -203,6 +206,7 @@ opus_bitrate = 24
 make install     # install the tts command from this checkout
 make reinstall   # replace its environment without upgrading dependencies
 make update      # replace its environment and upgrade dependencies
+make synth       # build the synthesis environment and fetch the model
 make uninstall   # stop the daemon and remove it again
 make test        # run the test suite
 ```
@@ -213,5 +217,8 @@ replaces an existing editable installation without requesting dependency upgrade
 `make update` refreshes the editable tool environment with `uv tool install
 --editable --force --upgrade .`, retaining this checkout as its source. Run
 `tts doctor` and `tts daemon status` afterward to inspect the installed command.
-Removing the command leaves configuration and retained runs alone — those are
-`~/.config/tts/` and `${XDG_DATA_HOME:-~/.local/share}/tts/` to delete by hand.
+Each of the three install routes builds the synthesis environment first.
+Removing the command removes that environment too, and leaves configuration,
+retained runs and the cached model alone — those are `~/.config/tts/`,
+`${XDG_DATA_HOME:-~/.local/share}/tts/` and `${XDG_CACHE_HOME:-~/.cache}/tts/`
+to delete by hand.
