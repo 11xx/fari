@@ -21,7 +21,8 @@ def test_tool_environment_routes_keep_distinct_contracts(target, flags):
         text=True,
         check=True,
     )
-    command = shlex.split(result.stdout)
+    tool = [line for line in result.stdout.splitlines() if " tool install " in line]
+    command = shlex.split(*tool)
     assert command[:3] == ["uv", "tool", "install"]
     assert command[-1] == "."
     assert set(command[3:-1]) == flags

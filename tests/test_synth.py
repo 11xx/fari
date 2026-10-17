@@ -21,18 +21,21 @@ def test_an_unusable_explicit_interpreter_is_not_silently_replaced(tmp_path, mon
     assert synth.interpreter("") is None
 
 
-def test_the_kokoro_command_points_at_its_own_environment(tmp_path, monkeypatch):
-    root = tmp_path / "kokoro"
-    (root / "bin").mkdir(parents=True)
-    (root / ".venv/bin").mkdir(parents=True)
-    command = root / "bin/kokoro-speak"
-    command.write_text("#!/bin/sh\n")
-    python = root / ".venv/bin/python"
+def test_the_environment_make_synth_builds_is_found(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.delenv("TTS_SYNTH_PYTHON", raising=False)
+    python = synth.environment() / "bin" / "python"
+    python.parent.mkdir(parents=True)
     python.write_text("#!/bin/sh\n")
     python.chmod(python.stat().st_mode | stat.S_IEXEC)
-    monkeypatch.delenv("TTS_SYNTH_PYTHON", raising=False)
-    monkeypatch.setattr(synth.shutil, "which", lambda name: str(command))
     assert synth.interpreter("") == python
+
+
+def test_without_any_engine_no_interpreter_is_offered(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.delenv("TTS_SYNTH_PYTHON", raising=False)
+    monkeypatch.setattr(synth.importlib.util, "find_spec", lambda name: None)
+    assert synth.interpreter("") is None
 
 
 def test_the_package_root_is_importable_by_another_interpreter():

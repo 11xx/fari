@@ -13,7 +13,7 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
-from . import artifacts, audio, config, pipeline, prep, synth
+from . import artifacts, audio, config, engine, pipeline, prep, synth
 
 Settings = dict[str, dict[str, Any]]
 
@@ -122,6 +122,7 @@ def doctor(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
     cover = _cover(str(configured["speech"]["cover"]))
     checks = [
         ("synthesis interpreter", interpreter is not None, True),
+        (f"Kokoro model: {engine.model_path()}", engine.model_path().exists(), True),
         ("mpv", shutil.which("mpv") is not None, bool(configured["speech"]["play"])),
         (
             f"cover art: {cover}",

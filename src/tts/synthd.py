@@ -1,13 +1,14 @@
 """Resident synthesis server.
 
-A cold synthesis process spends over four seconds importing torch and building
-the Kokoro pipeline before it can produce a syllable — longer than most of the
-utterances it is asked for. This server pays that cost once and then answers in
-the time synthesis actually takes.
+A synthesis process that holds nothing spends about a second loading the model
+and the pronunciation dictionaries before it can produce a syllable. This server
+starts that loading the moment it is spawned, answers every request after it at
+the speed synthesis actually runs, and exits once nobody has asked for a while,
+handing its memory back.
 
-It runs under whichever interpreter has Kokoro installed, which is usually not
-the one running the client, so it holds no import-time dependency on the rest of
-the package beyond the wire format.
+It runs in the synthesis environment, which is usually not the interpreter
+running the client, so it holds no import-time dependency on the rest of the
+package beyond the wire format.
 """
 
 from __future__ import annotations
@@ -15,62 +16,27 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
-import logging
 import os
 import socket
 import sys
-import time
+import threading
 import warnings
-from collections.abc import Iterator
 from pathlib import Path
 
 from .protocol import LENGTH, read_line, send_frame, send_trailer
 
 
-class Voices:
-    """Kokoro pipelines, built on demand and kept for the process lifetime."""
-
-    def __init__(self) -> None:
-        self._pipelines: dict[tuple[str, str], object] = {}
-
-    def pipeline(self, lang: str, device: str) -> object:
-        key = (lang, device)
-        if key not in self._pipelines:
-            from kokoro import KPipeline
-
-            self._pipelines[key] = KPipeline(
-                lang_code=lang,
-                repo_id="hexgrad/Kokoro-82M",
-                device=device,
-            )
-        return self._pipelines[key]
-
-    def synthesize(self, request: dict) -> Iterator[bytes]:
-        import numpy as np
-
-        pipeline = self.pipeline(request["lang"], request["device"])
-        generator = pipeline(
-            request["text"],
-            voice=request["voice"],
-            speed=float(request["speed"]),
-            split_pattern=r"\n+",
-        )
-        for _, _, audio in generator:
-            values = audio.detach().cpu().numpy() if hasattr(audio, "detach") else audio
-            pcm = (np.clip(np.asarray(values), -1.0, 1.0) * 32767).astype("<i2")
-            yield pcm.tobytes()
-
-
 def quiet() -> None:
     warnings.filterwarnings("ignore")
-    logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 
 
-def serve(path: Path, idle_timeout: float, warm: dict | None) -> int:
+def serve(path: Path, idle_timeout: float, preload: dict | None) -> int:
     """Bind ``path`` and answer requests until idle for ``idle_timeout``.
 
     A lock file makes the instance exclusive, so several clients racing to start
-    a daemon leave exactly one server and the losers simply connect to it.
+    a daemon leave exactly one server and the losers simply connect to it. The
+    socket is bound before anything loads, so a client connects at once and its
+    first request waits only for whatever ``preload`` has not finished.
     """
     quiet()
     lock_path = path.with_suffix(".lock")
@@ -88,12 +54,13 @@ def serve(path: Path, idle_timeout: float, warm: dict | None) -> int:
     server.listen(8)
     server.settimeout(idle_timeout)
 
-    voices = Voices()
-    if warm:
-        started = time.monotonic()
-        for _ in voices.synthesize(warm):
-            pass
-        print(f"tts-synthd: warm in {time.monotonic() - started:.2f}s", file=sys.stderr)
+    engine = None
+    if preload:
+        from .engine import Engine
+
+        engine = Engine()
+        wait = engine.preload(preload["lang"], preload["voice"], preload["device"])
+        threading.Thread(target=report_ready, args=(wait,), daemon=True).start()
 
     try:
         while True:
@@ -115,7 +82,11 @@ def serve(path: Path, idle_timeout: float, warm: dict | None) -> int:
                     return 0
                 error = None
                 try:
-                    for frame in voices.synthesize(request):
+                    if engine is None:
+                        from .engine import Engine
+
+                        engine = Engine()
+                    for frame in engine.synthesize(request):
                         send_frame(connection, frame)
                 except BrokenPipeError:
                     continue
@@ -131,6 +102,13 @@ def serve(path: Path, idle_timeout: float, warm: dict | None) -> int:
         os.close(lock)
 
 
+def report_ready(wait) -> None:
+    try:
+        print(f"tts-synthd: ready in {wait():.2f}s", file=sys.stderr, flush=True)
+    except Exception as failure:  # the request that needs it reports it too
+        print(f"tts-synthd: loading failed: {failure}", file=sys.stderr, flush=True)
+
+
 def oneshot() -> int:
     """Answer a single request from stdin on stdout, in the same wire format.
 
@@ -141,9 +119,10 @@ def oneshot() -> int:
     request = read_line(sys.stdin.buffer)
     output = sys.stdout.buffer
     error = None
-    voices = Voices()
     try:
-        for frame in voices.synthesize(request):
+        from .engine import Engine
+
+        for frame in Engine().synthesize(request):
             output.write(LENGTH.pack(len(frame)) + frame)
             output.flush()
     except Exception as failure:
@@ -163,28 +142,30 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="serve one stdin request on stdout instead of binding a socket",
     )
-    parser.add_argument("--idle-timeout", type=float, default=900.0)
+    parser.add_argument(
+        "--fetch",
+        action="store_true",
+        help="download the model and --voice into the cache, then exit",
+    )
+    parser.add_argument("--idle-timeout", type=float, default=120.0)
     parser.add_argument("--lang", default="a")
     parser.add_argument("--voice", default="af_heart")
     parser.add_argument("--device", default="cpu")
-    parser.add_argument("--no-warm", action="store_true")
     args = parser.parse_args(argv)
+    if args.fetch:
+        from . import engine
+
+        engine.fetch_model()
+        for voice in args.voice.split(","):
+            engine.fetch(f"voices/{voice}.bin")
+        print(f"tts-synthd: model in {engine.model_root()}")
+        return 0
     if args.once:
         return oneshot()
     if args.socket is None:
-        parser.error("--socket is required unless --once is given")
-    warm = (
-        None
-        if args.no_warm
-        else {
-            "text": "Ready.",
-            "lang": args.lang,
-            "voice": args.voice,
-            "speed": 1.0,
-            "device": args.device,
-        }
-    )
-    return serve(args.socket, args.idle_timeout, warm)
+        parser.error("--socket is required unless --once or --fetch is given")
+    preload = {"lang": args.lang, "voice": args.voice, "device": args.device}
+    return serve(args.socket, args.idle_timeout, preload)
 
 
 if __name__ == "__main__":

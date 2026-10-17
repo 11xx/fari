@@ -1,0 +1,13 @@
+# The synthesis environment: Kokoro on onnxruntime, with misaki for
+# pronunciation. misaki's own `en` extra would pull in torch through
+# spacy-curated-transformers, so its English dependencies are named here.
+# `make synth` installs the pinned set in requirements.txt; regenerate it with
+#   uv pip compile --python-version 3.12 synth/requirements.in -o synth/requirements.txt
+onnxruntime
+numpy
+misaki
+spacy
+num2words
+phonemizer-fork
+espeakng-loader
+en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl

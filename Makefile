@@ -4,9 +4,11 @@
 
 UV ?= uv
 TOOL := tts
+SYNTH_PYTHON ?= 3.12
+SYNTH_ENV := $${XDG_DATA_HOME:-$$HOME/.local/share}/tts/synth
 
 .DEFAULT_GOAL := help
-.PHONY: help install reinstall update uninstall test doctor status
+.PHONY: help install reinstall update synth uninstall test doctor status
 
 help: ## List the targets
 	@bold=; dim=; reset=; \
@@ -24,18 +26,24 @@ help: ## List the targets
 	printf '  %s%-9s%s%s\n' "$$dim" "settings" "$$reset" "defaults, then that file, then TTS_<SECTION>_<KEY>, then flags"; \
 	printf '  %s%-9s%s%s\n\n' "$$dim" "commands" "$$reset" "tts --help lists every command and flag beside its effective value"
 
-install: ## Install the tts command, tracking this checkout as its source
+install: synth ## Install the tts command, tracking this checkout as its source
 	$(UV) tool install --editable .
 
-reinstall: ## Replace the editable installation without upgrading dependencies
+reinstall: synth ## Replace the editable installation without upgrading dependencies
 	$(UV) tool install --editable --force .
 
-update: ## Replace the editable installation and upgrade dependencies
+update: synth ## Replace the editable installation and upgrade dependencies
 	$(UV) tool install --editable --force --upgrade .
 
-uninstall: ## Stop the synthesis daemon and remove the tts command
+synth: ## Build the pinned synthesis environment and fetch the Kokoro model
+	$(UV) venv --quiet --allow-existing --python $(SYNTH_PYTHON) "$(SYNTH_ENV)"
+	$(UV) pip sync --quiet --python "$(SYNTH_ENV)/bin/python" synth/requirements.txt
+	PYTHONPATH=src "$(SYNTH_ENV)/bin/python" -m tts.synthd --fetch
+
+uninstall: ## Stop the synthesis daemon, remove the command and its environment
 	-$(TOOL) daemon stop
 	$(UV) tool uninstall $(TOOL)
+	rm -rf -- "$(SYNTH_ENV)"
 
 test: ## Run the test suite
 	$(UV) run pytest

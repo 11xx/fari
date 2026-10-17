@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -38,29 +38,31 @@ def package_root() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
-def interpreter(configured: str = "") -> Path | None:
-    """Find an interpreter that can import Kokoro.
+def environment() -> Path:
+    """Where `make synth` keeps the synthesis environment."""
+    base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+    return base / "tts" / "synth"
 
-    The daemon almost never runs under the caller's interpreter: Kokoro pins
-    heavy, version-locked dependencies that a small command-line tool has no
-    business carrying. The search prefers an explicit setting, then the
-    environment beside a ``kokoro-speak``-compatible command, then the current
-    interpreter for installations that do carry Kokoro.
+
+def interpreter(configured: str = "") -> Path | None:
+    """Find an interpreter that can run the synthesis engine.
+
+    The engine almost never runs under the caller's interpreter: onnxruntime,
+    misaki and spacy are pinned, version-locked dependencies that a small
+    command-line tool has no business carrying. The search prefers an explicit
+    setting, then the environment `make synth` builds, then the current
+    interpreter for installations that do carry the engine.
     """
     explicit = os.environ.get("TTS_SYNTH_PYTHON") or configured
     if explicit:
         candidate = Path(explicit).expanduser()
         return candidate if os.access(candidate, os.X_OK) else None
-    command = shutil.which("kokoro-speak")
-    if command:
-        sibling = Path(command).resolve().parent.parent / ".venv/bin/python"
-        if os.access(sibling, os.X_OK):
-            return sibling
-    try:
-        import kokoro  # noqa: F401
-    except ImportError:
-        return None
-    return Path(sys.executable)
+    managed = environment() / "bin" / "python"
+    if os.access(managed, os.X_OK):
+        return managed
+    if all(importlib.util.find_spec(name) for name in ("onnxruntime", "misaki")):
+        return Path(sys.executable)
+    return None
 
 
 @dataclass(frozen=True)
@@ -190,7 +192,7 @@ class Synthesizer:
     voice: Voice
     python: Path
     use_daemon: bool = True
-    idle_timeout: float = 900.0
+    idle_timeout: float = 120.0
     startup_timeout: float = 60.0
     source: str = "unstarted"
 
@@ -240,8 +242,8 @@ def build(speech: dict, daemon: dict) -> Synthesizer:
     python = interpreter(str(daemon["python"]))
     if python is None:
         raise FileNotFoundError(
-            "no interpreter with Kokoro was found; set daemon.python or "
-            "TTS_SYNTH_PYTHON to one, or install a kokoro-speak-compatible command"
+            "no synthesis environment was found; `make synth` builds one, or set "
+            "daemon.python or TTS_SYNTH_PYTHON to an interpreter with onnxruntime and misaki"
         )
     return Synthesizer(
         voice=Voice(

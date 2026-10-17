@@ -56,12 +56,13 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "cover": "",
     },
     "daemon": {
-        # A cold synthesis process spends over four seconds importing torch and
-        # building the pipeline before it can utter a syllable. Keeping one
-        # resident removes that from every utterance.
+        # A synthesis process spends about a second loading the model before
+        # it can utter a syllable. One that stays resident between utterances
+        # pays that once, and the short idle timeout returns its memory soon
+        # after the speaking stops, since starting again is cheap.
         "enabled": True,
         "python": "",
-        "idle_timeout": 900.0,
+        "idle_timeout": 120.0,
         "startup_timeout": 60.0,
     },
     "artifacts": {
