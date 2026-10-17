@@ -15,7 +15,7 @@ import pytest
 )
 def test_tool_environment_routes_keep_distinct_contracts(target, flags):
     result = subprocess.run(
-        ["make", "--dry-run", target, "UV=uv"],
+        ["make", "--no-print-directory", "--dry-run", target, "UV=uv"],
         cwd=Path(__file__).resolve().parents[1],
         capture_output=True,
         text=True,
