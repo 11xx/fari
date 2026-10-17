@@ -379,10 +379,15 @@ def prepare_stream(
             yield prepare(chunk, backend, model, **options)  # type: ignore[arg-type]
         return
     workers = max(1, min(concurrency, len(chunks)))
-    with concurrent.futures.ThreadPoolExecutor(workers, "tts-prep") as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(workers, "tts-prep")
+    try:
         futures = [
             pool.submit(prepare, chunk, backend, model, **options)  # type: ignore[arg-type]
             for chunk in chunks
         ]
         for future in futures:
             yield future.result()
+    finally:
+        # A listener who stops the speech wants nothing more prepared, so
+        # chunks not yet sent to a model are dropped rather than waited for.
+        pool.shutdown(wait=False, cancel_futures=True)

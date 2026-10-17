@@ -251,3 +251,61 @@ def test_the_older_spellings_still_reach_their_settings():
     assert configured["speech"]["speed"] == 1.5
     assert configured["speech"]["gen_voice"] == "am_adam"
     assert configured["speech"]["gen_lang"] == "b"
+
+
+class RecordingPlayer:
+    def __init__(self, **options):
+        self.received = b""
+        self.stopped = False
+        self.waited = False
+
+    def write(self, chunk):
+        self.received += chunk
+
+    def close(self):
+        pass
+
+    def wait(self):
+        self.waited = True
+
+
+def test_replay_plays_the_retained_audio_without_synthesis(tmp_path, monkeypatch):
+    import wave
+
+    from tts import artifacts
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    run = artifacts.Run.create("text", {}, title="Kept.")
+    with wave.open(str(run.artifact("audio", "audio.wav")), "wb") as recording:
+        recording.setnchannels(1)
+        recording.setsampwidth(2)
+        recording.setframerate(24_000)
+        recording.writeframes(b"\x01\x02" * 1000)
+    players = []
+    monkeypatch.setattr(cli.audio, "Player", lambda **o: players.append(RecordingPlayer()) or players[-1])
+    monkeypatch.setattr(cli.synth, "build", lambda *a: pytest.fail("replay must not synthesize"))
+    configured = copy.deepcopy(config.DEFAULTS)
+    configured["speech"]["window"] = False
+    args = parse("replay")
+    cli.apply_overrides(configured, args)
+    assert args.handler(args, configured) == 0
+    assert players[0].received == b"\x01\x02" * 1000
+    assert players[0].waited
+
+
+def test_a_termination_signal_reads_as_an_interruption():
+    with pytest.raises(KeyboardInterrupt):
+        cli.interrupt(15, None)
+
+
+def test_runs_lists_one_line_per_run(tmp_path, monkeypatch, capsys):
+    from tts import artifacts
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    run = artifacts.Run.create("text", {}, title="The harbour was still.")
+    run.phase("complete", audio_seconds=75.2)
+    args = parse("runs")
+    assert args.handler(args, copy.deepcopy(config.DEFAULTS)) == 0
+    line = capsys.readouterr().out.strip()
+    assert line.startswith(run.path.name)
+    assert "complete" in line and "1:15" in line and line.endswith("The harbour was still.")

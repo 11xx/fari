@@ -18,6 +18,9 @@ tts speak --prep groq -i scan.txt
 # Report where the time went.
 tts speak --json -i chapter.txt
 
+# Hear the last run again, instantly.
+tts replay
+
 # Check the configuration and the resident synthesizer.
 tts doctor
 tts daemon status
@@ -103,11 +106,26 @@ machine generativelanguage.googleapis.com login apikey password ...
 
 Unless the run is ephemeral, every run keeps a directory under
 `${XDG_DATA_HOME:-~/.local/share}/tts/runs/` holding the exact `source.txt`, the
-`speech.txt` that was actually spoken, the audio, and a `manifest.json` with
-settings, per-chunk preparation outcomes, and timings. The audio is Opus at
-`artifacts.opus_bitrate` (24 kbps), encoded from the stream as it is spoken:
-about 10 MB an hour, where WAV would take 165 MB. `latest` points at the
-most recent run.
+`speech.txt` that was actually spoken, the audio, and a `manifest.json`. The
+audio is Opus at `artifacts.opus_bitrate` (24 kbps), encoded from the stream as
+it is spoken: about 10 MB an hour, where WAV would take 165 MB. `speech.txt`
+grows chunk by chunk, so a run cut off midway still says what it was speaking.
+`latest` points at the most recent run.
+
+The manifest names the run by its opening words and records what produced the
+audio (engine, pinned model revision, voice, language and rate), the audio
+format, per-chunk preparation outcomes, timings, and how the run ended:
+`complete`; `stopped` when the listener closed the player, which also stops
+synthesis; `interrupted` by Ctrl-C, a closed terminal or a kill; or `failed`,
+with the error. A run whose process vanished without saying any of these lists
+as `abandoned`.
+
+```sh
+tts runs                     # id, state, length and opening words, oldest first
+tts replay                   # play the latest run again; no synthesis involved
+tts replay 69fbca --speed 2  # any run, by either end of its id
+tts runs compact             # re-encode runs kept as WAV into Opus
+```
 
 `--ephemeral` (`-e`) keeps none of it — no directory, no source, no speech, no
 audio, no manifest — for the throwaway line that is not worth a record.

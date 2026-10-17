@@ -266,3 +266,23 @@ def test_cli_timeout_terminates_child_processes(tmp_path, monkeypatch):
     except FileNotFoundError:  # reaped already, which is as gone as it gets
         state = "Z"
     assert state == "Z"
+
+
+def test_stopping_the_stream_drops_chunks_not_yet_prepared(monkeypatch):
+    """A listener who stops wants no more model calls, and no wait for them."""
+    import time
+
+    calls = []
+
+    def slow(chunk, backend, model, **options):
+        calls.append(chunk)
+        time.sleep(0.3)
+        return prep.Preparation(chunk, backend, backend, True, 0.0)
+
+    monkeypatch.setattr(prep, "prepare", slow)
+    started = time.monotonic()
+    stream = prep.prepare_stream([f"chunk {n}" for n in range(8)], "groq", "", concurrency=1)
+    next(stream)
+    stream.close()
+    assert time.monotonic() - started < 1.0
+    assert len(calls) < 4

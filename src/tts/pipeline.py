@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import artifacts, audio, prep, synth, text as textlib
+from . import artifacts, audio, engine, prep, synth, text as textlib
 from .protocol import SAMPLE_RATE, SAMPLE_WIDTH
 
 
@@ -52,6 +52,7 @@ class Result:
     preparations: list[prep.Preparation] = field(default_factory=list)
     audio_seconds: float = 0.0
     notices: list[str] = field(default_factory=list)
+    stopped: bool = False
 
     @property
     def fallbacks(self) -> list[str]:
@@ -149,6 +150,7 @@ def speak(
 
     timings = Timings(started=time.monotonic())
     synthesizer = synth.build(configuration["speech"], configuration["daemon"])
+    audio_format, downgrade = audio.retained_format(str(artifact_config["audio_format"]))
     run: artifacts.Run | artifacts.NullRun
     if destination is not None:
         # An embedding caller keeps its own record of the run, so this one
@@ -157,23 +159,32 @@ def speak(
         run = artifacts.NullRun()
         directory: Path | None = destination
     elif artifact_config["retain"]:
-        run = artifacts.Run.create(source, _settings(configuration, len(parts)))
+        run = artifacts.Run.create(
+            source,
+            _settings(configuration, len(parts)),
+            title=artifacts.title(source_text),
+            synthesizer=_identity(synthesizer.voice),
+            audio=_audio(audio_format, int(artifact_config["opus_bitrate"])),
+        )
         directory = run.path
     else:
         run = artifacts.NullRun()
         directory = None
 
-    audio_format, downgrade = audio.retained_format(str(artifact_config["audio_format"]))
     notices = [downgrade] if downgrade and directory is not None else []
     if retain_source:
         source_path = _place(run, directory, "source", "source.txt")
         if source_path is not None:
             source_path.write_text(source_text, encoding="utf-8")
     audio_path = _place(run, directory, "audio", audio.audio_filename(audio_format))
+    speech_path = _place(run, directory, "speech", "speech.txt")
 
     warming = _prewarm(synthesizer)
     player = None
     sink = None
+    # Written chunk by chunk, so a run cut off midway still says what it spoke.
+    speech_file = None if speech_path is None else speech_path.open("w", encoding="utf-8")
+    prepared_stream = _prepared(configuration, parts)
     spoken: list[str] = []
     results: list[prep.Preparation] = []
     frames_written = 0
@@ -181,15 +192,19 @@ def speak(
         run.phase("speaking")
         # Started before the first chunk exists so its own startup overlaps
         # preparation rather than delaying the first audible sample.
-        player = audio.Player(**_playback(configuration["speech"])) if should_play else None
+        player = audio.Player(**playback(configuration["speech"])) if should_play else None
         sink = audio.open_sink(audio_path, audio_format, int(artifact_config["opus_bitrate"]))
 
-        for prepared in _prepared(configuration, parts):
+        for prepared in prepared_stream:
             if timings.first_prepared is None:
                 timings.first_prepared = timings.mark()
                 warming.join(timeout=float(configuration["daemon"]["startup_timeout"]))
             results.append(prepared)
-            spoken.append(prepared.text.strip())
+            text = prepared.text.strip()
+            if text and speech_file is not None:
+                speech_file.write(("\n\n" if any(spoken) else "") + text)
+                speech_file.flush()
+            spoken.append(text)
             with synthesizer.frames(prepared.text) as stream:
                 for frame in stream:
                     if timings.first_audio is None:
@@ -199,24 +214,35 @@ def speak(
                         player.write(frame)
                     if sink is not None:
                         sink.write(frame)
+                    if player is not None and player.stopped:
+                        break
+            # Closing the player is how a listener says stop; synthesizing the
+            # rest would only spend time on audio nobody asked to hear.
+            if player is not None and player.stopped:
+                break
+    except KeyboardInterrupt:
+        run.phase("interrupted", audio_seconds=_seconds(frames_written))
+        raise
     except BaseException as error:
         run.fail(error)
         raise
     finally:
+        prepared_stream.close()
+        if speech_file is not None:
+            if any(spoken):
+                speech_file.write("\n")
+            speech_file.close()
         if sink is not None:
             sink.close()
         if player is not None:
             player.close()
 
     speech = "\n\n".join(part for part in spoken if part) + "\n"
-    speech_path = _place(run, directory, "speech", "speech.txt")
-    if speech_path is not None:
-        speech_path.write_text(speech, encoding="utf-8")
-
+    stopped = player is not None and player.stopped
     timings.completed = timings.mark()
-    seconds = frames_written / (SAMPLE_RATE * SAMPLE_WIDTH)
+    seconds = _seconds(frames_written)
     run.phase(
-        "complete",
+        "stopped" if stopped else "complete",
         completed_at=datetime.now(UTC).isoformat(),
         timings=timings.report(),
         audio_seconds=round(seconds, 3),
@@ -231,16 +257,39 @@ def speak(
         preparations=results,
         audio_seconds=seconds,
         notices=notices,
+        stopped=stopped,
     )
     # Synthesis outruns playback by roughly sevenfold, so the pipeline finishes
     # with most of the audio still unheard. Waiting keeps a foreground command
     # honest about when the speech is over; detaching returns to the caller.
-    if player is not None and configuration["speech"]["wait"]:
+    if player is not None and not stopped and configuration["speech"]["wait"]:
         player.wait()
     return result
 
 
-def _playback(speech: dict[str, Any]) -> dict[str, Any]:
+def _seconds(frames_written: int) -> float:
+    return frames_written / (SAMPLE_RATE * SAMPLE_WIDTH)
+
+
+def _identity(voice: synth.Voice) -> dict[str, Any]:
+    """What produced the audio, enough to tell whether it could again."""
+    return {
+        "engine": "kokoro-onnx",
+        "model": f"{engine.REPOSITORY}@{engine.REVISION}",
+        "voice": voice.voice,
+        "lang": voice.lang,
+        "gen_speed": voice.speed,
+    }
+
+
+def _audio(audio_format: str, bitrate: int) -> dict[str, Any]:
+    described: dict[str, Any] = {"format": audio_format}
+    if audio_format == "opus":
+        described["bitrate"] = bitrate
+    return described
+
+
+def playback(speech: dict[str, Any]) -> dict[str, Any]:
     """How to start the player: the command, and what the window shows."""
     window = bool(speech["window"])
     return {

@@ -15,6 +15,7 @@ class FakeSynthesizer:
         self.spoken = []
         self.source = "fake"
         self.pinged = False
+        self.voice = synth.Voice(voice="af_heart", speed=1.0, lang="a", device="cpu")
 
     def ping(self):
         self.pinged = True
@@ -161,6 +162,81 @@ def test_a_failure_marks_the_run_failed(setup, monkeypatch):
     assert manifest["phase"] == "failed"
 
 
+def test_a_run_records_what_produced_its_audio(setup):
+    configured, _ = setup
+    result = pipeline.speak("The harbour was still.", configured)
+    manifest = json.loads((result.run_path / "manifest.json").read_text())
+    assert manifest["schema"] == "tts/run-2"
+    assert manifest["title"] == "The harbour was still."
+    assert manifest["synthesizer"]["engine"] == "kokoro-onnx"
+    assert manifest["synthesizer"]["voice"] == "af_heart"
+    assert manifest["synthesizer"]["model"].startswith("onnx-community/Kokoro-82M")
+    assert manifest["audio"]["format"] in {"opus", "wav"}
+
+
+def test_an_interrupted_run_says_so_and_keeps_what_it_spoke(setup, monkeypatch):
+    """Ctrl-C, a closed terminal and a kill all end in `interrupted`, not `speaking`."""
+    configured, fake = setup
+    configured["prep"]["chunk_chars"] = 40
+    configured["prep"]["first_chunk_chars"] = 20
+    spoken = fake.frames
+
+    @contextmanager
+    def interrupt_second(text):
+        if fake.spoken:
+            raise KeyboardInterrupt
+        with spoken(text) as stream:
+            yield stream
+
+    monkeypatch.setattr(fake, "frames", interrupt_second)
+    with pytest.raises(KeyboardInterrupt):
+        pipeline.speak("First paragraph here.\n\nSecond paragraph here.", configured)
+    run = artifacts.find("latest")
+    assert run.manifest["phase"] == "interrupted"
+    # Each chunk's text is kept as it goes to synthesis, the interrupted one too.
+    assert (run.path / "speech.txt").read_text() == (
+        "First paragraph here.\n\nSecond paragraph here.\n"
+    )
+
+
+class ClosingPlayer:
+    """A player the listener closes after its first frame."""
+
+    def __init__(self, **options):
+        self.frames = 0
+        self.stopped = False
+        self.waited = False
+
+    def write(self, chunk):
+        self.frames += 1
+        self.stopped = True
+
+    def close(self):
+        pass
+
+    def wait(self):
+        self.waited = True
+
+
+def test_closing_the_player_stops_synthesis_and_the_run_says_so(setup, monkeypatch):
+    configured, fake = setup
+    configured["speech"]["play"] = True
+    configured["speech"]["window"] = False
+    configured["prep"]["chunk_chars"] = 40
+    configured["prep"]["first_chunk_chars"] = 20
+    players = []
+    monkeypatch.setattr(
+        pipeline.audio, "Player", lambda **options: players.append(ClosingPlayer()) or players[-1]
+    )
+    paragraphs = "\n\n".join(f"Paragraph number {n} here." for n in range(5))
+    result = pipeline.speak(paragraphs, configured)
+    assert result.stopped
+    assert len(fake.spoken) == 1
+    assert not players[0].waited
+    manifest = json.loads((result.run_path / "manifest.json").read_text())
+    assert manifest["phase"] == "stopped"
+
+
 def test_a_caller_can_own_the_run_directory(setup, tmp_path):
     configured, _ = setup
     destination = tmp_path / "region-run"
@@ -195,7 +271,7 @@ def test_a_caller_that_already_kept_the_input_is_not_given_a_copy(setup, tmp_pat
 
 def test_a_run_resolves_the_image_its_window_will_display():
     speech = copy.deepcopy(config.DEFAULTS["speech"])
-    settings = pipeline._playback(speech)
+    settings = pipeline.playback(speech)
     assert settings["window"] is True
     assert settings["cover"] == pipeline.audio.bundled_cover()
 
@@ -203,7 +279,7 @@ def test_a_run_resolves_the_image_its_window_will_display():
 def test_a_headless_run_resolves_no_image():
     speech = copy.deepcopy(config.DEFAULTS["speech"])
     speech["window"] = False
-    assert pipeline._playback(speech) == {
+    assert pipeline.playback(speech) == {
         "command": "",
         "window": False,
         "cover": None,
@@ -215,5 +291,5 @@ def test_the_listening_pace_reaches_the_player_and_not_the_synthesizer():
     """Kokoro generating faster speech would change how words are pronounced."""
     speech = copy.deepcopy(config.DEFAULTS["speech"])
     speech["speed"] = 2.0
-    assert pipeline._playback(speech)["speed"] == 2.0
+    assert pipeline.playback(speech)["speed"] == 2.0
     assert speech["gen_speed"] == 1.0

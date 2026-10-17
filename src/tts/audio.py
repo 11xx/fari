@@ -6,6 +6,7 @@ import shlex
 import shutil
 import subprocess
 import wave
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Protocol
 
@@ -32,22 +33,30 @@ class WaveSink:
         self.output.close()
 
 
+def opus_command(source: list[str], target: Path, bitrate: int) -> list[str]:
+    """The ffmpeg command that encodes ``source`` input as Opus at ``target``."""
+    if bitrate <= 0:
+        raise ValueError("opus bitrate must be greater than zero")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise FileNotFoundError("ffmpeg is required for Opus artifacts")
+    return [
+        ffmpeg, "-v", "error", *source,
+        "-c:a", "libopus", "-b:a", f"{bitrate}k",
+        "-vbr", "on", "-application", "audio", "-compression_level", "10",
+        "-f", "opus", "-y", str(target),
+    ]  # fmt: skip
+
+
 class OpusSink:
     """Encode Opus straight from the PCM stream, with no intermediate WAV."""
 
     def __init__(self, path: Path, bitrate: int) -> None:
-        if bitrate <= 0:
-            raise ValueError("opus bitrate must be greater than zero")
-        ffmpeg = shutil.which("ffmpeg")
-        if not ffmpeg:
-            raise FileNotFoundError("ffmpeg is required for Opus artifacts")
-        self.command = [
-            ffmpeg, "-v", "error",
-            "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", str(CHANNELS), "-i", "pipe:0",
-            "-c:a", "libopus", "-b:a", f"{bitrate}k",
-            "-vbr", "on", "-application", "audio", "-compression_level", "10",
-            "-y", str(path),
-        ]  # fmt: skip
+        self.command = opus_command(
+            ["-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", str(CHANNELS), "-i", "pipe:0"],
+            path,
+            bitrate,
+        )
         self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE)
 
     def write(self, chunk: bytes) -> None:
@@ -63,6 +72,35 @@ class OpusSink:
             raise subprocess.CalledProcessError(result, self.command)
 
 
+def encode_opus(source: Path, target: Path, bitrate: int) -> None:
+    subprocess.run(opus_command(["-i", str(source)], target, bitrate), check=True)
+
+
+def decode(path: Path, block: int = 1 << 16) -> Iterator[bytes]:
+    """A retained recording as the PCM stream it was made from."""
+    if path.suffix == ".wav":
+        with wave.open(str(path), "rb") as recording:
+            while frames := recording.readframes(block // SAMPLE_WIDTH):
+                yield frames
+        return
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise FileNotFoundError(f"ffmpeg is required to decode {path.name}")
+    command = [
+        ffmpeg, "-v", "error", "-i", str(path),
+        "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", str(CHANNELS), "pipe:1",
+    ]  # fmt: skip
+    process = subprocess.Popen(command, stdout=subprocess.PIPE)
+    assert process.stdout is not None
+    try:
+        while chunk := process.stdout.read(block):
+            yield chunk
+    finally:
+        process.stdout.close()
+        process.kill()
+        process.wait()
+
+
 class Player:
     """Feed PCM to a player that starts speaking before synthesis finishes."""
 
@@ -75,6 +113,8 @@ class Player:
     ) -> None:
         self.command = shlex_split(command) if command else default_player(window, cover, speed)
         self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE)
+        # Set once the player has gone away mid-stream: the listener closed it.
+        self.stopped = False
 
     def write(self, chunk: bytes) -> None:
         stdin = self.process.stdin
@@ -84,12 +124,16 @@ class Player:
             stdin.write(chunk)
             stdin.flush()
         except BrokenPipeError:
+            self.stopped = True
             stdin.close()
 
     def close(self) -> None:
         stdin = self.process.stdin
         if stdin is not None and not stdin.closed:
-            stdin.close()
+            try:
+                stdin.close()
+            except BrokenPipeError:
+                self.stopped = True
 
     def wait(self) -> int:
         return self.process.wait()

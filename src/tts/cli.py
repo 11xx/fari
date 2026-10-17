@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import textwrap
@@ -80,6 +81,64 @@ def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> in
         )
     elif result.run_path is not None:
         print(result.run_path)
+    return 0
+
+
+def _duration(seconds: object) -> str:
+    if not isinstance(seconds, (int, float)):
+        return "-"
+    minutes, remainder = divmod(round(seconds), 60)
+    return f"{minutes}:{remainder:02d}"
+
+
+def runs(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    if args.action == "compact":
+        return compact(args, configured)
+    summaries = [run.summary() for run in artifacts.runs()]
+    if args.json:
+        print(json.dumps(summaries, indent=2, ensure_ascii=False))
+        return 0
+    for summary in summaries:
+        print(
+            f"{summary['id']}  {summary['state']:<11} "
+            f"{_duration(summary['audio_seconds']):>6}  {summary['title']}"
+        )
+    return 0
+
+
+def compact(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Re-encode retained WAV audio as Opus, reporting what it saved."""
+    bitrate = int(configured["artifacts"]["opus_bitrate"])
+    selected = [artifacts.find(name) for name in args.runs] if args.runs else artifacts.runs()
+    saved = 0
+    for run in selected:
+        sizes = artifacts.compact(run, bitrate)
+        if sizes is None:
+            continue
+        before, after = sizes
+        saved += before - after
+        print(f"{run.path.name}  {before / 1e6:.1f} MB -> {after / 1e6:.1f} MB")
+    print(f"saved {saved / 1e6:.1f} MB")
+    return 0
+
+
+def replay(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Play a retained run's audio, which needs no synthesis at all."""
+    run = artifacts.find(args.run)
+    recording = run.audio
+    if recording is None:
+        raise FileNotFoundError(f"run {run.path.name} kept no audio")
+    print(f"{run.path.name}  {run.title}", file=sys.stderr)
+    player = audio.Player(**pipeline.playback(configured["speech"]))
+    try:
+        for chunk in audio.decode(recording):
+            player.write(chunk)
+            if player.stopped:
+                break
+    finally:
+        player.close()
+    if configured["speech"]["wait"] and not player.stopped:
+        player.wait()
     return 0
 
 
@@ -211,6 +270,56 @@ def _shown(value: Any) -> str:
     return str(value) if value != "" else "unset"
 
 
+def add_playback_options(
+    parser: argparse.ArgumentParser, settings: Settings
+) -> Any:
+    """Declare how speech is played, and return the group, for anything that plays it."""
+
+    def about(section: str, key: str, text: str) -> str:
+        return f"{text} [{_shown(settings[section][key])}]"
+
+    def switch(section: str, key: str, text: str, state: str) -> str:
+        return f"{text} [{state} now: {_shown(settings[section][key])}]"
+
+    playback = parser.add_argument_group("playback")
+    playback.add_argument(
+        "--player-speed",
+        "--speed",
+        dest="speed",
+        type=float,
+        metavar="RATE",
+        help=about(
+            "speech",
+            "speed",
+            "rate the player speaks at, time-stretched with pitch correction, "
+            "leaving pronunciation and the retained audio as they were spoken",
+        ),
+    )
+    playback.add_argument(
+        "--window",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=about(
+            "speech",
+            "window",
+            "play in an mpv window carrying the cover art, mpv's controls, and a timer",
+        ),
+    )
+    playback.add_argument(
+        "--cover",
+        metavar="IMAGE",
+        help=about(
+            "speech", "cover", "image the window displays; unset is the bundled artwork"
+        ),
+    )
+    playback.add_argument(
+        "--detach",
+        action="store_true",
+        help=switch("speech", "wait", "return before playback ends", "waiting"),
+    )
+    return playback
+
+
 def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> None:
     """Declare every option that bends a setting, showing where it stands.
 
@@ -310,46 +419,11 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
         help=about("speech", "gen_device", "where synthesis runs"),
     )
 
-    playback = parser.add_argument_group("playback")
-    playback.add_argument(
-        "--player-speed",
-        "--speed",
-        dest="speed",
-        type=float,
-        metavar="RATE",
-        help=about(
-            "speech",
-            "speed",
-            "rate the player speaks at, time-stretched with pitch correction, "
-            "leaving pronunciation and the retained audio as they were spoken",
-        ),
-    )
-    playback.add_argument(
-        "--window",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help=about(
-            "speech",
-            "window",
-            "play in an mpv window carrying the cover art, mpv's controls, and a timer",
-        ),
-    )
-    playback.add_argument(
-        "--cover",
-        metavar="IMAGE",
-        help=about(
-            "speech", "cover", "image the window displays; unset is the bundled artwork"
-        ),
-    )
+    playback = add_playback_options(parser, settings)
     playback.add_argument(
         "--no-play",
         action="store_true",
         help=switch("speech", "play", "synthesize without playing", "playing"),
-    )
-    playback.add_argument(
-        "--detach",
-        action="store_true",
-        help=switch("speech", "wait", "return before playback ends", "waiting"),
     )
 
     retention = parser.add_argument_group("artifacts")
@@ -404,8 +478,9 @@ def _epilog(config_path: Path) -> str:
 a value in [brackets] is what the first three layers resolve that setting to
 now, so this listing describes the command as it is about to behave.
 
-runs are kept under {artifacts.data_root() / "runs"}, with `latest` pointing at
-the most recent one. `tts doctor` checks what a run needs before it starts."""
+runs are kept under {artifacts.runs_root()}, with `latest` pointing at the
+most recent one; `tts runs` lists them and `tts replay` plays one again.
+`tts doctor` checks what a run needs before it starts."""
 
 
 def build_parser(config_path: Path, configured: Settings | None = None) -> argparse.ArgumentParser:
@@ -441,6 +516,47 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     say.add_argument("--json", action="store_true", help="report timings and the run as JSON")
     add_speech_options(say, settings)
     say.set_defaults(handler=speak)
+
+    listing = subcommands.add_parser(
+        "runs",
+        help="list retained runs, or compact their audio",
+        description=(
+            "List retained runs, oldest first: id, state, length and opening words.\n"
+            "A run whose process ended without recording an outcome is abandoned.\n\n"
+            "compact re-encodes WAV audio as Opus at artifacts.opus_bitrate, then\n"
+            "removes the WAV."
+        ),
+        formatter_class=Help,
+    )
+    listing.add_argument(
+        "action",
+        nargs="?",
+        choices=("list", "compact"),
+        default="list",
+        metavar="ACTION",
+        help="list or compact [list]",
+    )
+    listing.add_argument(
+        "runs", nargs="*", metavar="RUN", help="runs to compact; omit for every run"
+    )
+    listing.add_argument("--json", action="store_true", help="list the runs as JSON")
+    listing.set_defaults(handler=runs, **_speech_defaults())
+
+    again = subcommands.add_parser(
+        "replay",
+        help="play a retained run again, without synthesizing",
+        description="Play a retained run's audio through the configured player.",
+        epilog=_epilog(config_path),
+        formatter_class=Help,
+    )
+    again.add_argument(
+        "run",
+        nargs="?",
+        default="latest",
+        help="latest, a run directory, or enough of an id to name one [latest]",
+    )
+    again.set_defaults(handler=replay, **_speech_defaults())
+    add_playback_options(again, settings)
 
     service = subcommands.add_parser(
         "daemon",
@@ -483,7 +599,14 @@ def _speech_defaults() -> dict[str, Any]:
     }  # fmt: skip
 
 
+def interrupt(signum: int, frame: object) -> None:
+    """Treat a closed terminal or a polite kill like Ctrl-C, so runs record it."""
+    raise KeyboardInterrupt
+
+
 def main() -> None:
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGHUP, interrupt)
     preliminary = argparse.ArgumentParser(add_help=False)
     preliminary.add_argument("--config", type=Path)
     known, _ = preliminary.parse_known_args()
