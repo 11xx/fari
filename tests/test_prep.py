@@ -261,5 +261,8 @@ def test_cli_timeout_terminates_child_processes(tmp_path, monkeypatch):
     with pytest.raises(prep.subprocess.TimeoutExpired):
         prep.CLIProvider("provider", (str(child),)).prepare("text", 0.5)
     pid = int(child.read_text())
-    status = Path(f"/proc/{pid}/stat")
-    assert not status.exists() or status.read_text().split()[2] == "Z"
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().split()[2]
+    except FileNotFoundError:  # reaped already, which is as gone as it gets
+        state = "Z"
+    assert state == "Z"
