@@ -66,8 +66,10 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     },
     "artifacts": {
         "retain": True,
-        "audio_format": "wav",
-        "opus_bitrate": 32,
+        # Kokoro speaks 24 kHz mono, which Opus carries at 24 kbps without
+        # audible loss: about 10 MB an hour, where WAV takes 165 MB.
+        "audio_format": "opus",
+        "opus_bitrate": 24,
     },
 }
 

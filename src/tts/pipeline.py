@@ -51,6 +51,7 @@ class Result:
     synth_source: str
     preparations: list[prep.Preparation] = field(default_factory=list)
     audio_seconds: float = 0.0
+    notices: list[str] = field(default_factory=list)
 
     @property
     def fallbacks(self) -> list[str]:
@@ -162,7 +163,8 @@ def speak(
         run = artifacts.NullRun()
         directory = None
 
-    audio_format = str(artifact_config["audio_format"])
+    audio_format, downgrade = audio.retained_format(str(artifact_config["audio_format"]))
+    notices = [downgrade] if downgrade and directory is not None else []
     if retain_source:
         source_path = _place(run, directory, "source", "source.txt")
         if source_path is not None:
@@ -228,6 +230,7 @@ def speak(
         synth_source=synthesizer.source,
         preparations=results,
         audio_seconds=seconds,
+        notices=notices,
     )
     # Synthesis outruns playback by roughly sevenfold, so the pipeline finishes
     # with most of the audio still unheard. Waiting keeps a foreground command

@@ -64,6 +64,8 @@ def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> in
     result = pipeline.speak(source_text, configured, source=args.source)
     for message in result.fallbacks:
         print(f"tts: preparation fell back: {message}", file=sys.stderr)
+    for message in result.notices:
+        print(f"tts: {message}", file=sys.stderr)
     if args.json:
         print(
             json.dumps(
@@ -127,9 +129,9 @@ def doctor(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
             bool(configured["speech"]["play"] and configured["speech"]["window"]),
         ),
         (
-            "ffmpeg",
+            "ffmpeg, for Opus audio; without it audio is kept as WAV",
             shutil.which("ffmpeg") is not None,
-            configured["artifacts"]["audio_format"] == "opus",
+            False,
         ),
         (f"prep backend: {backend}", prep.available(backend), backend != "none"),
         (

@@ -180,6 +180,17 @@ def open_sink(path: Path | None, audio_format: str, opus_bitrate: int) -> Sink |
     raise ValueError(f"unsupported audio format: {audio_format}")
 
 
+def retained_format(requested: str) -> tuple[str, str | None]:
+    """The format audio is kept in, and why it differs from the request.
+
+    Opus needs ffmpeg. Without it the recording is kept as WAV rather than
+    lost, since a missing encoder is no reason to give up the speech.
+    """
+    if requested == "opus" and not shutil.which("ffmpeg"):
+        return "wav", "ffmpeg was not found, so the audio was kept as WAV"
+    return requested, None
+
+
 def audio_filename(audio_format: str) -> str:
     if audio_format not in {"wav", "opus"}:
         raise ValueError(f"unsupported audio format: {audio_format}")

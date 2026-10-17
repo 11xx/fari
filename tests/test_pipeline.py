@@ -1,5 +1,6 @@
 import copy
 import json
+import shutil
 from contextlib import contextmanager
 
 import pytest
@@ -52,8 +53,32 @@ def test_a_run_retains_source_speech_and_audio(setup):
     assert manifest["phase"] == "complete"
     assert (result.run_path / "source.txt").read_text() == "One line.\n\nTwo lines.\n"
     assert (result.run_path / "speech.txt").read_text() == result.speech
-    assert (result.run_path / "audio.wav").exists()
+    assert (result.run_path / manifest["artifacts"]["audio"]).exists()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="Opus is encoded by ffmpeg")
+def test_a_default_run_keeps_its_audio_as_opus(setup):
+    """Retained audio is compact unless asked otherwise; WAV is 16 times larger."""
+    configured, _ = setup
+    result = pipeline.speak("One line.", configured)
+    manifest = json.loads((result.run_path / "manifest.json").read_text())
+    assert manifest["artifacts"]["audio"] == "audio.opus"
+    assert (result.run_path / "audio.opus").read_bytes()[:4] == b"OggS"
+    assert not (result.run_path / "audio.wav").exists()
+    assert result.notices == []
+
+
+def test_without_ffmpeg_the_audio_is_kept_as_wav_and_said_so(setup, monkeypatch):
+    configured, _ = setup
+    found = shutil.which
+    monkeypatch.setattr(
+        pipeline.audio.shutil, "which", lambda name: None if name == "ffmpeg" else found(name)
+    )
+    result = pipeline.speak("One line.", configured)
+    manifest = json.loads((result.run_path / "manifest.json").read_text())
     assert manifest["artifacts"]["audio"] == "audio.wav"
+    assert (result.run_path / "audio.wav").exists()
+    assert result.notices == ["ffmpeg was not found, so the audio was kept as WAV"]
 
 
 def test_chunks_are_spoken_in_order(setup):
@@ -143,7 +168,7 @@ def test_a_caller_can_own_the_run_directory(setup, tmp_path):
     assert result.run_path == destination
     assert (destination / "source.txt").read_text() == "Some words."
     assert (destination / "speech.txt").read_text() == result.speech
-    assert (destination / "audio.wav").exists()
+    assert [path.name for path in destination.glob("audio.*")]
     # The embedding program keeps the record, so tts writes no run of its own.
     assert not (artifacts.data_root() / "runs").exists()
 
@@ -165,7 +190,7 @@ def test_a_caller_that_already_kept_the_input_is_not_given_a_copy(setup, tmp_pat
     )
     assert not (destination / "source.txt").exists()
     assert (destination / "speech.txt").read_text() == result.speech
-    assert (destination / "audio.wav").exists()
+    assert [path.name for path in destination.glob("audio.*")]
 
 
 def test_a_run_resolves_the_image_its_window_will_display():

@@ -102,7 +102,9 @@ machine generativelanguage.googleapis.com login apikey password ...
 Unless the run is ephemeral, every run keeps a directory under
 `${XDG_DATA_HOME:-~/.local/share}/tts/runs/` holding the exact `source.txt`, the
 `speech.txt` that was actually spoken, the audio, and a `manifest.json` with
-settings, per-chunk preparation outcomes, and timings. `latest` points at the
+settings, per-chunk preparation outcomes, and timings. The audio is Opus at
+`artifacts.opus_bitrate` (24 kbps), encoded from the stream as it is spoken:
+about 10 MB an hour, where WAV would take 165 MB. `latest` points at the
 most recent run.
 
 `--ephemeral` (`-e`) keeps none of it — no directory, no source, no speech, no
@@ -181,7 +183,7 @@ idle_timeout = 900.0
 
 [artifacts]
 audio_format = "opus"
-opus_bitrate = 32
+opus_bitrate = 24
 ```
 
 ## Dependencies
@@ -193,7 +195,7 @@ opus_bitrate = 32
   command on `PATH`, then the running interpreter. `~/kokoro` provides the
   reference installation.
 - `mpv` for playback
-- `ffmpeg` with `libopus`, only for Opus artifacts
+- `ffmpeg` with `libopus` for Opus audio; without it the audio is kept as WAV
 - `codex`, only for the `luna` preparation backend
 - `pi`, only for the `pi` preparation backend
 
