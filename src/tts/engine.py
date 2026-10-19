@@ -83,17 +83,33 @@ def fetch_model() -> None:
     fetch(TOKENIZER)
 
 
-class Loaded:
-    """A value built on its own thread, waited for when it is first needed."""
+# Held while a pronunciation loader imports misaki, so loaders for two
+# languages take turns; see Engine.
+importing = threading.Lock()
 
-    def __init__(self, build: Callable[[], Any]) -> None:
+
+def import_runtime() -> None:
+    import numpy  # noqa: F401
+    import onnxruntime  # noqa: F401
+
+
+class Loaded:
+    """A value built on its own thread, waited for when it is first needed.
+
+    Given ``after``, it starts building once that load has finished, and fails
+    with it.
+    """
+
+    def __init__(self, build: Callable[[], Any], after: Loaded | None = None) -> None:
         self._value: Any = None
         self._error: BaseException | None = None
-        self._thread = threading.Thread(target=self._run, args=(build,), daemon=True)
+        self._thread = threading.Thread(target=self._run, args=(build, after), daemon=True)
         self._thread.start()
 
-    def _run(self, build: Callable[[], Any]) -> None:
+    def _run(self, build: Callable[[], Any], after: Loaded | None) -> None:
         try:
+            if after is not None:
+                after.get()
             self._value = build()
         except BaseException as error:  # handed to whoever asks for the value
             self._error = error
@@ -134,7 +150,8 @@ def load_model(device: str) -> tuple[Any, dict[str, int]]:
 
 def load_g2p(lang: str) -> Any:
     if lang in ENGLISH:
-        from misaki import en, espeak
+        with importing:
+            from misaki import en, espeak
 
         british = ENGLISH[lang]
         return en.G2P(
@@ -144,7 +161,8 @@ def load_g2p(lang: str) -> Any:
             unk="",
         )
     if lang in ESPEAK_LANGUAGES:
-        from misaki import espeak
+        with importing:
+            from misaki import espeak
 
         return espeak.EspeakG2P(language=ESPEAK_LANGUAGES[lang])
     raise ValueError(f"unsupported Kokoro language code: {lang!r}")
@@ -231,9 +249,17 @@ def sentence_groups(text: str, size: int = 400) -> list[str]:
 
 
 class Engine:
-    """The model, pronunciation and voices one synthesis process holds."""
+    """The model, pronunciation and voices one synthesis process holds.
+
+    No two threads import at once. Two threads importing numpy for the first
+    time can each find it half-initialized, and a native module left that way
+    cannot be imported again for the life of the process. So numpy and
+    onnxruntime are imported before any loader starts, and the pronunciation
+    loaders, the only ones importing anything further, take turns.
+    """
 
     def __init__(self) -> None:
+        self._runtime = Loaded(import_runtime)
         self._models: dict[str, Loaded] = {}
         self._g2p: dict[str, Loaded] = {}
         self._voices: dict[str, Loaded] = {}
@@ -242,7 +268,7 @@ class Engine:
     def _loaded(self, table: dict[str, Loaded], key: str, build: Callable[[], Any]) -> Loaded:
         with self._lock:
             if key not in table:
-                table[key] = Loaded(build)
+                table[key] = Loaded(build, after=self._runtime)
             return table[key]
 
     def preload(self, lang: str, voice: str, device: str) -> Callable[[], float]:
@@ -282,11 +308,10 @@ class Engine:
                     yield piece[:MAX_PHONEMES]
 
     def synthesize(self, request: dict) -> Iterator[bytes]:
+        lang, voice, device = request["lang"], request["voice"], request["device"]
+        self.preload(lang, voice, device)()
         import numpy as np
 
-        lang, voice, device = request["lang"], request["voice"], request["device"]
-        wait = self.preload(lang, voice, device)
-        wait()
         session, vocab = self._models[device].get()
         pack = self._voices[voice].get()
         speed = np.array([float(request["speed"])], dtype=np.float32)

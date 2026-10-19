@@ -6,7 +6,14 @@ behaviour where it matters.
 """
 
 import hashlib
+import importlib.abc
+import importlib.util
+import json
+import sys
+import threading
+import time
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 
@@ -83,3 +90,71 @@ def test_a_failed_load_is_raised_to_whoever_waits_for_it():
 def test_an_unknown_language_is_refused():
     with pytest.raises(ValueError, match="language code"):
         engine.load_g2p("x")
+
+
+class Imports(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    """Stand-ins for the synthesis packages, noting any two imported at once."""
+
+    def __init__(self, modules: dict[str, dict]) -> None:
+        self.modules = modules
+        self.importing: set[int] = set()
+        self.overlapped = False
+        self.guard = threading.Lock()
+
+    def find_spec(self, name, path, target=None):
+        return importlib.util.spec_from_loader(name, self) if name in self.modules else None
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        with self.guard:
+            self.importing.add(threading.get_ident())
+            self.overlapped |= len(self.importing) > 1
+        time.sleep(0.1)  # long enough for any other importing thread to arrive
+        module.__dict__.update(self.modules[module.__name__])
+        with self.guard:
+            self.importing.discard(threading.get_ident())
+
+
+SYNTHESIS_PACKAGES = {
+    "numpy": {
+        "float32": "float32",
+        "fromfile": lambda path, dtype: SimpleNamespace(reshape=lambda *shape: "pack"),
+        "array": lambda values, dtype: values,
+    },
+    "onnxruntime": {
+        "get_available_providers": lambda: ["CPUExecutionProvider"],
+        "InferenceSession": lambda path, providers: "session",
+    },
+    "misaki": {
+        "en": SimpleNamespace(G2P=lambda **options: "g2p"),
+        "espeak": SimpleNamespace(EspeakFallback=lambda **options: None),
+    },
+}
+
+
+@pytest.fixture
+def synthesis_packages(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    root = engine.model_root()
+    (root / "voices").mkdir(parents=True)
+    (root / "voices" / "af_heart.bin").write_bytes(b"")
+    (root / "onnx").mkdir()
+    engine.model_path().write_bytes(b"")
+    (root / engine.TOKENIZER).write_text(json.dumps({"model": {"vocab": {}}}))
+    for name in SYNTHESIS_PACKAGES:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    imports = Imports(SYNTHESIS_PACKAGES)
+    monkeypatch.setattr(sys, "meta_path", [imports, *sys.meta_path])
+    yield imports
+    for name in SYNTHESIS_PACKAGES:
+        sys.modules.pop(name, None)
+
+
+def test_a_cold_engine_never_imports_on_two_threads_at_once(synthesis_packages):
+    """Two first imports of numpy at once can leave it unimportable for good."""
+    request = {"text": "", "lang": "a", "voice": "af_heart", "device": "cpu", "speed": 1.0}
+    assert list(engine.Engine().synthesize(request)) == []
+    assert set(SYNTHESIS_PACKAGES) <= set(sys.modules)
+    assert not synthesis_packages.overlapped
