@@ -5,27 +5,12 @@ its lifetime — binding, exclusivity, ping, stop, and idle exit — is testable
 any machine.
 """
 
-import shutil
-import tempfile
 import threading
 from pathlib import Path
 
 import pytest
 
 from tts import engine, protocol, synth, synthd
-
-
-@pytest.fixture
-def runtime(monkeypatch):
-    """A private runtime directory with room for a socket path.
-
-    A socket path must fit in about a hundred bytes, which pytest's per-test
-    directory under a nested TMPDIR can exceed on its own.
-    """
-    directory = Path(tempfile.mkdtemp(prefix="tts-", dir="/tmp"))
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(directory))
-    yield directory
-    shutil.rmtree(directory, ignore_errors=True)
 
 
 def start(preload: dict | None = None) -> tuple[Path, threading.Thread]:

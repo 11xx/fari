@@ -114,14 +114,14 @@ def stop() -> bool:
     return True
 
 
-def spawn(python: Path, path: Path, voice: Voice, idle_timeout: float) -> None:
+def spawn(python: Path, path: Path, voice: Voice, idle_timeout: float) -> subprocess.Popen:
     log = runtime_root() / "synthd.log"
     environment = dict(os.environ)
     root = str(package_root())
     existing = environment.get("PYTHONPATH")
     environment["PYTHONPATH"] = f"{root}:{existing}" if existing else root
     with log.open("ab", buffering=0) as handle:
-        subprocess.Popen(
+        return subprocess.Popen(
             [
                 str(python),
                 "-m",
@@ -151,18 +151,25 @@ def ensure_daemon(
     idle_timeout: float,
     startup_timeout: float,
 ) -> socket.socket | None:
-    """Return a connection to the daemon, starting one if none is listening."""
+    """Return a connection to the daemon, starting one if none is listening.
+
+    A server that exits with a failure before binding ends the wait at once. One
+    that exits cleanly has deferred to a server another client started, so the
+    wait goes on for that one's socket.
+    """
     path = socket_path()
     connection = connect(path)
     if connection is not None:
         return connection
-    spawn(python, path, voice, idle_timeout)
+    process = spawn(python, path, voice, idle_timeout)
     deadline = time.monotonic() + startup_timeout
     while time.monotonic() < deadline:
         time.sleep(0.1)
         connection = connect(path)
         if connection is not None:
             return connection
+        if process.poll():
+            return None
     return None
 
 

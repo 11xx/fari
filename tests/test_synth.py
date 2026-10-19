@@ -1,11 +1,13 @@
 import os
 import stat
+import threading
+import time
 
 import pytest
 
 from pathlib import Path
 
-from tts import audio, config, synth
+from tts import audio, config, synth, synthd
 
 
 def test_an_explicit_interpreter_wins(tmp_path, monkeypatch):
@@ -49,6 +51,37 @@ def test_the_runtime_directory_is_private(monkeypatch, tmp_path):
     assert root.exists()
     assert stat.S_IMODE(os.stat(root).st_mode) == 0o700
     assert synth.socket_path().parent == root
+
+
+VOICE = synth.Voice(voice="af_heart", speed=1.0, lang="a", device="cpu")
+
+
+def interpreter_exiting(tmp_path, status: int) -> Path:
+    python = tmp_path / "python"
+    python.write_text(f"#!/bin/sh\nexit {status}\n")
+    python.chmod(python.stat().st_mode | stat.S_IEXEC)
+    return python
+
+
+def test_a_server_that_fails_to_start_ends_the_wait(runtime, tmp_path):
+    """A broken synthesis interpreter is given up on at once, not after the timeout."""
+    started = time.monotonic()
+    assert synth.ensure_daemon(VOICE, interpreter_exiting(tmp_path, 1), 10.0, 30.0) is None
+    assert time.monotonic() - started < 5
+
+
+def test_a_server_that_defers_to_another_keeps_the_wait(runtime, tmp_path):
+    """Exiting cleanly means another client's server holds the lock, so its socket is awaited."""
+    other = threading.Timer(0.5, synthd.serve, args=(synth.socket_path(), 10.0, None))
+    other.start()
+    try:
+        connection = synth.ensure_daemon(VOICE, interpreter_exiting(tmp_path, 0), 10.0, 30.0)
+        assert connection is not None
+        connection.close()
+    finally:
+        other.cancel()
+        synth.stop()
+        other.join(timeout=10)
 
 
 def test_a_voice_becomes_a_complete_request():
