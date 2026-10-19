@@ -5,7 +5,10 @@ its lifetime — binding, exclusivity, ping, stop, and idle exit — is testable
 any machine.
 """
 
+import shutil
+import tempfile
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -13,17 +16,32 @@ from tts import engine, protocol, synth, synthd
 
 
 @pytest.fixture
-def server(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+def runtime(monkeypatch):
+    """A private runtime directory with room for a socket path.
+
+    A socket path must fit in about a hundred bytes, which pytest's per-test
+    directory under a nested TMPDIR can exceed on its own.
+    """
+    directory = Path(tempfile.mkdtemp(prefix="tts-", dir="/tmp"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(directory))
+    yield directory
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+def start(preload: dict | None = None) -> tuple[Path, threading.Thread]:
     path = synth.socket_path()
-    thread = threading.Thread(
-        target=synthd.serve, args=(path, 10.0, None), daemon=True
-    )
+    thread = threading.Thread(target=synthd.serve, args=(path, 10.0, preload), daemon=True)
     thread.start()
     for _ in range(200):
         if path.exists():
             break
         threading.Event().wait(0.01)
+    return path, thread
+
+
+@pytest.fixture
+def server(runtime):
+    path, thread = start()
     yield path, thread
     synth.stop()
     thread.join(timeout=10)
@@ -80,17 +98,10 @@ class Unloadable:
         yield b""
 
 
-def test_a_failed_load_is_reported_and_ends_the_server(tmp_path, monkeypatch):
+def test_a_failed_load_is_reported_and_ends_the_server(runtime, monkeypatch):
     """The next request starts a fresh process instead of meeting the same failure."""
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(engine, "Engine", Unloadable)
-    path = synth.socket_path()
-    thread = threading.Thread(target=synthd.serve, args=(path, 10.0, None), daemon=True)
-    thread.start()
-    for _ in range(200):
-        if path.exists():
-            break
-        threading.Event().wait(0.01)
+    path, thread = start()
     request = {"text": "Hello.", "voice": "af_heart", "speed": 1.0, "lang": "a", "device": "cpu"}
     connection = synth.connect(path)
     with connection, connection.makefile("rb") as stream:
@@ -106,19 +117,11 @@ def test_a_failed_load_is_reported_and_ends_the_server(tmp_path, monkeypatch):
     assert not path.exists()
 
 
-def test_the_socket_answers_while_the_model_is_still_loading(tmp_path, monkeypatch):
+def test_the_socket_answers_while_the_model_is_still_loading(runtime, tmp_path, monkeypatch):
     """A client connects at once; loading never holds the socket closed."""
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "empty-cache"))
-    path = synth.socket_path()
-    preload = {"lang": "a", "voice": "af_heart", "device": "cpu"}
-    thread = threading.Thread(target=synthd.serve, args=(path, 10.0, preload), daemon=True)
-    thread.start()
+    path, thread = start({"lang": "a", "voice": "af_heart", "device": "cpu"})
     try:
-        for _ in range(200):
-            if path.exists():
-                break
-            threading.Event().wait(0.01)
         connection = synth.connect(path)
         with connection, connection.makefile("rb") as stream:
             protocol.send_request(connection, {"command": "ping"})
