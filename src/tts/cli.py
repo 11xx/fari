@@ -14,7 +14,7 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
-from . import artifacts, audio, config, engine, pipeline, prep, synth
+from . import artifacts, audio, config, engine, pipeline, prep, protocol, synth
 
 Settings = dict[str, dict[str, Any]]
 
@@ -619,6 +619,9 @@ def main() -> None:
         raise SystemExit(130) from None
     except subprocess.CalledProcessError as error:
         raise SystemExit(error.returncode or 1) from None
+    except protocol.SynthesisError as error:
+        print(f"tts: synthesis failed: {error}", file=sys.stderr)
+        raise SystemExit(1) from None
     except (OSError, ValueError) as error:
         print(f"tts: {error}", file=sys.stderr)
         raise SystemExit(2) from None

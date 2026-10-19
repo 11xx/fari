@@ -1,9 +1,11 @@
 import argparse
 import copy
+import io
+import sys
 
 import pytest
 
-from tts import cli, config, prep
+from tts import cli, config, prep, protocol
 
 
 def parse(*argv):
@@ -296,6 +298,23 @@ def test_replay_plays_the_retained_audio_without_synthesis(tmp_path, monkeypatch
 def test_a_termination_signal_reads_as_an_interruption():
     with pytest.raises(KeyboardInterrupt):
         cli.interrupt(15, None)
+
+
+def test_a_synthesis_failure_is_one_line_naming_it(tmp_path, monkeypatch, capsys):
+    """What the synthesizer reported, not a traceback through the client."""
+    reply = protocol.LENGTH.pack(0) + b'{"ok": false, "error": "ImportError: import numpy failed"}\n'
+
+    def speak(*args, **kwargs):
+        list(protocol.read_frames(io.BytesIO(reply)))
+
+    monkeypatch.setattr(cli.pipeline, "speak", speak)
+    monkeypatch.setattr(cli.signal, "signal", lambda *args: None)
+    monkeypatch.setenv("TTS_CONFIG", str(tmp_path / "absent.toml"))
+    monkeypatch.setattr(sys, "argv", ["tts", "speak", "hi"])
+    with pytest.raises(SystemExit) as ended:
+        cli.main()
+    assert ended.value.code == 1
+    assert capsys.readouterr().err == "tts: synthesis failed: ImportError: import numpy failed\n"
 
 
 def test_runs_lists_one_line_per_run(tmp_path, monkeypatch, capsys):

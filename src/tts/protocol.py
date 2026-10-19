@@ -22,6 +22,10 @@ LENGTH = struct.Struct("<I")
 MAX_FRAME = 64 * 1024 * 1024
 
 
+class SynthesisError(RuntimeError):
+    """The synthesizer's own report that it could not produce the audio."""
+
+
 def send_request(connection: socket.socket, request: dict[str, Any]) -> None:
     connection.sendall(json.dumps(request).encode("utf-8") + b"\n")
 
@@ -64,4 +68,4 @@ def read_frames(source: IO[bytes]) -> Iterator[bytes]:
         yield _read_exactly(source, size)
     trailer = read_line(source)
     if not trailer.get("ok"):
-        raise RuntimeError(trailer.get("error", "synthesis failed"))
+        raise SynthesisError(trailer.get("error", "synthesis failed"))
