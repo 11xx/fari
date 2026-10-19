@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -249,10 +250,15 @@ def test_api_backends_keep_their_defaults_when_model_is_unset(monkeypatch, backe
 def test_cli_timeout_terminates_child_processes(tmp_path, monkeypatch):
     executable = tmp_path / "provider"
     child = tmp_path / "child.pid"
+    # The child holds none of the provider's pipes, so the timeout returns at
+    # once and only the kill decides whether the child is still running.
     executable.write_text(
         f"#!{sys.executable}\n"
         "import pathlib, subprocess, sys, time\n"
-        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        ")\n"
         "pathlib.Path(sys.argv[1]).write_text(str(child.pid))\n"
         "time.sleep(30)\n"
     )
@@ -261,11 +267,19 @@ def test_cli_timeout_terminates_child_processes(tmp_path, monkeypatch):
     with pytest.raises(prep.subprocess.TimeoutExpired):
         prep.CLIProvider("provider", (str(child),)).prepare("text", 0.5)
     pid = int(child.read_text())
-    try:
-        state = Path(f"/proc/{pid}/stat").read_text().split()[2]
-    except FileNotFoundError:  # reaped already, which is as gone as it gets
-        state = "Z"
+    # SIGKILL takes effect when the child next runs, which on a busy machine
+    # can be well after the group was signalled.
+    deadline = time.monotonic() + 5
+    while (state := process_state(pid)) != "Z" and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert state == "Z"
+
+
+def process_state(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().split()[2]
+    except FileNotFoundError:  # reaped already, which is as gone as it gets
+        return "Z"
 
 
 def test_stopping_the_stream_drops_chunks_not_yet_prepared(monkeypatch):
