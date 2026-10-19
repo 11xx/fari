@@ -37,7 +37,9 @@ transformers, whose imports alone would cost four seconds. A resident daemon
 loads the model and the pronunciation dictionaries side by side, answers every
 utterance after that in the time synthesis actually takes, and exits after
 `daemon.idle_timeout` of silence (two minutes), handing its memory back. The
-next utterance pays the one-second start again. Where no daemon can run,
+next utterance pays the one-second start again. A daemon that fails to load
+reports why to the utterance that asked and exits, so the next one starts a
+fresh process rather than meeting the same failure. Where no daemon can run,
 synthesis falls back to a one-shot process and pays it inline; the stages above
 it consume audio identically either way.
 

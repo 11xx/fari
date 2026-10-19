@@ -37,6 +37,11 @@ def serve(path: Path, idle_timeout: float, preload: dict | None) -> int:
     a daemon leave exactly one server and the losers simply connect to it. The
     socket is bound before anything loads, so a client connects at once and its
     first request waits only for whatever ``preload`` has not finished.
+
+    A request whose loading fails is answered with the failure, and the server
+    exits. Loading that failed in a process may never succeed in it, since a
+    native module that did not initialize cannot be imported again, while a
+    fresh process costs the next request about a second.
     """
     quiet()
     lock_path = path.with_suffix(".lock")
@@ -80,18 +85,31 @@ def serve(path: Path, idle_timeout: float, preload: dict | None) -> int:
                 if command == "stop":
                     send_trailer(connection, None)
                     return 0
-                error = None
                 try:
                     if engine is None:
                         from .engine import Engine
 
                         engine = Engine()
+                    engine.preload(request["lang"], request["voice"], request["device"])()
+                except Exception as failure:
+                    print(
+                        f"tts-synthd: exiting after a failed load: {describe(failure)}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    try:
+                        send_trailer(connection, describe(failure))
+                    except BrokenPipeError:
+                        pass
+                    return 1
+                error = None
+                try:
                     for frame in engine.synthesize(request):
                         send_frame(connection, frame)
                 except BrokenPipeError:
                     continue
                 except Exception as failure:  # reported, never fatal to the server
-                    error = f"{type(failure).__name__}: {failure}"
+                    error = describe(failure)
                 try:
                     send_trailer(connection, error)
                 except BrokenPipeError:
@@ -100,6 +118,10 @@ def serve(path: Path, idle_timeout: float, preload: dict | None) -> int:
         server.close()
         path.unlink(missing_ok=True)
         os.close(lock)
+
+
+def describe(failure: BaseException) -> str:
+    return f"{type(failure).__name__}: {failure}"
 
 
 def report_ready(wait) -> None:
@@ -126,7 +148,7 @@ def oneshot() -> int:
             output.write(LENGTH.pack(len(frame)) + frame)
             output.flush()
     except Exception as failure:
-        error = f"{type(failure).__name__}: {failure}"
+        error = describe(failure)
     output.write(LENGTH.pack(0))
     trailer = {"ok": error is None} if error is None else {"ok": False, "error": error}
     output.write(json.dumps(trailer).encode("utf-8") + b"\n")
