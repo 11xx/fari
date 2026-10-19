@@ -179,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
 
         engine.fetch_model()
         for voice in args.voice.split(","):
-            engine.fetch(f"voices/{voice}.bin")
+            engine.fetch_voice(voice)
         print(f"tts-synthd: model in {engine.model_root()}")
         return 0
     if args.once:

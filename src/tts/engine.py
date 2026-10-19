@@ -20,6 +20,7 @@ import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -168,12 +169,21 @@ def load_g2p(lang: str) -> Any:
     raise ValueError(f"unsupported Kokoro language code: {lang!r}")
 
 
+def fetch_voice(name: str) -> Path:
+    try:
+        return fetch(f"voices/{name}.bin")
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+        raise ValueError(f"Kokoro has no voice named {name!r}") from None
+
+
 def load_voice(name: str) -> Any:
     """One voice's style table, or the mean of several joined by commas."""
     import numpy as np
 
     packs = [
-        np.fromfile(fetch(f"voices/{voice}.bin"), dtype=np.float32).reshape(-1, 1, 256)
+        np.fromfile(fetch_voice(voice), dtype=np.float32).reshape(-1, 1, 256)
         for voice in name.split(",")
     ]
     return packs[0] if len(packs) == 1 else np.mean(np.stack(packs), axis=0)

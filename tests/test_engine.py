@@ -12,6 +12,7 @@ import json
 import sys
 import threading
 import time
+import urllib.error
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -71,6 +72,18 @@ def test_a_fetched_file_appears_only_once_verified(tmp_path, monkeypatch):
     assert path.read_bytes() == b"weights"
     source.unlink()
     assert engine.fetch("onnx/model.onnx", good, url=source.as_uri()) == path
+
+
+def test_a_voice_kokoro_lacks_is_named(tmp_path, monkeypatch):
+    """A mistyped voice says so, rather than reporting a bare HTTP 404."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+
+    def absent(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(engine.urllib.request, "urlopen", absent)
+    with pytest.raises(ValueError, match="no voice named 'af_hart'"):
+        engine.fetch_voice("af_hart")
 
 
 def test_a_missing_model_names_the_command_that_fetches_it(tmp_path, monkeypatch):
