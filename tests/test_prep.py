@@ -89,20 +89,20 @@ def test_prepare_stream_preserves_submission_order(monkeypatch):
 def test_credential_takes_the_first_uncommented_entry(tmp_path, monkeypatch):
     authinfo = tmp_path / "authinfo"
     authinfo.write_text(
-        "# machine api.groq.co login apikey password commented\n"
-        "machine api.groq.co login apikey password real-key\n"
-        "machine api.groq.co login apikey password later-key\n"
+        "# machine api.groq.com login apikey password commented\n"
+        "machine api.groq.com login apikey password real-key\n"
+        "machine api.groq.com login apikey password later-key\n"
     )
     monkeypatch.setenv("AUTHINFO", str(authinfo))
-    assert prep.credential("api.groq.co") == "real-key"
+    assert prep.credential("api.groq.com") == "real-key"
 
 
 def test_credential_reports_a_missing_host(tmp_path, monkeypatch):
     authinfo = tmp_path / "authinfo"
     authinfo.write_text("machine elsewhere login apikey password k\n")
     monkeypatch.setenv("AUTHINFO", str(authinfo))
-    with pytest.raises(FileNotFoundError, match="api.groq.co"):
-        prep.credential("api.groq.co")
+    with pytest.raises(FileNotFoundError, match="api.groq.com"):
+        prep.credential("api.groq.com")
 
 
 def test_groq_request_names_json_and_caps_reasoning(monkeypatch):
@@ -234,9 +234,211 @@ def test_harness_availability_uses_only_command_discovery(monkeypatch):
     monkeypatch.setattr(prep.shutil, "which", lambda command: "/example/pi" if command == "pi" else None)
     assert prep.available("pi")
     assert not prep.available("luna")
+    assert not prep.available("antigravity")
     assert not prep.available("unknown")
+    monkeypatch.setattr(prep.shutil, "which", lambda command: "/example/agy" if command == "agy" else None)
+    assert prep.available("antigravity")
+    assert not prep.available("pi")
     monkeypatch.setattr(prep.shutil, "which", lambda command: None)
     assert not prep.available("pi")
+    assert not prep.available("antigravity")
+
+
+@pytest.fixture
+def agy_cli(tmp_path, monkeypatch):
+    executable = tmp_path / "agy"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys, time\n"
+        "if len(sys.argv) >= 4 and sys.argv[1:3] == ['conversations', 'clean']:\n"
+        "    with open(os.environ['TTS_TEST_AGY_CLEANED'], 'a', encoding='utf-8') as f:\n"
+        "        f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "    sys.exit(0)\n"
+        "raw = sys.stdin.read()\n"
+        "event = json.loads(raw.strip())\n"
+        "content = event['message']['content']\n"
+        "chunk = content.split('\\n\\n', 2)[-1]\n"
+        "pathlib.Path(os.environ['TTS_TEST_AGY_ARGS']).write_text(json.dumps(sys.argv[1:]))\n"
+        "pathlib.Path(os.environ['TTS_TEST_AGY_INPUT']).write_text(raw)\n"
+        "pathlib.Path(os.environ['TTS_TEST_AGY_CWD']).write_text(os.getcwd())\n"
+        "pathlib.Path(os.environ['TTS_TEST_AGY_ENV']).write_text(json.dumps(dict(os.environ)))\n"
+        "cid = os.environ.get('TTS_TEST_AGY_CID', 'conv-test-1234')\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'cwd': os.getcwd()}}), flush=True)\n"
+        "if os.environ.get('TTS_TEST_AGY_SLEEP'):\n"
+        "    time.sleep(float(os.environ['TTS_TEST_AGY_SLEEP']))\n"
+        "if os.environ.get('TTS_TEST_AGY_FAIL'):\n"
+        "    print('private agy diagnostic', file=sys.stderr)\n"
+        "    sys.exit(7)\n"
+        "if chunk.startswith('chunk 0'):\n"
+        "    time.sleep(0.1)\n"
+        "status = os.environ.get('TTS_TEST_AGY_STATUS', 'SUCCESS')\n"
+        "response = os.environ.get('TTS_TEST_AGY_OUTPUT', chunk)\n"
+        "print(json.dumps({'event': 'result', 'result': {'conversation_id': cid, 'status': status, 'response': response}}), flush=True)\n"
+    )
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    arguments = tmp_path / "agy-args.json"
+    source = tmp_path / "agy-input.json"
+    cwd_file = tmp_path / "agy-cwd.txt"
+    env_file = tmp_path / "agy-env.json"
+    cleaned = tmp_path / "agy-cleaned.jsonl"
+    monkeypatch.setenv("TTS_TEST_AGY_ARGS", str(arguments))
+    monkeypatch.setenv("TTS_TEST_AGY_INPUT", str(source))
+    monkeypatch.setenv("TTS_TEST_AGY_CWD", str(cwd_file))
+    monkeypatch.setenv("TTS_TEST_AGY_ENV", str(env_file))
+    monkeypatch.setenv("TTS_TEST_AGY_CLEANED", str(cleaned))
+    return arguments, source, cwd_file, env_file, cleaned
+
+
+def test_antigravity_defaults_to_neon_low_and_cleans_up_conversation(agy_cli):
+    arguments, source, cwd_file, env_file, cleaned = agy_cli
+    result = prep.prepare(SAMPLE, "antigravity", "")
+    assert result.accepted
+    assert result.requested_backend == result.applied_backend == "antigravity"
+    command = json.loads(arguments.read_text())
+    assert command[command.index("--input-format") + 1] == "stream-json"
+    assert command[command.index("--output-format") + 1] == "stream-json"
+    assert "--disable-slash-commands" in command
+    assert command[command.index("--model") + 1] == "gemini-4-neon-low"
+    assert "--dangerously-skip-permissions" not in command
+    settings = json.loads(command[command.index("--settings") + 1])
+    assert settings["agentMode"] == ""
+    assert settings["toolPermission"] == "strict"
+    assert settings["notifications"] is False
+    # Chunk text goes over stdin rather than process argv.
+    assert "harbour" not in " ".join(command)
+    payload = json.loads(source.read_text())
+    assert payload["event"] == "user"
+    assert prep.INSTRUCTION in payload["message"]["content"]
+    assert prep.unwrap(SAMPLE) in payload["message"]["content"]
+    # Runs in a fresh temporary working directory that is removed afterwards.
+    workdir = Path(cwd_file.read_text())
+    assert workdir.name.startswith("tts-agy-")
+    assert not workdir.exists()
+    child_env = json.loads(env_file.read_text())
+    assert child_env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+    assert child_env["BROWSER"] == "false"
+    cleaned_calls = [json.loads(line) for line in cleaned.read_text().splitlines()]
+    assert cleaned_calls == [["conversations", "clean", "--yes", "conv-test-1234"]]
+
+
+def test_antigravity_accepts_an_explicit_model_override(agy_cli):
+    arguments, *_ = agy_cli
+    prep.prepare(SAMPLE, "antigravity", "gemini-4-neon-medium")
+    command = json.loads(arguments.read_text())
+    assert command[command.index("--model") + 1] == "gemini-4-neon-medium"
+
+
+def test_antigravity_env_scrubs_outer_acp_profile_but_keeps_standalone_home():
+    acp_env = prep._antigravity_env(
+        {
+            "PATH": "/usr/bin",
+            "AGY_ACP_FORCE_FILE_STORAGE": "1",
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_APP_DATA_DIR": "/t3/provider/antigravity-acp",
+            "GEMINI_HOME": "/t3/provider",
+            "SSH_CONNECTION": prep.LOOPBACK_SSH_CONNECTION,
+            "BROWSER": "/usr/bin/node",
+        }
+    )
+    assert "GEMINI_HOME" not in acp_env
+    assert "AGY_ACP_FORCE_FILE_STORAGE" not in acp_env
+    assert "SSH_CONNECTION" not in acp_env
+    assert not any(key.startswith("ANTIGRAVITY_") for key in acp_env)
+    assert acp_env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+    assert acp_env["BROWSER"] == "false"
+
+    standalone_env = prep._antigravity_env(
+        {
+            "PATH": "/usr/bin",
+            "GEMINI_HOME": "/custom/gemini",
+            "SSH_CONNECTION": "10.0.0.2 51234 10.0.0.1 22",
+        }
+    )
+    assert standalone_env["GEMINI_HOME"] == "/custom/gemini"
+    assert standalone_env["SSH_CONNECTION"] == "10.0.0.2 51234 10.0.0.1 22"
+
+
+@pytest.mark.parametrize("candidate", ["", "a rewritten document"])
+def test_antigravity_rejected_output_preserves_the_deterministic_text(
+    agy_cli, monkeypatch, candidate
+):
+    monkeypatch.setenv("TTS_TEST_AGY_OUTPUT", candidate)
+    result = prep.prepare(SAMPLE, "antigravity", "")
+    assert result.text == prep.unwrap(SAMPLE)
+    assert not result.accepted
+    assert result.applied_backend == "deterministic"
+
+
+def test_antigravity_failure_cleans_up_without_leaking_stderr(agy_cli, monkeypatch):
+    *_, cleaned = agy_cli
+    monkeypatch.setenv("TTS_TEST_AGY_FAIL", "1")
+    result = prep.prepare(SAMPLE, "antigravity", "", fallback_backend="none")
+    assert result.text == prep.unwrap(SAMPLE)
+    assert result.applied_backend == "deterministic"
+    assert "status 7" in result.error
+    assert "private agy diagnostic" not in result.error
+    cleaned_calls = [json.loads(line) for line in cleaned.read_text().splitlines()]
+    assert cleaned_calls == [["conversations", "clean", "--yes", "conv-test-1234"]]
+
+
+def test_antigravity_non_success_status_is_rejected(agy_cli, monkeypatch):
+    monkeypatch.setenv("TTS_TEST_AGY_STATUS", "ERROR")
+    result = prep.prepare(SAMPLE, "antigravity", "", fallback_backend="none")
+    assert result.text == prep.unwrap(SAMPLE)
+    assert not result.accepted
+    assert "status ERROR" in result.error
+
+
+def test_antigravity_timeout_cleans_up_conversation(agy_cli, monkeypatch):
+    *_, cleaned = agy_cli
+    monkeypatch.setenv("TTS_TEST_AGY_SLEEP", "5")
+    result = prep.prepare(SAMPLE, "antigravity", "", timeout=0.3, fallback_backend="none")
+    assert result.text == prep.unwrap(SAMPLE)
+    assert not result.accepted
+    cleaned_calls = [json.loads(line) for line in cleaned.read_text().splitlines()]
+    assert cleaned_calls == [["conversations", "clean", "--yes", "conv-test-1234"]]
+
+
+def test_antigravity_stream_keeps_order_when_later_chunks_finish_first(agy_cli):
+    chunks = [f"chunk {n}" for n in range(4)]
+    results = list(prep.prepare_stream(chunks, "antigravity", "", concurrency=3))
+    assert [r.text.strip() for r in results] == chunks
+    assert all(r.applied_backend == "antigravity" for r in results)
+
+
+def test_luna_defaults_to_gpt_6_luna_and_reads_output_schema(tmp_path, monkeypatch):
+    executable = tmp_path / "codex"
+    recorded = tmp_path / "codex-args.json"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "text = sys.stdin.read()\n"
+        "args = sys.argv[1:]\n"
+        "pathlib.Path(os.environ['TTS_TEST_CODEX_ARGS']).write_text(json.dumps(args))\n"
+        "if os.environ.get('TTS_TEST_CODEX_FAIL'):\n"
+        "    print('private codex diagnostic', file=sys.stderr)\n"
+        "    sys.exit(9)\n"
+        "out = pathlib.Path(args[args.index('--output-last-message') + 1])\n"
+        "out.write_text(json.dumps({'text': text}), encoding='utf-8')\n"
+    )
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("TTS_TEST_CODEX_ARGS", str(recorded))
+
+    result = prep.prepare(SAMPLE, "luna", "", fallback_backend="none")
+    assert result.accepted
+    assert result.applied_backend == "luna"
+    args = json.loads(recorded.read_text())
+    assert args[0] == "exec"
+    assert args[args.index("-m") + 1] == "gpt-6-luna"
+    assert 'model_reasoning_effort="low"' in args
+
+    monkeypatch.setenv("TTS_TEST_CODEX_FAIL", "1")
+    failed = prep.prepare(SAMPLE, "luna", "", fallback_backend="none")
+    assert not failed.accepted
+    assert "status 9" in failed.error
+    assert "private codex diagnostic" not in failed.error
 
 
 @pytest.mark.parametrize("backend, model", prep.DEFAULT_MODELS.items())

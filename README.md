@@ -77,30 +77,42 @@ drifts further than `prep.max_edit_ratio`, so a model that starts paraphrasing
 degrades to exact text rather than to fiction. That guard is proportional, which
 means a short chunk tolerates proportionally less repair than a long one.
 
-Backends are `groq`, `gemini`, `luna`, and `pi`. The default pair is `groq` running
-`openai/gpt-oss-20b` with `gemini` running `gemini-3.5-flash-lite` behind it.
-Groq is the fastest and cheapest measured option but its on-demand tier caps
-tokens per minute, so a long document can exhaust it partway; when a chunk
-fails, that chunk alone goes to the fallback and the run continues. Failures are
-recorded per chunk in the manifest.
+Backends are `groq`, `gemini`, `luna`, `pi`, and `antigravity`. The default
+API pair is `groq` running `openai/gpt-oss-20b` with `gemini` running
+`gemini-3.5-flash-lite` behind it. Groq is the fastest and cheapest measured
+option but its on-demand tier caps tokens per minute, so a long document can
+exhaust it partway; when a chunk fails, that chunk alone goes to the fallback
+and the run continues. Failures are recorded per chunk in the manifest.
 
 `tts speak --prep pi -i scan.txt` asks Pi for the same conservative text-preparation
 capability. Pi chooses the model from its own configuration unless `prep.model`
 or `--prep-model` overrides it. The CLI receives each chunk on stdin and returns
 plain text on stdout. It uses a small replacement system prompt, thinking off,
 and no tools, context files, skills, extensions, MCP, prompt templates, or saved
-session. The per-chunk timeout terminates the CLI and its child processes.
-The edit-ratio guard, fallback, chunk ordering, and manifest reporting apply to
-every provider. `tts doctor` checks Pi's presence without calling a model.
+session.
 
-Empty `prep.model` and `prep.fallback_model` use each provider's defaults. The
-direct API defaults are the Groq and Gemini models above; Luna defaults to
-`luna`. To keep a Pi failure local, set `prep.fallback_backend = "none"`.
+`tts speak --prep antigravity -i scan.txt` invokes the official `agy` CLI
+directly in headless `stream-json` mode, defaulting to `gemini-4-neon-low`
+unless `prep.model` or `--prep-model` overrides it. Each chunk runs in an empty
+temporary working directory with slash commands disabled, strict session-only
+tool permissions, outer Antigravity session variables scrubbed, and best-effort
+cleanup of its ephemeral conversation afterwards.
+
+The per-chunk timeout terminates any harness CLI and its child processes.
+The edit-ratio guard, fallback, chunk ordering, and manifest reporting apply to
+every provider. `tts doctor` checks each harness CLI's presence without calling
+a model.
+
+Empty `prep.model` and `prep.fallback_model` use each provider's defaults:
+`openai/gpt-oss-20b` for `groq`, `gemini-3.5-flash-lite` for `gemini`,
+`gpt-6-luna` for `luna`, `gemini-4-neon-low` for `antigravity`, and Pi's own
+configured default for `pi`. To keep a harness failure local, set
+`prep.fallback_backend = "none"`.
 
 Keys come from `~/.authinfo`, as GNU auth-source resolves them:
 
 ```text
-machine api.groq.co login apikey password ...
+machine api.groq.com login apikey password ...
 machine generativelanguage.googleapis.com login apikey password ...
 ```
 
@@ -221,6 +233,7 @@ opus_bitrate = 24
 - `ffmpeg` with `libopus` for Opus audio; without it the audio is kept as WAV
 - `codex`, only for the `luna` preparation backend
 - `pi`, only for the `pi` preparation backend
+- `agy`, only for the `antigravity` preparation backend
 
 ```sh
 make install     # install the tts command from this checkout

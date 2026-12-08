@@ -135,14 +135,15 @@ def test_a_fallback_is_recorded_against_the_chunk_that_caused_it(setup, monkeypa
     assert manifest["preparation"][0]["applied_backend"] == "deterministic"
 
 
-def test_harness_preparation_is_recorded_with_chunk_timings(setup, monkeypatch):
+@pytest.mark.parametrize("backend", ("pi", "antigravity"))
+def test_harness_preparation_is_recorded_with_chunk_timings(setup, monkeypatch, backend):
     configured, _ = setup
-    configured["prep"].update(backend="pi", fallback_backend="none")
-    monkeypatch.setitem(prep.CORRECTORS, "pi", lambda text, model, timeout: text)
+    configured["prep"].update(backend=backend, fallback_backend="none")
+    monkeypatch.setitem(prep.CORRECTORS, backend, lambda text, model, timeout: text)
     result = pipeline.speak("Some words.", configured)
     manifest = json.loads((result.run_path / "manifest.json").read_text())
-    assert manifest["preparation"][0]["requested_backend"] == "pi"
-    assert manifest["preparation"][0]["applied_backend"] == "pi"
+    assert manifest["preparation"][0]["requested_backend"] == backend
+    assert manifest["preparation"][0]["applied_backend"] == backend
     assert manifest["timings"]["first_prepared_seconds"] is not None
 
 

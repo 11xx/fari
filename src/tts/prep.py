@@ -4,8 +4,9 @@ Preparation is conservative by construction. A backend may only repair
 unambiguous transcription damage; every result is measured against the
 deterministic baseline and discarded when it drifts further than the configured
 edit ratio, so a talkative model degrades to exact text rather than to fiction.
-Harness providers use stdin and plain stdout, with a replacement system prompt
-and tools, context discovery, extensions, and session storage disabled.
+Harness providers run their CLIs headlessly over stdin without interactive
+permissions, project context, or retained sessions, and terminate their
+process groups on timeout.
 """
 
 from __future__ import annotations
@@ -19,9 +20,10 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,21 +47,48 @@ TEXT_SCHEMA = {
 }
 
 GEMINI_HOST = "generativelanguage.googleapis.com"
-GROQ_HOST = "api.groq.co"
+GROQ_HOST = "api.groq.com"
 GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
 
 # Groq sits behind a filter that rejects the default urllib agent outright.
 USER_AGENT = "tts/0.1"
 
-BACKENDS = ("none", "groq", "gemini", "luna", "pi")
+BACKENDS = ("none", "groq", "gemini", "luna", "pi", "antigravity")
 
 DEFAULT_MODELS = {
     "groq": "openai/gpt-oss-20b",
     "gemini": "gemini-3.5-flash-lite",
-    "luna": "luna",
+    "luna": "gpt-6-luna",
+    "antigravity": "gemini-4-neon-low",
+}
+
+HARNESS_COMMANDS = {
+    "luna": "codex",
+    "pi": "pi",
+    "antigravity": "agy",
 }
 
 HARNESS_SYSTEM_PROMPT = "You are a text transformation script. Output only the requested result."
+
+# Loopback SSH value injected by ACP wrappers; clearing it keeps standalone
+# `agy` from misdetecting a remote SSH session.
+LOOPBACK_SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0"
+
+# Session-only settings passed to `agy` so headless preparation never runs in
+# auto-approval mode or emits interactive UI prompts and notifications.
+ANTIGRAVITY_SETTINGS = json.dumps(
+    {
+        "agentMode": "",
+        "toolPermission": "strict",
+        "notifications": False,
+        "showTips": False,
+        "showFeedbackSurvey": False,
+    },
+    separators=(",", ":"),
+)
+
+ANTIGRAVITY_CLEANUP_TIMEOUT = 5.0
+_ANTIGRAVITY_CLEANUP_LOCK = threading.Lock()
 
 RETRIABLE = (
     OSError,
@@ -81,6 +110,37 @@ class Preparation:
     error: str | None = None
 
 
+def _run_process(
+    command: list[str],
+    text: str,
+    timeout: float,
+    *,
+    cwd: Path | str | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str]:
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+        env=env,
+        start_new_session=True,
+    ) as process:
+        try:
+            output, _ = process.communicate(text, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            partial, _ = process.communicate()
+            error.output = partial
+            raise
+        return process.returncode, output
+
+
 @dataclass(frozen=True)
 class CLIProvider:
     """A text-transform CLI that receives a chunk on stdin and returns stdout."""
@@ -92,25 +152,9 @@ class CLIProvider:
         executable = shutil.which(self.command)
         if not executable:
             raise FileNotFoundError(f"{self.command} is required for preparation")
-        with subprocess.Popen(
-            [executable, *self.arguments],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        ) as process:
-            try:
-                output, _ = process.communicate(text, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.communicate()
-                raise
-            if process.returncode:
-                raise ValueError(f"{self.command} preparation exited with status {process.returncode}")
+        returncode, output = _run_process([executable, *self.arguments], text, timeout)
+        if returncode:
+            raise ValueError(f"{self.command} preparation exited with status {returncode}")
         return clean(output)
 
 
@@ -123,6 +167,146 @@ def pi(text: str, model: str, timeout: float) -> str:
     if model:
         arguments += ("--model", model)
     return CLIProvider("pi", (*arguments, "--", INSTRUCTION)).prepare(text, timeout)
+
+
+def _antigravity_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a child environment isolated from an outer Antigravity session.
+
+    When invoked inside an ACP or foreign Antigravity profile, clear the
+    profile's variables so standalone ``agy`` resolves its own home under
+    ``~/.gemini/antigravity-cli``, while preserving an explicit standalone
+    ``GEMINI_HOME``.
+    """
+    source = os.environ if environ is None else environ
+    force_file_storage = bool(source.get("AGY_ACP_FORCE_FILE_STORAGE"))
+    app_data_dir = source.get("ANTIGRAVITY_APP_DATA_DIR")
+    gemini_home = source.get("GEMINI_HOME")
+    foreign_app_data = bool(app_data_dir) and (
+        not gemini_home or Path(app_data_dir) != Path(gemini_home) / "antigravity-cli"
+    )
+    isolated_profile = force_file_storage or foreign_app_data
+
+    env = {
+        key: value
+        for key, value in source.items()
+        if not key.startswith("ANTIGRAVITY_") and key != "AGY_ACP_FORCE_FILE_STORAGE"
+    }
+    if isolated_profile:
+        env.pop("GEMINI_HOME", None)
+    if env.get("SSH_CONNECTION") == LOOPBACK_SSH_CONNECTION:
+        env.pop("SSH_CONNECTION", None)
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    env["BROWSER"] = "false"
+    return env
+
+
+def _parse_antigravity_stream(output: str) -> tuple[str | None, dict[str, object] | None]:
+    conversation_id: str | None = None
+    result: dict[str, object] | None = None
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            event = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        cid = event.get("conversation_id")
+        if isinstance(cid, str) and cid:
+            conversation_id = cid
+        if event.get("event") == "result" and isinstance(event.get("result"), dict):
+            result = event["result"]
+            rcid = result.get("conversation_id")
+            if isinstance(rcid, str) and rcid:
+                conversation_id = rcid
+    return conversation_id, result
+
+
+def _cleanup_antigravity_conversation(
+    executable: str,
+    conversation_id: str,
+    env: dict[str, str],
+) -> None:
+    """Best-effort removal of an ephemeral headless Antigravity conversation."""
+    # Concurrent deletes race on agy's SQLite summary index, so serialize them.
+    with _ANTIGRAVITY_CLEANUP_LOCK:
+        try:
+            with subprocess.Popen(
+                [executable, "conversations", "clean", "--yes", conversation_id],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+            ) as process:
+                try:
+                    process.wait(timeout=ANTIGRAVITY_CLEANUP_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait()
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def antigravity(text: str, model: str, timeout: float) -> str:
+    executable = shutil.which("agy")
+    if not executable:
+        raise FileNotFoundError("agy is required for preparation")
+    arguments = [
+        executable,
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--disable-slash-commands",
+        "--settings",
+        ANTIGRAVITY_SETTINGS,
+    ]
+    if model:
+        arguments.extend(["--model", model])
+    prompt = (
+        f"{HARNESS_SYSTEM_PROMPT}\n\n"
+        f"{INSTRUCTION}\n"
+        "Do not call any tools, read any files, or explain your work.\n\n"
+        f"{text}"
+    )
+    payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+    env = _antigravity_env()
+    conversation_id: str | None = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="tts-agy-") as directory:
+            try:
+                returncode, output = _run_process(
+                    arguments,
+                    payload,
+                    timeout,
+                    cwd=directory,
+                    env=env,
+                )
+            except subprocess.TimeoutExpired as error:
+                if isinstance(error.output, str):
+                    conversation_id, _ = _parse_antigravity_stream(error.output)
+                raise
+        conversation_id, result = _parse_antigravity_stream(output)
+        if returncode:
+            raise ValueError(f"agy preparation exited with status {returncode}")
+        if result is None:
+            raise ValueError("agy returned an unexpected response")
+        status = result.get("status")
+        if status != "SUCCESS":
+            raise ValueError(f"agy preparation ended with status {status or 'unknown'}")
+        response = result.get("response")
+        if not isinstance(response, str):
+            raise ValueError("agy returned an unexpected response")
+        return clean(response)
+    finally:
+        if conversation_id:
+            _cleanup_antigravity_conversation(executable, conversation_id, env)
 
 
 def credential(host: str) -> str:
@@ -248,7 +432,7 @@ def luna(text: str, model: str, timeout: float) -> str:
         schema_path = root / "schema.json"
         output_path = root / "output.json"
         schema_path.write_text(json.dumps(TEXT_SCHEMA), encoding="utf-8")
-        subprocess.run(
+        returncode, _ = _run_process(
             [
                 codex,
                 "exec",
@@ -267,26 +451,34 @@ def luna(text: str, model: str, timeout: float) -> str:
                 str(output_path),
                 INSTRUCTION,
             ],
-            input=text,
-            text=True,
-            check=True,
-            timeout=timeout,
+            text,
+            timeout,
         )
-        result = json.loads(output_path.read_text(encoding="utf-8"))
-    return clean(result["text"])
+        if returncode:
+            raise ValueError(f"codex preparation exited with status {returncode}")
+        try:
+            result = json.loads(output_path.read_text(encoding="utf-8"))
+            return clean(result["text"])
+        except (KeyError, TypeError) as error:
+            raise ValueError("Codex returned an unexpected response") from error
 
 
-CORRECTORS = {"groq": groq, "gemini": gemini, "luna": luna, "pi": pi}
+CORRECTORS = {
+    "groq": groq,
+    "gemini": gemini,
+    "luna": luna,
+    "pi": pi,
+    "antigravity": antigravity,
+}
 
 
 def available(backend: str) -> bool:
     """Report whether ``backend`` has the credential or command it needs."""
     if backend == "none":
         return True
-    if backend == "luna":
-        return shutil.which("codex") is not None
-    if backend == "pi":
-        return shutil.which("pi") is not None
+    command = HARNESS_COMMANDS.get(backend)
+    if command is not None:
+        return shutil.which(command) is not None
     if backend not in CORRECTORS:
         return False
     host = GROQ_HOST if backend == "groq" else GEMINI_HOST
