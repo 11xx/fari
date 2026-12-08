@@ -480,7 +480,7 @@ def test_cli_timeout_terminates_child_processes(tmp_path, monkeypatch):
 def process_state(pid: int) -> str:
     try:
         return Path(f"/proc/{pid}/stat").read_text().split()[2]
-    except FileNotFoundError:  # reaped already, which is as gone as it gets
+    except (FileNotFoundError, ProcessLookupError):  # reaped already, which is as gone as it gets
         return "Z"
 
 
