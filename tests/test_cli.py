@@ -111,6 +111,7 @@ def test_doctor_reports_pi_without_running_the_provider(tmp_path, monkeypatch, c
     configured["speech"]["play"] = False
     monkeypatch.setattr(cli.synth, "interpreter", lambda unused: tmp_path / "python")
     monkeypatch.setattr(cli.synth, "socket_path", lambda: tmp_path / "socket")
+    monkeypatch.setattr(cli.runtime, "inspect", lambda python, speech: {})
     monkeypatch.setattr(prep.shutil, "which", lambda command: "/example/pi" if command == "pi" else None)
     monkeypatch.setattr(prep.subprocess, "Popen", lambda *a, **k: pytest.fail("doctor invoked a provider"))
     args = argparse.Namespace(config_path=tmp_path / "config.toml")
@@ -132,6 +133,7 @@ def test_doctor_reports_antigravity_without_running_the_provider(tmp_path, monke
     configured["speech"]["play"] = False
     monkeypatch.setattr(cli.synth, "interpreter", lambda unused: tmp_path / "python")
     monkeypatch.setattr(cli.synth, "socket_path", lambda: tmp_path / "socket")
+    monkeypatch.setattr(cli.runtime, "inspect", lambda python, speech: {})
     monkeypatch.setattr(prep.shutil, "which", lambda command: "/example/agy" if command == "agy" else None)
     monkeypatch.setattr(prep.subprocess, "Popen", lambda *a, **k: pytest.fail("doctor invoked a provider"))
     args = argparse.Namespace(config_path=tmp_path / "config.toml")

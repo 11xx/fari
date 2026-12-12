@@ -6,9 +6,11 @@ UV ?= uv
 TOOL := tts
 SYNTH_PYTHON ?= 3.12
 SYNTH_ENV := $${XDG_DATA_HOME:-$$HOME/.local/share}/tts/synth
+SYNTH_ARCHIVE ?= $(SYNTH_ENV)-archive
+SETUP := ORT_DISABLE_TELEMETRY=1 PYTHONPATH=src UV="$(UV)" python3 -m tts.setup
 
 .DEFAULT_GOAL := help
-.PHONY: help install reinstall update synth uninstall test doctor status
+.PHONY: help install reinstall update synth synth-repair synth-rollback uninstall test doctor status
 
 help: ## List the targets
 	@bold=; dim=; reset=; \
@@ -35,15 +37,19 @@ reinstall: synth ## Replace the editable installation without upgrading dependen
 update: synth ## Replace the editable installation and upgrade dependencies
 	$(UV) tool install --editable --force --upgrade .
 
-synth: ## Build the pinned synthesis environment and fetch the Kokoro model
-	$(UV) venv --quiet --allow-existing --python $(SYNTH_PYTHON) "$(SYNTH_ENV)"
-	$(UV) pip sync --quiet --python "$(SYNTH_ENV)/bin/python" synth/requirements.txt
-	PYTHONPATH=src "$(SYNTH_ENV)/bin/python" -m tts.synthd --fetch
+synth: ## Stage, verify and activate the pinned synthesis runtime
+	$(SETUP) install --python "$(SYNTH_PYTHON)" --archive "$(SYNTH_ARCHIVE)"
+
+synth-repair: ## Rebuild offline from verified local archives
+	$(SETUP) repair --python "$(SYNTH_PYTHON)" --archive "$(SYNTH_ARCHIVE)"
+
+synth-rollback: ## Validate and restore the previous synthesis runtime
+	$(SETUP) rollback
 
 uninstall: ## Stop the synthesis daemon, remove the command and its environment
 	-$(TOOL) daemon stop
 	$(UV) tool uninstall $(TOOL)
-	rm -rf -- "$(SYNTH_ENV)"
+	rm -rf -- "$(SYNTH_ENV)" "$(SYNTH_ENV).previous"
 
 test: ## Run the test suite
 	$(UV) run pytest

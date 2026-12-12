@@ -14,22 +14,25 @@ paths without carrying any of them.
 
 from __future__ import annotations
 
-import hashlib
+import importlib.util
 import json
 import os
 import re
+import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+from .download import acquire, matches
+
+MANIFEST = json.loads((Path(__file__).parent / "assets/kokoro.json").read_text())
+DIGESTS = MANIFEST["sha256"]
 REPOSITORY = "onnx-community/Kokoro-82M-v1.0-ONNX"
-REVISION = "1939ad2a8e416c0acfeecc08a694d14ef25f2231"
+REVISION = MANIFEST["revision"]
 MODEL = "onnx/model.onnx"
-MODEL_SHA256 = "8fbea51ea711f2af382e88c833d9e288c6dc82ce5e98421ea61c058ce21a34cb"
+MODEL_SHA256 = DIGESTS[MODEL]
 TOKENIZER = "tokenizer.json"
 
 # The longest phoneme string the model accepts in one pass.
@@ -41,7 +44,14 @@ ESPEAK_LANGUAGES = {"e": "es", "f": "fr-fr", "h": "hi", "i": "it", "p": "pt-br"}
 ENGLISH = {"a": False, "b": True}  # code: british
 
 
-def model_root() -> Path:
+def model_root(prefix: Path | None = None) -> Path:
+    runtime = prefix or Path(sys.prefix)
+    if (runtime / "tts-runtime.json").exists() or (runtime / "kokoro").is_dir():
+        return runtime / "kokoro"
+    return legacy_cache()
+
+
+def legacy_cache() -> Path:
     base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     return base / "tts" / "kokoro-82m-v1.0"
 
@@ -55,32 +65,25 @@ def source_url(name: str) -> str:
 
 
 def fetch(name: str, sha256: str | None = None, url: str | None = None) -> Path:
-    """Download one file of the pinned model revision, unless it is present.
+    if name not in DIGESTS:
+        raise ValueError(f"unknown Kokoro asset: {name!r}")
+    expected = DIGESTS[name]
+    if sha256 is not None and sha256 != expected:
+        raise ValueError(f"{name} has a conflicting digest")
+    return acquire(model_root() / name, expected, url or source_url(name))
 
-    The file appears under its final name only once it is complete and, where
-    a digest is known, verified, so an interrupted download is never mistaken
-    for a model.
-    """
-    target = model_root() / name
-    if target.exists():
-        return target
-    target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_name(f".{target.name}.part")
-    digest = hashlib.sha256()
-    request = urllib.request.Request(url or source_url(name), headers={"User-Agent": "tts"})
-    with urllib.request.urlopen(request, timeout=60) as response, partial.open("wb") as output:
-        while block := response.read(1 << 20):
-            digest.update(block)
-            output.write(block)
-    if sha256 is not None and digest.hexdigest() != sha256:
-        partial.unlink()
-        raise ValueError(f"{name} does not match its published digest")
-    partial.replace(target)
-    return target
+
+def verified(name: str, root: Path | None = None) -> Path:
+    path = (root or model_root()) / name
+    if not path.is_file():
+        raise FileNotFoundError(f"missing {path}, run `make synth`")
+    if not matches(path, DIGESTS[name]):
+        raise ValueError(f"{path} failed SHA-256 verification, run `make synth-repair`")
+    return path
 
 
 def fetch_model() -> None:
-    fetch(MODEL, MODEL_SHA256)
+    fetch(MODEL)
     fetch(TOKENIZER)
 
 
@@ -89,9 +92,20 @@ def fetch_model() -> None:
 importing = threading.Lock()
 
 
+def runtime() -> Any:
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+    import onnxruntime
+
+    if hasattr(onnxruntime, "disable_telemetry_events"):
+        onnxruntime.disable_telemetry_events()
+    return onnxruntime
+
+
 def import_runtime() -> None:
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
     import numpy  # noqa: F401
-    import onnxruntime  # noqa: F401
+
+    runtime()
 
 
 class Loaded:
@@ -123,9 +137,7 @@ class Loaded:
 
 
 def providers(device: str) -> list[str]:
-    import onnxruntime
-
-    available = onnxruntime.get_available_providers()
+    available = runtime().get_available_providers()
     if device == "cpu":
         return ["CPUExecutionProvider"]
     if "CUDAExecutionProvider" in available:
@@ -136,13 +148,9 @@ def providers(device: str) -> list[str]:
 
 
 def load_model(device: str) -> tuple[Any, dict[str, int]]:
-    path = model_path()
-    tokenizer = model_root() / TOKENIZER
-    if not path.exists() or not tokenizer.exists():
-        raise FileNotFoundError(
-            f"the Kokoro model is not in {model_root()}; `make synth` fetches it"
-        )
-    import onnxruntime
+    path = verified(MODEL)
+    tokenizer = verified(TOKENIZER)
+    onnxruntime = runtime()
 
     vocab = json.loads(tokenizer.read_text(encoding="utf-8"))["model"]["vocab"]
     session = onnxruntime.InferenceSession(str(path), providers=providers(device))
@@ -152,6 +160,9 @@ def load_model(device: str) -> tuple[Any, dict[str, int]]:
 def load_g2p(lang: str) -> Any:
     if lang in ENGLISH:
         with importing:
+            # Misaki can ask spaCy to download a missing language model.
+            if importlib.util.find_spec("en_core_web_sm") is None:
+                raise ImportError("missing en_core_web_sm, run `make synth-repair`")
             from misaki import en, espeak
 
         british = ENGLISH[lang]
@@ -169,13 +180,15 @@ def load_g2p(lang: str) -> Any:
     raise ValueError(f"unsupported Kokoro language code: {lang!r}")
 
 
+def voice_asset(name: str) -> str:
+    asset = f"voices/{name}.bin"
+    if asset not in DIGESTS:
+        raise ValueError(f"Kokoro has no voice named {name!r}")
+    return asset
+
+
 def fetch_voice(name: str) -> Path:
-    try:
-        return fetch(f"voices/{name}.bin")
-    except urllib.error.HTTPError as error:
-        if error.code != 404:
-            raise
-        raise ValueError(f"Kokoro has no voice named {name!r}") from None
+    return fetch(voice_asset(name))
 
 
 def load_voice(name: str) -> Any:
@@ -183,7 +196,7 @@ def load_voice(name: str) -> Any:
     import numpy as np
 
     packs = [
-        np.fromfile(fetch_voice(voice), dtype=np.float32).reshape(-1, 1, 256)
+        np.fromfile(verified(voice_asset(voice)), dtype=np.float32).reshape(-1, 1, 256)
         for voice in name.split(",")
     ]
     return packs[0] if len(packs) == 1 else np.mean(np.stack(packs), axis=0)

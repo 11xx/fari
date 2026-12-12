@@ -225,10 +225,11 @@ opus_bitrate = 24
 `tts` itself has no Python dependencies. It needs, from the system:
 
 - the synthesis environment, which `make synth` builds: a pinned Python 3.12
-  environment with onnxruntime and misaki under
-  `${XDG_DATA_HOME:-~/.local/share}/tts/synth`, and the Kokoro model fetched into
-  `${XDG_CACHE_HOME:-~/.cache}/tts`. `TTS_SYNTH_PYTHON` or `daemon.python` names
-  another interpreter instead.
+  environment with ONNX Runtime, misaki and Kokoro assets under
+  `${XDG_DATA_HOME:-~/.local/share}/tts/synth`. Setup uses Python 3.12 or
+  newer, uv with pylock output and relocatable environments, and a Linux
+  filesystem supporting atomic directory exchange. `TTS_SYNTH_PYTHON` or
+  `daemon.python` selects another interpreter.
 - `mpv` for playback
 - `ffmpeg` with `libopus` for Opus audio; without it the audio is kept as WAV
 - `codex`, only for the `luna` preparation backend
@@ -239,7 +240,9 @@ opus_bitrate = 24
 make install     # install the tts command from this checkout
 make reinstall   # replace its environment without upgrading dependencies
 make update      # replace its environment and upgrade dependencies
-make synth       # build the synthesis environment and fetch the model
+make synth       # stage, verify and activate the pinned synthesis environment
+make synth-repair    # reinstall synthesis using only local artifacts
+make synth-rollback  # load-check and restore the previous synthesis environment
 make uninstall   # stop the daemon and remove it again
 make test        # run the test suite
 ```
@@ -251,7 +254,49 @@ replaces an existing editable installation without requesting dependency upgrade
 --editable --force --upgrade .`, retaining this checkout as its source. Run
 `tts doctor` and `tts daemon status` afterward to inspect the installed command.
 Each of the three install routes builds the synthesis environment first.
-Removing the command removes that environment too, and leaves configuration,
-retained runs and the cached model alone — those are `~/.config/tts/`,
-`${XDG_DATA_HOME:-~/.local/share}/tts/` and `${XDG_CACHE_HOME:-~/.cache}/tts/`
-to delete by hand.
+Uninstall removes both synthesis environments and retains configuration, runs,
+the setup archive and any legacy model cache.
+
+### Private synthesis and recovery
+
+Synthesis is local. Daemon and one-shot processes, including those started by
+`tts-region` through `tts`, force `ORT_DISABLE_TELEMETRY=1` before ONNX Runtime
+initializes. Runtime probes and setup enforce the same policy. Speech checks the
+model, tokenizer and each requested voice against pinned SHA-256 digests before
+loading them. A missing or corrupt asset fails locally. Text preparation is a
+separate choice. Use `--prep none` for local preparation and `--no-retain` to
+skip retaining the run.
+
+Run `make synth` with network access to provision or update synthesis. The
+installer selects compatible wheels from the locked requirements, verifies the
+release archives, and installs from local files with hash checking enabled.
+The source-only docopt build uses the pinned setuptools and packaging wheels.
+Kokoro's model and all voice hashes come from the pinned revision's LFS metadata.
+The tokenizer digest covers the regular Git blob's file contents. Setup verifies
+cached copies and reuses matching files from
+`${XDG_CACHE_HOME:-~/.cache}/tts/kokoro-82m-v1.0`. Legacy and external runtimes
+use that cache. An existing interpreter override keeps precedence after setup.
+
+The default archive is `${XDG_DATA_HOME:-~/.local/share}/tts/synth-archive`.
+Set `SYNTH_ARCHIVE=/path/to/archive` on both make commands to keep it elsewhere.
+Keep this directory, a compatible local Python interpreter, uv and the matching
+checkout for offline recovery on the same platform. `make synth-repair` rebuilds
+the synthesis environment without a package index, network access or the uv
+package cache. Missing or damaged package archives require an online
+`make synth`. Installing the editable command separately offline also requires
+its build dependencies in the uv cache.
+
+Setup checks dependencies and loads the model, default voice and English
+pronunciation in a staging directory before switching the active environment.
+A failed build leaves the active runtime intact. A successful switch stops the
+resident daemon so the next request starts fresh. `make synth-rollback` validates
+the previous runtime against the checkout before switching back. The rollback
+covers the synthesis environment, including managed assets. It leaves the
+editable command, source tree and configuration in place.
+
+`tts doctor` and `tts daemon status` probe the selected interpreter and report
+Python and ONNX Runtime versions, available providers, device policy, telemetry
+policy and verification of the configured assets. Package provenance describes
+install-time verification. Legacy and external environments without an install
+receipt have unverified package provenance. Daemon status reports socket
+availability separately and exits nonzero when no daemon is listening.

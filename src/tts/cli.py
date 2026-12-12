@@ -14,7 +14,7 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
-from . import artifacts, audio, config, engine, pipeline, prep, protocol, synth
+from . import artifacts, audio, config, pipeline, prep, protocol, runtime, synth
 
 Settings = dict[str, dict[str, Any]]
 
@@ -145,14 +145,18 @@ def replay(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
 def daemon(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
     path = synth.socket_path()
     if args.action == "status":
-        synthesizer = synth.build(configured["speech"], configured["daemon"])
-        listening = synth.connect(path) is not None
+        interpreter = synth.interpreter(str(configured["daemon"]["python"]))
+        connection = synth.connect(path)
+        listening = connection is not None
+        if connection is not None:
+            connection.close()
         print(
             json.dumps(
                 {
                     "socket": str(path),
                     "listening": listening,
-                    "interpreter": str(synthesizer.python),
+                    "interpreter": str(interpreter) if interpreter else None,
+                    "runtime": runtime.inspect(interpreter, configured["speech"]),
                     "log": str(synth.runtime_root() / "synthd.log"),
                 },
                 indent=2,
@@ -179,9 +183,10 @@ def doctor(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
     fallback = str(prep_config["fallback_backend"])
     interpreter = synth.interpreter(str(configured["daemon"]["python"]))
     cover = _cover(str(configured["speech"]["cover"]))
+    report = runtime.inspect(interpreter, configured["speech"])
     checks = [
         ("synthesis interpreter", interpreter is not None, True),
-        (f"Kokoro model: {engine.model_path()}", engine.model_path().exists(), True),
+        ("synthesis runtime and Kokoro assets", "error" not in report, True),
         ("mpv", shutil.which("mpv") is not None, bool(configured["speech"]["play"])),
         (
             f"cover art: {cover}",
@@ -203,6 +208,8 @@ def doctor(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
     print(f"config: {args.config_path}")
     print(f"interpreter: {interpreter or 'not found'}")
     print(f"socket: {synth.socket_path()}")
+    for name, value in report.items():
+        print(f"{name}: {value}")
     failed = False
     for name, present, required in checks:
         state = "ok" if present else ("missing" if required else "optional")

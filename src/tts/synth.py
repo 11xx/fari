@@ -116,7 +116,7 @@ def stop() -> bool:
 
 def spawn(python: Path, path: Path, voice: Voice, idle_timeout: float) -> subprocess.Popen:
     log = runtime_root() / "synthd.log"
-    environment = dict(os.environ)
+    environment = dict(os.environ, ORT_DISABLE_TELEMETRY="1")
     root = str(package_root())
     existing = environment.get("PYTHONPATH")
     environment["PYTHONPATH"] = f"{root}:{existing}" if existing else root
@@ -179,7 +179,7 @@ def _oneshot(python: Path, request: dict[str, object]) -> Iterator[Iterator[byte
         [str(python), "-m", "tts.synthd", "--once"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        env={**os.environ, "PYTHONPATH": str(package_root())},
+        env={**os.environ, "PYTHONPATH": str(package_root()), "ORT_DISABLE_TELEMETRY": "1"},
     )
     assert process.stdin is not None and process.stdout is not None
     try:

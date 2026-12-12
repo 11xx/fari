@@ -12,13 +12,12 @@ import json
 import sys
 import threading
 import time
-import urllib.error
 from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
 
-from tts import engine
+from tts import download, engine
 
 
 @dataclass
@@ -65,8 +64,13 @@ def test_a_fetched_file_appears_only_once_verified(tmp_path, monkeypatch):
     source = tmp_path / "published"
     source.write_bytes(b"weights")
     good = hashlib.sha256(b"weights").hexdigest()
+    monkeypatch.setitem(engine.DIGESTS, engine.MODEL, good)
+    with pytest.raises(ValueError, match="conflicting digest"):
+        engine.fetch(engine.MODEL, "0" * 64, url=source.as_uri())
+    source.write_bytes(b"wrong")
     with pytest.raises(ValueError, match="digest"):
-        engine.fetch("onnx/model.onnx", "0" * 64, url=source.as_uri())
+        engine.fetch(engine.MODEL, url=source.as_uri())
+    source.write_bytes(b"weights")
     assert list((engine.model_root() / "onnx").iterdir()) == []
     path = engine.fetch("onnx/model.onnx", good, url=source.as_uri())
     assert path.read_bytes() == b"weights"
@@ -79,9 +83,9 @@ def test_a_voice_kokoro_lacks_is_named(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
 
     def absent(request, timeout):
-        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
+        pytest.fail("unrecognized voice reached the network")
 
-    monkeypatch.setattr(engine.urllib.request, "urlopen", absent)
+    monkeypatch.setattr(download.urllib.request, "urlopen", absent)
     with pytest.raises(ValueError, match="no voice named 'af_hart'"):
         engine.fetch_voice("af_hart")
 
@@ -156,9 +160,12 @@ def synthesis_packages(tmp_path, monkeypatch):
     (root / "onnx").mkdir()
     engine.model_path().write_bytes(b"")
     (root / engine.TOKENIZER).write_text(json.dumps({"model": {"vocab": {}}}))
+    for path in root.rglob("*"):
+        if path.is_file():
+            monkeypatch.setitem(engine.DIGESTS, str(path.relative_to(root)), download.digest(path))
     for name in SYNTHESIS_PACKAGES:
         monkeypatch.delitem(sys.modules, name, raising=False)
-    imports = Imports(SYNTHESIS_PACKAGES)
+    imports = Imports({**SYNTHESIS_PACKAGES, "en_core_web_sm": {}})
     monkeypatch.setattr(sys, "meta_path", [imports, *sys.meta_path])
     yield imports
     for name in SYNTHESIS_PACKAGES:
