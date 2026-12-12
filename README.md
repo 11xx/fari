@@ -28,20 +28,14 @@ tts daemon status
 
 ## Why it is fast
 
-Three things dominate the wait between asking for speech and hearing it, and
-each is removed rather than reduced.
-
-**The synthesis process starts in about a second, and then stays.** Kokoro
-runs on onnxruntime from an ONNX export of the model, without torch or
-transformers, whose imports alone would cost four seconds. A resident daemon
-loads the model and the pronunciation dictionaries side by side, answers every
-utterance after that in the time synthesis actually takes, and exits after
-`daemon.idle_timeout` of silence (two minutes), handing its memory back. The
-next utterance pays the one-second start again. A daemon that fails to load
-reports why to the utterance that asked and exits, so the next one starts a
-fresh process rather than meeting the same failure. Where no daemon can run,
-synthesis falls back to a one-shot process and pays it inline; the stages above
-it consume audio identically either way.
+**The synthesizer stays warm between readings.** Kokoro runs on ONNX Runtime.
+The client starts the daemon while preparing the first chunk. The daemon
+loads the model and pronunciation dictionaries concurrently and releases
+them after ten minutes of inactivity by default. Set `daemon.idle_timeout`
+in seconds or use zero for a separate process per chunk. If the daemon
+cannot start, the client reports the fallback and tries one-shot synthesis.
+See [synthesis latency](docs/synthesis-latency.md) for measurements,
+manual preloading and the offline benchmark.
 
 **Preparation and speech overlap.** Text is split into ordered chunks. Each is
 prepared as its turn comes, and audio for a chunk is synthesized and played
@@ -213,7 +207,7 @@ window = true
 cover = ""
 
 [daemon]
-idle_timeout = 120.0
+idle_timeout = 600.0
 
 [artifacts]
 audio_format = "opus"
