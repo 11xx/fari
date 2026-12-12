@@ -8,8 +8,9 @@ earlier audio is still playing.
 
 from __future__ import annotations
 
-import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -64,6 +65,7 @@ class Result:
             "timings": self.timings.report(),
             "audio_seconds": round(self.audio_seconds, 3),
             "synthesis": self.synth_source,
+            "notices": list(self.notices),
             "preparation": preparation_report(self.preparations),
         }
 
@@ -96,18 +98,6 @@ def _prepared(configuration: dict[str, Any], chunks: list[str]):
     )
 
 
-def _prewarm(synthesizer: synth.Synthesizer) -> threading.Thread:
-    """Load the synthesis model while the first chunk is still being prepared.
-
-    A daemon that is not running needs about a second to load the model.
-    Spawning it now overlaps that with preparation and the player's own start,
-    and on a warm daemon the ping costs a fraction of a millisecond.
-    """
-    thread = threading.Thread(target=synthesizer.ping, name="tts-prewarm", daemon=True)
-    thread.start()
-    return thread
-
-
 def _place(
     run: artifacts.Run | artifacts.NullRun,
     directory: Path | None,
@@ -137,6 +127,32 @@ def speak(
     if not source_text.strip():
         raise ValueError("no text to speak")
 
+    timings = Timings(started=time.monotonic())
+    daemon = configuration["daemon"]
+    synthesizer = synth.build(configuration["speech"], daemon)
+    # Start before chunking and file setup. Exactly one startup attempt can
+    # be in flight when the first prepared chunk asks for audio.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts-prewarm") as pool:
+        warming = None
+        if daemon["enabled"] and float(daemon["idle_timeout"]) > 0:
+            warming = pool.submit(synthesizer.ping)
+        return _speak(
+            source_text, configuration, source, play, destination, retain_source,
+            synthesizer, warming, timings,
+        )
+
+
+def _speak(
+    source_text: str,
+    configuration: dict[str, Any],
+    source: str,
+    play: bool | None,
+    destination: Path | None,
+    retain_source: bool,
+    synthesizer: synth.Synthesizer,
+    warming: Future[bool] | None,
+    timings: Timings,
+) -> Result:
     prep_config = configuration["prep"]
     artifact_config = configuration["artifacts"]
     should_play = configuration["speech"]["play"] if play is None else play
@@ -148,8 +164,6 @@ def speak(
         int(prep_config["chunk_chars"]),
     )
 
-    timings = Timings(started=time.monotonic())
-    synthesizer = synth.build(configuration["speech"], configuration["daemon"])
     audio_format, downgrade = audio.retained_format(str(artifact_config["audio_format"]))
     run: artifacts.Run | artifacts.NullRun
     if destination is not None:
@@ -179,64 +193,66 @@ def speak(
     audio_path = _place(run, directory, "audio", audio.audio_filename(audio_format))
     speech_path = _place(run, directory, "speech", "speech.txt")
 
-    warming = _prewarm(synthesizer)
     player = None
-    sink = None
-    # Written chunk by chunk, so a run cut off midway still says what it spoke.
-    speech_file = None if speech_path is None else speech_path.open("w", encoding="utf-8")
-    prepared_stream = _prepared(configuration, parts)
     spoken: list[str] = []
     results: list[prep.Preparation] = []
     frames_written = 0
     try:
-        run.phase("speaking")
-        # Started before the first chunk exists so its own startup overlaps
-        # preparation rather than delaying the first audible sample.
-        player = audio.Player(**playback(configuration["speech"])) if should_play else None
-        sink = audio.open_sink(audio_path, audio_format, int(artifact_config["opus_bitrate"]))
+        with ExitStack() as stack:
+            run.phase("speaking")
+            speech_file = None
+            if speech_path is not None:
+                speech_file = stack.enter_context(speech_path.open("w", encoding="utf-8"))
+            prepared_stream = _prepared(configuration, parts)
+            stack.callback(prepared_stream.close)
+            if speech_file is not None:
+                stack.callback(lambda: speech_file.write("\n") if any(spoken) else None)
+            # Started before the first chunk exists so its own startup overlaps
+            # preparation rather than delaying the first audible sample.
+            player = audio.Player(**playback(configuration["speech"])) if should_play else None
+            if player is not None:
+                stack.callback(player.close)
+            sink = audio.open_sink(audio_path, audio_format, int(artifact_config["opus_bitrate"]))
+            if sink is not None:
+                stack.callback(sink.close)
 
-        for prepared in prepared_stream:
-            if timings.first_prepared is None:
-                timings.first_prepared = timings.mark()
-                warming.join(timeout=float(configuration["daemon"]["startup_timeout"]))
-            results.append(prepared)
-            text = prepared.text.strip()
-            if text and speech_file is not None:
-                speech_file.write(("\n\n" if any(spoken) else "") + text)
-                speech_file.flush()
-            spoken.append(text)
-            with synthesizer.frames(prepared.text) as stream:
-                for frame in stream:
-                    if timings.first_audio is None:
-                        timings.first_audio = timings.mark()
-                    frames_written += len(frame)
-                    if player is not None:
-                        player.write(frame)
-                    if sink is not None:
-                        sink.write(frame)
-                    if player is not None and player.stopped:
-                        break
-            # Closing the player is how a listener says stop; synthesizing the
-            # rest would only spend time on audio nobody asked to hear.
-            if player is not None and player.stopped:
-                break
+            for prepared in prepared_stream:
+                if timings.first_prepared is None:
+                    timings.first_prepared = timings.mark()
+                    if warming is not None and not warming.result():
+                        synthesizer.use_daemon = False
+                results.append(prepared)
+                text = prepared.text.strip()
+                if text and speech_file is not None:
+                    speech_file.write(("\n\n" if any(spoken) else "") + text)
+                    speech_file.flush()
+                spoken.append(text)
+                with synthesizer.frames(prepared.text) as stream:
+                    for frame in stream:
+                        if timings.first_audio is None:
+                            timings.first_audio = timings.mark()
+                        frames_written += len(frame)
+                        if player is not None:
+                            player.write(frame)
+                        if sink is not None:
+                            sink.write(frame)
+                        if player is not None and player.stopped:
+                            break
+                # Closing the player is how a listener says stop; synthesizing the
+                # rest would only spend time on audio nobody asked to hear.
+                if player is not None and player.stopped:
+                    break
     except KeyboardInterrupt:
         run.phase("interrupted", audio_seconds=_seconds(frames_written))
         raise
     except BaseException as error:
         run.fail(error)
         raise
-    finally:
-        prepared_stream.close()
-        if speech_file is not None:
-            if any(spoken):
-                speech_file.write("\n")
-            speech_file.close()
-        if sink is not None:
-            sink.close()
-        if player is not None:
-            player.close()
-
+    if warming is not None and synthesizer.source == "oneshot":
+        notices.append(
+            "the synthesis daemon was unavailable. Using a fresh process can delay speech. "
+            "Check `tts daemon status` for the log location."
+        )
     speech = "\n\n".join(part for part in spoken if part) + "\n"
     stopped = player is not None and player.stopped
     timings.completed = timings.mark()

@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from .config import DEFAULT_IDLE_TIMEOUT
 from .protocol import read_frames, send_request
 
 SOCKET_NAME = "synth.sock"
@@ -87,7 +90,10 @@ def connect(path: Path) -> socket.socket | None:
         return None
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
+        # A full accept queue must not block startup indefinitely.
+        connection.settimeout(1.0)
         connection.connect(str(path))
+        connection.settimeout(None)
     except OSError:
         connection.close()
         return None
@@ -145,6 +151,17 @@ def spawn(python: Path, path: Path, voice: Voice, idle_timeout: float) -> subpro
         )
 
 
+def _terminate(process: subprocess.Popen) -> None:
+    """Reap a child whose response is no longer needed."""
+    if process.poll() is None:
+        process.terminate()
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
 def ensure_daemon(
     voice: Voice,
     python: Path,
@@ -161,16 +178,26 @@ def ensure_daemon(
     connection = connect(path)
     if connection is not None:
         return connection
+    if startup_timeout <= 0:
+        return None
     process = spawn(python, path, voice, idle_timeout)
     deadline = time.monotonic() + startup_timeout
-    while time.monotonic() < deadline:
-        time.sleep(0.1)
+    delay = 0.01
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _terminate(process)
+            return None
+        time.sleep(min(delay, remaining))
+        delay = min(0.1, delay * 2)
         connection = connect(path)
         if connection is not None:
+            # A long-lived embedding client must also reap a daemon that
+            # exits after the client has already consumed its audio.
+            threading.Thread(target=process.wait, name="tts-reap", daemon=True).start()
             return connection
         if process.poll():
             return None
-    return None
 
 
 @contextmanager
@@ -183,13 +210,15 @@ def _oneshot(python: Path, request: dict[str, object]) -> Iterator[Iterator[byte
     )
     assert process.stdin is not None and process.stdout is not None
     try:
-        process.stdin.write(json.dumps(request).encode("utf-8") + b"\n")
-        process.stdin.flush()
-        process.stdin.close()
+        with process.stdin:
+            process.stdin.write(json.dumps(request).encode("utf-8") + b"\n")
         yield read_frames(process.stdout)
     finally:
         process.stdout.close()
-        process.wait()
+        try:
+            process.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            _terminate(process)
 
 
 @dataclass
@@ -199,9 +228,17 @@ class Synthesizer:
     voice: Voice
     python: Path
     use_daemon: bool = True
-    idle_timeout: float = 120.0
+    idle_timeout: float = DEFAULT_IDLE_TIMEOUT
     startup_timeout: float = 60.0
     source: str = "unstarted"
+
+    def __post_init__(self) -> None:
+        for key in ("idle_timeout", "startup_timeout"):
+            seconds = getattr(self, key)
+            if not math.isfinite(seconds) or not 0 <= seconds <= threading.TIMEOUT_MAX:
+                raise ValueError(f"daemon.{key} must be a valid nonnegative timeout in seconds")
+        if not self.idle_timeout:
+            self.use_daemon = False
 
     def ping(self) -> bool:
         """Start and load the daemon without asking it for audio.
@@ -213,13 +250,14 @@ class Synthesizer:
         """
         if not self.use_daemon:
             return False
-        connection = ensure_daemon(
-            self.voice, self.python, self.idle_timeout, self.startup_timeout
-        )
-        if connection is None:
-            return False
         try:
+            connection = ensure_daemon(
+                self.voice, self.python, self.idle_timeout, self.startup_timeout
+            )
+            if connection is None:
+                return False
             with connection, connection.makefile("rb") as stream:
+                connection.settimeout(self.startup_timeout or 1.0)
                 send_request(connection, {"command": "ping"})
                 for _ in read_frames(stream):
                     pass
@@ -231,15 +269,19 @@ class Synthesizer:
     def frames(self, text: str) -> Iterator[Iterator[bytes]]:
         request = self.voice.request(text)
         if self.use_daemon:
-            connection = ensure_daemon(
-                self.voice, self.python, self.idle_timeout, self.startup_timeout
-            )
+            try:
+                connection = ensure_daemon(
+                    self.voice, self.python, self.idle_timeout, self.startup_timeout
+                )
+            except OSError:
+                connection = None
             if connection is not None:
                 self.source = "daemon"
                 with connection, connection.makefile("rb") as stream:
                     send_request(connection, request)
                     yield read_frames(stream)
                 return
+        self.use_daemon = False
         self.source = "oneshot"
         with _oneshot(self.python, request) as stream:
             yield stream

@@ -1,14 +1,12 @@
 """Resident synthesis server.
 
-A synthesis process that holds nothing spends about a second loading the model
-and the pronunciation dictionaries before it can produce a syllable. This server
-starts that loading the moment it is spawned, answers every request after it at
-the speed synthesis actually runs, and exits once nobody has asked for a while,
-handing its memory back.
+A synthesis process needs the model and pronunciation dictionaries to produce
+audio. The server starts loading them when it is spawned, shares the loaded
+engine across requests and releases its memory after a period of inactivity.
 
 It runs in the synthesis environment, which is usually not the interpreter
 running the client, so it holds no import-time dependency on the rest of the
-package beyond the wire format.
+package beyond the defaults and wire format.
 """
 
 from __future__ import annotations
@@ -23,6 +21,7 @@ import threading
 import warnings
 from pathlib import Path
 
+from .config import DEFAULT_IDLE_TIMEOUT
 from .protocol import LENGTH, read_line, send_frame, send_trailer
 
 
@@ -41,24 +40,31 @@ def serve(path: Path, idle_timeout: float, preload: dict | None) -> int:
     A request whose loading fails is answered with the failure, and the server
     exits. Loading that failed in a process may never succeed in it, since a
     native module that did not initialize cannot be imported again, while a
-    fresh process costs the next request about a second.
+    fresh process can initialize it again.
     """
     quiet()
     lock_path = path.with_suffix(".lock")
-    lock = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("tts-synthd: another server holds the socket", file=sys.stderr)
-        return 0
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd, "r+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("tts-synthd: another server holds the socket", file=sys.stderr)
+            return 0
 
-    path.unlink(missing_ok=True)
-    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(str(path))
-    path.chmod(0o600)
-    server.listen(8)
-    server.settimeout(idle_timeout)
+        path.unlink(missing_ok=True)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(path))
+            try:
+                path.chmod(0o600)
+                server.listen(8)
+                server.settimeout(idle_timeout)
+                return _serve(server, preload)
+            finally:
+                path.unlink(missing_ok=True)
 
+
+def _serve(server: socket.socket, preload: dict | None) -> int:
     engine = None
     if preload:
         from .engine import Engine
@@ -67,57 +73,58 @@ def serve(path: Path, idle_timeout: float, preload: dict | None) -> int:
         wait = engine.preload(preload["lang"], preload["voice"], preload["device"])
         threading.Thread(target=report_ready, args=(wait,), daemon=True).start()
 
-    try:
-        while True:
+    while True:
+        try:
+            connection, _ = server.accept()
+        except TimeoutError:
+            return 0
+        with connection, connection.makefile("rb") as source:
             try:
-                connection, _ = server.accept()
-            except TimeoutError:
-                return 0
-            with connection, connection.makefile("rb") as source:
-                try:
-                    request = read_line(source)
-                except (ConnectionError, ValueError):
-                    continue
-                command = request.get("command")
-                if command == "ping":
-                    send_trailer(connection, None)
-                    continue
+                # A client that connects without sending a request must not
+                # pin the engine or hold every subsequent reader in the queue.
+                connection.settimeout(min(5.0, server.gettimeout()))
+                request = read_line(source)
+                connection.settimeout(None)
+            except (ConnectionError, TimeoutError, ValueError):
+                continue
+            if not isinstance(request, dict):
+                continue
+            command = request.get("command")
+            if command in ("ping", "stop"):
+                reply(connection, None)
                 if command == "stop":
-                    send_trailer(connection, None)
                     return 0
-                try:
-                    if engine is None:
-                        from .engine import Engine
+                continue
+            try:
+                if engine is None:
+                    from .engine import Engine
 
-                        engine = Engine()
-                    engine.preload(request["lang"], request["voice"], request["device"])()
-                except Exception as failure:
-                    print(
-                        f"tts-synthd: exiting after a failed load: {describe(failure)}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    try:
-                        send_trailer(connection, describe(failure))
-                    except BrokenPipeError:
-                        pass
-                    return 1
-                error = None
-                try:
-                    for frame in engine.synthesize(request):
-                        send_frame(connection, frame)
-                except BrokenPipeError:
-                    continue
-                except Exception as failure:  # reported, never fatal to the server
-                    error = describe(failure)
-                try:
-                    send_trailer(connection, error)
-                except BrokenPipeError:
-                    pass
-    finally:
-        server.close()
-        path.unlink(missing_ok=True)
-        os.close(lock)
+                    engine = Engine()
+                engine.preload(request["lang"], request["voice"], request["device"])()
+            except Exception as failure:
+                print(
+                    f"tts-synthd: exiting after a failed load: {describe(failure)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                reply(connection, describe(failure))
+                return 1
+            error = None
+            try:
+                for frame in engine.synthesize(request):
+                    send_frame(connection, frame)
+            except ConnectionError:
+                continue
+            except Exception as failure:  # reported, never fatal to the server
+                error = describe(failure)
+            reply(connection, error)
+
+
+def reply(connection: socket.socket, error: str | None) -> None:
+    try:
+        send_trailer(connection, error)
+    except ConnectionError:
+        pass  # The client stopped listening.
 
 
 def describe(failure: BaseException) -> str:
@@ -169,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="download the model and --voice into the cache, then exit",
     )
-    parser.add_argument("--idle-timeout", type=float, default=120.0)
+    parser.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT)
     parser.add_argument("--lang", default="a")
     parser.add_argument("--voice", default="af_heart")
     parser.add_argument("--device", default="cpu")
@@ -186,6 +193,8 @@ def main(argv: list[str] | None = None) -> int:
         return oneshot()
     if args.socket is None:
         parser.error("--socket is required unless --once or --fetch is given")
+    if not 0 < args.idle_timeout <= threading.TIMEOUT_MAX:
+        parser.error("--idle-timeout must be a valid positive timeout in seconds")
     preload = {"lang": args.lang, "voice": args.voice, "device": args.device}
     return serve(args.socket, args.idle_timeout, preload)
 

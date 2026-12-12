@@ -14,6 +14,8 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+DEFAULT_IDLE_TIMEOUT = 600.0
+
 DEFAULTS: dict[str, dict[str, Any]] = {
     "prep": {
         # Preparation is opt-in: the deterministic pass alone is exact and free.
@@ -56,13 +58,11 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "cover": "",
     },
     "daemon": {
-        # A synthesis process spends about a second loading the model before
-        # it can utter a syllable. One that stays resident between utterances
-        # pays that once, and the short idle timeout returns its memory soon
-        # after the speaking stops, since starting again is cheap.
+        # Keep the model warm across short reading breaks. Zero selects
+        # one-shot synthesis, as does disabling the daemon.
         "enabled": True,
         "python": "",
-        "idle_timeout": 120.0,
+        "idle_timeout": DEFAULT_IDLE_TIMEOUT,
         "startup_timeout": 60.0,
     },
     "artifacts": {
