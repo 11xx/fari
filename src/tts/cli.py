@@ -179,8 +179,8 @@ def daemon(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
 
 def doctor(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
     prep_config = configured["prep"]
-    backend = str(prep_config["backend"])
-    fallback = str(prep_config["fallback_backend"])
+    backend = prep.resolve_backend(str(prep_config["backend"]))
+    fallback = prep.resolve_backend(str(prep_config["fallback_backend"]))
     interpreter = synth.interpreter(str(configured["daemon"]["python"]))
     cover = _cover(str(configured["speech"]["cover"]))
     report = runtime.inspect(interpreter, configured["speech"])
@@ -344,13 +344,14 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
     preparation = parser.add_argument_group("preparation")
     preparation.add_argument(
         "--prep",
+        type=prep.resolve_backend,
         choices=prep.BACKENDS,
         metavar="BACKEND",
         help=about(
             "prep",
             "backend",
-            f"preparation capability provider, one of {', '.join(prep.BACKENDS)}; "
-            "none keeps the exact deterministic text",
+            f"preparation capability provider, one of {', '.join(prep.BACKENDS)} "
+            "(agy aliases antigravity); none keeps the exact deterministic text",
         ),
     )
     preparation.add_argument(

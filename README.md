@@ -71,7 +71,8 @@ drifts further than `prep.max_edit_ratio`, so a model that starts paraphrasing
 degrades to exact text rather than to fiction. That guard is proportional, which
 means a short chunk tolerates proportionally less repair than a long one.
 
-Backends are `groq`, `gemini`, `luna`, `pi`, and `antigravity`. The default
+Backends are `groq`, `gemini`, `luna`, `pi`, and `antigravity` (also aliased
+as `agy`). The default
 API pair is `groq` running `openai/gpt-oss-20b` with `gemini` running
 `gemini-3.5-flash-lite` behind it. Groq is the fastest and cheapest measured
 option but its on-demand tier caps tokens per minute, so a long document can
@@ -85,7 +86,8 @@ plain text on stdout. It uses a small replacement system prompt, thinking off,
 and no tools, context files, skills, extensions, MCP, prompt templates, or saved
 session.
 
-`tts speak --prep antigravity -i scan.txt` invokes the official `agy` CLI
+`tts speak --prep antigravity -i scan.txt` (or `--prep agy`) invokes the
+official `agy` CLI
 directly in headless `stream-json` mode, defaulting to `gemini-4-neon-low`
 unless `prep.model` or `--prep-model` overrides it. Each chunk runs in an empty
 temporary working directory with slash commands disabled, strict session-only

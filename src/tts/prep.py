@@ -55,6 +55,15 @@ USER_AGENT = "tts/0.1"
 
 BACKENDS = ("none", "groq", "gemini", "luna", "pi", "antigravity")
 
+BACKEND_ALIASES = {
+    "agy": "antigravity",
+}
+
+
+def resolve_backend(backend: str) -> str:
+    """Return the canonical backend name for ``backend``."""
+    return BACKEND_ALIASES.get(backend, backend)
+
 DEFAULT_MODELS = {
     "groq": "openai/gpt-oss-20b",
     "gemini": "gemini-3.5-flash-lite",
@@ -474,6 +483,7 @@ CORRECTORS = {
 
 def available(backend: str) -> bool:
     """Report whether ``backend`` has the credential or command it needs."""
+    backend = resolve_backend(backend)
     if backend == "none":
         return True
     command = HARNESS_COMMANDS.get(backend)
@@ -523,6 +533,8 @@ def prepare(
     fallback_model: str = "",
 ) -> Preparation:
     """Prepare one chunk, degrading through the fallback to exact text."""
+    backend = resolve_backend(backend)
+    fallback_backend = resolve_backend(fallback_backend)
     baseline = unwrap(text) if should_unwrap else clean(text)
     if backend == "none":
         return Preparation(baseline, backend, "deterministic", True, 0.0)
@@ -566,6 +578,7 @@ def prepare_stream(
     """
     if not chunks:
         return
+    backend = resolve_backend(backend)
     if backend == "none":
         for chunk in chunks:
             yield prepare(chunk, backend, model, **options)  # type: ignore[arg-type]

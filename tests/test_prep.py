@@ -238,10 +238,12 @@ def test_harness_availability_uses_only_command_discovery(monkeypatch):
     assert not prep.available("unknown")
     monkeypatch.setattr(prep.shutil, "which", lambda command: "/example/agy" if command == "agy" else None)
     assert prep.available("antigravity")
+    assert prep.available("agy")
     assert not prep.available("pi")
     monkeypatch.setattr(prep.shutil, "which", lambda command: None)
     assert not prep.available("pi")
     assert not prep.available("antigravity")
+    assert not prep.available("agy")
 
 
 @pytest.fixture
@@ -327,6 +329,35 @@ def test_antigravity_accepts_an_explicit_model_override(agy_cli):
     prep.prepare(SAMPLE, "antigravity", "gemini-4-neon-medium")
     command = json.loads(arguments.read_text())
     assert command[command.index("--model") + 1] == "gemini-4-neon-medium"
+
+
+def test_agy_aliases_antigravity_in_prepare_and_fallback(agy_cli, monkeypatch):
+    arguments, *_ = agy_cli
+    result = prep.prepare(SAMPLE, "agy", "")
+    assert result.accepted
+    assert result.requested_backend == "antigravity"
+    assert result.applied_backend == "antigravity"
+    command = json.loads(arguments.read_text())
+    assert command[command.index("--model") + 1] == "gemini-4-neon-low"
+
+    # A failing primary with fallback_backend="agy" resolves to antigravity.
+    monkeypatch.setitem(prep.CORRECTORS, "groq", lambda *args: (_ for _ in ()).throw(OSError("down")))
+    fallback = prep.prepare(SAMPLE, "groq", "", fallback_backend="agy")
+    assert fallback.accepted
+    assert fallback.applied_backend == "antigravity"
+
+    # Antigravity failing with fallback_backend="agy" does not run twice.
+    calls = 0
+
+    def fail_once(*args):
+        nonlocal calls
+        calls += 1
+        raise OSError("boom")
+
+    monkeypatch.setitem(prep.CORRECTORS, "antigravity", fail_once)
+    deduped = prep.prepare(SAMPLE, "antigravity", "", fallback_backend="agy")
+    assert not deduped.accepted
+    assert calls == 1
 
 
 def test_antigravity_env_scrubs_outer_acp_profile_but_keeps_standalone_home():
