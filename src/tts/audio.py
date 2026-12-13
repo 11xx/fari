@@ -177,11 +177,15 @@ def window_options(cover: Path) -> list[str]:
     track and held for the whole utterance. The window opens before the first
     sample arrives, and mpv's on-screen controller and its permanent timer make
     it a playback surface the listener can pause and scrub the volume from.
+    Color-space hinting is disabled because the cover is static sRGB artwork
+    and Wayland compositors with color-management-v1 can terminate the surface
+    when mpv reconfigures the window under Vulkan.
     """
     return [
         "--force-window=immediate", "--keep-open=no", "--idle=no",
         "--external-file=" + str(cover), "--vid=1",
         "--image-display-duration=inf", "--keepaspect",
+        "--target-colorspace-hint=no",
         "--autofit=480x480", "--title=tts", "--force-media-title=tts",
         "--osd-level=2", "--osd-duration=1500", "--osd-bar", "--osc=yes",
     ]  # fmt: skip

@@ -117,6 +117,7 @@ def test_a_window_displays_the_cover_over_the_raw_stream(monkeypatch, tmp_path):
     assert f"--external-file={art}" in command
     assert "--vid=1" in command
     assert "--force-window=immediate" in command
+    assert "--target-colorspace-hint=no" in command
     assert "--osd-level=2" in command
     assert "--force-window=no" not in command
     # The stream is still unframed PCM, whatever the window shows.
