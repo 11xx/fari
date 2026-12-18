@@ -49,3 +49,100 @@ def test_ramp_loses_no_words():
 
 def test_ramp_of_nothing_is_nothing():
     assert text.ramp([], 10, 100) == []
+
+
+def test_clean_fixture_llm_markdown_answer():
+    llm_answer = """# Fixing Route Voices
+
+Here is the **short version** with *emphasis*, ~~old behavior~~, and `fari doctor`:
+
+- Check [the catalog](https://docs.example.com/fari/catalog#voices) for supported names.
+- Verify bare URLs like https://openrouter.ai/api/v1/audio/speech/models.
+- Nested [link with (parens)](https://en.wikipedia.org/wiki/Speech_(synthesis)) works too.
+
+> **Note:** Voices are checked during preflight before any network request.
+
+| Route | Default voice |
+| --- | --- |
+| `openai:gpt-4o-mini-tts` | **coral** |
+| `openrouter:eleven-v4-turbo` | sarah |
+
+```python
+def speak(text: str) -> None:
+    print(text)
+```
+
+1. Run `make test`
+2. Ship the fix
+"""
+    cleaned = text.clean(llm_answer)
+    assert "#" not in cleaned
+    assert "**" not in cleaned
+    assert "~~" not in cleaned
+    assert "`" not in cleaned
+    assert "https://" not in cleaned
+    assert "Fixing Route Voices" in cleaned
+    assert "Here is the short version with emphasis, old behavior, and fari doctor:" in cleaned
+    assert "Check the catalog for supported names." in cleaned
+    assert "Verify bare URLs like openrouter.ai." in cleaned
+    assert "Nested link with (parens) works too." in cleaned
+    assert "Note: Voices are checked during preflight before any network request." in cleaned
+    assert "Route: openai:gpt-4o-mini-tts, Default voice: coral." in cleaned
+    assert "Route: openrouter:eleven-v4-turbo, Default voice: sarah." in cleaned
+    assert "Python code block omitted." in cleaned
+    assert "def speak" not in cleaned
+    assert "Run make test" in cleaned
+    assert "Ship the fix" in cleaned
+
+
+def test_clean_fixture_readme_with_code():
+    readme = """fari
+====
+
+![Build badge](https://ci.example.org/badge.svg)
+
+Speak text with low latency. See [docs][ref-docs] or <https://ai.google.dev/gemini-api/docs/speech-generation>.
+
+---
+
+```sh
+# Install and run
+fari speak "Hello."
+
+fari doctor
+```
+
+~~~
+plain untagged snippet
+~~~
+
+[ref-docs]: https://docs.example.org/fari
+"""
+    cleaned = text.clean(readme)
+    assert "====" not in cleaned
+    assert "---" not in cleaned
+    assert "```" not in cleaned
+    assert "~~~" not in cleaned
+    assert "https://" not in cleaned
+    assert "[ref-docs]" not in cleaned
+    assert "fari" in cleaned
+    assert "Build badge" in cleaned
+    assert "See docs or ai.google.dev." in cleaned
+    assert "Shell code block omitted." in cleaned
+    assert "Code block omitted." in cleaned
+    assert "plain untagged snippet" not in cleaned
+    # Streaming iter_chunks must also keep fenced code with blank lines intact.
+    streamed = list(text.iter_chunks([readme[i : i + 17] for i in range(0, len(readme), 17)], 500))
+    joined = "\n\n".join(streamed)
+    assert "Shell code block omitted." in joined
+    assert "fari doctor" not in joined
+
+
+def test_clean_fixture_plain_prose_is_unchanged():
+    prose = (
+        "The harbour was still at first light, and the ferry horn carried across the bay.\n"
+        "\n"
+        'Dr. O\'Connor said, "That\'s well-known — 2 * 3 = 6, and variable_name stays intact!"\n'
+        "| went to the harbour at 08:30 (see section 4.2, bf_emma).\n"
+    )
+    assert text.clean(prose) == prose

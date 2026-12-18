@@ -92,9 +92,92 @@ def test_a_configuration_file_overlays_the_defaults(tmp_path):
 
 
 def test_prep_models_are_optional_provider_overrides():
+    assert config.DEFAULTS["prep"]["enabled"] is False
+    assert config.DEFAULTS["prep"]["backend"] == ""
     assert config.DEFAULTS["prep"]["model"] == ""
-    assert config.DEFAULTS["prep"]["fallback_model"] == ""
-    assert config.DEFAULTS["prep"]["fallback_backend"] == "gemini"
+    assert "fallback_backend" not in config.DEFAULTS["prep"]
+    assert "fallback_model" not in config.DEFAULTS["prep"]
+    assert "max_edit_ratio" not in config.DEFAULTS["prep"]
+
+
+def test_removed_prep_keys_are_rejected_in_config(tmp_path):
+    for key, val in (
+        ("fallback_backend", "'gemini'"),
+        ("fallback_model", "'gemini-3.5-flash-lite'"),
+        ("max_edit_ratio", "0.02"),
+    ):
+        path = tmp_path / f"{key}.toml"
+        path.write_text(f"[prep]\n{key} = {val}\n")
+        with pytest.raises(ValueError, match=f"unknown prep configuration: {key}"):
+            config.load(path)
+
+
+def test_prep_enabled_and_backend_split_and_cli_forms(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        "[prep]\nenabled = false\nbackend = 'antigravity'\nmodel = 'gemini-helium'\n"
+    )
+    base, _ = config.load(path, {})
+    assert base["prep"]["enabled"] is False
+    assert base["prep"]["backend"] == "antigravity"
+    assert base["prep"]["model"] == "gemini-helium"
+
+    # Bare --prep enables the configured backend without swallowing positional words.
+    c1 = copy.deepcopy(base)
+    a1 = parse("speak", "--prep", "The", "harbour", "was", "still.")
+    cli.apply_overrides(c1, a1)
+    assert a1.words == ["The", "harbour", "was", "still."]
+    assert c1["prep"]["enabled"] is True
+    assert c1["prep"]["backend"] == "antigravity"
+    assert c1["prep"]["model"] == "gemini-helium"
+
+    # --no-prep disables prep even when enabled=true in config.
+    c2 = copy.deepcopy(base)
+    c2["prep"]["enabled"] = True
+    cli.apply_overrides(c2, parse("speak", "--no-prep", "hi"))
+    assert c2["prep"]["enabled"] is False
+    assert c2["prep"]["backend"] == "antigravity"
+
+    # --prep-backend selects a new backend, enables prep, and clears another backend's model.
+    c3 = copy.deepcopy(base)
+    cli.apply_overrides(c3, parse("speak", "--prep-backend", "groq", "hi"))
+    assert c3["prep"]["enabled"] is True
+    assert c3["prep"]["backend"] == "groq"
+    assert c3["prep"]["model"] == ""
+
+    # --prep-backend with explicit --no-prep keeps prep disabled.
+    c4 = copy.deepcopy(base)
+    cli.apply_overrides(c4, parse("speak", "--prep-backend", "groq", "--no-prep", "hi"))
+    assert c4["prep"]["enabled"] is False
+    assert c4["prep"]["backend"] == "groq"
+
+    # Legacy --prep BACKEND and --prep none (used by scripts and fari-ui) keep working.
+    c5 = copy.deepcopy(base)
+    cli.apply_overrides(
+        c5,
+        parse(
+            "speak", "--source", "compose", "--window", "--detach",
+            "--prep", "none", "--route", "local:kokoro",
+        ),
+    )
+    assert c5["prep"]["enabled"] is False
+
+    c6 = copy.deepcopy(base)
+    cli.apply_overrides(c6, parse("speak", "--prep", "gemini", "hello"))
+    assert c6["prep"]["enabled"] is True
+    assert c6["prep"]["backend"] == "gemini"
+    assert c6["prep"]["model"] == ""
+
+
+def test_speech_voices_table_loads_from_toml(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[speech]\ngen_voice = "bf_emma"\n'
+        '[speech.voices]\n"openai:gpt-4o-mini-tts" = "sage"\n'
+    )
+    configured, _ = config.load(path, {})
+    assert configured["speech"]["gen_voice"] == "bf_emma"
+    assert configured["speech"]["voices"] == {"openai:gpt-4o-mini-tts": "sage"}
 
 
 def test_pi_can_be_selected_without_a_model_override(tmp_path):
@@ -107,7 +190,7 @@ def test_pi_can_be_selected_without_a_model_override(tmp_path):
 
 def test_doctor_reports_pi_without_running_the_provider(tmp_path, monkeypatch, capsys):
     configured = copy.deepcopy(config.DEFAULTS)
-    configured["prep"].update(backend="pi", fallback_backend="none")
+    configured["prep"].update(enabled=True, backend="pi")
     configured["speech"]["play"] = False
     monkeypatch.setattr(cli.synth, "interpreter", lambda unused: tmp_path / "python")
     monkeypatch.setattr(cli.synth, "socket_path", lambda: tmp_path / "socket")
@@ -116,13 +199,16 @@ def test_doctor_reports_pi_without_running_the_provider(tmp_path, monkeypatch, c
     monkeypatch.setattr(prep.subprocess, "Popen", lambda *a, **k: pytest.fail("doctor invoked a provider"))
     args = argparse.Namespace(config_path=tmp_path / "config.toml")
     assert cli.doctor(args, configured) == 0
-    assert "ok       prep backend: pi" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "ok       prep backend: pi" in out
+    assert "prep fallback" not in out
 
 
 def test_antigravity_can_be_selected_without_a_model_override(tmp_path):
     configured, _ = config.load(tmp_path / "absent.toml", {"FARI_PREP_BACKEND": "antigravity"})
     assert configured["prep"]["model"] == ""
     cli.apply_overrides(configured, parse("speak", "--prep", "antigravity", "hello"))
+    assert configured["prep"]["enabled"] is True
     assert configured["prep"]["backend"] == "antigravity"
     assert configured["prep"]["model"] == ""
 
@@ -131,9 +217,10 @@ def test_agy_aliases_antigravity_on_the_command_line_and_in_doctor(tmp_path, mon
     configured, _ = config.load(tmp_path / "absent.toml", {"FARI_PREP_BACKEND": "agy"})
     assert configured["prep"]["backend"] == "agy"
     cli.apply_overrides(configured, parse("speak", "--prep", "agy", "hello"))
+    assert configured["prep"]["enabled"] is True
     assert configured["prep"]["backend"] == "antigravity"
 
-    configured["prep"].update(backend="agy", fallback_backend="none")
+    configured["prep"].update(enabled=True, backend="agy")
     configured["speech"]["play"] = False
     monkeypatch.setattr(cli.synth, "interpreter", lambda unused: tmp_path / "python")
     monkeypatch.setattr(cli.synth, "socket_path", lambda: tmp_path / "socket")
@@ -147,7 +234,7 @@ def test_agy_aliases_antigravity_on_the_command_line_and_in_doctor(tmp_path, mon
 
 def test_doctor_reports_antigravity_without_running_the_provider(tmp_path, monkeypatch, capsys):
     configured = copy.deepcopy(config.DEFAULTS)
-    configured["prep"].update(backend="antigravity", fallback_backend="none")
+    configured["prep"].update(enabled=True, backend="antigravity")
     configured["speech"]["play"] = False
     monkeypatch.setattr(cli.synth, "interpreter", lambda unused: tmp_path / "python")
     monkeypatch.setattr(cli.synth, "socket_path", lambda: tmp_path / "socket")

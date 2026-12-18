@@ -46,6 +46,23 @@ def authinfo_credential(host: str, authinfo_path: Path | None = None) -> str | N
     return None
 
 
+def lookup_key_entry(
+    keys_config: Mapping[str, Any] | None,
+    provider: str,
+    auth_host: str = "",
+) -> tuple[str, Mapping[str, Any] | None]:
+    """Find a ``[keys.<provider>]`` or ``[keys.<auth_host>]`` declaration."""
+    keys = keys_config or {}
+    entry = keys.get(provider)
+    if isinstance(entry, Mapping):
+        return provider, entry
+    if auth_host:
+        host_entry = keys.get(auth_host)
+        if isinstance(host_entry, Mapping):
+            return auth_host, host_entry
+    return provider, None
+
+
 def resolve_credential(
     provider: str,
     *,
@@ -80,7 +97,7 @@ def resolve_credential(
         raise ValueError(f"no API key configured for {provider}; set {' or '.join(hints)}")
 
     fp = fingerprint(secret)
-    entry = (keys_config or {}).get(provider)
+    entry_label, entry = lookup_key_entry(keys_config, provider, auth_host)
     declared_tier = "unknown"
     known_balance: float | None = None
     warning: str | None = None
@@ -94,13 +111,13 @@ def resolve_credential(
             if not pinned_fp:
                 declared_tier = "unknown"
                 warning = (
-                    f"[keys.{provider}] declares tier={raw_tier!r} without key_fingerprint; "
+                    f"[keys.{entry_label}] declares tier={raw_tier!r} without key_fingerprint; "
                     f"paid claim dropped until key_fingerprint = {fp!r} is pinned"
                 )
             elif pinned_fp != fp:
                 declared_tier = "unknown"
                 warning = (
-                    f"[keys.{provider}] key_fingerprint mismatch (config has {pinned_fp}, "
+                    f"[keys.{entry_label}] key_fingerprint mismatch (config has {pinned_fp}, "
                     f"active key is {fp}); paid claim dropped until reconfirmed"
                 )
             else:

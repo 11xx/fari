@@ -128,7 +128,11 @@ class OpenAISpeechAdapter:
         return self.credential.fingerprint
 
     def cost_basis(self) -> str:
-        return "metered" if self.spec.is_metered else "local"
+        if not self.spec.is_metered:
+            return "local"
+        if self.credential.declared_tier == "free":
+            return "free-tier"
+        return "metered"
 
     def render_params(self) -> dict[str, Any]:
         return {
@@ -238,7 +242,9 @@ class OpenAISpeechAdapter:
                 "chars": len(request.text),
                 "audio_seconds": round(audio_seconds, 3),
             }
-            if self.last_cost_usd is None:
+            if self.credential.declared_tier == "free":
+                self.last_cost_usd = 0.0
+            elif self.last_cost_usd is None:
                 self.last_cost_usd = self.spec.actual_usd(
                     chars=len(request.text),
                     audio_seconds=audio_seconds,

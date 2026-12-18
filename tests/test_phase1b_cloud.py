@@ -669,24 +669,25 @@ def test_lookahead_ceiling_and_fast_cancel_on_plausibility_error(monkeypatch):
 
 def test_subscription_cli_and_gemini_free_prep_blocked_and_prep_budgeted(monkeypatch):
     monkeypatch.setitem(prep.CORRECTORS, "pi", lambda t, m, o: t)
-    monkeypatch.setitem(prep.CORRECTORS, "luna", lambda t, m, o: t)
+    monkeypatch.setitem(prep.CORRECTORS, "codex", lambda t, m, o: t)
     monkeypatch.setitem(prep.CORRECTORS, "gemini", lambda t, m, o: t)
 
     # 1. --no-zdr still refuses subscription CLI prep without --allow-subscription-prep.
     cfg_pi = api.default_config()
     cfg_pi["speech"]["route"] = "fixture:silence"
     cfg_pi["speech"]["play"] = False
+    cfg_pi["prep"]["enabled"] = True
     cfg_pi["prep"]["backend"] = "pi"
     cfg_pi["routing"]["zdr"] = False
     with pytest.raises(policy.PolicyError, match="subscription CLI"):
         pipeline.speak("Private text.", cfg_pi)
 
-    # 2. luna is recognized as a subscription CLI and works when opted in (with fallback disabled).
+    # 2. luna aliases codex, is recognized as a subscription CLI, and works when opted in.
     cfg_luna = api.default_config()
     cfg_luna["speech"]["route"] = "fixture:silence"
     cfg_luna["speech"]["play"] = False
+    cfg_luna["prep"]["enabled"] = True
     cfg_luna["prep"]["backend"] = "luna"
-    cfg_luna["prep"]["fallback_backend"] = "none"
     cfg_luna["routing"]["allow_subscription_cli"] = True
     assert pipeline.speak("Hello luna.", cfg_luna).audio_seconds > 0
 
@@ -694,6 +695,7 @@ def test_subscription_cli_and_gemini_free_prep_blocked_and_prep_budgeted(monkeyp
     cfg_gm = api.default_config()
     cfg_gm["speech"]["route"] = "fixture:silence"
     cfg_gm["speech"]["play"] = False
+    cfg_gm["prep"]["enabled"] = True
     cfg_gm["prep"]["backend"] = "gemini"
     cfg_gm["routing"]["zdr"] = False
     cfg_gm["keys"] = {"gemini": {"tier": "free"}}
@@ -705,6 +707,7 @@ def test_subscription_cli_and_gemini_free_prep_blocked_and_prep_budgeted(monkeyp
     cfg_gm_paid = api.default_config()
     cfg_gm_paid["speech"]["route"] = "fixture:silence"
     cfg_gm_paid["speech"]["play"] = False
+    cfg_gm_paid["prep"]["enabled"] = True
     cfg_gm_paid["prep"]["backend"] = "gemini"
     cfg_gm_paid["routing"]["zdr"] = False
     cfg_gm_paid["routing"]["max_cost_usd"] = 0.000001
@@ -748,49 +751,31 @@ def test_remote_base_url_cannot_spoof_local_route_and_cancel_records_stopped(mon
     assert usage.read_all()[-1]["outcome"] == "stopped"
 
 
-def test_prep_fallback_backend_is_policy_checked_and_gets_own_receipt_identity(monkeypatch):
+def test_failed_single_prep_continues_with_deterministic_text_and_records_no_fallback_call(monkeypatch):
     called: list[str] = []
 
     def fail_pi(t, m, o):
         called.append("pi")
         raise OSError("pi unavailable")
 
-    def ok_gemini(t, m, o, api_key=None):
+    def unexpected_gemini(t, m, o, api_key=None):
         called.append("gemini")
         return t
 
     monkeypatch.setitem(prep.CORRECTORS, "pi", fail_pi)
-    monkeypatch.setitem(prep.CORRECTORS, "gemini", ok_gemini)
+    monkeypatch.setitem(prep.CORRECTORS, "gemini", unexpected_gemini)
 
-    # 1. Under ZDR with pi opted in, leaving default fallback=gemini must be refused before any call.
-    cfg_bad = api.default_config()
-    cfg_bad["speech"]["route"] = "fixture:silence"
-    cfg_bad["speech"]["play"] = False
-    cfg_bad["prep"]["backend"] = "pi"
-    cfg_bad["prep"]["fallback_backend"] = "gemini"
-    cfg_bad["routing"]["allow_subscription_cli"] = True
-    with pytest.raises(policy.PolicyError, match="prep:gemini"):
-        pipeline.speak("Private fallback test.", cfg_bad)
-    assert called == []
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["play"] = False
+    cfg["prep"]["enabled"] = True
+    cfg["prep"]["backend"] = "pi"
+    cfg["routing"]["allow_subscription_cli"] = True
 
-    # 2. When both pi and gemini satisfy policy, fallback runs gemini and receipts carry gemini's own identity.
-    monkeypatch.setenv("GEMINI_API_KEY", "paid-gm-fallback-key")
-    gm_fp = credentials.fingerprint("paid-gm-fallback-key")
-    cfg_ok = api.default_config()
-    cfg_ok["speech"]["route"] = "fixture:silence"
-    cfg_ok["speech"]["play"] = False
-    cfg_ok["prep"]["backend"] = "pi"
-    cfg_ok["prep"]["fallback_backend"] = "gemini"
-    cfg_ok["routing"]["zdr"] = False
-    cfg_ok["routing"]["allow_subscription_cli"] = True
-    cfg_ok["keys"] = {"gemini": {"tier": "paid", "key_fingerprint": gm_fp}}
-    pipeline.speak("Fallback receipt test.", cfg_ok)
-    assert called == ["pi", "gemini"]
-    prep_receipts = [r for r in usage.read_all() if r["stage"] == "prep"]
-    assert prep_receipts[-1]["route"] == "prep:gemini"
-    assert prep_receipts[-1]["declared_tier"] == "paid"
-    assert prep_receipts[-1]["key_fingerprint"] == gm_fp
-    assert prep_receipts[-1]["policy_satisfied"] == "no-train"
+    res = pipeline.speak("Fallback removal test.", cfg)
+    assert called == ["pi"]
+    assert res.speech.strip() == "Fallback removal test."
+    assert res.fallbacks == ["pi unavailable"]
 
 
 def test_prep_backends_use_exact_env_first_key_verified_by_policy(tmp_path, monkeypatch):
@@ -819,8 +804,8 @@ def test_prep_backends_use_exact_env_first_key_verified_by_policy(tmp_path, monk
     cfg_gm = api.default_config()
     cfg_gm["speech"]["route"] = "fixture:silence"
     cfg_gm["speech"]["play"] = False
+    cfg_gm["prep"]["enabled"] = True
     cfg_gm["prep"]["backend"] = "gemini"
-    cfg_gm["prep"]["fallback_backend"] = "none"
     cfg_gm["routing"]["zdr"] = False
     cfg_gm["keys"] = {
         "gemini": {"tier": "paid", "key_fingerprint": credentials.fingerprint("paid-env-gemini-key")}
@@ -832,8 +817,8 @@ def test_prep_backends_use_exact_env_first_key_verified_by_policy(tmp_path, monk
     cfg_gq = api.default_config()
     cfg_gq["speech"]["route"] = "fixture:silence"
     cfg_gq["speech"]["play"] = False
+    cfg_gq["prep"]["enabled"] = True
     cfg_gq["prep"]["backend"] = "groq"
-    cfg_gq["prep"]["fallback_backend"] = "none"
     cfg_gq["routing"]["zdr"] = False
     cfg_gq["keys"] = {
         "groq": {"tier": "paid", "key_fingerprint": credentials.fingerprint("paid-env-groq-key")}
@@ -857,8 +842,8 @@ def test_streamed_metered_prep_is_bounded_by_cost_ceiling(monkeypatch):
     cfg = api.default_config()
     cfg["speech"]["route"] = "fixture:silence"
     cfg["speech"]["play"] = False
+    cfg["prep"]["enabled"] = True
     cfg["prep"]["backend"] = "gemini"
-    cfg["prep"]["fallback_backend"] = "none"
     cfg["prep"]["chunk_chars"] = 400
     cfg["prep"]["first_chunk_chars"] = 200
     cfg["routing"]["zdr"] = False
@@ -969,3 +954,115 @@ def test_openrouter_no_zdr_enforces_data_collection_deny_and_aligns_policy_claim
 
     allow_train_adapter = OpenAISpeechAdapter(spec, cred, zdr=False, allow_training=True)
     assert "provider" not in allow_train_adapter.build_payload(req)
+
+
+def test_voice_follows_route_with_per_route_setup_and_preflight_validation(monkeypatch):
+    routes = catalog.load_catalog()
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-voice-test-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "gm-voice-test-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "oa-voice-test-key")
+
+    # 1. Configured Kokoro voice (bf_emma) applies only to routes that list it;
+    #    every other cloud route uses its catalog default_voice.
+    for route_id, expected_voice in (
+        ("openrouter:kokoro-82m", "bf_emma"),
+        ("openrouter:gemini-3.8-flash-lite-tts", "Kore"),
+        ("openrouter:gemini-3.8-flash-tts", "Kore"),
+        ("openrouter:qwen3-tts", "vivian"),
+        ("openrouter:eleven-v4-turbo", "sarah"),
+        ("openrouter:eleven-v4", "sarah"),
+        ("gemini:gemini-3.8-flash-lite-tts", "Kore"),
+        ("gemini:gemini-3.8-flash-tts", "Kore"),
+        ("openai:gpt-4o-mini-tts", "coral"),
+    ):
+        cfg = api.default_config()
+        cfg["speech"]["route"] = route_id
+        cfg["speech"]["gen_voice"] = "bf_emma"
+        adapter = adapters.resolve(cfg, route_catalog=routes)
+        assert adapter.identity()["voice"] == expected_voice
+
+    # 2. [speech.voices] overrides per route; per-setup voice overrides [speech.voices].
+    cfg_map = api.default_config()
+    cfg_map["speech"]["route"] = "openai:gpt-4o-mini-tts"
+    cfg_map["speech"]["gen_voice"] = "bf_emma"
+    cfg_map["speech"]["voices"] = {"openai:gpt-4o-mini-tts": "sage"}
+    assert adapters.resolve(cfg_map, route_catalog=routes).identity()["voice"] == "sage"
+
+    cfg_setup = api.default_config()
+    cfg_setup["speech"]["gen_voice"] = "bf_emma"
+    cfg_setup["speech"]["voices"] = {"openai:gpt-4o-mini-tts": "sage"}
+    cfg_setup["setups"] = {
+        "warm": {"route": "openai:gpt-4o-mini-tts", "voice": "nova"}
+    }
+    config.apply_setup(cfg_setup, "warm")
+    assert adapters.resolve(cfg_setup, route_catalog=routes).identity()["voice"] == "nova"
+
+    # 3. An explicit voice a route does not list fails preflight with the valid names.
+    cfg_bad = api.default_config()
+    cfg_bad["speech"]["route"] = "openai:gpt-4o-mini-tts"
+    cfg_bad["speech"]["voices"] = {"openai:gpt-4o-mini-tts": "bf_emma"}
+    with pytest.raises(ValueError, match="not supported by route.*coral.*nova"):
+        adapters.resolve(cfg_bad, route_catalog=routes)
+
+    # 4. OpenRouter Eleven routes no longer list stale Rachel and carry an observed date.
+    for eleven_route in ("openrouter:eleven-v4-turbo", "openrouter:eleven-v4"):
+        spec = routes[eleven_route]
+        assert "Rachel" not in spec.voices
+        assert spec.default_voice in spec.voices
+        assert spec.voices_observed_on is not None
+
+
+def test_free_tier_key_under_host_records_zero_usd_and_free_tier_cost_basis(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "gm-free-tier-key")
+    routes = catalog.load_catalog()
+
+    # Mock Gemini direct TTS response returning 0.5s of valid PCM.
+    pcm_b64 = base64.b64encode(b"\x01\x00" * 12000).decode("ascii")
+    payload = json.dumps(
+        {
+            "candidates": [{"content": {"parts": [{"inlineData": {"data": pcm_b64}}]}}],
+            "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 40},
+        }
+    ).encode("utf-8")
+
+    class _FakeResp:
+        def read(self):
+            return payload
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _fake_stream(self, method, path, headers=None, body=None, cancel=None, max_retries=1):
+        yield (None, _FakeResp())
+
+    monkeypatch.setattr(adapters.gemini.PersistentHttpsClient, "request_stream", _fake_stream)
+    monkeypatch.setitem(prep.CORRECTORS, "gemini", lambda text, model, timeout, api_key=None: text)
+
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "gemini:gemini-3.8-flash-lite-tts"
+    cfg["speech"]["play"] = False
+    cfg["prep"]["enabled"] = True
+    cfg["prep"]["backend"] = "gemini"
+    cfg["routing"]["public_preview"] = True
+    # Declare tier = "free" under [keys.<host>].
+    cfg["keys"] = {"generativelanguage.googleapis.com": {"tier": "free"}}
+
+    pipeline.speak(
+        "The quick brown fox jumps over the lazy dog.",
+        cfg,
+        today=date(2026, 12, 18),
+        route_catalog=routes,
+    )
+    entries = usage.read_all()
+    synth_r = [r for r in entries if r["stage"] == "synth"][-1]
+    prep_r = [r for r in entries if r["stage"] == "prep"][-1]
+
+    assert synth_r["declared_tier"] == "free"
+    assert synth_r["cost_basis"] == "free-tier"
+    assert synth_r["actual_usd"] == 0.0
+    assert synth_r["estimated_usd"] == 0.0
+
+    assert prep_r["declared_tier"] == "free"
+    assert prep_r["cost_basis"] == "free-tier"
+    assert prep_r["actual_usd"] == 0.0
+    assert prep_r["estimated_usd"] == 0.0

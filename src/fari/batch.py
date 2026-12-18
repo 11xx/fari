@@ -227,7 +227,7 @@ def default_batch_adapter_factory(
         return GeminiBatchAdapter(
             spec,
             cred,
-            voice=str(speech.get("gen_voice") or spec.default_voice),
+            voice=catalog.resolve_route_voice(spec, speech),
             style=str(speech.get("style", "")),
             cast=configuration.get("cast", {}),
         )
@@ -323,10 +323,7 @@ def submit_job(
     reserved_ceiling = round(est_usd * guard.retry_headroom, 6)
 
     speech_cfg = resolved_cfg["speech"]
-    voice = str(speech_cfg.get("gen_voice") or "")
-    if voice == "af_heart" and spec.default_voice:
-        voice = spec.default_voice
-    voice = voice or spec.default_voice or "Kore"
+    voice = catalog.resolve_route_voice(spec, speech_cfg)
     style = str(speech_cfg.get("style", ""))
     lang = str(speech_cfg.get("gen_lang", "a"))
     model_str = f"{spec.model}@{spec.model_revision}" if spec.model_revision else spec.model

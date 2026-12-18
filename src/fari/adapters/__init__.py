@@ -32,8 +32,16 @@ def resolve(
     routing = configuration.get("routing", {})
     route = str(speech.get("route", LOCAL_ROUTE)) or LOCAL_ROUTE
     if route == LOCAL_ROUTE:
+        local_spec = (
+            route_catalog.get(LOCAL_ROUTE)
+            if route_catalog is not None
+            else catalog.load_catalog().get(LOCAL_ROUTE)
+        )
+        resolved_speech = dict(speech)
+        if local_spec is not None:
+            resolved_speech["gen_voice"] = catalog.resolve_route_voice(local_spec, speech)
         builder = synth.build if kokoro_builder is None else kokoro_builder
-        return LocalKokoroAdapter(builder(speech, configuration["daemon"]))
+        return LocalKokoroAdapter(builder(resolved_speech, configuration["daemon"]))
     if route in FIXTURE_ROUTES:
         return FixtureAdapter(
             route=route,
@@ -42,15 +50,13 @@ def resolve(
             speed=float(speech["gen_speed"]),
         )
     spec = catalog.get_route(route, catalog=route_catalog)
+    voice = catalog.resolve_route_voice(spec, speech)
     cred = credentials.resolve_credential(
         spec.provider,
         auth_host=spec.auth_host,
         env_vars=spec.env_vars,
         keys_config=configuration.get("keys", {}),
     )
-    voice = str(speech.get("gen_voice") or "")
-    if voice == "af_heart" and spec.default_voice and spec.provider != "local":
-        voice = spec.default_voice
     style = str(speech.get("style", ""))
     zdr = bool(routing.get("zdr", True))
     allow_training = str(routing.get("training", "forbid")).strip().lower() == "allow"
@@ -60,7 +66,7 @@ def resolve(
             cred,
             zdr=zdr,
             allow_training=allow_training,
-            voice=voice or spec.default_voice,
+            voice=voice,
             style=style,
             zdr_fetcher=zdr_fetcher,
         )
@@ -68,7 +74,7 @@ def resolve(
         return GeminiTTSAdapter(
             spec,
             cred,
-            voice=voice or spec.default_voice,
+            voice=voice,
             style=style,
             cast=configuration.get("cast", {}),
         )

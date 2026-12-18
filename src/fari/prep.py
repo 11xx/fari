@@ -1,23 +1,20 @@
-"""Optional text-preparation capability providers for speech.
+"""Optional single-pass text-preparation backends for speech.
 
-Preparation is conservative by construction. A backend may only repair
-unambiguous transcription damage; every result is measured against the
-deterministic baseline and discarded when it drifts further than the configured
-edit ratio, so a talkative model degrades to exact text rather than to fiction.
-Harness providers run their CLIs headlessly over stdin without interactive
-permissions, project context, or retained sessions, and terminate their
-process groups on timeout.
+Deterministic speech cleanup (Markdown, URLs, line endings) always runs first.
+When preparation is enabled, one configured backend — either a local harness
+CLI (``antigravity``/``agy``, ``codex``/``luna``, ``claude``, ``pi``) or an
+HTTP API (``gemini``, ``groq``, ``openrouter``, ``openai``) — refines each
+chunk behind a single backend contract. On failure, the chunk degrades to the
+cleaned deterministic baseline and records an error notice.
 """
 
 from __future__ import annotations
 
 import concurrent.futures
-import difflib
 import inspect
 import json
 import os
 import queue
-import re
 import shutil
 import signal
 import subprocess
@@ -29,15 +26,17 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import credentials
 from .text import clean, unwrap
 
 INSTRUCTION = (
-    "Prepare the text supplied for text-to-speech. Correct only unambiguous "
-    "transcription damage, especially a standalone | where grammar requires the "
-    "pronoun I. Preserve every name, unusual word, archaic or nonstandard "
-    "spelling, number, capitalization choice, and punctuation mark. Never "
-    "paraphrase, summarize, add, remove, censor, or modernize content. Reproduce "
-    "the entire text; never omit or deduplicate repeated passages. Preserve "
+    "Prepare the text supplied for text-to-speech. Repair unambiguous "
+    "transcription damage (such as a standalone | where grammar requires the "
+    "pronoun I) and leave clean, natural spoken prose free of leftover markup. "
+    "Preserve every name, unusual word, archaic or nonstandard spelling, "
+    "number, capitalization choice, and punctuation mark. Never paraphrase, "
+    "summarize, add, remove, censor, or modernize content. Reproduce the "
+    "entire text; never omit or deduplicate repeated passages. Preserve "
     "paragraph boundaries. Return only the result."
 )
 
@@ -50,33 +49,78 @@ TEXT_SCHEMA = {
 
 GEMINI_HOST = "generativelanguage.googleapis.com"
 GROQ_HOST = "api.groq.com"
+OPENROUTER_HOST = "openrouter.ai"
+OPENAI_HOST = "api.openai.com"
+
 GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+OPENAI_ENDPOINT = "https://api.openai.com/v1/chat/completions"
 
 # Groq sits behind a filter that rejects the default urllib agent outright.
 USER_AGENT = "fari/0.1"
 
-BACKENDS = ("none", "groq", "gemini", "luna", "pi", "antigravity")
+BACKENDS: tuple[str, ...] = (
+    "none",
+    "antigravity",
+    "codex",
+    "claude",
+    "pi",
+    "gemini",
+    "groq",
+    "openrouter",
+    "openai",
+)
 
-BACKEND_ALIASES = {
+BACKEND_ALIASES: dict[str, str] = {
     "agy": "antigravity",
+    "luna": "codex",
 }
 
 
 def resolve_backend(backend: str) -> str:
     """Return the canonical backend name for ``backend``."""
-    return BACKEND_ALIASES.get(backend, backend)
+    stripped = backend.strip()
+    if not stripped:
+        return ""
+    return BACKEND_ALIASES.get(stripped, stripped)
 
-DEFAULT_MODELS = {
+
+def is_known_backend(backend: str) -> bool:
+    """Report whether ``backend`` names a supported backend or alias."""
+    canonical = resolve_backend(backend)
+    return bool(canonical) and canonical in BACKENDS
+
+
+def effective_backend(enabled: bool, backend: str) -> str:
+    """Resolve active preparation backend from the ``enabled``/``backend`` split.
+
+    Returns ``"none"`` when preparation is disabled, ``""`` when enabled with
+    no backend configured, or the canonical backend name otherwise.
+    """
+    if not enabled:
+        return "none"
+    canonical = resolve_backend(backend)
+    if not canonical or canonical == "none":
+        return ""
+    return canonical
+
+
+DEFAULT_MODELS: dict[str, str] = {
     "groq": "openai/gpt-oss-20b",
     "gemini": "gemini-3.5-flash-lite",
-    "luna": "gpt-6-luna",
+    "openrouter": "openai/gpt-oss-20b",
+    "openai": "gpt-4o-mini",
+    "codex": "gpt-6-luna",
     "antigravity": "gemini-4-neon-low",
+    "claude": "",
+    "pi": "",
 }
 
-HARNESS_COMMANDS = {
-    "luna": "codex",
-    "pi": "pi",
+HARNESS_COMMANDS: dict[str, str] = {
     "antigravity": "agy",
+    "codex": "codex",
+    "claude": "claude",
+    "pi": "pi",
 }
 
 HARNESS_SYSTEM_PROMPT = "You are a text transformation script. Output only the requested result."
@@ -98,15 +142,29 @@ ANTIGRAVITY_SETTINGS = json.dumps(
     separators=(",", ":"),
 )
 
-ANTIGRAVITY_CLEANUP_TIMEOUT = 5.0
-_ANTIGRAVITY_CLEANUP_LOCK = threading.Lock()
-
 RETRIABLE = (
     OSError,
     ValueError,
     json.JSONDecodeError,
     subprocess.SubprocessError,
 )
+
+
+class _PrepInvocationError(ValueError):
+    """Backend failure that may still carry a persisted harness session reference."""
+
+    def __init__(self, message: str, *, session_ref: str | None = None) -> None:
+        super().__init__(message)
+        self.session_ref = session_ref
+
+
+@dataclass(frozen=True)
+class PrepOutput:
+    """Raw output from a single preparation backend invocation."""
+
+    text: str
+    session_ref: str | None = None
+    usage_units: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -117,53 +175,191 @@ class Preparation:
     requested_backend: str
     applied_backend: str
     accepted: bool
-    edit_ratio: float
     error: str | None = None
     model: str = ""
     usage_units: dict[str, int] = field(default_factory=dict)
+    session_ref: str | None = None
 
 
-def backend_cost_basis(backend: str) -> str:
-    """Return usage-ledger cost basis for a preparation backend."""
-    canonical = resolve_backend(backend)
-    if canonical in {"none", "deterministic"}:
-        return "local"
-    if canonical in HARNESS_COMMANDS:
-        return "subscription"
-    return "metered"
+@dataclass(frozen=True)
+class PrepBackendSpec:
+    """Uniform contract implemented by every CLI and HTTP preparation backend."""
 
+    name: str
+    kind: str  # "cli" | "http"
+    default_model: str
+    cost_basis: str  # "subscription" | "metered"
+    credential_source: str
+    command: str = ""
+    auth_host: str = ""
+    env_vars: tuple[str, ...] = ()
+    usd_per_char: float = 0.0
+    privacy_for_tier: Callable[[str], dict[str, str]] = field(
+        default=lambda _tier: {"training": "unknown", "retention": "unknown"}
+    )
+
+    @property
+    def is_subscription_cli(self) -> bool:
+        return self.kind == "cli"
+
+    def effective_cost_basis(self, declared_tier: str = "unknown") -> str:
+        if self.cost_basis == "metered" and declared_tier == "free":
+            return "free-tier"
+        return self.cost_basis
+
+    def privacy_claims(self, declared_tier: str = "unknown") -> dict[str, str]:
+        return dict(self.privacy_for_tier(declared_tier))
+
+
+def _cli_privacy(_tier: str) -> dict[str, str]:
+    return {"training": "unknown", "retention": "unknown"}
+
+
+def _gemini_privacy(tier: str) -> dict[str, str]:
+    if tier in {"paid", "zdr_enterprise"}:
+        return {"training": "none", "retention": "limited"}
+    if tier == "free":
+        return {"training": "allowed", "retention": "retained"}
+    return {"training": "unknown", "retention": "unknown"}
+
+
+def _paid_limited_privacy(tier: str) -> dict[str, str]:
+    if tier in {"paid", "zdr_enterprise"}:
+        return {"training": "none", "retention": "limited"}
+    return {"training": "unknown", "retention": "unknown"}
+
+
+def _openrouter_privacy(_tier: str) -> dict[str, str]:
+    # OpenRouter prep requests enforce provider.zdr=true and data_collection=deny.
+    return {"training": "none", "retention": "zero"}
+
+
+BACKEND_SPECS: dict[str, PrepBackendSpec] = {
+    "antigravity": PrepBackendSpec(
+        name="antigravity",
+        kind="cli",
+        default_model=DEFAULT_MODELS["antigravity"],
+        cost_basis="subscription",
+        credential_source="cli:agy",
+        command="agy",
+        privacy_for_tier=_cli_privacy,
+    ),
+    "codex": PrepBackendSpec(
+        name="codex",
+        kind="cli",
+        default_model=DEFAULT_MODELS["codex"],
+        cost_basis="subscription",
+        credential_source="cli:codex",
+        command="codex",
+        privacy_for_tier=_cli_privacy,
+    ),
+    "claude": PrepBackendSpec(
+        name="claude",
+        kind="cli",
+        default_model=DEFAULT_MODELS["claude"],
+        cost_basis="subscription",
+        credential_source="cli:claude",
+        command="claude",
+        privacy_for_tier=_cli_privacy,
+    ),
+    "pi": PrepBackendSpec(
+        name="pi",
+        kind="cli",
+        default_model=DEFAULT_MODELS["pi"],
+        cost_basis="subscription",
+        credential_source="cli:pi",
+        command="pi",
+        privacy_for_tier=_cli_privacy,
+    ),
+    "gemini": PrepBackendSpec(
+        name="gemini",
+        kind="http",
+        default_model=DEFAULT_MODELS["gemini"],
+        cost_basis="metered",
+        credential_source=f"env:GEMINI_API_KEY,GOOGLE_API_KEY|authinfo:{GEMINI_HOST}",
+        auth_host=GEMINI_HOST,
+        env_vars=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        usd_per_char=0.0000005,
+        privacy_for_tier=_gemini_privacy,
+    ),
+    "groq": PrepBackendSpec(
+        name="groq",
+        kind="http",
+        default_model=DEFAULT_MODELS["groq"],
+        cost_basis="metered",
+        credential_source=f"env:GROQ_API_KEY|authinfo:{GROQ_HOST}",
+        auth_host=GROQ_HOST,
+        env_vars=("GROQ_API_KEY",),
+        usd_per_char=0.0000003,
+        privacy_for_tier=_paid_limited_privacy,
+    ),
+    "openrouter": PrepBackendSpec(
+        name="openrouter",
+        kind="http",
+        default_model=DEFAULT_MODELS["openrouter"],
+        cost_basis="metered",
+        credential_source=f"env:OPENROUTER_API_KEY|authinfo:{OPENROUTER_HOST}",
+        auth_host=OPENROUTER_HOST,
+        env_vars=("OPENROUTER_API_KEY",),
+        usd_per_char=0.0000005,
+        privacy_for_tier=_openrouter_privacy,
+    ),
+    "openai": PrepBackendSpec(
+        name="openai",
+        kind="http",
+        default_model=DEFAULT_MODELS["openai"],
+        cost_basis="metered",
+        credential_source=f"env:OPENAI_API_KEY|authinfo:{OPENAI_HOST}",
+        auth_host=OPENAI_HOST,
+        env_vars=("OPENAI_API_KEY",),
+        usd_per_char=0.0000006,
+        privacy_for_tier=_paid_limited_privacy,
+    ),
+}
 
 PREP_USD_PER_CHAR: dict[str, float] = {
-    "gemini": 0.0000005,
-    "groq": 0.0000003,
+    name: spec.usd_per_char for name, spec in BACKEND_SPECS.items() if spec.usd_per_char > 0.0
 }
 
 
-def estimate_prep_usd(backend: str, chars: int) -> float:
-    """Conservative USD estimate for metered API preparation backends."""
+def backend_spec(backend: str) -> PrepBackendSpec:
+    """Look up the ``PrepBackendSpec`` for ``backend`` (resolving aliases)."""
     canonical = resolve_backend(backend)
-    rate = PREP_USD_PER_CHAR.get(canonical, 0.0)
+    if canonical not in BACKEND_SPECS:
+        raise ValueError(f"unknown preparation backend: {backend}")
+    return BACKEND_SPECS[canonical]
+
+
+def backend_cost_basis(backend: str, *, declared_tier: str = "unknown") -> str:
+    """Return usage-ledger cost basis for a preparation backend."""
+    canonical = resolve_backend(backend)
+    if canonical in {"", "none", "deterministic"}:
+        return "local"
+    spec = BACKEND_SPECS.get(canonical)
+    if spec is None:
+        return "metered"
+    return spec.effective_cost_basis(declared_tier)
+
+
+def estimate_prep_usd(backend: str, chars: int, *, declared_tier: str = "unknown") -> float:
+    """Conservative USD estimate for metered API preparation backends."""
+    if declared_tier == "free":
+        return 0.0
+    canonical = resolve_backend(backend)
+    spec = BACKEND_SPECS.get(canonical)
+    rate = spec.usd_per_char if spec is not None else 0.0
     return max(0, chars) * rate
 
 
 def backend_privacy_claims(backend: str, *, declared_tier: str = "unknown") -> dict[str, str]:
     """Return baseline privacy claims for a preparation backend."""
     canonical = resolve_backend(backend)
-    if canonical in {"none", "deterministic"}:
+    if canonical in {"", "none", "deterministic"}:
         return {"training": "none", "retention": "zero"}
-    if canonical in HARNESS_COMMANDS:
+    spec = BACKEND_SPECS.get(canonical)
+    if spec is None:
         return {"training": "unknown", "retention": "unknown"}
-    if canonical == "gemini":
-        if declared_tier in {"paid", "zdr_enterprise"}:
-            return {"training": "none", "retention": "limited"}
-        if declared_tier == "free":
-            return {"training": "allowed", "retention": "retained"}
-        return {"training": "unknown", "retention": "unknown"}
-    if canonical == "groq":
-        if declared_tier in {"paid", "zdr_enterprise"}:
-            return {"training": "none", "retention": "limited"}
-        return {"training": "unknown", "retention": "unknown"}
-    return {"training": "unknown", "retention": "unknown"}
+    return spec.privacy_claims(declared_tier)
 
 
 def _run_process(
@@ -214,7 +410,7 @@ class CLIProvider:
         return clean(output)
 
 
-def pi(text: str, model: str, timeout: float) -> str:
+def pi(text: str, model: str, timeout: float) -> PrepOutput:
     arguments = (
         "--print", "--no-tools", "--no-context-files", "--no-skills",
         "--no-extensions", "--no-mcp", "--no-prompt-templates", "--no-session",
@@ -222,7 +418,47 @@ def pi(text: str, model: str, timeout: float) -> str:
     )
     if model:
         arguments += ("--model", model)
-    return CLIProvider("pi", (*arguments, "--", INSTRUCTION)).prepare(text, timeout)
+    return PrepOutput(text=CLIProvider("pi", (*arguments, "--", INSTRUCTION)).prepare(text, timeout))
+
+
+def claude(text: str, model: str, timeout: float) -> PrepOutput:
+    executable = shutil.which("claude")
+    if not executable:
+        raise FileNotFoundError("claude is required for preparation")
+    arguments = [
+        executable,
+        "--print",
+        "--output-format",
+        "json",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--system-prompt",
+        HARNESS_SYSTEM_PROMPT,
+    ]
+    if model:
+        arguments.extend(["--model", model])
+    arguments.extend(["--", INSTRUCTION])
+    with tempfile.TemporaryDirectory(prefix="fari-claude-") as directory:
+        returncode, output = _run_process(arguments, text, timeout, cwd=directory)
+    if returncode:
+        raise ValueError(f"claude preparation exited with status {returncode}")
+    session_ref: str | None = None
+    try:
+        parsed = json.loads(output)
+    except json.JSONDecodeError:
+        return PrepOutput(text=clean(output))
+    if not isinstance(parsed, dict):
+        raise ValueError("claude returned an unexpected response")
+    sid = parsed.get("session_id")
+    if isinstance(sid, str) and sid:
+        session_ref = sid
+    if parsed.get("is_error"):
+        raise _PrepInvocationError("claude preparation reported an error", session_ref=session_ref)
+    response = parsed.get("result")
+    if not isinstance(response, str):
+        raise _PrepInvocationError("claude returned an unexpected response", session_ref=session_ref)
+    return PrepOutput(text=clean(response), session_ref=session_ref)
 
 
 def _antigravity_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -280,36 +516,7 @@ def _parse_antigravity_stream(output: str) -> tuple[str | None, dict[str, object
     return conversation_id, result
 
 
-def _cleanup_antigravity_conversation(
-    executable: str,
-    conversation_id: str,
-    env: dict[str, str],
-) -> None:
-    """Best-effort removal of an ephemeral headless Antigravity conversation."""
-    # Concurrent deletes race on agy's SQLite summary index, so serialize them.
-    with _ANTIGRAVITY_CLEANUP_LOCK:
-        try:
-            with subprocess.Popen(
-                [executable, "conversations", "clean", "--yes", conversation_id],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=env,
-                start_new_session=True,
-            ) as process:
-                try:
-                    process.wait(timeout=ANTIGRAVITY_CLEANUP_TIMEOUT)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    process.wait()
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-
-def antigravity(text: str, model: str, timeout: float) -> str:
+def antigravity(text: str, model: str, timeout: float) -> PrepOutput:
     executable = shutil.which("agy")
     if not executable:
         raise FileNotFoundError("agy is required for preparation")
@@ -334,35 +541,85 @@ def antigravity(text: str, model: str, timeout: float) -> str:
     payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
     env = _antigravity_env()
     conversation_id: str | None = None
-    try:
-        with tempfile.TemporaryDirectory(prefix="fari-agy-") as directory:
-            try:
-                returncode, output = _run_process(
-                    arguments,
-                    payload,
-                    timeout,
-                    cwd=directory,
-                    env=env,
-                )
-            except subprocess.TimeoutExpired as error:
-                if isinstance(error.output, str):
-                    conversation_id, _ = _parse_antigravity_stream(error.output)
-                raise
-        conversation_id, result = _parse_antigravity_stream(output)
+    with tempfile.TemporaryDirectory(prefix="fari-agy-") as directory:
+        try:
+            returncode, output = _run_process(
+                arguments,
+                payload,
+                timeout,
+                cwd=directory,
+                env=env,
+            )
+        except subprocess.TimeoutExpired as error:
+            if isinstance(error.output, str):
+                conversation_id, _ = _parse_antigravity_stream(error.output)
+            raise _PrepInvocationError(str(error), session_ref=conversation_id) from error
+    conversation_id, result = _parse_antigravity_stream(output)
+    if returncode:
+        raise _PrepInvocationError(
+            f"agy preparation exited with status {returncode}",
+            session_ref=conversation_id,
+        )
+    if result is None:
+        raise _PrepInvocationError(
+            "agy returned an unexpected response",
+            session_ref=conversation_id,
+        )
+    status = result.get("status")
+    if status != "SUCCESS":
+        raise _PrepInvocationError(
+            f"agy preparation ended with status {status or 'unknown'}",
+            session_ref=conversation_id,
+        )
+    response = result.get("response")
+    if not isinstance(response, str):
+        raise _PrepInvocationError(
+            "agy returned an unexpected response",
+            session_ref=conversation_id,
+        )
+    return PrepOutput(text=clean(response), session_ref=conversation_id)
+
+
+def codex(text: str, model: str, timeout: float) -> PrepOutput:
+    executable = shutil.which("codex")
+    if not executable:
+        raise FileNotFoundError("codex is required for preparation")
+    with tempfile.TemporaryDirectory(prefix="fari-prep-") as directory:
+        root = Path(directory)
+        schema_path = root / "schema.json"
+        output_path = root / "output.json"
+        schema_path.write_text(json.dumps(TEXT_SCHEMA), encoding="utf-8")
+        command = [executable, "exec"]
+        if model:
+            command.extend(["-m", model])
+        command.extend(
+            [
+                "-c",
+                'model_reasoning_effort="low"',
+                "--ephemeral",
+                "--ignore-user-config",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "read-only",
+                "--output-schema",
+                str(schema_path),
+                "--output-last-message",
+                str(output_path),
+                INSTRUCTION,
+            ]
+        )
+        returncode, _ = _run_process(command, text, timeout)
         if returncode:
-            raise ValueError(f"agy preparation exited with status {returncode}")
-        if result is None:
-            raise ValueError("agy returned an unexpected response")
-        status = result.get("status")
-        if status != "SUCCESS":
-            raise ValueError(f"agy preparation ended with status {status or 'unknown'}")
-        response = result.get("response")
-        if not isinstance(response, str):
-            raise ValueError("agy returned an unexpected response")
-        return clean(response)
-    finally:
-        if conversation_id:
-            _cleanup_antigravity_conversation(executable, conversation_id, env)
+            raise ValueError(f"codex preparation exited with status {returncode}")
+        try:
+            result = json.loads(output_path.read_text(encoding="utf-8"))
+            return PrepOutput(text=clean(result["text"]))
+        except (KeyError, TypeError) as error:
+            raise ValueError("Codex returned an unexpected response") from error
+
+
+# Backwards-compatible alias for direct imports.
+luna = codex
 
 
 def credential(host: str) -> str:
@@ -374,26 +631,22 @@ def credential(host: str) -> str:
     path = Path(os.environ.get("AUTHINFO", Path.home() / ".authinfo"))
     if not path.exists():
         raise FileNotFoundError(f"{path} is required for {host} preparation")
-    pattern = re.compile(
-        rf"machine\s+{re.escape(host)}\s+login\s+\S+\s+password\s+(\S+)"
-    )
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("#"):
-            continue
-        match = pattern.search(stripped)
-        if match:
-            return match.group(1)
-    raise FileNotFoundError(f"no '{host}' entry in {path}")
+    found = credentials.authinfo_credential(host, authinfo_path=path)
+    if not found:
+        raise FileNotFoundError(f"no '{host}' entry in {path}")
+    return found
 
 
-def edit_ratio(source: str, candidate: str) -> float:
-    before = "".join(source.split())
-    after = "".join(candidate.split())
-    if not before:
-        return 0.0 if not after else 1.0
-    similarity = difflib.SequenceMatcher(None, before, after, autojunk=False).ratio()
-    return 1.0 - similarity
+def _resolve_http_key(backend: str, api_key: str | None) -> str:
+    """Resolve an HTTP backend key env-first, then ~/.authinfo."""
+    if api_key is not None:
+        return api_key
+    spec = BACKEND_SPECS[backend]
+    for var in spec.env_vars:
+        val = os.environ.get(var, "").strip()
+        if val:
+            return val
+    return credential(spec.auth_host)
 
 
 def _post(url: str, body: dict, headers: dict[str, str], timeout: float) -> dict:
@@ -411,12 +664,23 @@ def _post(url: str, body: dict, headers: dict[str, str], timeout: float) -> dict
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", errors="replace")[:200]
+        raw_detail = error.read().decode("utf-8", errors="replace")
+        detail = " ".join(raw_detail.split())[:200]
         raise ValueError(f"request failed ({error.code}): {detail}") from error
 
 
+def _extract_json_text(content: str, label: str) -> str:
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{label} returned invalid JSON") from error
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("text"), str):
+        raise ValueError(f"{label} returned an unexpected response")
+    return clean(parsed["text"])
+
+
 def groq(text: str, model: str, timeout: float, *, api_key: str | None = None) -> str:
-    key = api_key if api_key is not None else (os.environ.get("GROQ_API_KEY", "").strip() or credential(GROQ_HOST))
+    key = _resolve_http_key("groq", api_key)
     payload = _post(
         GROQ_ENDPOINT,
         {
@@ -445,21 +709,13 @@ def groq(text: str, model: str, timeout: float, *, api_key: str | None = None) -
     )
     try:
         content = payload["choices"][0]["message"]["content"]
-        return clean(json.loads(content)["text"])
     except (KeyError, IndexError, TypeError) as error:
         raise ValueError("Groq returned an unexpected response") from error
+    return _extract_json_text(content, "Groq")
 
 
 def gemini(text: str, model: str, timeout: float, *, api_key: str | None = None) -> str:
-    key = (
-        api_key
-        if api_key is not None
-        else (
-            os.environ.get("GEMINI_API_KEY", "").strip()
-            or os.environ.get("GOOGLE_API_KEY", "").strip()
-            or credential(GEMINI_HOST)
-        )
-    )
+    key = _resolve_http_key("gemini", api_key)
     payload = _post(
         f"https://{GEMINI_HOST}/v1beta/models/{model}:generateContent?key={key}",
         {
@@ -483,75 +739,96 @@ def gemini(text: str, model: str, timeout: float, *, api_key: str | None = None)
     )
     try:
         content = payload["candidates"][0]["content"]["parts"][0]["text"]
-        return clean(json.loads(content)["text"])
     except (KeyError, IndexError, TypeError) as error:
         raise ValueError("Gemini returned an unexpected response") from error
+    return _extract_json_text(content, "Gemini")
 
 
-def luna(text: str, model: str, timeout: float) -> str:
-    codex = shutil.which("codex")
-    if not codex:
-        raise FileNotFoundError("codex is required for Luna preparation")
-    with tempfile.TemporaryDirectory(prefix="fari-prep-") as directory:
-        root = Path(directory)
-        schema_path = root / "schema.json"
-        output_path = root / "output.json"
-        schema_path.write_text(json.dumps(TEXT_SCHEMA), encoding="utf-8")
-        returncode, _ = _run_process(
-            [
-                codex,
-                "exec",
-                "-m",
-                model,
-                "-c",
-                'model_reasoning_effort="low"',
-                "--ephemeral",
-                "--ignore-user-config",
-                "--skip-git-repo-check",
-                "--sandbox",
-                "read-only",
-                "--output-schema",
-                str(schema_path),
-                "--output-last-message",
-                str(output_path),
-                INSTRUCTION,
+def openrouter(text: str, model: str, timeout: float, *, api_key: str | None = None) -> str:
+    key = _resolve_http_key("openrouter", api_key)
+    payload = _post(
+        OPENROUTER_ENDPOINT,
+        {
+            "model": model,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "provider": {"zdr": True, "data_collection": "deny"},
+            "max_tokens": max(1024, len(text)),
+            "messages": [
+                {
+                    "role": "system",
+                    "content": f'{INSTRUCTION} Return JSON of the form {{"text": ...}}.',
+                },
+                {"role": "user", "content": text},
             ],
-            text,
-            timeout,
-        )
-        if returncode:
-            raise ValueError(f"codex preparation exited with status {returncode}")
-        try:
-            result = json.loads(output_path.read_text(encoding="utf-8"))
-            return clean(result["text"])
-        except (KeyError, TypeError) as error:
-            raise ValueError("Codex returned an unexpected response") from error
+        },
+        {"Authorization": f"Bearer {key}", "X-Title": "fari"},
+        timeout,
+    )
+    try:
+        content = payload["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as error:
+        raise ValueError("OpenRouter returned an unexpected response") from error
+    return _extract_json_text(content, "OpenRouter")
 
 
-CORRECTORS = {
-    "groq": groq,
-    "gemini": gemini,
-    "luna": luna,
-    "pi": pi,
+def openai(text: str, model: str, timeout: float, *, api_key: str | None = None) -> str:
+    key = _resolve_http_key("openai", api_key)
+    payload = _post(
+        OPENAI_ENDPOINT,
+        {
+            "model": model,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "max_completion_tokens": max(1024, len(text)),
+            "messages": [
+                {
+                    "role": "system",
+                    "content": f'{INSTRUCTION} Return JSON of the form {{"text": ...}}.',
+                },
+                {"role": "user", "content": text},
+            ],
+        },
+        {"Authorization": f"Bearer {key}"},
+        timeout,
+    )
+    try:
+        content = payload["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as error:
+        raise ValueError("OpenAI returned an unexpected response") from error
+    return _extract_json_text(content, "OpenAI")
+
+
+CORRECTORS: dict[str, Callable[..., str | PrepOutput]] = {
     "antigravity": antigravity,
+    "codex": codex,
+    "claude": claude,
+    "pi": pi,
+    "gemini": gemini,
+    "groq": groq,
+    "openrouter": openrouter,
+    "openai": openai,
 }
 
 
 def available(backend: str) -> bool:
     """Report whether ``backend`` has the credential or command it needs."""
-    backend = resolve_backend(backend)
-    if backend == "none":
+    canonical = resolve_backend(backend)
+    if canonical in {"", "none"}:
         return True
-    command = HARNESS_COMMANDS.get(backend)
-    if command is not None:
-        return shutil.which(command) is not None
-    if backend not in CORRECTORS:
+    spec = BACKEND_SPECS.get(canonical)
+    if spec is None:
         return False
-    host = GROQ_HOST if backend == "groq" else GEMINI_HOST
+    if spec.kind == "cli":
+        return shutil.which(spec.command) is not None
     try:
-        credential(host)
+        credentials.resolve_credential(
+            spec.name,
+            auth_host=spec.auth_host,
+            env_vars=spec.env_vars,
+        )
         return True
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
@@ -561,21 +838,25 @@ def _call_corrector(
     resolved_model: str,
     timeout: float,
     api_key: str | None = None,
-) -> str:
+) -> PrepOutput:
     fn = CORRECTORS[backend]
     if api_key is not None and "api_key" in inspect.signature(fn).parameters:
-        return fn(baseline, resolved_model, timeout, api_key=api_key)
-    return fn(baseline, resolved_model, timeout)
+        raw = fn(baseline, resolved_model, timeout, api_key=api_key)
+    else:
+        raw = fn(baseline, resolved_model, timeout)
+    if isinstance(raw, PrepOutput):
+        return raw
+    return PrepOutput(text=str(raw))
 
 
 def _correct(
     baseline: str,
     backend: str,
     model: str,
-    max_edit_ratio: float,
     timeout: float,
     *,
     api_key: str | None = None,
+    declared_tier: str = "unknown",
     budget_hook: Callable[[str, int], Callable[[float], None]] | None = None,
 ) -> Preparation:
     resolved_model = model or DEFAULT_MODELS.get(backend, "")
@@ -584,105 +865,79 @@ def _correct(
         settle = budget_hook(backend, len(baseline))
     settled = False
     try:
-        candidate = _call_corrector(backend, baseline, resolved_model, timeout, api_key=api_key)
+        output = _call_corrector(backend, baseline, resolved_model, timeout, api_key=api_key)
         if settle is not None:
-            settle(estimate_prep_usd(backend, len(baseline)))
+            settle(estimate_prep_usd(backend, len(baseline), declared_tier=declared_tier))
             settled = True
     finally:
         if settle is not None and not settled:
             settle(0.0)
+    candidate = output.text
     if not candidate.strip():
-        raise ValueError(f"{backend} returned empty text")
-    ratio = edit_ratio(baseline, candidate)
-    units = {"input_chars": len(baseline), "output_chars": len(candidate)}
-    if ratio > max_edit_ratio:
-        return Preparation(
-            baseline,
-            backend,
-            "deterministic",
-            False,
-            ratio,
-            f"{backend} edit ratio {ratio:.4f} exceeded {max_edit_ratio:.4f}",
-            model=resolved_model,
-            usage_units=units,
+        raise _PrepInvocationError(
+            f"{backend} returned empty text",
+            session_ref=output.session_ref,
         )
+    units = {"input_chars": len(baseline), "output_chars": len(candidate), **output.usage_units}
     return Preparation(
-        candidate,
-        backend,
-        backend,
-        True,
-        ratio,
+        text=candidate,
+        requested_backend=backend,
+        applied_backend=backend,
+        accepted=True,
         model=resolved_model,
         usage_units=units,
+        session_ref=output.session_ref,
     )
 
 
 def prepare(
     text: str,
     backend: str,
-    model: str,
+    model: str = "",
     should_unwrap: bool = True,
-    max_edit_ratio: float = 0.02,
     timeout: float = 60.0,
-    fallback_backend: str = "none",
-    fallback_model: str = "",
     *,
     api_keys: dict[str, str] | None = None,
+    declared_tiers: dict[str, str] | None = None,
     budget_hook: Callable[[str, int], Callable[[float], None]] | None = None,
 ) -> Preparation:
-    """Prepare one chunk, degrading through the fallback to exact text."""
-    backend = resolve_backend(backend)
-    fallback_backend = resolve_backend(fallback_backend)
+    """Prepare one chunk in a single pass, degrading to deterministic text on failure."""
+    canonical = resolve_backend(backend)
     baseline = unwrap(text) if should_unwrap else clean(text)
-    if backend == "none":
-        return Preparation(baseline, backend, "deterministic", True, 0.0)
-    if backend not in CORRECTORS:
+    if not canonical or canonical == "none":
+        return Preparation(baseline, "none", "deterministic", True)
+    if canonical not in CORRECTORS:
         raise ValueError(f"unknown preparation backend: {backend}")
     keys = api_keys or {}
+    tiers = declared_tiers or {}
+    resolved_model = model or DEFAULT_MODELS.get(canonical, "")
     try:
         return _correct(
             baseline,
-            backend,
+            canonical,
             model,
-            max_edit_ratio,
             timeout,
-            api_key=keys.get(backend),
+            api_key=keys.get(canonical),
+            declared_tier=tiers.get(canonical, "unknown"),
             budget_hook=budget_hook,
         )
     except RETRIABLE as error:
-        primary = str(error)
-    if fallback_backend in CORRECTORS and fallback_backend != backend:
-        try:
-            result = _correct(
-                baseline,
-                fallback_backend,
-                fallback_model,
-                max_edit_ratio,
-                timeout,
-                api_key=keys.get(fallback_backend),
-                budget_hook=budget_hook,
-            )
-        except RETRIABLE as error:
-            return Preparation(
-                baseline, backend, "deterministic", False, 0.0, f"{primary}; {error}"
-            )
+        session_ref = getattr(error, "session_ref", None)
         return Preparation(
-            result.text,
-            backend,
-            result.applied_backend,
-            result.accepted,
-            result.edit_ratio,
-            primary,
-            model=result.model,
-            usage_units=result.usage_units,
+            text=baseline,
+            requested_backend=canonical,
+            applied_backend="deterministic",
+            accepted=False,
+            error=str(error),
+            model=resolved_model,
+            session_ref=session_ref if isinstance(session_ref, str) else None,
         )
-    return Preparation(baseline, backend, "deterministic", False, 0.0, primary)
 
 
 def prepare_stream(
     chunks: Iterable[str],
     backend: str,
-    model: str,
+    model: str = "",
     concurrency: int = 3,
     max_in_flight: int | None = None,
     **options: object,
@@ -695,10 +950,10 @@ def prepare_stream(
     never sent to a paid or rate-limited preparation backend.
     """
     source = iter(chunks)
-    backend = resolve_backend(backend)
-    if backend == "none":
+    canonical = resolve_backend(backend)
+    if not canonical or canonical == "none":
         for chunk in source:
-            yield prepare(chunk, backend, model, **options)  # type: ignore[arg-type]
+            yield prepare(chunk, "none", model, **options)  # type: ignore[arg-type]
         return
     window = max(1, concurrency if max_in_flight is None else min(concurrency, max_in_flight))
     pool = concurrent.futures.ThreadPoolExecutor(window, "fari-prep")
@@ -719,7 +974,7 @@ def prepare_stream(
                     return
                 if stop.is_set():
                     return
-                future = pool.submit(prepare, chunk, backend, model, **options)  # type: ignore[arg-type]
+                future = pool.submit(prepare, chunk, canonical, model, **options)  # type: ignore[arg-type]
                 ready.put(("future", future))
         except BaseException as exc:  # noqa: BLE001
             ready.put(("error", exc))

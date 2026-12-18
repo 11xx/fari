@@ -18,17 +18,13 @@ DEFAULT_IDLE_TIMEOUT = 600.0
 
 DEFAULTS: dict[str, dict[str, Any]] = {
     "prep": {
-        # Preparation is opt-in: the deterministic pass alone is exact and free.
-        "backend": "none",
-        # Empty lets the backend resolve its model; a value overrides it.
+        # Preparation is opt-in: deterministic speech cleanup always runs.
+        "enabled": False,
+        # Backend used when preparation is enabled (e.g. antigravity, groq, gemini).
+        "backend": "",
+        # Empty lets the backend resolve its default model; a value overrides it.
         "model": "",
-        # Groq's on-demand tier caps tokens per minute, so a long document can
-        # exhaust it mid-run. Flash-Lite is slower and dearer but did not fail a
-        # single trial, which makes it the right thing to finish a run on.
-        "fallback_backend": "gemini",
-        "fallback_model": "",
         "unwrap": True,
-        "max_edit_ratio": 0.02,
         "chunk_chars": 2400,
         "first_chunk_chars": 600,
         "concurrency": 3,
@@ -46,6 +42,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         # fast one wants to listen — generating faster speech changes how words
         # are pronounced, and the retained recording inherits it.
         "gen_voice": "af_heart",
+        # Per-route voice overrides: [speech.voices] "<route>" = "<voice>".
+        "voices": {},
         "gen_speed": 1.0,
         "gen_lang": "a",
         "gen_device": "cpu",
@@ -117,6 +115,7 @@ NESTED_SECTIONS: dict[str, dict[str, Any]] = {
         "style": "",
         "gen_speed": 1.0,
         "speed": 1.0,
+        "prep_enabled": False,
         "prep_backend": "",
         "prep_model": "",
         "zdr": True,
@@ -154,6 +153,15 @@ def variable(section: str, key: str) -> str:
 def coerce(section: str, key: str, value: Any, default: Any) -> Any:
     """Return ``value`` as the type ``default`` establishes for the setting."""
     name = f"{section}.{key}"
+    if isinstance(default, dict):
+        if not isinstance(value, dict):
+            raise ValueError(f"{name} must be a table, not {value!r}")
+        coerced: dict[str, str] = {}
+        for subkey, subval in value.items():
+            if isinstance(subval, (dict, list)):
+                raise ValueError(f"{name}.{subkey} must be text, not {subval!r}")
+            coerced[str(subkey)] = str(subval)
+        return coerced
     if isinstance(default, bool):
         if isinstance(value, bool):
             return value
@@ -187,7 +195,14 @@ def merge(config: dict[str, dict[str, Any]], section: str, values: dict[str, Any
         names = ", ".join(sorted(unknown))
         raise ValueError(f"unknown {section} configuration: {names}")
     for key, value in values.items():
-        config[section][key] = coerce(section, key, value, DEFAULTS[section][key])
+        default = DEFAULTS[section][key]
+        coerced = coerce(section, key, value, default)
+        if isinstance(default, dict):
+            merged = dict(config[section].get(key) or {})
+            merged.update(coerced)
+            config[section][key] = merged
+        else:
+            config[section][key] = coerced
 
 
 def merge_nested(
@@ -225,7 +240,9 @@ def from_file(config: dict[str, Any], path: Path) -> None:
 def from_environment(config: dict[str, Any], environ: dict[str, str]) -> None:
     """Apply ``FARI_<SECTION>_<KEY>`` variables, one setting each."""
     for section, defaults in DEFAULTS.items():
-        for key in defaults:
+        for key, default in defaults.items():
+            if isinstance(default, dict):
+                continue
             value = environ.get(variable(section, key))
             if value is not None:
                 merge(config, section, {key: value})
@@ -244,8 +261,13 @@ def apply_setup(config: dict[str, Any], setup_name: str) -> None:
     prep_cfg = config["prep"]
     if entry.get("route"):
         speech["route"] = str(entry["route"])
+    target_route = str(speech.get("route") or "local:kokoro") or "local:kokoro"
     if entry.get("voice"):
-        speech["gen_voice"] = str(entry["voice"])
+        voice = str(entry["voice"])
+        speech["gen_voice"] = voice
+        voices_map = dict(speech.get("voices") or {})
+        voices_map[target_route] = voice
+        speech["voices"] = voices_map
     if entry.get("lang"):
         speech["gen_lang"] = str(entry["lang"])
     if entry.get("style"):
@@ -255,7 +277,19 @@ def apply_setup(config: dict[str, Any], setup_name: str) -> None:
     if "speed" in entry:
         speech["speed"] = float(entry["speed"])
     if entry.get("prep_backend"):
-        prep_cfg["backend"] = str(entry["prep_backend"])
+        new_backend = str(entry["prep_backend"]).strip()
+        if new_backend == "none":
+            prep_cfg["enabled"] = False
+            prep_cfg["backend"] = "none"
+        else:
+            prev_backend = str(prep_cfg.get("backend", "")).strip()
+            if prev_backend and prev_backend != new_backend and not entry.get("prep_model"):
+                prep_cfg["model"] = ""
+            prep_cfg["backend"] = new_backend
+            if "prep_enabled" not in entry:
+                prep_cfg["enabled"] = True
+    if "prep_enabled" in entry:
+        prep_cfg["enabled"] = bool(entry["prep_enabled"])
     if entry.get("prep_model"):
         prep_cfg["model"] = str(entry["prep_model"])
     if "zdr" in entry:

@@ -74,12 +74,11 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
         config.apply_setup(configured, setup_name)
         configured.setdefault("routing", dict(config.DEFAULTS["routing"]))["setup"] = ""
 
+    prev_prep_backend = prep.resolve_backend(str(configured.get("prep", {}).get("backend", "")))
     overrides = {
         "prep": {
-            "backend": args.prep,
             "model": args.prep_model,
             "unwrap": args.unwrap,
-            "max_edit_ratio": args.max_edit_ratio,
             "chunk_chars": args.chunk_chars,
             "first_chunk_chars": args.first_chunk_chars,
             "max_in_flight": args.prep_max_in_flight,
@@ -122,6 +121,26 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
             if value is not None:
                 configured[section][key] = value
 
+    prep_cfg = configured["prep"]
+    if args.prep_backend is not None:
+        if args.prep_backend == "none":
+            prep_cfg["enabled"] = False
+            prep_cfg["backend"] = "none"
+        else:
+            if prev_prep_backend and prev_prep_backend != args.prep_backend and args.prep_model is None:
+                prep_cfg["model"] = ""
+            prep_cfg["backend"] = args.prep_backend
+            if args.prep_enabled is None:
+                prep_cfg["enabled"] = True
+    if args.prep_enabled is not None:
+        prep_cfg["enabled"] = args.prep_enabled
+
+    if args.gen_voice is not None:
+        active_route = str(configured["speech"].get("route") or "local:kokoro") or "local:kokoro"
+        voices_map = dict(configured["speech"].get("voices") or {})
+        voices_map[active_route] = args.gen_voice
+        configured["speech"]["voices"] = voices_map
+
 
 def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
     source_text = " ".join(args.words) if args.words else stream_input(args.input)
@@ -144,7 +163,8 @@ def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> in
         if owned_emitter and emitter is not None:
             emitter.close()
     for message in result.fallbacks:
-        print(f"fari: preparation fell back: {message}", file=sys.stderr)
+        one_line = " ".join(str(message).split())
+        print(f"fari: preparation failed, using deterministic text: {one_line}", file=sys.stderr)
     for message in result.notices:
         print(f"fari: {message}", file=sys.stderr)
     if args.json:
@@ -372,7 +392,12 @@ def voices_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
             if item.get("id") == spec.model:
                 for mod in item.get("output_modalities", []):
                     params = mod.get("supported_parameters", {}) if isinstance(mod, dict) else {}
-                    found = params.get("voice", {}).get("enum") if isinstance(params.get("voice"), dict) else None
+                    voice_spec = params.get("voice")
+                    found = (
+                        voice_spec.get("values") or voice_spec.get("enum")
+                        if isinstance(voice_spec, dict)
+                        else None
+                    )
                     if isinstance(found, list) and found:
                         voices = [str(v) for v in found]
                         break
@@ -549,8 +574,8 @@ def control_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
 
 def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     prep_config = configured["prep"]
-    backend = prep.resolve_backend(str(prep_config["backend"]))
-    fallback = prep.resolve_backend(str(prep_config["fallback_backend"]))
+    prep_enabled = bool(prep_config.get("enabled", False))
+    backend = prep.resolve_backend(str(prep_config.get("backend", ""))) or "none"
     interpreter = synth.interpreter(str(configured["daemon"]["python"]))
     cover = _cover(str(configured["speech"]["cover"]))
     report = runtime.inspect(interpreter, configured["speech"])
@@ -561,9 +586,23 @@ def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     expired_promos = [r.route for r in routes.values() if r.promo_expired(today)]
 
     key_warnings: list[str] = []
-    for provider, entry in (configured.get("keys") or {}).items():
-        host = next((r.auth_host for r in routes.values() if r.provider == provider and r.auth_host), "")
-        envs = next((r.env_vars for r in routes.values() if r.provider == provider and r.env_vars), ())
+    for key_name, entry in (configured.get("keys") or {}).items():
+        provider = key_name
+        host = ""
+        envs: tuple[str, ...] = ()
+        for r in routes.values():
+            if r.provider == key_name or (r.auth_host and r.auth_host == key_name):
+                provider = r.provider
+                host = r.auth_host
+                envs = r.env_vars
+                break
+        if not host:
+            for spec in prep.BACKEND_SPECS.values():
+                if spec.kind == "http" and (spec.name == key_name or spec.auth_host == key_name):
+                    provider = spec.name
+                    host = spec.auth_host
+                    envs = spec.env_vars
+                    break
         try:
             cred = credentials.resolve_credential(
                 provider,
@@ -574,11 +613,13 @@ def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
             if cred.tier_warning:
                 key_warnings.append(cred.tier_warning)
         except ValueError as err:
-            key_warnings.append(f"[keys.{provider}]: {err}")
+            key_warnings.append(f"[keys.{key_name}]: {err}")
 
     player_name, player_ok, player_detail = playback_mod.active_player_status(
         str(configured["speech"].get("player", "auto"))
     )
+    prep_required = prep_enabled
+    prep_ok = prep.available(backend) if backend != "none" else (not prep_enabled)
     checks = [
         ("synthesis interpreter", interpreter is not None, True),
         ("synthesis runtime and Kokoro assets", "error" not in report, True),
@@ -593,18 +634,14 @@ def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
             shutil.which("ffmpeg") is not None,
             False,
         ),
-        (f"prep backend: {backend}", prep.available(backend), backend != "none"),
-        (
-            f"prep fallback: {fallback}",
-            prep.available(fallback),
-            backend != "none" and fallback != "none",
-        ),
+        (f"prep backend: {backend}", prep_ok, prep_required),
         ("catalog pricing fresh", not stale_prices, False),
         ("catalog privacy claims fresh", not stale_privacy, False),
         ("configured key-tier fingerprints match", not key_warnings, False),
     ]
     print(f"config: {args.config_path}")
     print(f"route: {configured['speech'].get('route', 'local:kokoro')}")
+    print(f"prep: {'enabled' if prep_enabled else 'disabled'} ({backend})")
     print(f"zdr: {configured.get('routing', {}).get('zdr', True)}")
     print(f"interpreter: {interpreter or 'not found'}")
     print(f"socket: {synth.socket_path()}")
@@ -657,11 +694,69 @@ def paint(listing: str) -> str:
     return usage + separator + body
 
 
+def _normalize_prep_argv(args: list[str]) -> list[str]:
+    """Translate legacy ``--prep BACKEND`` / ``--prep none`` on ``speak`` subcommand.
+
+    Bare ``--prep`` and ``--no-prep`` toggle preparation using the configured
+    backend; ``--prep NAME`` (where ``NAME`` is a known backend or ``none``)
+    and ``--prep=NAME`` remain supported for callers such as ``fari-ui`` and
+    existing scripts without consuming positional words after bare ``--prep``.
+    """
+    out: list[str] = []
+    in_speak = False
+    subcommand_seen = False
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok == "--":
+            out.extend(args[i:])
+            break
+        if not subcommand_seen:
+            if tok == "--config" and i + 1 < n:
+                out.extend(args[i : i + 2])
+                i += 2
+                continue
+            if tok.startswith("-"):
+                out.append(tok)
+                i += 1
+                continue
+            subcommand_seen = True
+            in_speak = tok == "speak"
+            out.append(tok)
+            i += 1
+            continue
+        if in_speak:
+            if tok.startswith("--prep="):
+                val = tok.split("=", 1)[1]
+                if prep.resolve_backend(val) == "none":
+                    out.append("--no-prep")
+                else:
+                    out.extend(["--prep", "--prep-backend", val])
+                i += 1
+                continue
+            if tok == "--prep" and i + 1 < n and prep.is_known_backend(args[i + 1]):
+                val = args[i + 1]
+                if prep.resolve_backend(val) == "none":
+                    out.append("--no-prep")
+                else:
+                    out.extend(["--prep", "--prep-backend", val])
+                i += 2
+                continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 class Parser(argparse.ArgumentParser):
     """An ``ArgumentParser`` whose listing is set for the terminal it prints to."""
 
     def format_help(self) -> str:
         return paint(super().format_help())
+
+    def parse_known_args(self, args=None, namespace=None):  # type: ignore[override]
+        raw = list(sys.argv[1:]) if args is None else list(args)
+        return super().parse_known_args(_normalize_prep_argv(raw), namespace)
 
 
 class Help(argparse.RawDescriptionHelpFormatter):
@@ -758,14 +853,26 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
     preparation = parser.add_argument_group("preparation")
     preparation.add_argument(
         "--prep",
+        action=argparse.BooleanOptionalAction,
+        dest="prep_enabled",
+        default=None,
+        help=about(
+            "prep",
+            "enabled",
+            "enable model preparation after deterministic cleanup "
+            "(--prep BACKEND also selects a backend; --prep none disables)",
+        ),
+    )
+    active_backends = ", ".join(b for b in prep.BACKENDS if b != "none")
+    preparation.add_argument(
+        "--prep-backend",
         type=prep.resolve_backend,
         choices=prep.BACKENDS,
-        metavar="BACKEND",
+        metavar="NAME",
         help=about(
             "prep",
             "backend",
-            f"preparation capability provider, one of {', '.join(prep.BACKENDS)} "
-            "(agy aliases antigravity); none keeps the exact deterministic text",
+            f"preparation backend ({active_backends}; agy aliases antigravity, luna aliases codex)",
         ),
     )
     preparation.add_argument(
@@ -778,16 +885,6 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
         action=argparse.BooleanOptionalAction,
         default=None,
         help=about("prep", "unwrap", "remove visual line wraps, keeping paragraph breaks"),
-    )
-    preparation.add_argument(
-        "--max-edit-ratio",
-        type=float,
-        metavar="RATIO",
-        help=about(
-            "prep",
-            "max_edit_ratio",
-            "discard a preparation that drifts further than this from the exact text",
-        ),
     )
     preparation.add_argument(
         "--chunk-chars",
@@ -846,7 +943,7 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
         "--voice",
         dest="gen_voice",
         metavar="NAME",
-        help=about("speech", "gen_voice", "Kokoro voice"),
+        help=about("speech", "gen_voice", "voice name for the active route"),
     )
     generation.add_argument(
         "--gen-speed",
@@ -1293,7 +1390,7 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
 def _speech_defaults() -> dict[str, Any]:
     """Neutral values so shared override folding works for every subcommand."""
     return {
-        "prep": None, "prep_model": None, "unwrap": None, "max_edit_ratio": None,
+        "prep_enabled": None, "prep_backend": None, "prep_model": None, "unwrap": None,
         "chunk_chars": None, "first_chunk_chars": None, "prep_max_in_flight": None,
         "setup": None, "route": None, "style": None, "clip": None, "gen_voice": None,
         "gen_speed": None, "gen_lang": None, "gen_device": None,

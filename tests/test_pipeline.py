@@ -124,8 +124,8 @@ def test_a_fallback_is_recorded_against_the_chunk_that_caused_it(setup, monkeypa
     from fari import credentials
 
     configured, _ = setup
+    configured["prep"]["enabled"] = True
     configured["prep"]["backend"] = "groq"
-    configured["prep"]["fallback_backend"] = "none"
     configured["routing"]["zdr"] = False
     monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
     configured["keys"] = {
@@ -145,14 +145,45 @@ def test_a_fallback_is_recorded_against_the_chunk_that_caused_it(setup, monkeypa
 @pytest.mark.parametrize("backend", ("pi", "antigravity"))
 def test_harness_preparation_is_recorded_with_chunk_timings(setup, monkeypatch, backend):
     configured, _ = setup
-    configured["prep"].update(backend=backend, fallback_backend="none")
+    configured["prep"].update(enabled=True, backend=backend)
     configured["routing"]["allow_subscription_cli"] = True
-    monkeypatch.setitem(prep.CORRECTORS, backend, lambda text, model, timeout: text)
+    monkeypatch.setitem(
+        prep.CORRECTORS,
+        backend,
+        lambda text, model, timeout: prep.PrepOutput(
+            text=text, session_ref="conv-persisted-42" if backend == "antigravity" else None
+        ),
+    )
     result = pipeline.speak("Some words.", configured)
     manifest = json.loads((result.run_path / "manifest.json").read_text())
     assert manifest["preparation"][0]["requested_backend"] == backend
     assert manifest["preparation"][0]["applied_backend"] == backend
     assert manifest["timings"]["first_prepared_seconds"] is not None
+    if backend == "antigravity":
+        assert manifest["preparation"][0]["session_ref"] == "conv-persisted-42"
+
+
+def test_disabled_prep_skips_configured_backend_and_runs_deterministic_cleanup(setup, monkeypatch):
+    configured, _ = setup
+    configured["prep"].update(enabled=False, backend="antigravity", model="gemini-helium")
+    # Subscription CLI is NOT opted in, yet disabled prep must succeed locally without calling it.
+    monkeypatch.setitem(
+        prep.CORRECTORS,
+        "antigravity",
+        lambda *a, **k: pytest.fail("disabled prep backend must not be invoked"),
+    )
+    result = pipeline.speak("# Heading\n\n**Bold** text from https://example.com/a/b.", configured)
+    assert "Heading" in result.speech
+    assert "Bold text from example.com." in result.speech
+    assert "**" not in result.speech
+    assert "https://" not in result.speech
+
+
+def test_enabled_prep_without_backend_is_refused(setup):
+    configured, _ = setup
+    configured["prep"].update(enabled=True, backend="")
+    with pytest.raises(ValueError, match="no prep.backend is configured"):
+        pipeline.speak("Some words.", configured)
 
 
 def test_a_failure_marks_the_run_failed(setup, monkeypatch):

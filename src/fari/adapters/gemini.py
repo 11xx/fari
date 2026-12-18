@@ -65,7 +65,11 @@ class GeminiTTSAdapter:
         return self.credential.fingerprint
 
     def cost_basis(self) -> str:
-        return "metered" if self.spec.is_metered else "local"
+        if not self.spec.is_metered:
+            return "local"
+        if self.credential.declared_tier == "free":
+            return "free-tier"
+        return "metered"
 
     def render_params(self) -> dict[str, Any]:
         return {
@@ -197,11 +201,14 @@ class GeminiTTSAdapter:
                 "input_tokens": in_tokens,
                 "output_tokens": out_tokens,
             }
-            self.last_cost_usd = self.spec.actual_usd(
-                chars=len(request.text),
-                audio_seconds=audio_seconds,
-                input_tokens=in_tokens,
-                output_tokens=out_tokens,
-            )
+            if self.credential.declared_tier == "free":
+                self.last_cost_usd = 0.0
+            else:
+                self.last_cost_usd = self.spec.actual_usd(
+                    chars=len(request.text),
+                    audio_seconds=audio_seconds,
+                    input_tokens=in_tokens,
+                    output_tokens=out_tokens,
+                )
 
         yield _stream()

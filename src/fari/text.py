@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Iterator
+from urllib.parse import urlsplit
 
 # Sentence-shaped runs: everything up to terminal punctuation with its trailing
 # quotes or brackets, or the remaining tail when a paragraph ends unpunctuated.
@@ -11,21 +12,370 @@ SENTENCE = re.compile(r".+?(?:[.!?]+[\"')\]]*(?=\s|$)|$)", re.DOTALL)
 SENTENCE_BOUNDARY = re.compile(r"[.!?]+[\"')\]]*(?=[ \t\r\n])")
 CLIP_SPEC = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smc])\s*$", re.IGNORECASE)
 
+_FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$")
+_ATX_HEADING = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
+_SETEXT_UNDERLINE = re.compile(r"^[ \t]{0,3}(?:={3,}|-{3,})[ \t]*$")
+_HR_LINE = re.compile(r"^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_REF_LINK_DEF = re.compile(r"^[ \t]{0,3}\[[^\]]+\]:[ \t]+\S.*$")
+_BLOCKQUOTE_LINE = re.compile(r"^[ \t]{0,3}>(?:[ \t]?)(.*)$")
+_UL_ITEM = re.compile(r"^[ \t]*[-*+][ \t]+(?:\[[ xX]\][ \t]+)?(.*)$")
+_OL_ITEM = re.compile(r"^[ \t]*\d{1,3}[.)][ \t]+(.*)$")
+_TABLE_SEP = re.compile(
+    r"^[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*$"
+    r"|^[ \t]*\|[ \t]*:?-{3,}:?[ \t]*\|[ \t]*$"
+)
+
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+_HTML_BR = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_INLINE_CODE = re.compile(r"(`+)(.+?)\1")
+_AUTOLINK = re.compile(r"<(https?://[^>\s]+)>")
+_BARE_URL = re.compile(r"(?<![(\w])https?://[^\s<>]+")
+_REF_LINK = re.compile(r"\[([^\]]+)\]\[[^\]]*\]")
+
+_BOLD_ITALIC_STAR = re.compile(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*")
+_BOLD_STAR = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+_ITALIC_STAR = re.compile(r"(?<!\*)\*(?=\S)(?!\*)([^*]+?)(?<=\S)\*(?!\*)")
+_BOLD_ITALIC_UNDER = re.compile(r"(?<!\w)___(?=\S)(.+?)(?<=\S)___(?!\w)")
+_BOLD_UNDER = re.compile(r"(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)")
+_ITALIC_UNDER = re.compile(r"(?<!\w)_(?=\S)(?!_)([^_]+?)(?<=\S)_(?!\w)")
+_STRIKE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
+
+_LANG_LABELS: dict[str, str] = {
+    "sh": "Shell",
+    "bash": "Bash",
+    "zsh": "Zsh",
+    "py": "Python",
+    "python": "Python",
+    "js": "JavaScript",
+    "javascript": "JavaScript",
+    "ts": "TypeScript",
+    "typescript": "TypeScript",
+    "md": "Markdown",
+    "markdown": "Markdown",
+    "json": "JSON",
+    "toml": "TOML",
+    "yaml": "YAML",
+    "yml": "YAML",
+    "html": "HTML",
+    "css": "CSS",
+    "sql": "SQL",
+    "c": "C",
+    "cpp": "C++",
+    "rust": "Rust",
+    "rs": "Rust",
+    "go": "Go",
+    "rb": "Ruby",
+    "ruby": "Ruby",
+    "text": "Text",
+    "txt": "Text",
+    "diff": "Diff",
+}
+
+
+def _url_host(url: str) -> str:
+    """Reduce an HTTP(S) URL to its hostname, preserving trailing sentence punctuation."""
+    trailing = ""
+    core = url
+    while core and core[-1] in ".,;:!?\"'":
+        trailing = core[-1] + trailing
+        core = core[:-1]
+    # Trim unmatched closing brackets/parens that belong to surrounding prose.
+    while core and core[-1] in ")]}":
+        opener = {")": "(", "]": "[", "}": "{"}[core[-1]]
+        if core.count(core[-1]) > core.count(opener):
+            trailing = core[-1] + trailing
+            core = core[:-1]
+        else:
+            break
+    host = urlsplit(core).hostname
+    if not host:
+        return url
+    return f"{host}{trailing}"
+
+
+def _replace_markdown_links(text: str) -> str:
+    """Replace ``![alt](url)`` and ``[label](url)`` with their visible text."""
+    out: list[str] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        idx = text.find("[", pos)
+        if idx < 0:
+            out.append(text[pos:])
+            break
+        is_image = idx > 0 and text[idx - 1] == "!"
+        start = idx - 1 if is_image else idx
+        # Find matching ']', allowing nested brackets inside alt/label text.
+        depth = 0
+        end_bracket = -1
+        for i in range(idx, length):
+            ch = text[i]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end_bracket = i
+                    break
+        if end_bracket < 0 or end_bracket + 1 >= length or text[end_bracket + 1] != "(":
+            out.append(text[pos : idx + 1])
+            pos = idx + 1
+            continue
+        # Find matching ')', allowing balanced parens inside URLs.
+        pdepth = 0
+        end_paren = -1
+        for i in range(end_bracket + 1, length):
+            ch = text[i]
+            if ch == "(":
+                pdepth += 1
+            elif ch == ")":
+                pdepth -= 1
+                if pdepth == 0:
+                    end_paren = i
+                    break
+        if end_paren < 0:
+            out.append(text[pos : idx + 1])
+            pos = idx + 1
+            continue
+        out.append(text[pos:start])
+        label = text[idx + 1 : end_bracket]
+        if label:
+            out.append(_replace_markdown_links(label))
+        pos = end_paren + 1
+    return "".join(out)
+
+
+def _clean_inline(line: str) -> str:
+    """Strip inline Markdown syntax while leaving plain prose untouched."""
+    if not line:
+        return line
+    # Preserve leading indentation on plain prose lines.
+    lead_len = len(line) - len(line.lstrip(" \t"))
+    lead = line[:lead_len]
+    body = line[lead_len:]
+
+    code_slots: list[str] = []
+
+    def _stash_code(match: re.Match[str]) -> str:
+        inner = match.group(2).strip()
+        token = f"\x00CODE{len(code_slots)}\x00"
+        code_slots.append(inner)
+        return token
+
+    body = _INLINE_CODE.sub(_stash_code, body)
+    body = _HTML_COMMENT.sub("", body)
+    body = _HTML_BR.sub(" ", body)
+    body = _replace_markdown_links(body)
+    body = _REF_LINK.sub(r"\1", body)
+    body = _AUTOLINK.sub(lambda m: _url_host(m.group(1)), body)
+    body = _BARE_URL.sub(lambda m: _url_host(m.group(0)), body)
+
+    # Emphasis and strikethrough.
+    body = _BOLD_ITALIC_STAR.sub(r"\1", body)
+    body = _BOLD_STAR.sub(r"\1", body)
+    body = _ITALIC_STAR.sub(r"\1", body)
+    body = _BOLD_ITALIC_UNDER.sub(r"\1", body)
+    body = _BOLD_UNDER.sub(r"\1", body)
+    body = _ITALIC_UNDER.sub(r"\1", body)
+    body = _STRIKE.sub(r"\1", body)
+
+    for idx, inner in enumerate(code_slots):
+        body = body.replace(f"\x00CODE{idx}\x00", inner)
+
+    return lead + body.rstrip()
+
+
+def _fence_announcement(info: str) -> str:
+    lang = info.strip().split()[0] if info.strip() else ""
+    if lang and re.fullmatch(r"[A-Za-z][A-Za-z0-9+#.-]{0,15}", lang):
+        label = _LANG_LABELS.get(lang.lower(), lang)
+        return f"{label} code block omitted."
+    return "Code block omitted."
+
+
+def _split_table_row(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [_clean_inline(cell.strip()).strip() for cell in re.split(r"(?<!\\)\|", stripped)]
+
+
+def _format_table(header_line: str, data_lines: list[str]) -> list[str]:
+    headers = _split_table_row(header_line)
+    spoken_rows: list[str] = []
+    for raw in data_lines:
+        cells = _split_table_row(raw)
+        pairs: list[str] = []
+        for idx, cell in enumerate(cells):
+            if not cell:
+                continue
+            hdr = headers[idx] if idx < len(headers) else ""
+            pairs.append(f"{hdr}: {cell}" if hdr else cell)
+        if not pairs:
+            continue
+        sentence = ", ".join(pairs)
+        if sentence[-1] not in ".!?":
+            sentence += "."
+        spoken_rows.append(sentence)
+    return spoken_rows
+
+
+def _is_list_item(line: str) -> re.Match[str] | None:
+    return _UL_ITEM.match(line) or _OL_ITEM.match(line)
+
+
+def _is_block_start(line: str) -> bool:
+    return bool(
+        not line.strip()
+        or _FENCE_OPEN.match(line)
+        or _ATX_HEADING.match(line)
+        or _HR_LINE.match(line)
+        or _BLOCKQUOTE_LINE.match(line)
+        or _is_list_item(line)
+    )
+
+
+def _clean_blocks(lines: list[str]) -> list[str]:
+    """Transform block-level Markdown into speech-ready lines."""
+    out: list[str] = []
+
+    def emit_break() -> None:
+        if out and out[-1] != "":
+            out.append("")
+
+    def emit_paragraph(text: str) -> None:
+        if not text.strip():
+            return
+        emit_break()
+        out.append(text)
+        out.append("")
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+
+        # Blank line.
+        if not line.strip():
+            emit_break()
+            i += 1
+            continue
+
+        # Fenced code block (``` or ~~~).
+        fence = _FENCE_OPEN.match(line)
+        if fence:
+            marker = fence.group(1)
+            char = marker[0]
+            min_len = len(marker)
+            info = fence.group(2)
+            close_pat = re.compile(rf"^[ \t]{{0,3}}{re.escape(char)}{{{min_len},}}[ \t]*$")
+            i += 1
+            while i < n and not close_pat.match(lines[i]):
+                i += 1
+            if i < n:
+                i += 1
+            emit_paragraph(_fence_announcement(info))
+            continue
+
+        # Reference link definitions: [id]: https://...
+        if _REF_LINK_DEF.match(line):
+            i += 1
+            continue
+
+        # Horizontal rule.
+        if _HR_LINE.match(line):
+            emit_break()
+            i += 1
+            continue
+
+        # ATX heading (# .. ######).
+        heading = _ATX_HEADING.match(line)
+        if heading:
+            cleaned_heading = _clean_inline(heading.group(1).strip()).strip()
+            if cleaned_heading:
+                emit_paragraph(cleaned_heading)
+            i += 1
+            continue
+
+        # Block quote (> ...): strip quote markers and recursively clean inner Markdown.
+        if _BLOCKQUOTE_LINE.match(line):
+            quoted: list[str] = []
+            while i < n:
+                qm = _BLOCKQUOTE_LINE.match(lines[i])
+                if not qm:
+                    break
+                quoted.append(qm.group(1))
+                i += 1
+            inner = _clean_blocks(quoted)
+            if inner:
+                emit_break()
+                out.extend(inner)
+                emit_break()
+            continue
+
+        # GFM pipe table (header row + separator row + optional body rows).
+        if "|" in line and i + 1 < n and _TABLE_SEP.match(lines[i + 1]):
+            header_line = line
+            i += 2
+            data_lines: list[str] = []
+            while i < n and lines[i].strip() and "|" in lines[i] and not _FENCE_OPEN.match(lines[i]):
+                data_lines.append(lines[i])
+                i += 1
+            for row in _format_table(header_line, data_lines):
+                emit_paragraph(row)
+            continue
+
+        # List item (unordered or ordered) with optional wrapped continuation lines.
+        item = _is_list_item(line)
+        if item:
+            item_lines = [_clean_inline(item.group(1).strip()).strip()]
+            i += 1
+            while i < n and not _is_block_start(lines[i]):
+                item_lines.append(_clean_inline(lines[i].strip()).strip())
+                i += 1
+            non_empty = [part for part in item_lines if part]
+            if non_empty:
+                emit_break()
+                out.extend(non_empty)
+                out.append("")
+            continue
+
+        # Setext heading (prose line followed by === or ---).
+        if i + 1 < n and _SETEXT_UNDERLINE.match(lines[i + 1]):
+            cleaned_heading = _clean_inline(line.strip()).strip()
+            if cleaned_heading:
+                emit_paragraph(cleaned_heading)
+            i += 2
+            continue
+
+        # Plain prose line.
+        out.append(_clean_inline(line))
+        i += 1
+
+    while out and not out[0]:
+        out.pop(0)
+    while out and not out[-1]:
+        out.pop()
+    return out
+
 
 def clean(text: str) -> str:
-    """Normalize line endings and strip leading, trailing, and right-edge blanks."""
-    lines = [line.rstrip() for line in text.replace("\r\n", "\n").splitlines()]
-    while lines and not lines[0]:
-        lines.pop(0)
-    while lines and not lines[-1]:
-        lines.pop()
-    return "\n".join(lines) + ("\n" if lines else "")
+    """Normalize line endings and deterministically clean Markdown and URLs for speech.
+
+    Plain prose passes through with only line-ending normalization and edge trimming.
+    """
+    raw_lines = [line.rstrip() for line in text.replace("\r\n", "\n").splitlines()]
+    cleaned = _clean_blocks(raw_lines)
+    return "\n".join(cleaned) + ("\n" if cleaned else "")
 
 
 def unwrap(text: str) -> str:
-    """Join visual line wraps while keeping blank-line paragraph boundaries."""
+    """Clean text for speech and join visual line wraps while keeping paragraph boundaries."""
+    cleaned = clean(text)
     paragraphs = []
-    for paragraph in text.replace("\r\n", "\n").strip().split("\n\n"):
+    for paragraph in cleaned.strip().split("\n\n"):
         lines = [" ".join(line.split()) for line in paragraph.splitlines()]
         joined = " ".join(line for line in lines if line)
         if joined:
@@ -90,12 +440,37 @@ def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
         nonlocal current_chunk
         cleaned = unwrap(raw).strip()
         if cleaned:
-            for sentence in sentences(cleaned):
-                yield from push_sentence(sentence)
-        if current_chunk:
+            for sub in cleaned.split("\n\n"):
+                sub = sub.strip()
+                if not sub:
+                    continue
+                for sentence in sentences(sub):
+                    yield from push_sentence(sentence)
+                if current_chunk:
+                    yield current_chunk
+                    current_chunk = ""
+        elif current_chunk:
             yield current_chunk
             current_chunk = ""
 
+    def _has_open_fence(text: str) -> bool:
+        if "```" not in text and "~~~" not in text:
+            return False
+        fence_char: str | None = None
+        fence_len = 0
+        for line in text.splitlines():
+            if fence_char is None:
+                m = _FENCE_OPEN.match(line)
+                if m:
+                    fence_char = m.group(1)[0]
+                    fence_len = len(m.group(1))
+            else:
+                if re.match(rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
+                    fence_char = None
+                    fence_len = 0
+        return fence_char is not None
+
+    fence_seen = False
     for piece in source:
         if not piece:
             continue
@@ -108,6 +483,8 @@ def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
         else:
             tail += normalized
             para_scan = max(0, prev_len - 1)
+        if not fence_seen and ("`" in normalized or "~" in normalized):
+            fence_seen = "```" in tail[max(0, prev_len - 2) :] or "~~~" in tail[max(0, prev_len - 2) :]
 
         while True:
             split_at = tail.find("\n\n", para_scan)
@@ -115,12 +492,17 @@ def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
                 para_scan = max(0, len(tail) - 1)
                 break
             before = tail[:split_at]
+            if fence_seen and _has_open_fence(before):
+                para_scan = split_at + 2
+                continue
             tail = tail[split_at + 2 :]
             yield from flush_paragraph(before)
             scan_pos = 0
             para_scan = 0
+            if fence_seen:
+                fence_seen = "```" in tail or "~~~" in tail
 
-        if len(current_chunk) + len(tail) >= limit:
+        if len(current_chunk) + len(tail) >= limit and not (fence_seen and _has_open_fence(tail)):
             consumed = 0
             search_from = scan_pos
             for match in SENTENCE_BOUNDARY.finditer(tail, search_from):
@@ -142,8 +524,7 @@ def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
                 scan_pos -= 1
 
     if tail.strip() or current_chunk:
-        for raw in tail.replace("\r", "").split("\n\n"):
-            yield from flush_paragraph(raw)
+        yield from flush_paragraph(tail.replace("\r", ""))
 
 
 def chunks(text: str, limit: int) -> list[str]:

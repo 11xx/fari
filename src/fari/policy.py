@@ -163,6 +163,7 @@ class CostGuard:
         retry_headroom: float = DEFAULT_RETRY_HEADROOM,
         today: date | None = None,
         batch: bool = False,
+        free_tier: bool = False,
     ) -> None:
         self.route = route
         self.max_cost_usd = max(0.0, float(max_cost_usd))
@@ -170,12 +171,17 @@ class CostGuard:
         self.retry_headroom = max(1.0, float(retry_headroom))
         self.today = date.today() if today is None else today
         self.batch = batch
+        self.free_tier = bool(free_tier)
         self._lock = threading.Lock()
         self.actual_synth_usd = 0.0
         self.actual_prep_usd = 0.0
         self.reserved_prep_usd = 0.0
         self.estimated_synth_usd = 0.0
         self.estimated_usd = 0.0
+
+    @property
+    def _synth_billed(self) -> bool:
+        return self.route.is_metered and not self.free_tier
 
     @property
     def actual_usd(self) -> float:
@@ -190,17 +196,18 @@ class CostGuard:
 
     def check_preflight(self, total_chars: int, *, extra_usd: float = 0.0) -> float:
         extra = max(0.0, extra_usd)
-        if not self.route.is_metered and extra <= 0.0:
+        if not self._synth_billed and extra <= 0.0:
+            self.estimated_synth_usd = 0.0
             self.estimated_usd = 0.0
             return 0.0
-        if self.route.is_metered and self.route.is_price_stale(self.today):
+        if self._synth_billed and self.route.is_price_stale(self.today):
             raise CostLimitError(
                 f"route {self.route.route!r} has stale pricing "
                 f"(price_observed_on={self.route.price_observed_on}); refusing metered run"
             )
         synth_base = (
             self.route.estimate_usd(total_chars, today=self.today, batch=self.batch)
-            if self.route.is_metered
+            if self._synth_billed
             else 0.0
         )
         base = synth_base + extra
@@ -220,7 +227,7 @@ class CostGuard:
         return base
 
     def check_before_chunk(self, chunk_chars: int) -> None:
-        if not self.route.is_metered:
+        if not self._synth_billed:
             return
         chunk_est = self.route.estimate_usd(chunk_chars, today=self.today, batch=self.batch)
         with self._lock:
@@ -265,6 +272,8 @@ class CostGuard:
             self.actual_prep_usd += max(0.0, float(actual_usd))
 
     def record_actual(self, usd: float) -> None:
+        if not self._synth_billed:
+            return
         with self._lock:
             self.actual_synth_usd += max(0.0, float(usd))
 

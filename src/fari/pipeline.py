@@ -100,16 +100,19 @@ class Result:
 
 
 def preparation_report(results: list[prep.Preparation]) -> list[dict[str, Any]]:
-    return [
-        {
+    report: list[dict[str, Any]] = []
+    for p in results:
+        entry: dict[str, Any] = {
             "requested_backend": p.requested_backend,
             "applied_backend": p.applied_backend,
             "accepted": p.accepted,
-            "edit_ratio": round(p.edit_ratio, 5),
+            "model": p.model,
             "error": p.error,
         }
-        for p in results
-    ]
+        if p.session_ref:
+            entry["session_ref"] = p.session_ref
+        report.append(entry)
+    return report
 
 
 def _prepared(
@@ -117,21 +120,24 @@ def _prepared(
     chunks: Iterable[str],
     *,
     api_keys: dict[str, str] | None = None,
+    declared_tiers: dict[str, str] | None = None,
     budget_hook: Any = None,
 ):
     prep_config = configuration["prep"]
+    active_backend = prep.effective_backend(
+        bool(prep_config.get("enabled", False)),
+        str(prep_config.get("backend", "")),
+    )
     return prep.prepare_stream(
         chunks,
-        str(prep_config["backend"]),
+        active_backend or "none",
         str(prep_config["model"]),
         concurrency=int(prep_config["concurrency"]),
         max_in_flight=int(prep_config["max_in_flight"]),
         should_unwrap=bool(prep_config["unwrap"]),
-        max_edit_ratio=float(prep_config["max_edit_ratio"]),
         timeout=float(prep_config["timeout"]),
-        fallback_backend=str(prep_config["fallback_backend"]),
-        fallback_model=str(prep_config["fallback_model"]),
         api_keys=api_keys,
+        declared_tiers=declared_tiers,
         budget_hook=budget_hook,
     )
 
@@ -232,15 +238,22 @@ def _record_prep_receipts(
         acc["input_chars"] += int(item.usage_units.get("input_chars", 0))
         acc["output_chars"] += int(item.usage_units.get("output_chars", 0))
     for (backend, model), units in grouped.items():
-        cost_basis = prep.backend_cost_basis(backend)
-        est_usd = round(prep.estimate_prep_usd(backend, units["input_chars"]), 6)
         decision = policies.get(backend)
+        base_cost_basis = prep.backend_cost_basis(backend)
         tier = (
             decision.declared_tier
             if decision is not None
-            else ("subscription" if cost_basis == "subscription" else "unknown")
+            else ("subscription" if base_cost_basis == "subscription" else "unknown")
         )
-        fp = decision.key_fingerprint if (decision is not None and cost_basis == "metered") else None
+        cost_basis = prep.backend_cost_basis(backend, declared_tier=tier)
+        est_usd = round(
+            prep.estimate_prep_usd(backend, units["input_chars"], declared_tier=tier), 6
+        )
+        fp = (
+            decision.key_fingerprint
+            if (decision is not None and cost_basis in {"metered", "free-tier"})
+            else None
+        )
         claims = (
             dict(decision.privacy_claims)
             if decision is not None
@@ -285,12 +298,6 @@ def _privacy_policy(configuration: dict[str, Any]) -> policy.PrivacyPolicy:
     )
 
 
-_PREP_KEY_INFO: dict[str, tuple[str, tuple[str, ...]]] = {
-    "gemini": ("generativelanguage.googleapis.com", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
-    "groq": ("api.groq.com", ("GROQ_API_KEY",)),
-}
-
-
 def _check_single_prep_backend(
     backend: str,
     configuration: dict[str, Any],
@@ -298,18 +305,17 @@ def _check_single_prep_backend(
     text_sample: str,
     today: date,
 ) -> _PrepBackendPolicy:
-    cost_basis = prep.backend_cost_basis(backend)
-    declared_tier = "subscription" if cost_basis == "subscription" else "unknown"
+    spec = prep.backend_spec(backend)
+    declared_tier = "subscription" if spec.is_subscription_cli else "unknown"
     key_fp: str | None = None
     api_key: str | None = None
     tier_warning: str | None = None
-    if backend in _PREP_KEY_INFO:
-        host, env_vars = _PREP_KEY_INFO[backend]
+    if spec.kind == "http":
         try:
             cred = credentials.resolve_credential(
-                backend,
-                auth_host=host,
-                env_vars=env_vars,
+                spec.name,
+                auth_host=spec.auth_host,
+                env_vars=spec.env_vars,
                 keys_config=configuration.get("keys", {}),
             )
             declared_tier = cred.declared_tier
@@ -317,31 +323,32 @@ def _check_single_prep_backend(
             api_key = cred.secret
             tier_warning = cred.tier_warning
         except ValueError:
-            entry = (configuration.get("keys") or {}).get(backend)
+            _, entry = credentials.lookup_key_entry(
+                configuration.get("keys"), spec.name, spec.auth_host
+            )
             if isinstance(entry, dict) and str(entry.get("tier", "")).strip().lower() == "free":
                 declared_tier = "free"
             else:
                 declared_tier = "unknown"
-    raw_claims = prep.backend_privacy_claims(backend, declared_tier=declared_tier)
+    raw_claims = spec.privacy_claims(declared_tier)
     claims = catalog.PrivacyClaims(
         training_claim=str(raw_claims.get("training", "unknown")),
         retention_claim=str(raw_claims.get("retention", "unknown")),
         observed_on=today,
     )
-    is_sub = backend in policy.SUBSCRIPTION_CLI_BACKENDS
     label = policy.check_privacy(
         stage="prep",
-        route_name=f"prep:{backend}",
+        route_name=f"prep:{spec.name}",
         claims=claims,
         policy=priv_policy,
         is_local=False,
-        is_subscription_cli=is_sub,
+        is_subscription_cli=spec.is_subscription_cli,
         text_sample=text_sample,
         today=today,
         tier_warning=tier_warning,
     )
     return _PrepBackendPolicy(
-        backend=backend,
+        backend=spec.name,
         policy_label=label,
         declared_tier=declared_tier,
         key_fingerprint=key_fp,
@@ -350,25 +357,36 @@ def _check_single_prep_backend(
     )
 
 
+def _requested_prep_label(configured: dict[str, Any]) -> str:
+    """The preparation backend a run will use, or ``none`` when preparation is off."""
+    prep_cfg = configured.get("prep", {})
+    try:
+        return prep.effective_backend(
+            bool(prep_cfg.get("enabled", False)), str(prep_cfg.get("backend", "") or "")
+        )
+    except ValueError:
+        return str(prep_cfg.get("backend", "") or "none")
+
+
 def _check_prep_policies(
     configuration: dict[str, Any],
     priv_policy: policy.PrivacyPolicy,
     text_sample: str,
     today: date,
 ) -> dict[str, _PrepBackendPolicy]:
-    """Validate privacy, tier, and credentials for primary and fallback prep backends."""
-    primary = prep.resolve_backend(str(configuration["prep"]["backend"]))
-    if primary == "none":
+    """Validate privacy, tier, and credentials for the single active prep backend."""
+    prep_cfg = configuration["prep"]
+    if not bool(prep_cfg.get("enabled", False)):
         return {}
-    decisions: dict[str, _PrepBackendPolicy] = {
+    primary = prep.effective_backend(True, str(prep_cfg.get("backend", "")))
+    if not primary:
+        raise ValueError(
+            "preparation is enabled, but no prep.backend is configured; "
+            "pass --prep-backend NAME or set [prep] backend"
+        )
+    return {
         primary: _check_single_prep_backend(primary, configuration, priv_policy, text_sample, today)
     }
-    fallback = prep.resolve_backend(str(configuration["prep"].get("fallback_backend", "none")))
-    if fallback != "none" and fallback != primary:
-        decisions[fallback] = _check_single_prep_backend(
-            fallback, configuration, priv_policy, text_sample, today
-        )
-    return decisions
 
 
 def _collect_bounded_preview(source: Iterable[str]) -> str:
@@ -499,14 +517,14 @@ def speak(
     resolved_surface = telemetry.infer_surface(source, surface)
     resolved_cfg = deepcopy(configuration)
     requested_route = str(resolved_cfg.get("speech", {}).get("route", "local:kokoro") or "local:kokoro")
-    requested_prep = prep.resolve_backend(str(resolved_cfg.get("prep", {}).get("backend", "none")))
+    requested_prep = _requested_prep_label(resolved_cfg)
     pcm_fd_handed_off = False
     try:
         setup_name = str(resolved_cfg.get("routing", {}).get("setup", "")).strip()
         if setup_name:
             configlib.apply_setup(resolved_cfg, setup_name)
         requested_route = str(resolved_cfg.get("speech", {}).get("route", "local:kokoro") or "local:kokoro")
-        requested_prep = prep.resolve_backend(str(resolved_cfg.get("prep", {}).get("backend", "none")))
+        requested_prep = _requested_prep_label(resolved_cfg)
 
         clip = textlib.parse_clip(str(resolved_cfg["speech"].get("clip", "")))
         now_date = date.today() if today is None else today
@@ -568,6 +586,7 @@ def speak(
             max_cost_usd=max_cost_usd,
             known_balance_usd=known_balance,
             today=now_date,
+            free_tier=adapter.cost_basis() == "free-tier",
         )
         est_chars = len(stream_source) if isinstance(stream_source, str) else len(opening)
         if clip is not None and clip[0] == "chars":
@@ -575,7 +594,10 @@ def speak(
         elif clip is not None and clip[0] == "seconds":
             est_chars = min(est_chars, max(1, int(round(clip[1] * spec.chars_per_second))))
         prep_est_usd = max(
-            (prep.estimate_prep_usd(name, est_chars) for name in prep_policies),
+            (
+                prep.estimate_prep_usd(name, est_chars, declared_tier=decision.declared_tier)
+                for name, decision in prep_policies.items()
+            ),
             default=0.0,
         )
         cost_guard.check_preflight(est_chars, extra_usd=prep_est_usd)
@@ -834,9 +856,13 @@ def _speak(
                 for name, decision in prep_policies.items()
                 if decision.api_key is not None
             }
+            prep_tiers = {
+                name: decision.declared_tier for name, decision in prep_policies.items()
+            }
 
             def _prep_budget_hook(backend_name: str, chars: int):
-                est = prep.estimate_prep_usd(backend_name, chars)
+                tier = prep_tiers.get(backend_name, "unknown")
+                est = prep.estimate_prep_usd(backend_name, chars, declared_tier=tier)
                 reserved = cost_guard.reserve_prep_chunk(est)
                 return lambda actual: cost_guard.settle_prep_chunk(reserved, actual)
 
@@ -844,6 +870,7 @@ def _speak(
                 configuration,
                 parts_iter,
                 api_keys=prep_api_keys or None,
+                declared_tiers=prep_tiers or None,
                 budget_hook=_prep_budget_hook,
             )
             stack.callback(prepared_stream.close)
@@ -1001,7 +1028,7 @@ def _speak(
                         ) / sample_rate
                         if chunk_cost is not None:
                             cost_guard.record_actual(float(chunk_cost))
-                        elif spec.is_metered:
+                        elif adapter.cost_basis() == "metered":
                             cost_guard.record_actual(
                                 spec.actual_usd(
                                     chars=len(segment.text), audio_seconds=prefetched_seconds
@@ -1110,7 +1137,7 @@ def _speak(
                     if not chunk_cost_recorded:
                         if chunk_cost is not None:
                             cost_guard.record_actual(float(chunk_cost))
-                        elif spec.is_metered:
+                        elif adapter.cost_basis() == "metered":
                             cost_guard.record_actual(
                                 spec.actual_usd(chars=len(segment.text), audio_seconds=seg_seconds)
                             )
@@ -1147,7 +1174,7 @@ def _speak(
                         p_frames, p_cost = p_fut.result()
                         if p_cost is not None:
                             cost_guard.record_actual(float(p_cost))
-                        elif spec.is_metered:
+                        elif adapter.cost_basis() == "metered":
                             p_sec = (sum(len(f) for f in p_frames) // SAMPLE_WIDTH) / sample_rate
                             cost_guard.record_actual(
                                 spec.actual_usd(chars=len(p_seg.text), audio_seconds=p_sec)

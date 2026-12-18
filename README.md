@@ -12,8 +12,9 @@ fari speak -e "Nothing worth keeping."
 fari speak -i chapter.txt
 pandoc -t plain paper.md | fari speak
 
-# Repair transcription damage first, with a model.
-fari speak --prep groq -i scan.txt
+# Prepare text with a model before speaking.
+fari speak --prep -i scan.txt
+fari speak --prep-backend groq -i scan.txt
 
 # Report where the time went, or audition only the first 30 seconds.
 fari speak --json -i chapter.txt
@@ -62,56 +63,46 @@ of audio:
 
 ## Preparation
 
-Preparation is optional and off by default: the deterministic pass removes
-visual line wraps, keeps blank-line paragraph breaks, and changes nothing else.
+Deterministic speech cleanup always runs, whether model preparation is enabled
+or not: it strips Markdown headings, emphasis, inline code ticks, links (keeping
+the visible label), list markers, block quotes, pipe tables, and fenced code
+blocks (announced briefly), reduces bare URLs to their host, and unwraps visual
+line wraps while leaving plain prose unchanged.
 
-`--prep` turns on a model that may repair unambiguous transcription damage — the
-standalone `|` that should be `I`, an `0` that should be an `O` — while
-preserving names, numbers, punctuation, and archaic or nonstandard spellings.
-Every result is measured against the deterministic text and discarded when it
-drifts further than `prep.max_edit_ratio`, so a model that starts paraphrasing
-degrades to exact text rather than to fiction. That guard is proportional, which
-means a short chunk tolerates proportionally less repair than a long one.
+Model preparation is a single optional pass, off by default (`prep.enabled =
+false`). Toggle it with `--prep` / `--no-prep`, choose the provider with
+`--prep-backend NAME` (or the shorthand `--prep NAME`, with `--prep none` to
+disable), and override its model with `--prep-model NAME`. When a preparation
+request fails, the chunk continues with the deterministically cleaned text and
+prints a one-line notice to stderr.
 
-Backends are `groq`, `gemini`, `luna`, `pi`, and `antigravity` (also aliased
-as `agy`). The default
-API pair is `groq` running `openai/gpt-oss-20b` with `gemini` running
-`gemini-3.5-flash-lite` behind it. Groq is the fastest and cheapest measured
-option but its on-demand tier caps tokens per minute, so a long document can
-exhaust it partway; when a chunk fails, that chunk alone goes to the fallback
-and the run continues. Failures are recorded per chunk in the manifest.
+All backends share one contract declaring cost basis, privacy claims, and
+credential source:
 
-`fari speak --prep pi -i scan.txt` asks Pi for the same conservative text-preparation
-capability. Pi chooses the model from its own configuration unless `prep.model`
-or `--prep-model` overrides it. The CLI receives each chunk on stdin and returns
-plain text on stdout. It uses a small replacement system prompt, thinking off,
-and no tools, context files, skills, extensions, MCP, prompt templates, or saved
-session.
-
-`fari speak --prep antigravity -i scan.txt` (or `--prep agy`) invokes the
-official `agy` CLI
-directly in headless `stream-json` mode, defaulting to `gemini-4-neon-low`
-unless `prep.model` or `--prep-model` overrides it. Each chunk runs in an empty
-temporary working directory with slash commands disabled, strict session-only
-tool permissions, outer Antigravity session variables scrubbed, and best-effort
-cleanup of its ephemeral conversation afterwards.
+- **Harness CLIs** (subscription cost basis, requiring
+  `--allow-subscription-prep` or `routing.allow_subscription_cli = true` under
+  ZDR): `antigravity` (alias `agy`, default `gemini-4-neon-low`), `codex`
+  (alias `luna`, default `gpt-6-luna`), `claude`, and `pi`. Antigravity runs
+  headlessly in `stream-json` mode with strict tool permissions and keeps its
+  conversation record; the run manifest records the session reference.
+- **HTTP APIs** (metered, or `free-tier` at `$0` when the key is declared
+  `tier = "free"`): `gemini` (default `gemini-3.5-flash-lite`), `groq` (default
+  `openai/gpt-oss-20b`), `openrouter` (default `openai/gpt-oss-20b`, ZDR
+  enforced), and `openai` (default `gpt-4o-mini`).
 
 The per-chunk timeout terminates any harness CLI and its child processes.
-The edit-ratio guard, fallback, chunk ordering, and manifest reporting apply to
-every provider. `fari doctor` checks each harness CLI's presence without calling
-a model.
+`fari doctor` checks the configured backend's command or credential without
+calling a model.
 
-Empty `prep.model` and `prep.fallback_model` use each provider's defaults:
-`openai/gpt-oss-20b` for `groq`, `gemini-3.5-flash-lite` for `gemini`,
-`gpt-6-luna` for `luna`, `gemini-4-neon-low` for `antigravity`, and Pi's own
-configured default for `pi`. To keep a harness failure local, set
-`prep.fallback_backend = "none"`.
-
-Keys come from `~/.authinfo`, as GNU auth-source resolves them:
+HTTP API keys resolve environment-first (`GEMINI_API_KEY` / `GOOGLE_API_KEY`,
+`GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`), then `~/.authinfo`, as
+GNU auth-source resolves them:
 
 ```text
 machine api.groq.com login apikey password ...
 machine generativelanguage.googleapis.com login apikey password ...
+machine openrouter.ai login apikey password ...
+machine api.openai.com login apikey password ...
 ```
 
 ## Runs
@@ -201,10 +192,9 @@ than quietly ignored.
 
 ```toml
 [prep]
-backend = "groq"
-model = "openai/gpt-oss-20b"
-fallback_backend = "gemini"
-fallback_model = "gemini-3.5-flash-lite"
+enabled = false
+backend = "antigravity"
+model = "gemini-helium"
 first_chunk_chars = 600
 chunk_chars = 2400
 
@@ -214,6 +204,9 @@ gen_speed = 1.0
 speed = 2.0
 window = true
 cover = ""
+
+[speech.voices]
+"openai:gpt-4o-mini-tts" = "sage"
 
 [daemon]
 idle_timeout = 600.0
@@ -225,6 +218,7 @@ opus_bitrate = 24
 [routing]
 zdr = true
 training = "forbid"
+allow_subscription_cli = true
 max_cost_usd = 0.25
 
 [setups.cloud-fast]
@@ -232,9 +226,8 @@ route = "openrouter:gemini-3.8-flash-lite-tts"
 voice = "Kore"
 style = "clear, steady narration"
 
-[keys.gemini]
-tier = "paid"
-key_fingerprint = "sha256:..."
+[keys."generativelanguage.googleapis.com"]
+tier = "free"
 ```
 
 ### Cloud synthesis, privacy policy, and cost ceilings
@@ -254,8 +247,15 @@ and saved favorites in `${XDG_CONFIG_HOME:-~/.config}/fari/favorites.toml`).
   privacy claims are refused. `--no-zdr` relaxes retention only; training
   routes require `--allow-training`. Subscription CLI preparation backends
   require `--allow-subscription-prep` under ZDR.
-- Paid-tier key declarations in `[keys.<provider>]` bind to the active key's
-  SHA-256 fingerprint (`fari doctor` reports mismatches and catalog staleness).
+- Voices follow the route: `speech.gen_voice` applies only to routes whose
+  catalog `voices` list contains it; otherwise the route's `default_voice` is
+  used. `[speech.voices]` maps individual route IDs to voices, setups may bind
+  a voice, and an unsupported explicit voice fails preflight with the route's
+  valid voice names.
+- Key declarations in `[keys.<provider>]` or `[keys.<host>]` bind paid tiers to
+  the active key's SHA-256 fingerprint (`fari doctor` reports mismatches and
+  catalog staleness). Keys declared `tier = "free"` record `$0` usage receipts
+  with `cost_basis = "free-tier"`.
 - Metered routes enforce a retry-inclusive pre-flight and between-chunk
   `--max-cost` ceiling, record every run in the standalone usage ledger
   (`fari usage`), stop immediately on HTTP 402 without retrying, and check
@@ -273,9 +273,10 @@ and saved favorites in `${XDG_CONFIG_HOME:-~/.config}/fari/favorites.toml`).
   `daemon.python` selects another interpreter.
 - `mpv` for playback
 - `ffmpeg` with `libopus` for Opus audio; without it the audio is kept as WAV
-- `codex`, only for the `luna` preparation backend
+- `codex`, only for the `codex` (alias `luna`) preparation backend
+- `claude`, only for the `claude` preparation backend
 - `pi`, only for the `pi` preparation backend
-- `agy`, only for the `antigravity` preparation backend
+- `agy`, only for the `antigravity` (alias `agy`) preparation backend
 
 ```sh
 make install     # install the fari command from this checkout

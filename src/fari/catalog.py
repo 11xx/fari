@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from importlib import resources
@@ -105,6 +106,7 @@ class RouteSpec:
     tags: tuple[str, ...] = ()
     default_voice: str = ""
     voices: tuple[str, ...] = ()
+    voices_observed_on: date | None = None
 
     @property
     def is_metered(self) -> bool:
@@ -275,7 +277,50 @@ def _parse_route(route_id: str, raw: dict[str, Any]) -> RouteSpec:
         tags=tuple(str(t) for t in raw.get("tags", ())),
         default_voice=str(raw.get("default_voice", "")),
         voices=tuple(str(v) for v in raw.get("voices", ())),
+        voices_observed_on=_parse_date(raw.get("voices_observed_on")),
     )
+
+
+def _voice_supported(spec: RouteSpec, voice: str) -> bool:
+    if not spec.voices:
+        return True
+    if spec.route == "local:kokoro" and "," in voice:
+        parts = [part.strip() for part in voice.split(",") if part.strip()]
+        return bool(parts) and all(part in spec.voices for part in parts)
+    return voice in spec.voices
+
+
+def resolve_route_voice(spec: RouteSpec, speech_cfg: Mapping[str, Any]) -> str:
+    """Resolve and validate the voice for ``spec``.
+
+    A route-targeted voice in ``speech.voices[spec.route]`` (from
+    ``[speech.voices]``, a named setup, or CLI ``--voice``) must be listed in
+    ``spec.voices`` when the route declares a voice list, or preflight fails
+    with the valid names. Otherwise the general ``speech.gen_voice`` applies
+    only if ``spec.voices`` contains it; failing that, ``spec.default_voice``
+    is used.
+    """
+    voices_map = speech_cfg.get("voices")
+    explicit = ""
+    if isinstance(voices_map, Mapping):
+        explicit = str(voices_map.get(spec.route, "") or "").strip()
+    if explicit:
+        if not _voice_supported(spec, explicit):
+            valid = ", ".join(spec.voices)
+            raise ValueError(
+                f"voice {explicit!r} is not supported by route {spec.route!r}; "
+                f"valid voices: {valid}"
+            )
+        return explicit
+
+    configured = str(speech_cfg.get("gen_voice") or "").strip()
+    if configured and _voice_supported(spec, configured):
+        return configured
+    if spec.default_voice:
+        return spec.default_voice
+    if spec.voices:
+        return spec.voices[0]
+    return configured
 
 
 def user_catalog_path() -> Path:

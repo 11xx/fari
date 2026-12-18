@@ -251,7 +251,7 @@ def test_doctor_and_status_report_private_synthesis(archive, tmp_path, monkeypat
     args = cli.argparse.Namespace(config_path=tmp_path / "config.toml", action="status")
     settings, _ = config.load(args.config_path, {})
     settings["speech"]["play"] = False
-    settings["prep"].update(backend="none", fallback_backend="none")
+    settings["prep"].update(enabled=False, backend="")
     assert cli.daemon(args, settings) == 1
     status = json.loads(capsys.readouterr().out)
     assert status["listening"] is False

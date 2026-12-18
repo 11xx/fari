@@ -23,66 +23,47 @@ def test_unknown_backend_is_rejected():
         prep.prepare(SAMPLE, "oracle", "m")
 
 
-def test_edit_ratio_ignores_whitespace_but_counts_words():
-    assert prep.edit_ratio("a b c", "a\nb\nc") == 0.0
-    assert prep.edit_ratio("hello", "hello world") > 0.0
-
-
-def test_a_rewrite_beyond_the_limit_falls_back_to_exact_text(monkeypatch):
-    monkeypatch.setitem(prep.CORRECTORS, "groq", lambda t, m, o: "something else entirely")
-    result = prep.prepare(SAMPLE, "groq", "model", max_edit_ratio=0.02)
-    assert result.text == prep.unwrap(SAMPLE)
-    assert result.applied_backend == "deterministic"
-    assert not result.accepted
-    assert "exceeded" in result.error
+def test_substantial_cleanup_is_accepted_without_edit_ratio_guard(monkeypatch):
+    monkeypatch.setitem(
+        prep.CORRECTORS,
+        "groq",
+        lambda t, m, o: "I went to the harbour.\n\nThe boats were completely still.\n",
+    )
+    result = prep.prepare(SAMPLE, "groq", "model")
+    assert result.accepted
+    assert result.applied_backend == "groq"
+    assert result.text == "I went to the harbour.\n\nThe boats were completely still.\n"
+    assert not hasattr(prep, "edit_ratio")
 
 
 def test_an_empty_reply_falls_back_to_exact_text(monkeypatch):
     monkeypatch.setitem(prep.CORRECTORS, "groq", lambda t, m, o: "   ")
     result = prep.prepare(SAMPLE, "groq", "model")
     assert result.text == prep.unwrap(SAMPLE)
+    assert result.applied_backend == "deterministic"
+    assert not result.accepted
     assert "empty" in result.error
 
 
-def test_a_failed_primary_is_finished_by_the_fallback(monkeypatch):
+def test_single_pass_failure_degrades_directly_to_deterministic_text(monkeypatch):
     def refuse(text, model, timeout):
-        raise ValueError("rate limited")
+        raise OSError("rate limited")
 
     monkeypatch.setitem(prep.CORRECTORS, "groq", refuse)
-    corrected = "I went to the harbour.\n\nThe boats were still.\n"
-    monkeypatch.setitem(prep.CORRECTORS, "gemini", lambda t, m, o: corrected)
-    result = prep.prepare(
-        SAMPLE,
-        "groq",
-        "model",
-        fallback_backend="gemini",
-        fallback_model="other",
-        # One glyph in a two-line sample is a larger share of the text than the
-        # same repair in a real chunk, which runs to hundreds of characters.
-        max_edit_ratio=0.05,
-    )
-    assert result.text == corrected
-    assert result.applied_backend == "gemini"
-    assert result.accepted
-    assert "rate limited" in result.error
-
-
-def test_both_backends_failing_still_yields_exact_text(monkeypatch):
-    def refuse(text, model, timeout):
-        raise OSError("no network")
-
-    monkeypatch.setitem(prep.CORRECTORS, "groq", refuse)
-    monkeypatch.setitem(prep.CORRECTORS, "gemini", refuse)
-    result = prep.prepare(SAMPLE, "groq", "m", fallback_backend="gemini")
+    result = prep.prepare(SAMPLE, "groq", "model")
     assert result.text == prep.unwrap(SAMPLE)
     assert result.applied_backend == "deterministic"
-    assert result.error.count("no network") == 2
+    assert not result.accepted
+    assert result.error == "rate limited"
+    # Fallback chain parameters were removed.
+    with pytest.raises(TypeError):
+        prep.prepare(SAMPLE, "groq", "model", fallback_backend="gemini")  # type: ignore[call-arg]
 
 
 def test_prepare_stream_preserves_submission_order(monkeypatch):
     monkeypatch.setitem(prep.CORRECTORS, "groq", lambda t, m, o: t.upper())
     chunks = [f"chunk {n}" for n in range(6)]
-    results = list(prep.prepare_stream(chunks, "groq", "m", concurrency=3, max_edit_ratio=1.0))
+    results = list(prep.prepare_stream(chunks, "groq", "m", concurrency=3))
     assert [r.text.strip() for r in results] == [c.upper() for c in chunks]
 
 
@@ -199,27 +180,20 @@ def test_pi_accepts_an_explicit_model_override(pi_cli):
     assert command[command.index("--model") + 1] == "provider/model"
 
 
-@pytest.mark.parametrize("candidate", ["", "a rewritten document"])
-def test_pi_rejected_output_preserves_the_deterministic_text(pi_cli, monkeypatch, candidate):
-    monkeypatch.setenv("FARI_TEST_PI_OUTPUT", candidate)
+def test_pi_empty_output_preserves_the_deterministic_text(pi_cli, monkeypatch):
+    monkeypatch.setenv("FARI_TEST_PI_OUTPUT", "")
     result = prep.prepare(SAMPLE, "pi", "")
     assert result.text == prep.unwrap(SAMPLE)
     assert not result.accepted
     assert result.applied_backend == "deterministic"
 
 
-def test_pi_failure_and_failed_fallback_preserve_text_without_stderr(pi_cli, monkeypatch):
+def test_pi_failure_preserves_text_without_stderr(pi_cli, monkeypatch):
     monkeypatch.setenv("FARI_TEST_PI_FAIL", "1")
-
-    def refuse(*args):
-        raise OSError("fallback unavailable")
-
-    monkeypatch.setitem(prep.CORRECTORS, "gemini", refuse)
-    result = prep.prepare(SAMPLE, "pi", "", fallback_backend="gemini")
+    result = prep.prepare(SAMPLE, "pi", "")
     assert result.text == prep.unwrap(SAMPLE)
     assert result.applied_backend == "deterministic"
     assert "status 7" in result.error
-    assert "fallback unavailable" in result.error
     assert "private provider diagnostic" not in result.error
 
 
@@ -292,11 +266,12 @@ def agy_cli(tmp_path, monkeypatch):
     return arguments, source, cwd_file, env_file, cleaned
 
 
-def test_antigravity_defaults_to_neon_low_and_cleans_up_conversation(agy_cli):
+def test_antigravity_defaults_to_neon_low_and_persists_conversation_ref(agy_cli):
     arguments, source, cwd_file, env_file, cleaned = agy_cli
     result = prep.prepare(SAMPLE, "antigravity", "")
     assert result.accepted
     assert result.requested_backend == result.applied_backend == "antigravity"
+    assert result.session_ref == "conv-test-1234"
     command = json.loads(arguments.read_text())
     assert command[command.index("--input-format") + 1] == "stream-json"
     assert command[command.index("--output-format") + 1] == "stream-json"
@@ -320,8 +295,8 @@ def test_antigravity_defaults_to_neon_low_and_cleans_up_conversation(agy_cli):
     child_env = json.loads(env_file.read_text())
     assert child_env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
     assert child_env["BROWSER"] == "false"
-    cleaned_calls = [json.loads(line) for line in cleaned.read_text().splitlines()]
-    assert cleaned_calls == [["conversations", "clean", "--yes", "conv-test-1234"]]
+    # Conversations are no longer deleted after use.
+    assert not cleaned.exists()
 
 
 def test_antigravity_accepts_an_explicit_model_override(agy_cli):
@@ -331,33 +306,15 @@ def test_antigravity_accepts_an_explicit_model_override(agy_cli):
     assert command[command.index("--model") + 1] == "gemini-4-neon-medium"
 
 
-def test_agy_aliases_antigravity_in_prepare_and_fallback(agy_cli, monkeypatch):
+def test_agy_aliases_antigravity_in_prepare(agy_cli):
     arguments, *_ = agy_cli
     result = prep.prepare(SAMPLE, "agy", "")
     assert result.accepted
     assert result.requested_backend == "antigravity"
     assert result.applied_backend == "antigravity"
+    assert result.session_ref == "conv-test-1234"
     command = json.loads(arguments.read_text())
     assert command[command.index("--model") + 1] == "gemini-4-neon-low"
-
-    # A failing primary with fallback_backend="agy" resolves to antigravity.
-    monkeypatch.setitem(prep.CORRECTORS, "groq", lambda *args: (_ for _ in ()).throw(OSError("down")))
-    fallback = prep.prepare(SAMPLE, "groq", "", fallback_backend="agy")
-    assert fallback.accepted
-    assert fallback.applied_backend == "antigravity"
-
-    # Antigravity failing with fallback_backend="agy" does not run twice.
-    calls = 0
-
-    def fail_once(*args):
-        nonlocal calls
-        calls += 1
-        raise OSError("boom")
-
-    monkeypatch.setitem(prep.CORRECTORS, "antigravity", fail_once)
-    deduped = prep.prepare(SAMPLE, "antigravity", "", fallback_backend="agy")
-    assert not deduped.accepted
-    assert calls == 1
 
 
 def test_antigravity_env_scrubs_outer_acp_profile_but_keeps_standalone_home():
@@ -390,45 +347,43 @@ def test_antigravity_env_scrubs_outer_acp_profile_but_keeps_standalone_home():
     assert standalone_env["SSH_CONNECTION"] == "10.0.0.2 51234 10.0.0.1 22"
 
 
-@pytest.mark.parametrize("candidate", ["", "a rewritten document"])
-def test_antigravity_rejected_output_preserves_the_deterministic_text(
-    agy_cli, monkeypatch, candidate
-):
-    monkeypatch.setenv("FARI_TEST_AGY_OUTPUT", candidate)
+def test_antigravity_empty_output_preserves_the_deterministic_text(agy_cli, monkeypatch):
+    monkeypatch.setenv("FARI_TEST_AGY_OUTPUT", "")
     result = prep.prepare(SAMPLE, "antigravity", "")
     assert result.text == prep.unwrap(SAMPLE)
     assert not result.accepted
     assert result.applied_backend == "deterministic"
+    assert result.session_ref == "conv-test-1234"
 
 
-def test_antigravity_failure_cleans_up_without_leaking_stderr(agy_cli, monkeypatch):
+def test_antigravity_failure_preserves_conversation_ref_without_leaking_stderr(agy_cli, monkeypatch):
     *_, cleaned = agy_cli
     monkeypatch.setenv("FARI_TEST_AGY_FAIL", "1")
-    result = prep.prepare(SAMPLE, "antigravity", "", fallback_backend="none")
+    result = prep.prepare(SAMPLE, "antigravity", "")
     assert result.text == prep.unwrap(SAMPLE)
     assert result.applied_backend == "deterministic"
+    assert result.session_ref == "conv-test-1234"
     assert "status 7" in result.error
     assert "private agy diagnostic" not in result.error
-    cleaned_calls = [json.loads(line) for line in cleaned.read_text().splitlines()]
-    assert cleaned_calls == [["conversations", "clean", "--yes", "conv-test-1234"]]
+    assert not cleaned.exists()
 
 
 def test_antigravity_non_success_status_is_rejected(agy_cli, monkeypatch):
     monkeypatch.setenv("FARI_TEST_AGY_STATUS", "ERROR")
-    result = prep.prepare(SAMPLE, "antigravity", "", fallback_backend="none")
+    result = prep.prepare(SAMPLE, "antigravity", "")
     assert result.text == prep.unwrap(SAMPLE)
     assert not result.accepted
     assert "status ERROR" in result.error
 
 
-def test_antigravity_timeout_cleans_up_conversation(agy_cli, monkeypatch):
+def test_antigravity_timeout_preserves_conversation_ref(agy_cli, monkeypatch):
     *_, cleaned = agy_cli
     monkeypatch.setenv("FARI_TEST_AGY_SLEEP", "5")
-    result = prep.prepare(SAMPLE, "antigravity", "", timeout=0.3, fallback_backend="none")
+    result = prep.prepare(SAMPLE, "antigravity", "", timeout=0.3)
     assert result.text == prep.unwrap(SAMPLE)
     assert not result.accepted
-    cleaned_calls = [json.loads(line) for line in cleaned.read_text().splitlines()]
-    assert cleaned_calls == [["conversations", "clean", "--yes", "conv-test-1234"]]
+    assert result.session_ref == "conv-test-1234"
+    assert not cleaned.exists()
 
 
 def test_antigravity_stream_keeps_order_when_later_chunks_finish_first(agy_cli):
@@ -438,7 +393,7 @@ def test_antigravity_stream_keeps_order_when_later_chunks_finish_first(agy_cli):
     assert all(r.applied_backend == "antigravity" for r in results)
 
 
-def test_luna_defaults_to_gpt_6_luna_and_reads_output_schema(tmp_path, monkeypatch):
+def test_codex_and_luna_alias_read_output_schema(tmp_path, monkeypatch):
     executable = tmp_path / "codex"
     recorded = tmp_path / "codex-args.json"
     executable.write_text(
@@ -457,19 +412,71 @@ def test_luna_defaults_to_gpt_6_luna_and_reads_output_schema(tmp_path, monkeypat
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FARI_TEST_CODEX_ARGS", str(recorded))
 
-    result = prep.prepare(SAMPLE, "luna", "", fallback_backend="none")
+    result = prep.prepare(SAMPLE, "luna", "")
     assert result.accepted
-    assert result.applied_backend == "luna"
+    assert result.requested_backend == "codex"
+    assert result.applied_backend == "codex"
     args = json.loads(recorded.read_text())
     assert args[0] == "exec"
     assert args[args.index("-m") + 1] == "gpt-6-luna"
     assert 'model_reasoning_effort="low"' in args
 
     monkeypatch.setenv("FARI_TEST_CODEX_FAIL", "1")
-    failed = prep.prepare(SAMPLE, "luna", "", fallback_backend="none")
+    failed = prep.prepare(SAMPLE, "codex", "")
     assert not failed.accepted
     assert "status 9" in failed.error
     assert "private codex diagnostic" not in failed.error
+
+
+def test_claude_openrouter_openai_backends_and_unified_contract(tmp_path, monkeypatch):
+    # Every CLI and HTTP backend declares cost_basis, privacy claims, and credential source.
+    for name in ("antigravity", "codex", "claude", "pi"):
+        spec = prep.backend_spec(name)
+        assert spec.kind == "cli"
+        assert spec.cost_basis == "subscription"
+        assert spec.credential_source.startswith("cli:")
+        assert spec.privacy_claims() == {"training": "unknown", "retention": "unknown"}
+    for name in ("gemini", "groq", "openrouter", "openai"):
+        spec = prep.backend_spec(name)
+        assert spec.kind == "http"
+        assert spec.cost_basis == "metered"
+        assert spec.effective_cost_basis("free") == "free-tier"
+        assert "env:" in spec.credential_source and "authinfo:" in spec.credential_source
+        assert spec.auth_host and spec.env_vars
+
+    # Claude CLI backend parses JSON result and session_id.
+    claude_bin = tmp_path / "claude"
+    claude_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "text = sys.stdin.read()\n"
+        "print(json.dumps({'result': text, 'session_id': 'claude-sess-9', 'is_error': False}))\n"
+    )
+    claude_bin.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    res_claude = prep.prepare(SAMPLE, "claude", "")
+    assert res_claude.accepted
+    assert res_claude.applied_backend == "claude"
+    assert res_claude.session_ref == "claude-sess-9"
+
+    # OpenRouter and OpenAI HTTP backends resolve env-first then ~/.authinfo.
+    seen: list[tuple[str, dict, dict]] = []
+
+    def fake_post(url, body, headers, timeout):
+        seen.append((url, body, headers))
+        return {"choices": [{"message": {"content": json.dumps({"text": "Clean text.\n"})}}]}
+
+    monkeypatch.setattr(prep, "_post", fake_post)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-env-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "oa-env-key")
+    assert prep.openrouter("raw", "openai/gpt-oss-20b", 10.0) == "Clean text.\n"
+    assert seen[-1][0] == prep.OPENROUTER_ENDPOINT
+    assert seen[-1][1]["provider"] == {"zdr": True, "data_collection": "deny"}
+    assert seen[-1][2]["Authorization"] == "Bearer or-env-key"
+
+    assert prep.openai("raw", "gpt-4o-mini", 10.0) == "Clean text.\n"
+    assert seen[-1][0] == prep.OPENAI_ENDPOINT
+    assert seen[-1][2]["Authorization"] == "Bearer oa-env-key"
 
 
 @pytest.mark.parametrize("backend, model", prep.DEFAULT_MODELS.items())
@@ -524,7 +531,7 @@ def test_stopping_the_stream_drops_chunks_not_yet_prepared(monkeypatch):
     def slow(chunk, backend, model, **options):
         calls.append(chunk)
         time.sleep(0.3)
-        return prep.Preparation(chunk, backend, backend, True, 0.0)
+        return prep.Preparation(chunk, backend, backend, True)
 
     monkeypatch.setattr(prep, "prepare", slow)
     started = time.monotonic()

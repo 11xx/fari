@@ -467,9 +467,12 @@ def build_ui_snapshot(
     speech_cfg = configured.get("speech", {})
     routing_cfg = configured.get("routing", {})
     prep_cfg = configured.get("prep", {})
-    default_prep = prep.resolve_backend(str(prep_cfg.get("backend", "none")))
-    fallback_prep = prep.resolve_backend(str(prep_cfg.get("fallback_backend", "gemini")))
-    prep_on = default_prep if default_prep != "none" else (fallback_prep if fallback_prep != "none" else "gemini")
+    prep_enabled = bool(prep_cfg.get("enabled", False))
+    configured_prep = prep.resolve_backend(str(prep_cfg.get("backend", "")))
+    default_prep = (
+        configured_prep if (prep_enabled and configured_prep not in {"", "none"}) else "none"
+    )
+    prep_on = configured_prep if configured_prep not in {"", "none"} else "gemini"
 
     return {
         "schema": "fari/ui-catalog-1",
