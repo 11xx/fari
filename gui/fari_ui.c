@@ -1449,18 +1449,16 @@ static void push_text(draw_ctx *d, umber *graphics, fari_rect box, const char *s
     if (center_x && ext.width > 0.0f && bw > ext.width) {
         tx = bx + (bw - ext.width) * 0.5f;
     }
-    float ty = by;
     float lh = (ext.line > 0.0f) ? ext.line : (px_size * 1.25f);
-    if (center_y && bh > lh) {
-        ty = by + (bh - lh) * 0.5f;
-    }
+    float ty = by;
+    float th = center_y ? fmaxf(bh, lh) : lh;
     d->cmds[d->count++] = (umber_command){
         .kind = UMBER_TEXT,
         .clip = clip,
         .x = tx,
         .y = ty,
         .w = fmaxf(bw, ext.width + 2.0f),
-        .h = fmaxf(bh, lh + 2.0f),
+        .h = th,
         .colour = colour,
         .p = {px_size, (float)weight, 0.0f, 0.0f},
         .ref = USH_FONT_FAMILY_SANS,
