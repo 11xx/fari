@@ -472,7 +472,7 @@ def build_ui_snapshot(
     default_prep = (
         configured_prep if (prep_enabled and configured_prep not in {"", "none"}) else "none"
     )
-    prep_on = configured_prep if configured_prep not in {"", "none"} else "gemini"
+    prep_on = configured_prep if configured_prep not in {"", "none"} else ""
 
     return {
         "schema": "fari/ui-catalog-1",

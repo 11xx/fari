@@ -90,6 +90,27 @@ def test_open_snapshot_emits_real_setups_routes_badges_and_prices(tmp_path, caps
     local_item = next(it for it in items if it["kind"] == "route" and it["id"] == "local:kokoro")
     assert local_item["badge"] == "local"
     assert local_item["price_per_1k"] == 0.0
+    assert snap["prep_on_backend"] == ""
+
+
+def test_open_snapshot_prep_backend_uses_configured_value_without_gemini_fallback():
+    cfg = api.default_config()
+    snap_default = playback.build_ui_snapshot(cfg)
+    assert snap_default["default_prep"] == "none"
+    assert snap_default["prep_on_backend"] == ""
+
+    cfg_groq = api.default_config()
+    cfg_groq["prep"]["backend"] = "groq"
+    snap_groq = playback.build_ui_snapshot(cfg_groq)
+    assert snap_groq["default_prep"] == "groq"
+    assert snap_groq["prep_on_backend"] == "groq"
+
+    cfg_off_with_backend = api.default_config()
+    cfg_off_with_backend["prep"]["enabled"] = False
+    cfg_off_with_backend["prep"]["backend"] = "antigravity"
+    snap_off = playback.build_ui_snapshot(cfg_off_with_backend)
+    assert snap_off["default_prep"] == "none"
+    assert snap_off["prep_on_backend"] == "antigravity"
 
 
 def test_open_and_customize_route_over_ipc_to_active_fari_ui_instead_of_stacking(runtime, monkeypatch):
