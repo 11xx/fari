@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
+import threading
 
 from .catalog import PrivacyClaims, RouteSpec
 
@@ -169,8 +170,23 @@ class CostGuard:
         self.retry_headroom = max(1.0, float(retry_headroom))
         self.today = date.today() if today is None else today
         self.batch = batch
-        self.actual_usd = 0.0
+        self._lock = threading.Lock()
+        self.actual_synth_usd = 0.0
+        self.actual_prep_usd = 0.0
+        self.reserved_prep_usd = 0.0
+        self.estimated_synth_usd = 0.0
         self.estimated_usd = 0.0
+
+    @property
+    def actual_usd(self) -> float:
+        with self._lock:
+            return self.actual_synth_usd + self.actual_prep_usd
+
+    @actual_usd.setter
+    def actual_usd(self, value: float) -> None:
+        with self._lock:
+            self.actual_synth_usd = max(0.0, float(value))
+            self.actual_prep_usd = 0.0
 
     def check_preflight(self, total_chars: int, *, extra_usd: float = 0.0) -> float:
         extra = max(0.0, extra_usd)
@@ -188,6 +204,7 @@ class CostGuard:
             else 0.0
         )
         base = synth_base + extra
+        self.estimated_synth_usd = synth_base
         self.estimated_usd = base
         ceiling_need = base * self.retry_headroom
         if ceiling_need > self.max_cost_usd:
@@ -206,10 +223,12 @@ class CostGuard:
         if not self.route.is_metered:
             return
         chunk_est = self.route.estimate_usd(chunk_chars, today=self.today, batch=self.batch)
-        projected = self.actual_usd + chunk_est
+        with self._lock:
+            spent = self.actual_synth_usd + self.actual_prep_usd + self.reserved_prep_usd
+            projected = spent + chunk_est
         if projected > self.max_cost_usd:
             raise CostLimitError(
-                f"cumulative spend ${self.actual_usd:.4f} + next chunk estimate ${chunk_est:.4f} "
+                f"cumulative spend ${spent:.4f} + next chunk estimate ${chunk_est:.4f} "
                 f"(${projected:.4f}) exceeds ceiling ${self.max_cost_usd:.4f}"
             )
         if self.known_balance_usd is not None and projected > self.known_balance_usd:
@@ -218,8 +237,36 @@ class CostGuard:
                 f"${self.known_balance_usd:.4f}"
             )
 
+    def reserve_prep_chunk(self, chunk_est_usd: float) -> float:
+        """Reserve estimated prep spend before sending a metered prep request."""
+        est = max(0.0, float(chunk_est_usd))
+        if est <= 0.0:
+            return 0.0
+        with self._lock:
+            spent = self.actual_synth_usd + self.actual_prep_usd + self.reserved_prep_usd
+            projected = spent + est
+            if projected > self.max_cost_usd:
+                raise CostLimitError(
+                    f"cumulative spend ${spent:.4f} + prep chunk estimate ${est:.4f} "
+                    f"(${projected:.4f}) exceeds ceiling ${self.max_cost_usd:.4f}"
+                )
+            if self.known_balance_usd is not None and projected > self.known_balance_usd:
+                raise PrepayExhaustedError(
+                    f"cumulative spend ${projected:.4f} exceeds known prepay balance "
+                    f"${self.known_balance_usd:.4f}"
+                )
+            self.reserved_prep_usd += est
+        return est
+
+    def settle_prep_chunk(self, reserved_usd: float, actual_usd: float) -> None:
+        """Release a prep reservation and record actual prep spend."""
+        with self._lock:
+            self.reserved_prep_usd = max(0.0, self.reserved_prep_usd - max(0.0, float(reserved_usd)))
+            self.actual_prep_usd += max(0.0, float(actual_usd))
+
     def record_actual(self, usd: float) -> None:
-        self.actual_usd += max(0.0, float(usd))
+        with self._lock:
+            self.actual_synth_usd += max(0.0, float(usd))
 
 
 def check_audio_plausibility(text: str, audio_seconds: float, chars_per_second: float) -> None:

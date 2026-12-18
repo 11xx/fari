@@ -102,7 +102,13 @@ def preparation_report(results: list[prep.Preparation]) -> list[dict[str, Any]]:
     ]
 
 
-def _prepared(configuration: dict[str, Any], chunks: Iterable[str]):
+def _prepared(
+    configuration: dict[str, Any],
+    chunks: Iterable[str],
+    *,
+    api_keys: dict[str, str] | None = None,
+    budget_hook: Any = None,
+):
     prep_config = configuration["prep"]
     return prep.prepare_stream(
         chunks,
@@ -115,6 +121,8 @@ def _prepared(configuration: dict[str, Any], chunks: Iterable[str]):
         timeout=float(prep_config["timeout"]),
         fallback_backend=str(prep_config["fallback_backend"]),
         fallback_model=str(prep_config["fallback_model"]),
+        api_keys=api_keys,
+        budget_hook=budget_hook,
     )
 
 
@@ -180,6 +188,16 @@ def _tee_source(
             handle.close()
 
 
+@dataclass(frozen=True)
+class _PrepBackendPolicy:
+    backend: str
+    policy_label: str
+    declared_tier: str
+    key_fingerprint: str | None
+    api_key: str | None
+    privacy_claims: dict[str, Any]
+
+
 def _record_prep_receipts(
     results: list[prep.Preparation],
     *,
@@ -187,10 +205,9 @@ def _record_prep_receipts(
     ephemeral: bool,
     outcome: str,
     notices: list[str],
-    policy_label: str = "local",
-    declared_tier: str = "unknown",
-    key_fingerprint: str | None = None,
+    prep_policies: dict[str, _PrepBackendPolicy] | None = None,
 ) -> None:
+    policies = prep_policies or {}
     grouped: dict[tuple[str, str], dict[str, int]] = {}
     for item in results:
         if item.requested_backend in {"none", "deterministic"}:
@@ -207,15 +224,31 @@ def _record_prep_receipts(
     for (backend, model), units in grouped.items():
         cost_basis = prep.backend_cost_basis(backend)
         est_usd = round(prep.estimate_prep_usd(backend, units["input_chars"]), 6)
-        tier = "subscription" if cost_basis == "subscription" else declared_tier
+        decision = policies.get(backend)
+        tier = (
+            decision.declared_tier
+            if decision is not None
+            else ("subscription" if cost_basis == "subscription" else "unknown")
+        )
+        fp = decision.key_fingerprint if (decision is not None and cost_basis == "metered") else None
+        claims = (
+            dict(decision.privacy_claims)
+            if decision is not None
+            else prep.backend_privacy_claims(backend, declared_tier=tier)
+        )
+        pol_label = (
+            "local"
+            if cost_basis == "local"
+            else (decision.policy_label if decision is not None else "unknown")
+        )
         receipt = usage.Receipt(
             stage="prep",
             route=f"prep:{backend}",
             model=model or backend,
-            key_fingerprint=key_fingerprint if cost_basis == "metered" else None,
+            key_fingerprint=fp,
             declared_tier=tier,
-            privacy_claims=prep.backend_privacy_claims(backend, declared_tier=tier),
-            policy_satisfied="local" if cost_basis == "local" else policy_label,
+            privacy_claims=claims,
+            policy_satisfied=pol_label,
             cost_basis=cost_basis,
             estimated_units={"chunks": units["chunks"], "chars": units["input_chars"]},
             actual_units=units,
@@ -248,18 +281,17 @@ _PREP_KEY_INFO: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 
-def _check_prep_policy(
+def _check_single_prep_backend(
+    backend: str,
     configuration: dict[str, Any],
     priv_policy: policy.PrivacyPolicy,
     text_sample: str,
     today: date,
-) -> tuple[str, str, str | None]:
-    """Validate prep privacy policy and return ``(policy_label, declared_tier, key_fp)``."""
-    backend = prep.resolve_backend(str(configuration["prep"]["backend"]))
-    if backend == "none":
-        return "local", "local", None
-    declared_tier = "unknown"
+) -> _PrepBackendPolicy:
+    cost_basis = prep.backend_cost_basis(backend)
+    declared_tier = "subscription" if cost_basis == "subscription" else "unknown"
     key_fp: str | None = None
+    api_key: str | None = None
     tier_warning: str | None = None
     if backend in _PREP_KEY_INFO:
         host, env_vars = _PREP_KEY_INFO[backend]
@@ -272,6 +304,7 @@ def _check_prep_policy(
             )
             declared_tier = cred.declared_tier
             key_fp = cred.fingerprint
+            api_key = cred.secret
             tier_warning = cred.tier_warning
         except ValueError:
             entry = (configuration.get("keys") or {}).get(backend)
@@ -297,7 +330,35 @@ def _check_prep_policy(
         today=today,
         tier_warning=tier_warning,
     )
-    return label, declared_tier, key_fp
+    return _PrepBackendPolicy(
+        backend=backend,
+        policy_label=label,
+        declared_tier=declared_tier,
+        key_fingerprint=key_fp,
+        api_key=api_key,
+        privacy_claims=raw_claims,
+    )
+
+
+def _check_prep_policies(
+    configuration: dict[str, Any],
+    priv_policy: policy.PrivacyPolicy,
+    text_sample: str,
+    today: date,
+) -> dict[str, _PrepBackendPolicy]:
+    """Validate privacy, tier, and credentials for primary and fallback prep backends."""
+    primary = prep.resolve_backend(str(configuration["prep"]["backend"]))
+    if primary == "none":
+        return {}
+    decisions: dict[str, _PrepBackendPolicy] = {
+        primary: _check_single_prep_backend(primary, configuration, priv_policy, text_sample, today)
+    }
+    fallback = prep.resolve_backend(str(configuration["prep"].get("fallback_backend", "none")))
+    if fallback != "none" and fallback != primary:
+        decisions[fallback] = _check_single_prep_backend(
+            fallback, configuration, priv_policy, text_sample, today
+        )
+    return decisions
 
 
 def _collect_bounded_preview(source: Iterable[str]) -> str:
@@ -387,9 +448,7 @@ def speak(
     else:
         opening, stream_source = _peek_stream(source_text)
 
-    prep_policy_label, prep_declared_tier, prep_key_fp = _check_prep_policy(
-        resolved_cfg, priv_policy, opening, now_date
-    )
+    prep_policies = _check_prep_policies(resolved_cfg, priv_policy, opening, now_date)
 
     timings = Timings(started=time.monotonic())
     daemon = resolved_cfg["daemon"]
@@ -407,7 +466,15 @@ def speak(
     if known_balance is not None and known_balance < 0:
         known_balance = None
 
-    synth_claims = spec.privacy_for_tier(adapter.declared_tier(), today=now_date)
+    tier_claims = spec.privacy_for_tier(adapter.declared_tier(), today=now_date)
+    effective_raw = adapter.privacy_claims()
+    synth_claims = catalog.PrivacyClaims(
+        training_claim=str(effective_raw.get("training", tier_claims.training_claim)),
+        retention_claim=str(effective_raw.get("retention", tier_claims.retention_claim)),
+        retention_days=effective_raw.get("retention_days", tier_claims.retention_days),
+        observed_on=tier_claims.observed_on,
+        sources=tier_claims.sources,
+    )
     synth_policy_label = policy.check_privacy(
         stage="synth",
         route_name=adapter.route,
@@ -431,8 +498,10 @@ def speak(
         est_chars = min(est_chars, int(clip[1]))
     elif clip is not None and clip[0] == "seconds":
         est_chars = min(est_chars, max(1, int(round(clip[1] * spec.chars_per_second))))
-    prep_backend = prep.resolve_backend(str(resolved_cfg["prep"]["backend"]))
-    prep_est_usd = prep.estimate_prep_usd(prep_backend, est_chars)
+    prep_est_usd = max(
+        (prep.estimate_prep_usd(name, est_chars) for name in prep_policies),
+        default=0.0,
+    )
     cost_guard.check_preflight(est_chars, extra_usd=prep_est_usd)
 
     preflight_notices: list[str] = []
@@ -462,9 +531,7 @@ def speak(
             spec,
             cost_guard,
             synth_policy_label,
-            prep_policy_label,
-            prep_declared_tier,
-            prep_key_fp,
+            prep_policies,
             preflight_notices,
             warming,
             timings,
@@ -501,9 +568,7 @@ def _speak(
     spec: catalog.RouteSpec,
     cost_guard: policy.CostGuard,
     synth_policy_label: str,
-    prep_policy_label: str,
-    prep_declared_tier: str,
-    prep_key_fp: str | None,
+    prep_policies: dict[str, _PrepBackendPolicy],
     preflight_notices: list[str],
     warming: Future[bool] | None,
     timings: Timings,
@@ -623,7 +688,23 @@ def _speak(
             speech_file = None
             if speech_path is not None:
                 speech_file = stack.enter_context(speech_path.open("w", encoding="utf-8"))
-            prepared_stream = _prepared(configuration, parts_iter)
+            prep_api_keys = {
+                name: decision.api_key
+                for name, decision in prep_policies.items()
+                if decision.api_key is not None
+            }
+
+            def _prep_budget_hook(backend_name: str, chars: int):
+                est = prep.estimate_prep_usd(backend_name, chars)
+                reserved = cost_guard.reserve_prep_chunk(est)
+                return lambda actual: cost_guard.settle_prep_chunk(reserved, actual)
+
+            prepared_stream = _prepared(
+                configuration,
+                parts_iter,
+                api_keys=prep_api_keys or None,
+                budget_hook=_prep_budget_hook,
+            )
             stack.callback(prepared_stream.close)
             if speech_file is not None:
                 stack.callback(lambda: speech_file.write("\n") if any(spoken) else None)
@@ -796,6 +877,7 @@ def _speak(
                         nxt_future = lookahead_pool.submit(_fetch_cloud_chunk, adapter, nxt_req, run_cancel)
                         pending_next = (nxt_index, nxt_prep, nxt_seg, nxt_future)
 
+                    deferred_prefetch_error: BaseException | None = None
                     if frame_ctx is not None:
                         try:
                             with frame_ctx as stream:
@@ -805,7 +887,12 @@ def _speak(
                                 raise
                         chunk_cost = getattr(adapter, "last_cost_usd", None)
                     else:
-                        _maybe_prefetch_next()
+                        try:
+                            _maybe_prefetch_next()
+                        except (policy.CostLimitError, policy.PrepayExhaustedError) as err:
+                            # Play the already-fetched, already-paid current chunk first,
+                            # then raise the ceiling error before advancing to the next chunk.
+                            deferred_prefetch_error = err
                         _emit_frames(frame_iter)
 
                     end_sample = frames_written // SAMPLE_WIDTH
@@ -836,6 +923,8 @@ def _speak(
                                 source_span=segment.source_span,
                             )
                         )
+                    if deferred_prefetch_error is not None:
+                        raise deferred_prefetch_error
                     if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
                         break
                     if frame_ctx is not None:
@@ -889,8 +978,8 @@ def _speak(
                 "chars": sum(len(s.text) for s in segments),
                 "audio_seconds": round(seconds_so_far, 3),
             },
-            estimated_usd=round(cost_guard.estimated_usd, 6),
-            actual_usd=round(cost_guard.actual_usd, 6),
+            estimated_usd=round(cost_guard.estimated_synth_usd, 6),
+            actual_usd=round(cost_guard.actual_synth_usd, 6),
             run_id=run_id,
             ephemeral=directory is None,
             outcome=outcome,
@@ -909,9 +998,7 @@ def _speak(
             ephemeral=directory is None,
             outcome=outcome,
             notices=notices,
-            policy_label=prep_policy_label,
-            declared_tier=prep_declared_tier,
-            key_fingerprint=prep_key_fp,
+            prep_policies=prep_policies,
         )
     if warming is not None and adapter.source == "oneshot":
         notices.append(

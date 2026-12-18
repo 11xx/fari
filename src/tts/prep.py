@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import difflib
+import inspect
 import json
 import os
 import queue
@@ -24,7 +25,7 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -414,7 +415,8 @@ def _post(url: str, body: dict, headers: dict[str, str], timeout: float) -> dict
         raise ValueError(f"request failed ({error.code}): {detail}") from error
 
 
-def groq(text: str, model: str, timeout: float) -> str:
+def groq(text: str, model: str, timeout: float, *, api_key: str | None = None) -> str:
+    key = api_key if api_key is not None else (os.environ.get("GROQ_API_KEY", "").strip() or credential(GROQ_HOST))
     payload = _post(
         GROQ_ENDPOINT,
         {
@@ -438,7 +440,7 @@ def groq(text: str, model: str, timeout: float) -> str:
                 {"role": "user", "content": text},
             ],
         },
-        {"Authorization": f"Bearer {credential(GROQ_HOST)}"},
+        {"Authorization": f"Bearer {key}"},
         timeout,
     )
     try:
@@ -448,8 +450,16 @@ def groq(text: str, model: str, timeout: float) -> str:
         raise ValueError("Groq returned an unexpected response") from error
 
 
-def gemini(text: str, model: str, timeout: float) -> str:
-    key = credential(GEMINI_HOST)
+def gemini(text: str, model: str, timeout: float, *, api_key: str | None = None) -> str:
+    key = (
+        api_key
+        if api_key is not None
+        else (
+            os.environ.get("GEMINI_API_KEY", "").strip()
+            or os.environ.get("GOOGLE_API_KEY", "").strip()
+            or credential(GEMINI_HOST)
+        )
+    )
     payload = _post(
         f"https://{GEMINI_HOST}/v1beta/models/{model}:generateContent?key={key}",
         {
@@ -545,15 +555,42 @@ def available(backend: str) -> bool:
         return False
 
 
+def _call_corrector(
+    backend: str,
+    baseline: str,
+    resolved_model: str,
+    timeout: float,
+    api_key: str | None = None,
+) -> str:
+    fn = CORRECTORS[backend]
+    if api_key is not None and "api_key" in inspect.signature(fn).parameters:
+        return fn(baseline, resolved_model, timeout, api_key=api_key)
+    return fn(baseline, resolved_model, timeout)
+
+
 def _correct(
     baseline: str,
     backend: str,
     model: str,
     max_edit_ratio: float,
     timeout: float,
+    *,
+    api_key: str | None = None,
+    budget_hook: Callable[[str, int], Callable[[float], None]] | None = None,
 ) -> Preparation:
     resolved_model = model or DEFAULT_MODELS.get(backend, "")
-    candidate = CORRECTORS[backend](baseline, resolved_model, timeout)
+    settle: Callable[[float], None] | None = None
+    if budget_hook is not None:
+        settle = budget_hook(backend, len(baseline))
+    settled = False
+    try:
+        candidate = _call_corrector(backend, baseline, resolved_model, timeout, api_key=api_key)
+        if settle is not None:
+            settle(estimate_prep_usd(backend, len(baseline)))
+            settled = True
+    finally:
+        if settle is not None and not settled:
+            settle(0.0)
     if not candidate.strip():
         raise ValueError(f"{backend} returned empty text")
     ratio = edit_ratio(baseline, candidate)
@@ -589,6 +626,9 @@ def prepare(
     timeout: float = 60.0,
     fallback_backend: str = "none",
     fallback_model: str = "",
+    *,
+    api_keys: dict[str, str] | None = None,
+    budget_hook: Callable[[str, int], Callable[[float], None]] | None = None,
 ) -> Preparation:
     """Prepare one chunk, degrading through the fallback to exact text."""
     backend = resolve_backend(backend)
@@ -598,14 +638,29 @@ def prepare(
         return Preparation(baseline, backend, "deterministic", True, 0.0)
     if backend not in CORRECTORS:
         raise ValueError(f"unknown preparation backend: {backend}")
+    keys = api_keys or {}
     try:
-        return _correct(baseline, backend, model, max_edit_ratio, timeout)
+        return _correct(
+            baseline,
+            backend,
+            model,
+            max_edit_ratio,
+            timeout,
+            api_key=keys.get(backend),
+            budget_hook=budget_hook,
+        )
     except RETRIABLE as error:
         primary = str(error)
     if fallback_backend in CORRECTORS and fallback_backend != backend:
         try:
             result = _correct(
-                baseline, fallback_backend, fallback_model, max_edit_ratio, timeout
+                baseline,
+                fallback_backend,
+                fallback_model,
+                max_edit_ratio,
+                timeout,
+                api_key=keys.get(fallback_backend),
+                budget_hook=budget_hook,
             )
         except RETRIABLE as error:
             return Preparation(

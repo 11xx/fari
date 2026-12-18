@@ -53,11 +53,13 @@ def resolve(
         voice = spec.default_voice
     style = str(speech.get("style", ""))
     zdr = bool(routing.get("zdr", True))
+    allow_training = str(routing.get("training", "forbid")).strip().lower() == "allow"
     if spec.adapter == "openai_speech":
         return OpenAISpeechAdapter(
             spec,
             cred,
             zdr=zdr,
+            allow_training=allow_training,
             voice=voice or spec.default_voice,
             style=style,
             zdr_fetcher=zdr_fetcher,

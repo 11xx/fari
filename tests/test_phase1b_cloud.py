@@ -253,7 +253,7 @@ def test_openrouter_adapter_live_zdr_check_streaming_and_402_no_retry(monkeypatc
             pcm_out = b"".join(stream)
         assert len(pcm_out) == 48000
         assert calls["speech"] == 1
-        assert calls["payloads"][0]["provider"] == {"zdr": True}
+        assert calls["payloads"][0]["provider"] == {"zdr": True, "data_collection": "deny"}
         assert ok_adapter.last_cost_usd == pytest.approx(0.0012)
 
         # HTTP 402 stops immediately with ZERO retries.
@@ -681,11 +681,12 @@ def test_subscription_cli_and_gemini_free_prep_blocked_and_prep_budgeted(monkeyp
     with pytest.raises(policy.PolicyError, match="subscription CLI"):
         pipeline.speak("Private text.", cfg_pi)
 
-    # 2. luna is recognized as a subscription CLI and works when opted in.
+    # 2. luna is recognized as a subscription CLI and works when opted in (with fallback disabled).
     cfg_luna = api.default_config()
     cfg_luna["speech"]["route"] = "fixture:silence"
     cfg_luna["speech"]["play"] = False
     cfg_luna["prep"]["backend"] = "luna"
+    cfg_luna["prep"]["fallback_backend"] = "none"
     cfg_luna["routing"]["allow_subscription_cli"] = True
     assert pipeline.speak("Hello luna.", cfg_luna).audio_seconds > 0
 
@@ -745,3 +746,226 @@ def test_remote_base_url_cannot_spoof_local_route_and_cancel_records_stopped(mon
     res = pipeline.speak("Cancel mid-flight.", cfg)
     assert res.stopped is True
     assert usage.read_all()[-1]["outcome"] == "stopped"
+
+
+def test_prep_fallback_backend_is_policy_checked_and_gets_own_receipt_identity(monkeypatch):
+    called: list[str] = []
+
+    def fail_pi(t, m, o):
+        called.append("pi")
+        raise OSError("pi unavailable")
+
+    def ok_gemini(t, m, o, api_key=None):
+        called.append("gemini")
+        return t
+
+    monkeypatch.setitem(prep.CORRECTORS, "pi", fail_pi)
+    monkeypatch.setitem(prep.CORRECTORS, "gemini", ok_gemini)
+
+    # 1. Under ZDR with pi opted in, leaving default fallback=gemini must be refused before any call.
+    cfg_bad = api.default_config()
+    cfg_bad["speech"]["route"] = "fixture:silence"
+    cfg_bad["speech"]["play"] = False
+    cfg_bad["prep"]["backend"] = "pi"
+    cfg_bad["prep"]["fallback_backend"] = "gemini"
+    cfg_bad["routing"]["allow_subscription_cli"] = True
+    with pytest.raises(policy.PolicyError, match="prep:gemini"):
+        pipeline.speak("Private fallback test.", cfg_bad)
+    assert called == []
+
+    # 2. When both pi and gemini satisfy policy, fallback runs gemini and receipts carry gemini's own identity.
+    monkeypatch.setenv("GEMINI_API_KEY", "paid-gm-fallback-key")
+    gm_fp = credentials.fingerprint("paid-gm-fallback-key")
+    cfg_ok = api.default_config()
+    cfg_ok["speech"]["route"] = "fixture:silence"
+    cfg_ok["speech"]["play"] = False
+    cfg_ok["prep"]["backend"] = "pi"
+    cfg_ok["prep"]["fallback_backend"] = "gemini"
+    cfg_ok["routing"]["zdr"] = False
+    cfg_ok["routing"]["allow_subscription_cli"] = True
+    cfg_ok["keys"] = {"gemini": {"tier": "paid", "key_fingerprint": gm_fp}}
+    pipeline.speak("Fallback receipt test.", cfg_ok)
+    assert called == ["pi", "gemini"]
+    prep_receipts = [r for r in usage.read_all() if r["stage"] == "prep"]
+    assert prep_receipts[-1]["route"] == "prep:gemini"
+    assert prep_receipts[-1]["declared_tier"] == "paid"
+    assert prep_receipts[-1]["key_fingerprint"] == gm_fp
+    assert prep_receipts[-1]["policy_satisfied"] == "no-train"
+
+
+def test_prep_backends_use_exact_env_first_key_verified_by_policy(tmp_path, monkeypatch):
+    authinfo = tmp_path / "authinfo"
+    authinfo.write_text(
+        "machine generativelanguage.googleapis.com login apikey password free-authinfo-key\n"
+        "machine api.groq.com login apikey password free-groq-authinfo\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AUTHINFO", str(authinfo))
+    monkeypatch.setenv("GEMINI_API_KEY", "paid-env-gemini-key")
+    monkeypatch.setenv("GROQ_API_KEY", "paid-env-groq-key")
+
+    seen_urls: list[str] = []
+    seen_headers: list[dict[str, str]] = []
+
+    def fake_post(url, body, headers, timeout):
+        seen_urls.append(url)
+        seen_headers.append(dict(headers))
+        if "generativelanguage" in url:
+            return {"candidates": [{"content": {"parts": [{"text": json.dumps({"text": "Hello env key."})}]}}]}
+        return {"choices": [{"message": {"content": json.dumps({"text": "Hello env key."})}}]}
+
+    monkeypatch.setattr(prep, "_post", fake_post)
+
+    cfg_gm = api.default_config()
+    cfg_gm["speech"]["route"] = "fixture:silence"
+    cfg_gm["speech"]["play"] = False
+    cfg_gm["prep"]["backend"] = "gemini"
+    cfg_gm["prep"]["fallback_backend"] = "none"
+    cfg_gm["routing"]["zdr"] = False
+    cfg_gm["keys"] = {
+        "gemini": {"tier": "paid", "key_fingerprint": credentials.fingerprint("paid-env-gemini-key")}
+    }
+    pipeline.speak("Hello env key.", cfg_gm)
+    assert any("key=paid-env-gemini-key" in u for u in seen_urls)
+    assert not any("free-authinfo-key" in u for u in seen_urls)
+
+    cfg_gq = api.default_config()
+    cfg_gq["speech"]["route"] = "fixture:silence"
+    cfg_gq["speech"]["play"] = False
+    cfg_gq["prep"]["backend"] = "groq"
+    cfg_gq["prep"]["fallback_backend"] = "none"
+    cfg_gq["routing"]["zdr"] = False
+    cfg_gq["keys"] = {
+        "groq": {"tier": "paid", "key_fingerprint": credentials.fingerprint("paid-env-groq-key")}
+    }
+    pipeline.speak("Hello env key.", cfg_gq)
+    assert any(h.get("Authorization") == "Bearer paid-env-groq-key" for h in seen_headers)
+    assert not any("free-groq-authinfo" in h.get("Authorization", "") for h in seen_headers)
+
+
+def test_streamed_metered_prep_is_bounded_by_cost_ceiling(monkeypatch):
+    sent_chars = 0
+
+    def fake_gemini(text, model, timeout, api_key=None):
+        nonlocal sent_chars
+        sent_chars += len(text)
+        return text
+
+    monkeypatch.setitem(prep.CORRECTORS, "gemini", fake_gemini)
+    monkeypatch.setenv("GEMINI_API_KEY", "paid-stream-key")
+
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["play"] = False
+    cfg["prep"]["backend"] = "gemini"
+    cfg["prep"]["fallback_backend"] = "none"
+    cfg["prep"]["chunk_chars"] = 400
+    cfg["prep"]["first_chunk_chars"] = 200
+    cfg["routing"]["zdr"] = False
+    cfg["routing"]["max_cost_usd"] = 0.0001
+    cfg["keys"] = {
+        "gemini": {"tier": "paid", "key_fingerprint": credentials.fingerprint("paid-stream-key")}
+    }
+
+    def huge_stream():
+        for i in range(1000):
+            yield f"Paragraph {i}: " + ("word " * 80) + "\n\n"
+
+    with pytest.raises(policy.CostLimitError, match="exceeds ceiling"):
+        pipeline.speak(huge_stream(), cfg)
+    assert prep.estimate_prep_usd("gemini", sent_chars) <= 0.0001 + 1e-9
+
+
+def test_prefetched_paid_chunk_is_played_before_next_chunk_cost_limit_raises(monkeypatch):
+    from contextlib import contextmanager
+
+    spec = catalog.RouteSpec(
+        route="openrouter:paid-prefetch",
+        adapter="openai_speech",
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        model="paid/prefetch",
+        price_unit="per_char",
+        standard_price=0.00005,
+        price_observed_on=date(2026, 12, 18),
+        chunk_chars=60,
+        first_chunk_chars=60,
+        chars_per_second=15.0,
+        privacy=catalog.PrivacyClaims(
+            training_claim="none",
+            retention_claim="zero",
+            observed_on=date(2026, 12, 18),
+        ),
+    )
+
+    class TwoChunkMeteredAdapter:
+        route = spec.route
+        sample_rate = 24000
+        source = "cloud:openrouter"
+        use_daemon = False
+
+        def __init__(self):
+            self.spec = spec
+            self.calls = 0
+            self.last_cost_usd = 0.0
+
+        def identity(self):
+            return {"engine": "openai_speech", "model": spec.model, "voice": "alloy", "sample_rate": 24000}
+
+        def privacy_claims(self):
+            return {"training": "none", "retention": "zero"}
+
+        def declared_tier(self):
+            return "paid"
+
+        def cost_basis(self):
+            return "metered"
+
+        def render_params(self):
+            return {}
+
+        def ping(self):
+            return True
+
+        @contextmanager
+        def frames(self, request, cancel=None):
+            self.calls += 1
+            self.last_cost_usd = 0.04
+            yield iter([b"\x01\x00" * 24000])
+
+    adapter = TwoChunkMeteredAdapter()
+    monkeypatch.setattr(adapters, "resolve", lambda *a, **k: adapter)
+    cfg = api.default_config()
+    cfg["speech"]["route"] = spec.route
+    cfg["speech"]["play"] = False
+    cfg["routing"]["max_cost_usd"] = 0.081
+    routes = {spec.route: spec}
+
+    text = "\n\n".join(f"Paragraph {i} with enough words to form a distinct chunk." for i in range(4))
+    with pytest.raises(policy.CostLimitError):
+        pipeline.speak(text, cfg, today=date(2026, 12, 18), route_catalog=routes)
+    assert adapter.calls == 2
+    synth_receipt = [r for r in usage.read_all() if r["stage"] == "synth"][-1]
+    assert synth_receipt["actual_units"]["audio_seconds"] == pytest.approx(2.0, abs=0.05)
+
+
+def test_openrouter_no_zdr_enforces_data_collection_deny_and_aligns_policy_claims():
+    spec = catalog.load_catalog()["openrouter:gemini-3.8-flash-lite-tts"]
+    cred = credentials.ResolvedCredential(
+        provider="openrouter",
+        secret="sk-or-test",
+        source="env:OPENROUTER_API_KEY",
+        fingerprint=credentials.fingerprint("sk-or-test"),
+        declared_tier="paid",
+    )
+    req = adapters.SynthesisRequest(
+        segments=(script.Segment(id="seg-0001", render_key="k", text="Hello world."),),
+        voice="Kore",
+        lang="a",
+    )
+    no_zdr_adapter = OpenAISpeechAdapter(spec, cred, zdr=False, allow_training=False)
+    assert no_zdr_adapter.build_payload(req)["provider"] == {"data_collection": "deny"}
+    assert no_zdr_adapter.privacy_claims()["retention"] == "limited"
+
+    allow_train_adapter = OpenAISpeechAdapter(spec, cred, zdr=False, allow_training=True)
+    assert "provider" not in allow_train_adapter.build_payload(req)

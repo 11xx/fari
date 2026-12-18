@@ -72,6 +72,7 @@ class OpenAISpeechAdapter:
         credential: ResolvedCredential,
         *,
         zdr: bool = True,
+        allow_training: bool = False,
         voice: str = "",
         style: str = "",
         timeout: float = 60.0,
@@ -85,6 +86,7 @@ class OpenAISpeechAdapter:
         self.source = f"cloud:{spec.provider}"
         self.use_daemon = False
         self.zdr = zdr
+        self.allow_training = allow_training
         self.voice = voice or spec.default_voice or "alloy"
         self.style = style
         self._client = client or PersistentHttpsClient(spec.base_url, timeout=timeout)
@@ -157,8 +159,11 @@ class OpenAISpeechAdapter:
         instructions = request.style or self.style
         if instructions and "style" in self.spec.capabilities:
             payload["instructions"] = instructions
-        if self.spec.provider == "openrouter" and self.zdr:
-            payload["provider"] = {"zdr": True}
+        if self.spec.provider == "openrouter":
+            if self.zdr:
+                payload["provider"] = {"zdr": True, "data_collection": "deny"}
+            elif not self.allow_training:
+                payload["provider"] = {"data_collection": "deny"}
         return payload
 
     @contextmanager
