@@ -71,6 +71,7 @@ def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
     current_chunk = ""
     tail = ""
     scan_pos = 0
+    para_scan = 0
 
     def push_sentence(sentence: str) -> Iterator[str]:
         nonlocal current_chunk
@@ -99,16 +100,25 @@ def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
         if not piece:
             continue
         normalized = piece.replace("\r\n", "\n")
+        prev_len = len(tail)
         if tail.endswith("\r") and normalized.startswith("\n"):
             tail = tail[:-1] + "\n" + normalized[1:]
-            scan_pos = min(scan_pos, max(0, len(tail) - len(normalized)))
+            scan_pos = min(scan_pos, max(0, prev_len - 1))
+            para_scan = min(para_scan, max(0, prev_len - 2))
         else:
             tail += normalized
+            para_scan = max(0, prev_len - 1)
 
-        while "\n\n" in tail:
-            before, tail = tail.split("\n\n", 1)
+        while True:
+            split_at = tail.find("\n\n", para_scan)
+            if split_at < 0:
+                para_scan = max(0, len(tail) - 1)
+                break
+            before = tail[:split_at]
+            tail = tail[split_at + 2 :]
             yield from flush_paragraph(before)
             scan_pos = 0
+            para_scan = 0
 
         if len(current_chunk) + len(tail) >= limit:
             consumed = 0
@@ -124,6 +134,7 @@ def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
             if consumed:
                 tail = tail[consumed:]
                 scan_pos = 0
+                para_scan = max(0, len(tail) - 1)
             # Keep trailing punctuation/quotes in the next scan window in case
             # whitespace arrives on the next piece.
             scan_pos = len(tail)

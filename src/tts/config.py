@@ -40,6 +40,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         # from DEFAULTS never send text off the machine unexpectedly.
         "route": "local:kokoro",
         "clip": "",
+        "style": "",
         # Generation: what Kokoro is asked for. `gen_speed` is its own rate,
         # which exists for a voice that needs correcting rather than for how
         # fast one wants to listen — generating faster speech changes how words
@@ -76,6 +77,42 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         # audible loss: about 10 MB an hour, where WAV takes 165 MB.
         "audio_format": "opus",
         "opus_bitrate": 24,
+    },
+    "routing": {
+        # Cloud routes default to zero data retention and forbid training.
+        "setup": "",
+        "zdr": True,
+        "training": "forbid",
+        "batch_retention": "forbid",
+        "allow_subscription_cli": False,
+        "public_preview": False,
+        "max_cost_usd": 0.25,
+    },
+}
+
+NESTED_SECTIONS: dict[str, dict[str, Any]] = {
+    "setups": {
+        "route": "",
+        "voice": "",
+        "lang": "",
+        "style": "",
+        "gen_speed": 1.0,
+        "speed": 1.0,
+        "prep_backend": "",
+        "prep_model": "",
+        "zdr": True,
+        "max_cost_usd": 0.25,
+    },
+    "cast": {
+        "route": "",
+        "voice": "",
+        "lang": "",
+        "style": "",
+    },
+    "keys": {
+        "tier": "unknown",
+        "key_fingerprint": "",
+        "known_balance_usd": -1.0,
     },
 }
 
@@ -134,15 +171,39 @@ def merge(config: dict[str, dict[str, Any]], section: str, values: dict[str, Any
         config[section][key] = coerce(section, key, value, DEFAULTS[section][key])
 
 
-def from_file(config: dict[str, dict[str, Any]], path: Path) -> None:
+def merge_nested(
+    config: dict[str, Any],
+    section: str,
+    entries: dict[str, Any],
+) -> None:
+    """Validate and merge nested TOML sub-tables such as ``[setups.<name>]``."""
+    schema = NESTED_SECTIONS[section]
+    target = config.setdefault(section, {})
+    for name, table in entries.items():
+        if not isinstance(table, dict):
+            raise ValueError(f"{section}.{name} must be a table")
+        unknown = set(table) - set(schema)
+        if unknown:
+            names = ", ".join(sorted(unknown))
+            raise ValueError(f"unknown {section}.{name} configuration: {names}")
+        resolved: dict[str, Any] = dict(target.get(name, {}))
+        for key, value in table.items():
+            resolved[key] = coerce(f"{section}.{name}", key, value, schema[key])
+        target[name] = resolved
+
+
+def from_file(config: dict[str, Any], path: Path) -> None:
     incoming = tomllib.loads(path.read_text(encoding="utf-8"))
     for section, values in incoming.items():
         if not isinstance(values, dict):
             raise ValueError(f"unknown configuration section: {section}")
-        merge(config, section, values)
+        if section in NESTED_SECTIONS:
+            merge_nested(config, section, values)
+        else:
+            merge(config, section, values)
 
 
-def from_environment(config: dict[str, dict[str, Any]], environ: dict[str, str]) -> None:
+def from_environment(config: dict[str, Any], environ: dict[str, str]) -> None:
     """Apply ``TTS_<SECTION>_<KEY>`` variables, one setting each."""
     for section, defaults in DEFAULTS.items():
         for key in defaults:
@@ -151,14 +212,49 @@ def from_environment(config: dict[str, dict[str, Any]], environ: dict[str, str])
                 merge(config, section, {key: value})
 
 
+def apply_setup(config: dict[str, Any], setup_name: str) -> None:
+    """Resolve a named ``[setups.<name>]`` entry into active speech/routing/prep."""
+    if not setup_name:
+        return
+    setups = config.get("setups", {})
+    if not isinstance(setups, dict) or setup_name not in setups:
+        raise ValueError(f"unknown setup: {setup_name}")
+    entry = setups[setup_name]
+    speech = config["speech"]
+    routing = config.setdefault("routing", deepcopy(DEFAULTS["routing"]))
+    prep_cfg = config["prep"]
+    if entry.get("route"):
+        speech["route"] = str(entry["route"])
+    if entry.get("voice"):
+        speech["gen_voice"] = str(entry["voice"])
+    if entry.get("lang"):
+        speech["gen_lang"] = str(entry["lang"])
+    if entry.get("style"):
+        speech["style"] = str(entry["style"])
+    if "gen_speed" in entry:
+        speech["gen_speed"] = float(entry["gen_speed"])
+    if "speed" in entry:
+        speech["speed"] = float(entry["speed"])
+    if entry.get("prep_backend"):
+        prep_cfg["backend"] = str(entry["prep_backend"])
+    if entry.get("prep_model"):
+        prep_cfg["model"] = str(entry["prep_model"])
+    if "zdr" in entry:
+        routing["zdr"] = bool(entry["zdr"])
+    if "max_cost_usd" in entry:
+        routing["max_cost_usd"] = float(entry["max_cost_usd"])
+
+
 def load(
     path: Path | None = None,
     environ: dict[str, str] | None = None,
-) -> tuple[dict[str, dict[str, Any]], Path]:
+) -> tuple[dict[str, Any], Path]:
     """Resolve defaults, then the configuration file, then the environment."""
     environ = os.environ if environ is None else environ
     selected = path or Path(environ.get("TTS_CONFIG", default_path()))
-    config = deepcopy(DEFAULTS)
+    config: dict[str, Any] = deepcopy(DEFAULTS)
+    for nested in NESTED_SECTIONS:
+        config[nested] = {}
     if selected.exists():
         from_file(config, selected)
     from_environment(config, environ)

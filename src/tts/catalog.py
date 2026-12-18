@@ -1,0 +1,333 @@
+"""Declarative synthesis route catalog, standard-rate ranking, and staleness checks."""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from datetime import date
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+MAX_PRICE_AGE_DAYS = 90
+MAX_PRIVACY_AGE_DAYS = 90
+
+
+@dataclass(frozen=True)
+class Promotion:
+    price: float
+    last_day: date
+    observed_on: date
+    input_price: float = 0.0
+
+    def is_active(self, today: date) -> bool:
+        return today <= self.last_day
+
+
+@dataclass(frozen=True)
+class PrivacyClaims:
+    training_claim: str  # "none" | "allowed" | "unknown"
+    retention_claim: str  # "zero" | "limited" | "retained" | "unknown"
+    observed_on: date | None
+    retention_days: int | None = None
+    sources: tuple[str, ...] = ()
+    requires_paid_tier: bool = False
+
+    def is_stale(self, today: date, max_age_days: int = MAX_PRIVACY_AGE_DAYS) -> bool:
+        if self.observed_on is None:
+            return True
+        return (today - self.observed_on).days > max_age_days
+
+    def effective(self, today: date, max_age_days: int = MAX_PRIVACY_AGE_DAYS) -> PrivacyClaims:
+        if self.is_stale(today, max_age_days):
+            return PrivacyClaims(
+                training_claim="unknown",
+                retention_claim="unknown",
+                observed_on=self.observed_on,
+                retention_days=self.retention_days,
+                sources=self.sources,
+                requires_paid_tier=self.requires_paid_tier,
+            )
+        return self
+
+    def as_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "training": self.training_claim,
+            "retention": self.retention_claim,
+        }
+        if self.retention_days is not None:
+            payload["retention_days"] = self.retention_days
+        if self.observed_on is not None:
+            payload["observed_on"] = self.observed_on.isoformat()
+        if self.sources:
+            payload["sources"] = list(self.sources)
+        return payload
+
+
+@dataclass(frozen=True)
+class RouteSpec:
+    route: str
+    adapter: str
+    provider: str
+    model: str
+    model_revision: str = ""
+    base_url: str = ""
+    auth_host: str = ""
+    env_vars: tuple[str, ...] = ()
+    transport: str = "none"
+    output: str = "pcm"
+    sample_rate: int = 24000
+    max_chars: int = 4000
+    chunk_chars: int = 1200
+    first_chunk_chars: int = 300
+    chars_per_second: float = 15.0
+    price_unit: str = "none"  # "none" | "per_char" | "per_token" | "per_audio_second"
+    standard_price: float = 0.0
+    standard_input_price: float = 0.0
+    batch_price: float | None = None
+    batch_input_price: float | None = None
+    text_tokens_per_char: float = 0.28
+    audio_tokens_per_second: float = 32.0
+    price_observed_on: date | None = None
+    promotion: Promotion | None = None
+    privacy: PrivacyClaims = field(
+        default_factory=lambda: PrivacyClaims("unknown", "unknown", None)
+    )
+    free_tier_privacy: PrivacyClaims | None = None
+    capabilities: tuple[str, ...] = ()
+    voices_url: str = ""
+    model_url: str = ""
+    sample_audio_url: str = ""
+    tags: tuple[str, ...] = ()
+    default_voice: str = ""
+    voices: tuple[str, ...] = ()
+
+    @property
+    def is_metered(self) -> bool:
+        return self.price_unit != "none"
+
+    @property
+    def is_local(self) -> bool:
+        return self.provider in {"local", "fixture"}
+
+    def is_price_stale(self, today: date, max_age_days: int = MAX_PRICE_AGE_DAYS) -> bool:
+        if not self.is_metered:
+            return False
+        if self.price_observed_on is None:
+            return True
+        return (today - self.price_observed_on).days > max_age_days
+
+    def promo_expired(self, today: date) -> bool:
+        return self.promotion is not None and not self.promotion.is_active(today)
+
+    def effective_rates(self, today: date, *, batch: bool = False) -> tuple[float, float, bool]:
+        """Return ``(input_rate, output_or_unit_rate, using_promo)``."""
+        if batch and self.batch_price is not None:
+            return (
+                self.batch_input_price if self.batch_input_price is not None else self.standard_input_price,
+                self.batch_price,
+                False,
+            )
+        if self.promotion is not None and self.promotion.is_active(today):
+            return (self.promotion.input_price, self.promotion.price, True)
+        return (self.standard_input_price, self.standard_price, False)
+
+    def estimate_usd(
+        self,
+        chars: int,
+        *,
+        today: date | None = None,
+        use_standard_only: bool = False,
+        batch: bool = False,
+    ) -> float:
+        """Estimate USD cost for ``chars`` characters."""
+        if not self.is_metered or chars <= 0:
+            return 0.0
+        now = date.today() if today is None else today
+        if use_standard_only:
+            in_rate, out_rate = self.standard_input_price, self.standard_price
+        else:
+            in_rate, out_rate, _ = self.effective_rates(now, batch=batch)
+        if self.price_unit == "per_char":
+            return chars * out_rate
+        if self.price_unit == "per_audio_second":
+            est_seconds = chars / max(self.chars_per_second, 1.0)
+            return est_seconds * out_rate
+        if self.price_unit == "per_token":
+            in_tokens = chars * self.text_tokens_per_char
+            est_seconds = chars / max(self.chars_per_second, 1.0)
+            out_tokens = est_seconds * self.audio_tokens_per_second
+            return in_tokens * in_rate + out_tokens * out_rate
+        raise ValueError(f"unsupported price_unit: {self.price_unit}")
+
+    def actual_usd(
+        self,
+        *,
+        chars: int = 0,
+        audio_seconds: float = 0.0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        today: date | None = None,
+        batch: bool = False,
+    ) -> float:
+        if not self.is_metered:
+            return 0.0
+        now = date.today() if today is None else today
+        in_rate, out_rate, _ = self.effective_rates(now, batch=batch)
+        if self.price_unit == "per_char":
+            return max(0, chars) * out_rate
+        if self.price_unit == "per_audio_second":
+            return max(0.0, audio_seconds) * out_rate
+        if self.price_unit == "per_token":
+            if input_tokens > 0 or output_tokens > 0:
+                return input_tokens * in_rate + output_tokens * out_rate
+            return self.estimate_usd(chars, today=now, batch=batch)
+        return 0.0
+
+    def privacy_for_tier(self, declared_tier: str, today: date | None = None) -> PrivacyClaims:
+        now = date.today() if today is None else today
+        if self.is_local:
+            return self.privacy.effective(now)
+        if self.privacy.requires_paid_tier:
+            if declared_tier == "free" and self.free_tier_privacy is not None:
+                return self.free_tier_privacy.effective(now)
+            if declared_tier not in {"paid", "zdr_enterprise"}:
+                return PrivacyClaims(
+                    training_claim="unknown",
+                    retention_claim="unknown",
+                    observed_on=self.privacy.observed_on,
+                    sources=self.privacy.sources,
+                    requires_paid_tier=True,
+                )
+        return self.privacy.effective(now)
+
+
+def _parse_date(raw: object) -> date | None:
+    if not raw:
+        return None
+    if isinstance(raw, date):
+        return raw
+    return date.fromisoformat(str(raw))
+
+
+def _parse_privacy(raw: dict[str, Any] | None) -> PrivacyClaims:
+    if not raw:
+        return PrivacyClaims("unknown", "unknown", None)
+    return PrivacyClaims(
+        training_claim=str(raw.get("training_claim", "unknown")),
+        retention_claim=str(raw.get("retention_claim", "unknown")),
+        observed_on=_parse_date(raw.get("observed_on")),
+        retention_days=int(raw["retention_days"]) if raw.get("retention_days") is not None else None,
+        sources=tuple(str(s) for s in raw.get("sources", ())),
+        requires_paid_tier=bool(raw.get("requires_paid_tier", False)),
+    )
+
+
+def _parse_route(route_id: str, raw: dict[str, Any]) -> RouteSpec:
+    promo_raw = raw.get("promotion")
+    promotion = None
+    if isinstance(promo_raw, dict):
+        last_day = _parse_date(promo_raw.get("last_day"))
+        obs = _parse_date(promo_raw.get("observed_on"))
+        if last_day is not None and obs is not None:
+            promotion = Promotion(
+                price=float(promo_raw["price"]),
+                input_price=float(promo_raw.get("input_price", 0.0)),
+                last_day=last_day,
+                observed_on=obs,
+            )
+    free_priv_raw = raw.get("free_tier_privacy")
+    return RouteSpec(
+        route=route_id,
+        adapter=str(raw["adapter"]),
+        provider=str(raw["provider"]),
+        model=str(raw["model"]),
+        model_revision=str(raw.get("model_revision", "")),
+        base_url=str(raw.get("base_url", "")),
+        auth_host=str(raw.get("auth_host", "")),
+        env_vars=tuple(str(v) for v in raw.get("env_vars", ())),
+        transport=str(raw.get("transport", "none")),
+        output=str(raw.get("output", "pcm")),
+        sample_rate=int(raw.get("sample_rate", 24000)),
+        max_chars=int(raw.get("max_chars", 4000)),
+        chunk_chars=int(raw.get("chunk_chars", 1200)),
+        first_chunk_chars=int(raw.get("first_chunk_chars", 300)),
+        chars_per_second=float(raw.get("chars_per_second", 15.0)),
+        price_unit=str(raw.get("price_unit", "none")),
+        standard_price=float(raw.get("standard_price", 0.0)),
+        standard_input_price=float(raw.get("standard_input_price", 0.0)),
+        batch_price=float(raw["batch_price"]) if raw.get("batch_price") is not None else None,
+        batch_input_price=float(raw["batch_input_price"]) if raw.get("batch_input_price") is not None else None,
+        text_tokens_per_char=float(raw.get("text_tokens_per_char", 0.28)),
+        audio_tokens_per_second=float(raw.get("audio_tokens_per_second", 32.0)),
+        price_observed_on=_parse_date(raw.get("price_observed_on")),
+        promotion=promotion,
+        privacy=_parse_privacy(raw.get("privacy")),
+        free_tier_privacy=_parse_privacy(free_priv_raw) if isinstance(free_priv_raw, dict) else None,
+        capabilities=tuple(str(c) for c in raw.get("capabilities", ())),
+        voices_url=str(raw.get("voices_url", "")),
+        model_url=str(raw.get("model_url", "")),
+        sample_audio_url=str(raw.get("sample_audio_url", "")),
+        tags=tuple(str(t) for t in raw.get("tags", ())),
+        default_voice=str(raw.get("default_voice", "")),
+        voices=tuple(str(v) for v in raw.get("voices", ())),
+    )
+
+
+def user_catalog_path() -> Path:
+    root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return root / "tts" / "catalog.toml"
+
+
+def load_catalog(overlay_path: Path | None = None) -> dict[str, RouteSpec]:
+    """Load the bundled catalog plus any optional user catalog overlay."""
+    bundled_text = resources.files("tts.assets").joinpath("catalog.toml").read_text(encoding="utf-8")
+    raw_routes: dict[str, dict[str, Any]] = dict(tomllib.loads(bundled_text).get("routes", {}))
+    extra = user_catalog_path() if overlay_path is None else overlay_path
+    if extra.exists():
+        incoming = tomllib.loads(extra.read_text(encoding="utf-8")).get("routes", {})
+        if isinstance(incoming, dict):
+            for route_id, spec in incoming.items():
+                if isinstance(spec, dict):
+                    raw_routes[route_id] = spec
+    return {route_id: _parse_route(route_id, spec) for route_id, spec in raw_routes.items()}
+
+
+def get_route(route_id: str, catalog: dict[str, RouteSpec] | None = None) -> RouteSpec:
+    routes = load_catalog() if catalog is None else catalog
+    if route_id not in routes:
+        raise ValueError(f"unknown synthesis route: {route_id}")
+    return routes[route_id]
+
+
+def rank_routes(
+    routes: dict[str, RouteSpec] | None = None,
+    *,
+    include_fixtures: bool = False,
+    tag: str | None = None,
+    zdr_only: bool = False,
+    today: date | None = None,
+) -> list[RouteSpec]:
+    """Rank routes strictly by standard rate (never promo rate or subjective tags)."""
+    now = date.today() if today is None else today
+    catalog = load_catalog() if routes is None else routes
+    items: list[RouteSpec] = []
+    for spec in catalog.values():
+        if not include_fixtures and spec.provider == "fixture":
+            continue
+        if tag and tag not in spec.tags:
+            continue
+        if zdr_only:
+            eff = spec.privacy.effective(now)
+            if eff.training_claim != "none" or eff.retention_claim != "zero":
+                continue
+        items.append(spec)
+    return sorted(
+        items,
+        key=lambda r: (
+            0 if r.is_local else 1,
+            round(r.estimate_usd(1000, today=now, use_standard_only=True), 10),
+            r.route,
+        ),
+    )

@@ -139,6 +139,8 @@ def backend_privacy_claims(backend: str) -> dict[str, str]:
         return {"training": "none", "retention": "zero"}
     if canonical in HARNESS_COMMANDS:
         return {"training": "unknown", "retention": "unknown"}
+    if canonical in {"groq", "gemini"}:
+        return {"training": "none", "retention": "limited"}
     return {"training": "unknown", "retention": "unknown"}
 
 

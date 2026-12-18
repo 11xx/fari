@@ -1,0 +1,419 @@
+# Declarative synthesis route catalog for tts.
+# Standard rates govern ranking and default selection; promotions apply only
+# to estimates and cost ceilings through `promotion.last_day`.
+
+catalog_version = 1
+
+[routes."local:kokoro"]
+adapter = "local_kokoro"
+provider = "local"
+model = "onnx-community/Kokoro-82M-v1.0-ONNX"
+model_revision = "v1.0"
+transport = "none"
+output = "pcm"
+sample_rate = 24000
+max_chars = 10000
+chunk_chars = 2400
+first_chunk_chars = 600
+chars_per_second = 15.0
+price_unit = "none"
+standard_price = 0.0
+price_observed_on = "2026-12-18"
+capabilities = ["streaming"]
+voices_url = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX"
+model_url = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX"
+tags = ["local", "private", "free", "fast"]
+default_voice = "af_heart"
+
+[routes."local:kokoro".privacy]
+training_claim = "none"
+retention_claim = "zero"
+observed_on = "2026-12-18"
+sources = ["local-process"]
+
+[routes."fixture:silence"]
+adapter = "fixture"
+provider = "fixture"
+model = "fixture:silence"
+model_revision = "1"
+transport = "none"
+output = "pcm"
+sample_rate = 24000
+max_chars = 10000
+chunk_chars = 2400
+first_chunk_chars = 600
+chars_per_second = 15.0
+price_unit = "none"
+standard_price = 0.0
+price_observed_on = "2026-12-18"
+capabilities = ["streaming"]
+tags = ["test"]
+default_voice = "fixture"
+
+[routes."fixture:silence".privacy]
+training_claim = "none"
+retention_claim = "zero"
+observed_on = "2026-12-18"
+sources = ["in-process-fixture"]
+
+[routes."fixture:tone"]
+adapter = "fixture"
+provider = "fixture"
+model = "fixture:tone"
+model_revision = "1"
+transport = "none"
+output = "pcm"
+sample_rate = 24000
+max_chars = 10000
+chunk_chars = 2400
+first_chunk_chars = 600
+chars_per_second = 15.0
+price_unit = "none"
+standard_price = 0.0
+price_observed_on = "2026-12-18"
+capabilities = ["streaming"]
+tags = ["test"]
+default_voice = "fixture"
+
+[routes."fixture:tone".privacy]
+training_claim = "none"
+retention_claim = "zero"
+observed_on = "2026-12-18"
+sources = ["in-process-fixture"]
+
+[routes."openrouter:kokoro-82m"]
+adapter = "openai_speech"
+provider = "openrouter"
+base_url = "https://openrouter.ai/api/v1"
+auth_host = "openrouter.ai"
+env_vars = ["OPENROUTER_API_KEY"]
+model = "hexgrad/kokoro-82m"
+model_revision = "v1.0"
+transport = "body"
+output = "pcm"
+sample_rate = 24000
+max_chars = 4000
+chunk_chars = 1200
+first_chunk_chars = 300
+chars_per_second = 15.0
+price_unit = "per_char"
+standard_price = 0.00000099
+price_observed_on = "2026-12-18"
+capabilities = ["streaming"]
+voices_url = "https://openrouter.ai/hexgrad/kokoro-82m"
+model_url = "https://openrouter.ai/hexgrad/kokoro-82m"
+tags = ["economical", "fast", "zdr"]
+default_voice = "af_heart"
+voices = ["af_heart", "af_bella", "bf_emma", "bf_alice", "bf_isabella", "bf_lily"]
+
+[routes."openrouter:kokoro-82m".privacy]
+training_claim = "none"
+retention_claim = "zero"
+observed_on = "2026-12-18"
+sources = ["https://openrouter.ai/api/v1/endpoints/zdr"]
+
+[routes."openrouter:gemini-3.8-flash-lite-tts"]
+adapter = "openai_speech"
+provider = "openrouter"
+base_url = "https://openrouter.ai/api/v1"
+auth_host = "openrouter.ai"
+env_vars = ["OPENROUTER_API_KEY"]
+model = "google/gemini-3.8-flash-lite-tts"
+model_revision = "3.8"
+transport = "body"
+output = "pcm"
+sample_rate = 24000
+max_chars = 4000
+chunk_chars = 1200
+first_chunk_chars = 300
+chars_per_second = 15.0
+price_unit = "per_token"
+standard_input_price = 0.000001
+standard_price = 0.000012
+text_tokens_per_char = 0.28
+audio_tokens_per_second = 32.0
+price_observed_on = "2026-12-18"
+capabilities = ["streaming", "style", "multi_speaker_2"]
+voices_url = "https://ai.google.dev/gemini-api/docs/speech-generation#voices"
+model_url = "https://openrouter.ai/google/gemini-3.8-flash-lite-tts"
+tags = ["economical", "expressive", "fast", "zdr"]
+default_voice = "Kore"
+voices = ["Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia", "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi", "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat"]
+
+[routes."openrouter:gemini-3.8-flash-lite-tts".promotion]
+input_price = 0.0000005
+price = 0.000006
+last_day = "2026-12-31"
+observed_on = "2026-12-18"
+
+[routes."openrouter:gemini-3.8-flash-lite-tts".privacy]
+training_claim = "none"
+retention_claim = "zero"
+observed_on = "2026-12-18"
+sources = ["https://openrouter.ai/api/v1/endpoints/zdr"]
+
+[routes."openrouter:gemini-3.8-flash-tts"]
+adapter = "openai_speech"
+provider = "openrouter"
+base_url = "https://openrouter.ai/api/v1"
+auth_host = "openrouter.ai"
+env_vars = ["OPENROUTER_API_KEY"]
+model = "google/gemini-3.8-flash-tts"
+model_revision = "3.8"
+transport = "body"
+output = "pcm"
+sample_rate = 24000
+max_chars = 4000
+chunk_chars = 1200
+first_chunk_chars = 300
+chars_per_second = 15.0
+price_unit = "per_token"
+standard_input_price = 0.000001
+standard_price = 0.000018
+text_tokens_per_char = 0.28
+audio_tokens_per_second = 32.0
+price_observed_on = "2026-12-18"
+capabilities = ["streaming", "style", "multi_speaker_2"]
+voices_url = "https://ai.google.dev/gemini-api/docs/speech-generation#voices"
+model_url = "https://openrouter.ai/google/gemini-3.8-flash-tts"
+tags = ["expressive", "high-quality", "zdr"]
+default_voice = "Kore"
+voices = ["Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia", "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi", "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat"]
+
+[routes."openrouter:gemini-3.8-flash-tts".promotion]
+input_price = 0.0000005
+price = 0.000009
+last_day = "2026-12-31"
+observed_on = "2026-12-18"
+
+[routes."openrouter:gemini-3.8-flash-tts".privacy]
+training_claim = "none"
+retention_claim = "zero"
+observed_on = "2026-12-18"
+sources = ["https://openrouter.ai/api/v1/endpoints/zdr"]
+
+[routes."openrouter:qwen3-tts"]
+adapter = "openai_speech"
+provider = "openrouter"
+base_url = "https://openrouter.ai/api/v1"
+auth_host = "openrouter.ai"
+env_vars = ["OPENROUTER_API_KEY"]
+model = "qwen/qwen3-tts-1.7b"
+model_revision = "1.7b"
+transport = "body"
+output = "pcm"
+sample_rate = 24000
+max_chars = 3000
+chunk_chars = 1000
+first_chunk_chars = 250
+chars_per_second = 15.0
+price_unit = "per_char"
+standard_price = 0.00002
+price_observed_on = "2026-12-18"
+capabilities = ["streaming", "style"]
+voices_url = "https://openrouter.ai/qwen/qwen3-tts-1.7b"
+model_url = "https://openrouter.ai/qwen/qwen3-tts-1.7b"
+tags = ["multilingual", "zdr"]
+default_voice = "Vivian"
+voices = ["Vivian", "Serena", "Uncle_Fu", "Dylan", "Eric", "Ryan", "Aiden"]
+
+[routes."openrouter:qwen3-tts".privacy]
+training_claim = "none"
+retention_claim = "zero"
+observed_on = "2026-12-18"
+sources = ["https://openrouter.ai/api/v1/endpoints/zdr"]
+
+[routes."openrouter:eleven-v4-turbo"]
+adapter = "openai_speech"
+provider = "openrouter"
+base_url = "https://openrouter.ai/api/v1"
+auth_host = "openrouter.ai"
+env_vars = ["OPENROUTER_API_KEY"]
+model = "elevenlabs/eleven-v4-turbo"
+model_revision = "v4-turbo"
+transport = "body"
+output = "pcm"
+sample_rate = 24000
+max_chars = 3000
+chunk_chars = 1000
+first_chunk_chars = 250
+chars_per_second = 15.0
+price_unit = "per_char"
+standard_price = 0.00004
+price_observed_on = "2026-12-18"
+capabilities = ["streaming", "style"]
+voices_url = "https://elevenlabs.io/voice-library"
+model_url = "https://openrouter.ai/elevenlabs/eleven-v4-turbo"
+tags = ["natural", "fast", "zdr"]
+default_voice = "Rachel"
+voices = ["Rachel", "Aria", "Sarah", "Laura", "George", "Charlie"]
+
+[routes."openrouter:eleven-v4-turbo".privacy]
+training_claim = "none"
+retention_claim = "zero"
+observed_on = "2026-12-18"
+sources = ["https://openrouter.ai/api/v1/endpoints/zdr"]
+
+[routes."openrouter:eleven-v4"]
+adapter = "openai_speech"
+provider = "openrouter"
+base_url = "https://openrouter.ai/api/v1"
+auth_host = "openrouter.ai"
+env_vars = ["OPENROUTER_API_KEY"]
+model = "elevenlabs/eleven-v4"
+model_revision = "v4"
+transport = "body"
+output = "pcm"
+sample_rate = 24000
+max_chars = 3000
+chunk_chars = 1000
+first_chunk_chars = 250
+chars_per_second = 15.0
+price_unit = "per_char"
+standard_price = 0.00008
+price_observed_on = "2026-12-18"
+capabilities = ["streaming", "style"]
+voices_url = "https://elevenlabs.io/voice-library"
+model_url = "https://openrouter.ai/elevenlabs/eleven-v4"
+tags = ["natural", "high-quality", "zdr"]
+default_voice = "Rachel"
+voices = ["Rachel", "Aria", "Sarah", "Laura", "George", "Charlie"]
+
+[routes."openrouter:eleven-v4".privacy]
+training_claim = "none"
+retention_claim = "zero"
+observed_on = "2026-12-18"
+sources = ["https://openrouter.ai/api/v1/endpoints/zdr"]
+
+[routes."gemini:gemini-3.8-flash-lite-tts"]
+adapter = "gemini"
+provider = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+auth_host = "generativelanguage.googleapis.com"
+env_vars = ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+model = "gemini-3.8-flash-lite-tts"
+model_revision = "3.8"
+transport = "body"
+output = "pcm"
+sample_rate = 24000
+max_chars = 4000
+chunk_chars = 1200
+first_chunk_chars = 300
+chars_per_second = 15.0
+price_unit = "per_token"
+standard_input_price = 0.000001
+standard_price = 0.000012
+batch_input_price = 0.0000005
+batch_price = 0.000006
+text_tokens_per_char = 0.28
+audio_tokens_per_second = 32.0
+price_observed_on = "2026-12-18"
+capabilities = ["streaming", "style", "multi_speaker_2", "batch"]
+voices_url = "https://ai.google.dev/gemini-api/docs/speech-generation#voices"
+model_url = "https://ai.google.dev/gemini-api/docs/speech-generation"
+tags = ["economical", "expressive", "batch"]
+default_voice = "Kore"
+voices = ["Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia", "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi", "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat"]
+
+[routes."gemini:gemini-3.8-flash-lite-tts".promotion]
+input_price = 0.0000005
+price = 0.000006
+last_day = "2026-12-31"
+observed_on = "2026-12-18"
+
+[routes."gemini:gemini-3.8-flash-lite-tts".privacy]
+training_claim = "none"
+retention_claim = "limited"
+retention_days = 55
+observed_on = "2026-12-18"
+sources = ["https://ai.google.dev/gemini-api/terms"]
+requires_paid_tier = true
+
+[routes."gemini:gemini-3.8-flash-lite-tts".free_tier_privacy]
+training_claim = "allowed"
+retention_claim = "retained"
+observed_on = "2026-12-18"
+sources = ["https://ai.google.dev/gemini-api/terms"]
+
+[routes."gemini:gemini-3.8-flash-tts"]
+adapter = "gemini"
+provider = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+auth_host = "generativelanguage.googleapis.com"
+env_vars = ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+model = "gemini-3.8-flash-tts"
+model_revision = "3.8"
+transport = "body"
+output = "pcm"
+sample_rate = 24000
+max_chars = 4000
+chunk_chars = 1200
+first_chunk_chars = 300
+chars_per_second = 15.0
+price_unit = "per_token"
+standard_input_price = 0.000001
+standard_price = 0.000018
+batch_input_price = 0.0000005
+batch_price = 0.000009
+text_tokens_per_char = 0.28
+audio_tokens_per_second = 32.0
+price_observed_on = "2026-12-18"
+capabilities = ["streaming", "style", "multi_speaker_2", "batch"]
+voices_url = "https://ai.google.dev/gemini-api/docs/speech-generation#voices"
+model_url = "https://ai.google.dev/gemini-api/docs/speech-generation"
+tags = ["expressive", "high-quality", "batch"]
+default_voice = "Kore"
+voices = ["Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia", "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi", "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat"]
+
+[routes."gemini:gemini-3.8-flash-tts".promotion]
+input_price = 0.0000005
+price = 0.000009
+last_day = "2026-12-31"
+observed_on = "2026-12-18"
+
+[routes."gemini:gemini-3.8-flash-tts".privacy]
+training_claim = "none"
+retention_claim = "limited"
+retention_days = 55
+observed_on = "2026-12-18"
+sources = ["https://ai.google.dev/gemini-api/terms"]
+requires_paid_tier = true
+
+[routes."gemini:gemini-3.8-flash-tts".free_tier_privacy]
+training_claim = "allowed"
+retention_claim = "retained"
+observed_on = "2026-12-18"
+sources = ["https://ai.google.dev/gemini-api/terms"]
+
+[routes."openai:gpt-4o-mini-tts"]
+adapter = "openai_speech"
+provider = "openai"
+base_url = "https://api.openai.com/v1"
+auth_host = "api.openai.com"
+env_vars = ["OPENAI_API_KEY"]
+model = "gpt-4o-mini-tts"
+model_revision = "2025-03-20"
+transport = "body"
+output = "pcm"
+sample_rate = 24000
+max_chars = 4096
+chunk_chars = 1200
+first_chunk_chars = 300
+chars_per_second = 15.0
+price_unit = "per_char"
+standard_price = 0.000015
+price_observed_on = "2026-12-18"
+capabilities = ["streaming", "style"]
+voices_url = "https://platform.openai.com/docs/guides/text-to-speech"
+model_url = "https://platform.openai.com/docs/models/gpt-4o-mini-tts"
+tags = ["natural", "expressive"]
+default_voice = "coral"
+voices = ["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse"]
+
+[routes."openai:gpt-4o-mini-tts".privacy]
+training_claim = "none"
+retention_claim = "limited"
+retention_days = 30
+observed_on = "2026-12-18"
+sources = ["https://openai.com/enterprise-privacy"]
+requires_paid_tier = true

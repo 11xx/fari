@@ -102,6 +102,7 @@ def test_streaming_source_with_prep_enabled_speaks_before_upstream_finishes(monk
     cfg["speech"]["play"] = False
     cfg["prep"]["backend"] = "groq"
     cfg["prep"]["fallback_backend"] = "none"
+    cfg["routing"]["zdr"] = False
     cfg["prep"]["max_in_flight"] = 2
     cfg["prep"]["first_chunk_chars"] = 10
     cfg["prep"]["chunk_chars"] = 40
@@ -240,6 +241,33 @@ def test_kokoro_oneshot_cancel_closer_terminates_child_and_unregisters(tmp_path)
     assert len(token._closers) == 0
 
 
+def test_kokoro_oneshot_unregisters_closer_on_normal_completion(tmp_path):
+    fake_py = tmp_path / "fake_ok.sh"
+    fake_py.write_text(
+        f"#!{sys.executable}\n"
+        "import struct, sys\n"
+        "sys.stdout.buffer.write(struct.pack('<I', 4) + b'\\x01\\x00\\x02\\x00' + struct.pack('<I', 0) + b'{\"ok\": true}\\n')\n"
+        "sys.stdout.buffer.flush()\n",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+    synthesizer = synth.Synthesizer(
+        voice=synth.Voice("af_heart", 1.0, "a", "cpu"),
+        python=fake_py,
+        use_daemon=False,
+    )
+    adapter = adapters.LocalKokoroAdapter(synthesizer)
+    token = adapters.CancelToken()
+    seg = script.Segment(id="seg-0001", render_key="sha256:0", text="hi")
+    req = adapters.SynthesisRequest(segments=(seg,), voice="af_heart", lang="a")
+    with adapter.frames(req, cancel=token) as stream:
+        assert len(token._closers) == 1
+        data = b"".join(stream)
+    assert data == b"\x01\x00\x02\x00"
+    assert not token.is_cancelled
+    assert len(token._closers) == 0
+
+
 def test_prep_records_stage_prep_receipts(monkeypatch):
     monkeypatch.setitem(prep.CORRECTORS, "pi", lambda t, m, o: t)
     cfg = api.default_config()
@@ -247,6 +275,7 @@ def test_prep_records_stage_prep_receipts(monkeypatch):
     cfg["speech"]["play"] = False
     cfg["prep"]["backend"] = "pi"
     cfg["prep"]["fallback_backend"] = "none"
+    cfg["routing"]["allow_subscription_cli"] = True
 
     pipeline.speak("Hello prepared world.", cfg)
     entries = usage.read_all()

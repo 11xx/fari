@@ -1,0 +1,258 @@
+"""Stdlib-only persistent HTTPS transport with socket-shutdown cancellation."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import socket
+import ssl
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlparse
+
+from ..policy import PrepayExhaustedError
+from .contract import CancelToken
+
+
+class RateLimitError(RuntimeError):
+    """HTTP 429 that may succeed after a short backoff."""
+
+    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class QuotaExhaustedError(RuntimeError):
+    """HTTP 429 indicating hard quota exhaustion; do not retry."""
+
+
+class HttpRequestError(RuntimeError):
+    """Non-2xx HTTP response from a cloud synthesis provider."""
+
+    def __init__(self, status: int, message: str, *, retriable: bool = False) -> None:
+        super().__init__(message)
+        self.status = status
+        self.retriable = retriable
+
+
+@dataclass(frozen=True)
+class HttpResponseHead:
+    status: int
+    headers: dict[str, str]
+
+
+def classify_error(status: int, body_bytes: bytes, headers: dict[str, str]) -> Exception:
+    """Classify HTTP errors, distinguishing 402 Prepay and 429 rate vs. quota."""
+    text = body_bytes.decode("utf-8", errors="replace").strip()
+    parsed: dict[str, Any] = {}
+    if text.startswith("{"):
+        try:
+            loaded = json.loads(text)
+            if isinstance(loaded, dict):
+                parsed = loaded
+        except json.JSONDecodeError:
+            parsed = {}
+
+    err_obj = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
+    message = str(err_obj.get("message") or text or f"HTTP {status}")
+    err_status = str(err_obj.get("status") or "").upper()
+    err_code = str(err_obj.get("code") or "").upper()
+    details = err_obj.get("details") if isinstance(err_obj.get("details"), list) else []
+
+    if status == 402:
+        return PrepayExhaustedError(f"HTTP 402 payment required / prepay exhausted: {message}")
+
+    if status == 429:
+        lower = message.lower()
+        detail_blob = json.dumps(details).lower()
+        retry_after = _parse_retry_after(headers.get("retry-after"))
+        quota_markers = (
+            "quota",
+            "billing",
+            "daily",
+            "monthly",
+            "limit_exceeded",
+            "insufficient_quota",
+            "free_tier",
+            "exhausted your",
+        )
+        rate_markers = (
+            "rate limit",
+            "rate_limit",
+            "too many requests",
+            "per minute",
+            "rpm",
+            "tpm",
+            "slow down",
+            "try again",
+        )
+        # Gemini returns status RESOURCE_EXHAUSTED for both RPM spikes and hard quota.
+        has_rate_marker = any(m in lower or m in detail_blob for m in rate_markers)
+        has_quota_marker = any(m in lower or m in detail_blob for m in quota_markers)
+        if has_quota_marker and not has_rate_marker:
+            return QuotaExhaustedError(f"HTTP 429 quota exhausted ({err_status or err_code or '429'}): {message}")
+        return RateLimitError(f"HTTP 429 rate limited: {message}", retry_after=retry_after)
+
+    retriable = status in {408, 500, 502, 503, 504}
+    return HttpRequestError(status, f"HTTP {status}: {message}", retriable=retriable)
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        parsed = float(value.strip())
+        return max(0.0, min(parsed, 30.0))
+    except ValueError:
+        return None
+
+
+class PersistentHttpsClient:
+    """Keep-alive HTTPS connection pool per host with CancelToken socket shutdown."""
+
+    def __init__(self, base_url: str, *, timeout: float = 60.0) -> None:
+        parsed = urlparse(base_url)
+        if parsed.scheme not in {"https", "http"} or not parsed.hostname:
+            raise ValueError(f"invalid base_url: {base_url!r}")
+        self.scheme = parsed.scheme
+        self.host = parsed.hostname
+        self.port = parsed.port or (443 if self.scheme == "https" else 80)
+        self.base_path = parsed.path.rstrip("/")
+        self.timeout = timeout
+        self._lock = threading.Lock()
+        self._idle: list[http.client.HTTPConnection] = []
+        self._active: set[http.client.HTTPConnection] = set()
+
+    def _borrow(self) -> http.client.HTTPConnection:
+        with self._lock:
+            if self._idle:
+                conn = self._idle.pop()
+            elif self.scheme == "https":
+                ctx = ssl.create_default_context()
+                conn = http.client.HTTPSConnection(
+                    self.host, self.port, timeout=self.timeout, context=ctx
+                )
+            else:
+                conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+            self._active.add(conn)
+            return conn
+
+    def _release(self, conn: http.client.HTTPConnection, *, reusable: bool) -> None:
+        with self._lock:
+            self._active.discard(conn)
+            if reusable and len(self._idle) < 2:
+                self._idle.append(conn)
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        with self._lock:
+            conns = list(self._idle) + list(self._active)
+            self._idle.clear()
+            self._active.clear()
+        for conn in conns:
+            self._shutdown_conn(conn)
+
+    @staticmethod
+    def _shutdown_conn(conn: http.client.HTTPConnection) -> None:
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    @contextmanager
+    def request_stream(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str],
+        body: bytes | None = None,
+        cancel: CancelToken | None = None,
+        max_retries: int = 1,
+    ) -> Iterator[tuple[HttpResponseHead, http.client.HTTPResponse]]:
+        full_path = f"{self.base_path}{path}" if path.startswith("/") else f"{self.base_path}/{path}"
+        attempt = 0
+        while True:
+            if cancel is not None and cancel.is_cancelled:
+                raise InterruptedError("cancelled before HTTP request")
+            attempt += 1
+            conn = self._borrow()
+            reusable = False
+            closer = lambda c=conn: self._shutdown_conn(c)
+            if cancel is not None:
+                cancel.register_closer(closer)
+            try:
+                conn.request(method, full_path, body=body, headers=headers)
+                response = conn.getresponse()
+                resp_headers = {k.lower(): v for k, v in response.getheaders()}
+                if response.status >= 400:
+                    err_body = response.read()
+                    err = classify_error(response.status, err_body, resp_headers)
+                    if isinstance(err, (PrepayExhaustedError, QuotaExhaustedError)):
+                        raise err
+                    if attempt <= max_retries and (
+                        isinstance(err, RateLimitError)
+                        or (isinstance(err, HttpRequestError) and err.retriable)
+                    ):
+                        delay = err.retry_after if isinstance(err, RateLimitError) and err.retry_after else 0.5 * attempt
+                        self._release(conn, reusable=False)
+                        conn = None  # type: ignore[assignment]
+                        _sleep_cancellable(delay, cancel)
+                        continue
+                    raise err
+                yield HttpResponseHead(status=response.status, headers=resp_headers), response
+                reusable = resp_headers.get("connection", "").lower() != "close"
+                return
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError):
+                if cancel is not None and cancel.is_cancelled:
+                    raise InterruptedError("HTTP request cancelled") from None
+                if attempt <= max_retries:
+                    continue
+                raise
+            except OSError:
+                if cancel is not None and cancel.is_cancelled:
+                    raise InterruptedError("HTTP request cancelled") from None
+                raise
+            finally:
+                if cancel is not None:
+                    cancel.unregister_closer(closer)
+                if conn is not None:
+                    self._release(conn, reusable=reusable)
+
+
+def _sleep_cancellable(seconds: float, cancel: CancelToken | None) -> None:
+    deadline = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < deadline:
+        if cancel is not None and cancel.is_cancelled:
+            raise InterruptedError("cancelled during retry backoff")
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+
+def fetch_json(
+    base_url: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> Any:
+    client = PersistentHttpsClient(base_url, timeout=timeout)
+    req_headers = {"Accept": "application/json", **(headers or {})}
+    try:
+        with client.request_stream("GET", path, headers=req_headers, max_retries=0) as (_, resp):
+            return json.loads(resp.read().decode("utf-8"))
+    finally:
+        client.close()

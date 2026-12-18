@@ -124,6 +124,7 @@ def test_a_fallback_is_recorded_against_the_chunk_that_caused_it(setup, monkeypa
     configured, _ = setup
     configured["prep"]["backend"] = "groq"
     configured["prep"]["fallback_backend"] = "none"
+    configured["routing"]["zdr"] = False
 
     def refuse(text, model, timeout):
         raise OSError("rate limited")
@@ -139,6 +140,7 @@ def test_a_fallback_is_recorded_against_the_chunk_that_caused_it(setup, monkeypa
 def test_harness_preparation_is_recorded_with_chunk_timings(setup, monkeypatch, backend):
     configured, _ = setup
     configured["prep"].update(backend=backend, fallback_backend="none")
+    configured["routing"]["allow_subscription_cli"] = True
     monkeypatch.setitem(prep.CORRECTORS, backend, lambda text, model, timeout: text)
     result = pipeline.speak("Some words.", configured)
     manifest = json.loads((result.run_path / "manifest.json").read_text())

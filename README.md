@@ -221,7 +221,45 @@ idle_timeout = 600.0
 [artifacts]
 audio_format = "opus"
 opus_bitrate = 24
+
+[routing]
+zdr = true
+training = "forbid"
+max_cost_usd = 0.25
+
+[setups.cloud-fast]
+route = "openrouter:gemini-3.8-flash-lite-tts"
+voice = "Kore"
+style = "clear, steady narration"
+
+[keys.gemini]
+tier = "paid"
+key_fingerprint = "sha256:..."
 ```
+
+### Cloud synthesis, privacy policy, and cost ceilings
+
+The built-in default route is `local:kokoro` and never sends text off the
+machine. Optional cloud routes live in the bundled `catalog.toml` (with
+optional user overrides in `${XDG_CONFIG_HOME:-~/.config}/tts/catalog.toml`
+and saved favorites in `${XDG_CONFIG_HOME:-~/.config}/tts/favorites.toml`).
+
+- `tts models` lists available routes ranked by standard rate (promotional
+  rates apply only to estimates and ceilings through their listed cutoff date;
+  expired promotions warn once without swapping route or voice).
+- `tts voices --route ROUTE` prints known voices, provider voice-library links,
+  and model pages (`--live` queries OpenRouter metadata).
+- Cloud synthesis and off-machine preparation default to `routing.zdr = true`,
+  requiring verified no-training and zero-retention claims. Stale pricing or
+  privacy claims are refused. `--no-zdr` relaxes retention only; training
+  routes require `--allow-training`. Subscription CLI preparation backends
+  require `--allow-subscription-prep` under ZDR.
+- Paid-tier key declarations in `[keys.<provider>]` bind to the active key's
+  SHA-256 fingerprint (`tts doctor` reports mismatches and catalog staleness).
+- Metered routes enforce a retry-inclusive pre-flight and between-chunk
+  `--max-cost` ceiling, record every run in the standalone usage ledger
+  (`tts usage`), stop immediately on HTTP 402 without retrying, and check
+  synthesized audio duration plausibility.
 
 ## Dependencies
 

@@ -12,10 +12,25 @@ import subprocess
 import sys
 import textwrap
 from collections.abc import Iterator
+from datetime import date
 from pathlib import Path
 from typing import Any
 
-from . import artifacts, audio, config, pipeline, prep, protocol, runtime, synth, usage
+from . import (
+    artifacts,
+    audio,
+    catalog,
+    config,
+    credentials,
+    pipeline,
+    policy,
+    prep,
+    protocol,
+    runtime,
+    synth,
+    usage,
+)
+from .adapters.openai_speech import list_openrouter_speech_models
 
 Settings = dict[str, dict[str, Any]]
 
@@ -55,6 +70,7 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
         "speech": {
             "route": args.route,
             "clip": args.clip,
+            "style": args.style,
             "gen_voice": args.gen_voice,
             "gen_speed": args.gen_speed,
             "gen_lang": args.gen_lang,
@@ -65,6 +81,14 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
             "play": None if args.no_play is False else False,
             "wait": None if args.detach is False else False,
         },
+        "routing": {
+            "setup": args.setup,
+            "zdr": args.zdr,
+            "training": "allow" if args.allow_training else None,
+            "allow_subscription_cli": True if args.allow_subscription_prep else None,
+            "public_preview": True if args.public_preview else None,
+            "max_cost_usd": args.max_cost,
+        },
         "artifacts": {
             "retain": None if args.ephemeral is False else False,
             "audio_format": args.audio_format,
@@ -73,6 +97,8 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
         "daemon": {"enabled": None if args.no_daemon is False else False},
     }
     for section, values in overrides.items():
+        if section not in configured:
+            configured[section] = dict(config.DEFAULTS[section])
         for key, value in values.items():
             if value is not None:
                 configured[section][key] = value
@@ -215,13 +241,135 @@ def usage_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -
     return 0
 
 
-def doctor(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+def models_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
+    """List catalog routes ranked strictly by standard rate."""
+    today = date.today()
+    routes = catalog.rank_routes(
+        include_fixtures=args.all,
+        tag=args.tag,
+        zdr_only=args.zdr,
+        today=today,
+    )
+    rows = []
+    for spec in routes:
+        eff_priv = spec.privacy.effective(today)
+        std_1k = spec.estimate_usd(1000, today=today, use_standard_only=True)
+        eff_1k = spec.estimate_usd(1000, today=today)
+        promo_active = spec.promotion is not None and spec.promotion.is_active(today)
+        rows.append(
+            {
+                "route": spec.route,
+                "provider": spec.provider,
+                "model": spec.model,
+                "standard_usd_per_1k_chars": round(std_1k, 5),
+                "effective_usd_per_1k_chars": round(eff_1k, 5),
+                "promo_active": promo_active,
+                "promo_last_day": spec.promotion.last_day.isoformat() if spec.promotion else None,
+                "price_stale": spec.is_price_stale(today),
+                "privacy": eff_priv.as_dict(),
+                "capabilities": list(spec.capabilities),
+                "tags": list(spec.tags),
+                "voices_url": spec.voices_url,
+                "model_url": spec.model_url,
+            }
+        )
+    if args.json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return 0
+    for row in rows:
+        priv = row["privacy"]
+        if priv["training"] == "none" and priv["retention"] == "zero":
+            badge = "ZDR"
+        elif priv["training"] == "none":
+            badge = f"no-train/{priv['retention']}"
+        else:
+            badge = f"train:{priv['training']}"
+        if row["price_stale"]:
+            badge += ",PRICE-STALE"
+        rate = f"${row['standard_usd_per_1k_chars']:.4f}/1k"
+        if row["promo_active"]:
+            rate += f" (promo ${row['effective_usd_per_1k_chars']:.4f} thru {row['promo_last_day']})"
+        print(f"{row['route']:<38} {badge:<18} {rate}")
+    return 0
+
+
+def voices_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
+    """List voices, URLs, and sample metadata for a catalog route."""
+    spec = catalog.get_route(args.route)
+    voices = list(spec.voices)
+    if args.live and spec.provider == "openrouter":
+        try:
+            cred = credentials.resolve_credential(
+                spec.provider,
+                auth_host=spec.auth_host,
+                env_vars=spec.env_vars,
+                keys_config=configured.get("keys", {}),
+            )
+            api_key: str | None = cred.secret
+        except ValueError:
+            api_key = None
+        for item in list_openrouter_speech_models(spec.base_url, api_key=api_key):
+            if item.get("id") == spec.model:
+                for mod in item.get("output_modalities", []):
+                    params = mod.get("supported_parameters", {}) if isinstance(mod, dict) else {}
+                    found = params.get("voice", {}).get("enum") if isinstance(params.get("voice"), dict) else None
+                    if isinstance(found, list) and found:
+                        voices = [str(v) for v in found]
+                        break
+    payload = {
+        "route": spec.route,
+        "model": spec.model,
+        "default_voice": spec.default_voice,
+        "voices": voices,
+        "voices_url": spec.voices_url,
+        "model_url": spec.model_url,
+        "sample_audio_url": spec.sample_audio_url,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+    print(f"route: {spec.route}")
+    print(f"default voice: {spec.default_voice or 'unset'}")
+    if spec.voices_url:
+        print(f"voices page: {spec.voices_url}")
+    if spec.model_url:
+        print(f"model page: {spec.model_url}")
+    if voices:
+        print("voices: " + ", ".join(voices))
+    else:
+        print("voices: (see voices page)")
+    return 0
+
+
+def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     prep_config = configured["prep"]
     backend = prep.resolve_backend(str(prep_config["backend"]))
     fallback = prep.resolve_backend(str(prep_config["fallback_backend"]))
     interpreter = synth.interpreter(str(configured["daemon"]["python"]))
     cover = _cover(str(configured["speech"]["cover"]))
     report = runtime.inspect(interpreter, configured["speech"])
+    today = date.today()
+    routes = catalog.load_catalog()
+    stale_prices = [r.route for r in routes.values() if r.is_price_stale(today)]
+    stale_privacy = [r.route for r in routes.values() if r.privacy.is_stale(today)]
+    expired_promos = [r.route for r in routes.values() if r.promo_expired(today)]
+
+    key_warnings: list[str] = []
+    for provider, entry in (configured.get("keys") or {}).items():
+        host = next((r.auth_host for r in routes.values() if r.provider == provider and r.auth_host), "")
+        envs = next((r.env_vars for r in routes.values() if r.provider == provider and r.env_vars), ())
+        try:
+            cred = credentials.resolve_credential(
+                provider,
+                auth_host=host,
+                env_vars=envs,
+                keys_config=configured.get("keys", {}),
+            )
+            if cred.tier_warning:
+                key_warnings.append(cred.tier_warning)
+        except ValueError as err:
+            key_warnings.append(f"[keys.{provider}]: {err}")
+
     checks = [
         ("synthesis interpreter", interpreter is not None, True),
         ("synthesis runtime and Kokoro assets", "error" not in report, True),
@@ -242,12 +390,21 @@ def doctor(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
             prep.available(fallback),
             backend != "none" and fallback != "none",
         ),
+        ("catalog pricing fresh", not stale_prices, False),
+        ("catalog privacy claims fresh", not stale_privacy, False),
+        ("configured key-tier fingerprints match", not key_warnings, False),
     ]
     print(f"config: {args.config_path}")
+    print(f"route: {configured['speech'].get('route', 'local:kokoro')}")
+    print(f"zdr: {configured.get('routing', {}).get('zdr', True)}")
     print(f"interpreter: {interpreter or 'not found'}")
     print(f"socket: {synth.socket_path()}")
     for name, value in report.items():
         print(f"{name}: {value}")
+    if expired_promos:
+        print("expired promotions (standard rate applies): " + ", ".join(expired_promos))
+    for warning in key_warnings:
+        print(f"warning: {warning}")
     failed = False
     for name, present, required in checks:
         state = "ok" if present else ("missing" if required else "optional")
@@ -442,9 +599,19 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
 
     generation = parser.add_argument_group("generation")
     generation.add_argument(
+        "--setup",
+        metavar="NAME",
+        help="named [setups.<name>] bundle (route, voice, style, policy)",
+    )
+    generation.add_argument(
         "--route",
         metavar="ROUTE",
-        help=about("speech", "route", "synthesis route (local:kokoro, fixture:silence, fixture:tone)"),
+        help=about("speech", "route", "synthesis route from catalog.toml (default stays local:kokoro)"),
+    )
+    generation.add_argument(
+        "--style",
+        metavar="TEXT",
+        help=about("speech", "style", "delivery style hint for cloud routes that support style"),
     )
     generation.add_argument(
         "--clip",
@@ -487,6 +654,35 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
         dest="gen_device",
         choices=("cpu", "cuda", "auto"),
         help=about("speech", "gen_device", "where synthesis runs"),
+    )
+
+    routing_group = parser.add_argument_group("routing and privacy")
+    routing_group.add_argument(
+        "--max-cost",
+        type=float,
+        metavar="USD",
+        help=about("routing", "max_cost_usd", "maximum USD spend ceiling including retry headroom"),
+    )
+    routing_group.add_argument(
+        "--zdr",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=about("routing", "zdr", "require zero data retention and no training for cloud egress"),
+    )
+    routing_group.add_argument(
+        "--allow-training",
+        action="store_true",
+        help="explicitly allow routes whose privacy claim permits provider training",
+    )
+    routing_group.add_argument(
+        "--allow-subscription-prep",
+        action="store_true",
+        help="allow unverified subscription CLI prep backends under ZDR for this run",
+    )
+    routing_group.add_argument(
+        "--public-preview",
+        action="store_true",
+        help="bypass strict privacy checks only when speaking a fixed built-in preview sentence",
     )
 
     playback = add_playback_options(parser, settings)
@@ -655,6 +851,27 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     receipts.add_argument("--json", action="store_true", help="emit usage summary as JSON")
     receipts.set_defaults(handler=usage_cmd, **_speech_defaults())
 
+    models_parser = subcommands.add_parser(
+        "models",
+        help="list synthesis routes ranked by standard rate",
+        formatter_class=Help,
+    )
+    models_parser.add_argument("--json", action="store_true", help="emit routes as JSON")
+    models_parser.add_argument("--zdr", action="store_true", help="show only ZDR routes")
+    models_parser.add_argument("--all", action="store_true", help="include fixture test routes")
+    models_parser.add_argument("--tag", metavar="TAG", help="filter by subjective tag")
+    models_parser.set_defaults(handler=models_cmd, **_speech_defaults())
+
+    voices_parser = subcommands.add_parser(
+        "voices",
+        help="list voices and provider links for a route",
+        formatter_class=Help,
+    )
+    voices_parser.add_argument("--route", required=True, metavar="ROUTE", help="catalog route id")
+    voices_parser.add_argument("--live", action="store_true", help="query live provider model metadata")
+    voices_parser.add_argument("--json", action="store_true", help="emit voice metadata as JSON")
+    voices_parser.set_defaults(handler=voices_cmd, **_speech_defaults())
+
     diagnostics = subcommands.add_parser(
         "doctor",
         help="check the active configuration",
@@ -674,9 +891,11 @@ def _speech_defaults() -> dict[str, Any]:
     return {
         "prep": None, "prep_model": None, "unwrap": None, "max_edit_ratio": None,
         "chunk_chars": None, "first_chunk_chars": None, "prep_max_in_flight": None,
-        "route": None, "clip": None, "gen_voice": None,
+        "setup": None, "route": None, "style": None, "clip": None, "gen_voice": None,
         "gen_speed": None, "gen_lang": None, "gen_device": None,
         "speed": None, "window": None, "cover": None,
+        "max_cost": None, "zdr": None, "allow_training": False,
+        "allow_subscription_prep": False, "public_preview": False,
         "audio_format": None, "opus_bitrate": None,
         "no_play": False, "detach": False, "ephemeral": False, "no_daemon": False,
     }  # fmt: skip
@@ -702,7 +921,7 @@ def main() -> None:
         raise SystemExit(130) from None
     except subprocess.CalledProcessError as error:
         raise SystemExit(error.returncode or 1) from None
-    except protocol.SynthesisError as error:
+    except (protocol.SynthesisError, policy.PrepayExhaustedError, policy.PlausibilityError) as error:
         print(f"tts: synthesis failed: {error}", file=sys.stderr)
         raise SystemExit(1) from None
     except (OSError, ValueError) as error:

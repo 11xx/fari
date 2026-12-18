@@ -1,0 +1,472 @@
+"""Phase 1b tests: cloud catalog, privacy/ZDR, key fingerprints, cost ceilings, and HTTP adapters."""
+
+from __future__ import annotations
+
+import base64
+import http.server
+import json
+import threading
+import time
+from datetime import date
+
+import pytest
+
+from tts import (
+    adapters,
+    api,
+    catalog,
+    cli,
+    config,
+    credentials,
+    favorites,
+    pipeline,
+    policy,
+    prep,
+    script,
+    text as textlib,
+    usage,
+)
+from tts.adapters.gemini import GeminiTTSAdapter
+from tts.adapters.http_transport import PersistentHttpsClient, QuotaExhaustedError, RateLimitError, classify_error
+from tts.adapters.openai_speech import OpenAISpeechAdapter
+
+
+def _start_mock_server(handler_cls):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{port}"
+
+
+def test_catalog_ranks_by_standard_rate_and_enforces_promo_cutoff_and_staleness():
+    routes = catalog.load_catalog()
+    ranked = catalog.rank_routes(routes, today=date(2026, 12, 18))
+    assert ranked[0].route == "local:kokoro"
+    # Cloud routes strictly ordered by standard rate (never promo or tags).
+    cloud = [r for r in ranked if not r.is_local]
+    std_costs = [r.estimate_usd(1000, today=date(2026, 12, 18), use_standard_only=True) for r in cloud]
+    assert std_costs == sorted(std_costs)
+
+    lite = routes["openrouter:gemini-3.8-flash-lite-tts"]
+    promo_est = lite.estimate_usd(1000, today=date(2026, 12, 18))
+    post_promo_est = lite.estimate_usd(1000, today=date(2027, 1, 2))
+    assert post_promo_est == pytest.approx(promo_est * 2.0, rel=1e-6)
+    assert not lite.promo_expired(date(2026, 12, 31))
+    assert lite.promo_expired(date(2027, 1, 1))
+
+    # Stale prices (>90 days old) and stale privacy claims are refused.
+    stale_day = date(2027, 6, 1)
+    assert lite.is_price_stale(stale_day)
+    assert lite.privacy.is_stale(stale_day)
+    assert lite.privacy.effective(stale_day).training_claim == "unknown"
+
+
+def test_key_fingerprint_binding_invalidates_paid_tier_on_key_swap(tmp_path):
+    secret_a = "sk-gemini-key-alpha"
+    secret_b = "sk-gemini-key-beta"
+    fp_a = credentials.fingerprint(secret_a)
+    keys_cfg = {"gemini": {"tier": "paid", "key_fingerprint": fp_a, "known_balance_usd": 5.0}}
+
+    ok = credentials.resolve_credential(
+        "gemini",
+        env_vars=("GEMINI_API_KEY",),
+        keys_config=keys_cfg,
+        environ={"GEMINI_API_KEY": secret_a},
+    )
+    assert ok.declared_tier == "paid"
+    assert ok.tier_warning is None
+    assert ok.known_balance_usd == 5.0
+
+    # Swapping the key drops the paid claim immediately.
+    swapped = credentials.resolve_credential(
+        "gemini",
+        env_vars=("GEMINI_API_KEY",),
+        keys_config=keys_cfg,
+        environ={"GEMINI_API_KEY": secret_b},
+    )
+    assert swapped.declared_tier == "unknown"
+    assert swapped.tier_warning is not None
+    assert "mismatch" in swapped.tier_warning
+
+
+def test_privacy_policy_zdr_no_zdr_training_subscription_and_public_preview():
+    today = date(2026, 12, 18)
+    zdr_claims = catalog.PrivacyClaims("none", "zero", today)
+    limited_claims = catalog.PrivacyClaims("none", "limited", today, retention_days=55)
+    train_claims = catalog.PrivacyClaims("allowed", "retained", today)
+    stale_claims = catalog.PrivacyClaims("none", "zero", date(2025, 1, 1))
+
+    assert policy.check_privacy(
+        stage="synth", route_name="r", claims=zdr_claims, policy=policy.PrivacyPolicy(zdr=True), today=today
+    ) == "zdr"
+
+    # Limited retention fails ZDR, succeeds with --no-zdr.
+    with pytest.raises(policy.PolicyError, match="zero data retention"):
+        policy.check_privacy(
+            stage="synth", route_name="r", claims=limited_claims, policy=policy.PrivacyPolicy(zdr=True), today=today
+        )
+    assert policy.check_privacy(
+        stage="synth", route_name="r", claims=limited_claims, policy=policy.PrivacyPolicy(zdr=False), today=today
+    ) == "no-train"
+
+    # --no-zdr relaxes retention ONLY and STILL refuses training routes.
+    with pytest.raises(policy.PolicyError, match="--allow-training"):
+        policy.check_privacy(
+            stage="synth",
+            route_name="r",
+            claims=train_claims,
+            policy=policy.PrivacyPolicy(zdr=False, allow_training=False),
+            today=today,
+        )
+    assert policy.check_privacy(
+        stage="synth",
+        route_name="r",
+        claims=train_claims,
+        policy=policy.PrivacyPolicy(zdr=False, allow_training=True),
+        today=today,
+    ) == "training-allowed"
+
+    # Stale privacy claims are refused.
+    with pytest.raises(policy.PolicyError, match="stale privacy claims"):
+        policy.check_privacy(
+            stage="synth", route_name="r", claims=stale_claims, policy=policy.PrivacyPolicy(zdr=True), today=today
+        )
+
+    # Subscription CLI prep backends are refused under ZDR unless opted in.
+    with pytest.raises(policy.PolicyError, match="subscription CLI"):
+        policy.check_privacy(
+            stage="prep",
+            route_name="prep:pi",
+            claims=catalog.PrivacyClaims("unknown", "unknown", today),
+            policy=policy.PrivacyPolicy(zdr=True, allow_subscription_cli=False),
+            is_subscription_cli=True,
+            today=today,
+        )
+
+    # --public-preview works ONLY for fixed built-in sentences, never user text.
+    with pytest.raises(policy.PolicyError, match="built-in preview sentence"):
+        policy.check_privacy(
+            stage="synth",
+            route_name="r",
+            claims=train_claims,
+            policy=policy.PrivacyPolicy(public_preview=True),
+            text_sample="My private medical note.",
+            today=today,
+        )
+    assert policy.check_privacy(
+        stage="synth",
+        route_name="r",
+        claims=train_claims,
+        policy=policy.PrivacyPolicy(public_preview=True),
+        text_sample=policy.BUILTIN_PREVIEW_SENTENCES[0],
+        today=today,
+    ) == "public-preview"
+
+
+def test_http_402_and_429_error_classification():
+    err402 = classify_error(402, b'{"error":{"message":"insufficient credits"}}', {})
+    assert isinstance(err402, policy.PrepayExhaustedError)
+
+    err429_quota = classify_error(
+        429,
+        b'{"error":{"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota."}}',
+        {},
+    )
+    assert isinstance(err429_quota, QuotaExhaustedError)
+
+    err429_rate = classify_error(
+        429,
+        b'{"error":{"status":"RESOURCE_EXHAUSTED","message":"Rate limit exceeded, slow down and try again."}}',
+        {"retry-after": "0.1"},
+    )
+    assert isinstance(err429_rate, RateLimitError)
+    assert err429_rate.retry_after == pytest.approx(0.1)
+
+
+def test_openrouter_adapter_live_zdr_check_streaming_and_402_no_retry(monkeypatch):
+    calls = {"speech": 0, "payloads": []}
+    mode = {"status": 200}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            calls["speech"] += 1
+            calls["payloads"].append(body)
+            if mode["status"] == 402:
+                self.send_response(402)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":{"message":"Prepay depleted"}}')
+                return
+            pcm = b"\x01\x00" * 24000  # 1.0s of 24 kHz PCM
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("X-OpenRouter-Cost", "0.0012")
+            self.send_header("Content-Length", str(len(pcm)))
+            self.end_headers()
+            self.wfile.write(pcm)
+
+    server, base_url = _start_mock_server(Handler)
+    try:
+        spec = catalog.load_catalog()["openrouter:gemini-3.8-flash-lite-tts"]
+        local_spec = catalog.RouteSpec(
+            **{**spec.__dict__, "base_url": base_url, "chunk_chars": 60, "first_chunk_chars": 30}
+        )
+        cred = credentials.ResolvedCredential(
+            provider="openrouter",
+            secret="sk-or-test",
+            source="env:OPENROUTER_API_KEY",
+            fingerprint=credentials.fingerprint("sk-or-test"),
+            declared_tier="paid",
+        )
+
+        # Model missing from live ZDR list must be refused before any speech request.
+        bad_adapter = OpenAISpeechAdapter(
+            local_spec,
+            cred,
+            zdr=True,
+            zdr_fetcher=lambda u, p, h: {"data": [{"model_id": "other/model"}]},
+        )
+        req = adapters.SynthesisRequest(
+            segments=(script.Segment(id="seg-0001", render_key="k", text="Hello world from OpenRouter."),),
+            voice="Kore",
+            lang="a",
+        )
+        with pytest.raises(policy.PolicyError, match="live /endpoints/zdr"):
+            with bad_adapter.frames(req) as stream:
+                list(stream)
+        assert calls["speech"] == 0
+
+        # Listed model succeeds, sends provider.zdr=true, and streams PCM.
+        ok_adapter = OpenAISpeechAdapter(
+            local_spec,
+            cred,
+            zdr=True,
+            zdr_fetcher=lambda u, p, h: {"data": [{"model_id": spec.model}]},
+        )
+        with ok_adapter.frames(req) as stream:
+            pcm_out = b"".join(stream)
+        assert len(pcm_out) == 48000
+        assert calls["speech"] == 1
+        assert calls["payloads"][0]["provider"] == {"zdr": True}
+        assert ok_adapter.last_cost_usd == pytest.approx(0.0012)
+
+        # HTTP 402 stops immediately with ZERO retries.
+        mode["status"] = 402
+        with pytest.raises(policy.PrepayExhaustedError):
+            with ok_adapter.frames(req) as stream:
+                list(stream)
+        assert calls["speech"] == 2
+        ok_adapter.close()
+        bad_adapter.close()
+    finally:
+        server.shutdown()
+
+
+def test_gemini_adapter_payload_multispeaker_and_token_accounting():
+    received = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            received.append((self.path, self.headers.get("x-goog-api-key"), body))
+            pcm = b"\x02\x00" * 24000  # 1.0s
+            resp = {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "inlineData": {
+                                        "mimeType": "audio/L16;codec=pcm;rate=24000",
+                                        "data": base64.b64encode(pcm).decode("ascii"),
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 500},
+            }
+            blob = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(blob)))
+            self.end_headers()
+            self.wfile.write(blob)
+
+    server, base_url = _start_mock_server(Handler)
+    try:
+        spec = catalog.load_catalog()["gemini:gemini-3.8-flash-lite-tts"]
+        local_spec = catalog.RouteSpec(**{**spec.__dict__, "base_url": base_url})
+        cred = credentials.ResolvedCredential(
+            provider="gemini",
+            secret="gm-secret",
+            source="env:GEMINI_API_KEY",
+            fingerprint=credentials.fingerprint("gm-secret"),
+            declared_tier="paid",
+        )
+        adapter = GeminiTTSAdapter(
+            local_spec,
+            cred,
+            voice="Kore",
+            style="warm narrator",
+            cast={"Alice": {"voice": "Leda"}, "Bob": {"voice": "Puck"}},
+        )
+        req = adapters.SynthesisRequest(
+            segments=(
+                script.Segment(id="seg-0001", render_key="k1", text="Hello Bob.", speaker="Alice", cues=("calm",)),
+                script.Segment(id="seg-0002", render_key="k2", text="Hi Alice.", speaker="Bob"),
+            ),
+            voice="Kore",
+            lang="a",
+            style="warm narrator",
+        )
+        with adapter.frames(req) as stream:
+            audio_bytes = b"".join(stream)
+        assert len(audio_bytes) == 48000
+        assert received[0][1] == "gm-secret"
+        speech_cfg = received[0][2]["generationConfig"]["speechConfig"]
+        assert "multiSpeakerVoiceConfig" in speech_cfg
+        assert adapter.last_usage["input_tokens"] == 100
+        assert adapter.last_usage["output_tokens"] == 500
+        assert adapter.last_cost_usd is not None and adapter.last_cost_usd > 0
+        adapter.close()
+    finally:
+        server.shutdown()
+
+
+def test_pipeline_cost_ceiling_expired_promo_notice_and_plausibility(monkeypatch):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            # Return 2 seconds of audio (plausible for ~30 chars)
+            pcm = b"\x00\x01" * (24000 * 2)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("X-OpenRouter-Cost", "0.02")
+            self.send_header("Content-Length", str(len(pcm)))
+            self.end_headers()
+            self.wfile.write(pcm)
+
+    server, base_url = _start_mock_server(Handler)
+    try:
+        routes = catalog.load_catalog()
+        orig = routes["openrouter:gemini-3.8-flash-lite-tts"]
+        routes["openrouter:gemini-3.8-flash-lite-tts"] = catalog.RouteSpec(
+            **{**orig.__dict__, "base_url": base_url, "chunk_chars": 40, "first_chunk_chars": 20}
+        )
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key")
+        monkeypatch.setattr(
+            "tts.adapters.openai_speech.fetch_openrouter_zdr_models",
+            lambda *a, **k: {orig.model},
+        )
+
+        # 1. Expired promo warns once without changing route or voice.
+        cfg = api.default_config()
+        cfg["speech"]["route"] = "openrouter:gemini-3.8-flash-lite-tts"
+        cfg["speech"]["play"] = False
+        cfg["routing"]["max_cost_usd"] = 0.50
+        res = pipeline.speak(
+            "The harbour was still at first light.",
+            cfg,
+            today=date(2027, 1, 5),
+            route_catalog=routes,
+        )
+        assert any("ended 2026-12-31" in n for n in res.notices)
+        entries = usage.read_all()
+        assert entries[-1]["route"] == "openrouter:gemini-3.8-flash-lite-tts"
+        assert entries[-1]["key_fingerprint"] == credentials.fingerprint("sk-or-test-key")
+        assert entries[-1]["actual_usd"] == pytest.approx(0.02)
+
+        # 2. Pre-flight ceiling refusal blocks before sending any request.
+        cfg_low = api.default_config()
+        cfg_low["speech"]["route"] = "openrouter:gemini-3.8-flash-lite-tts"
+        cfg_low["speech"]["play"] = False
+        cfg_low["routing"]["max_cost_usd"] = 0.000001
+        with pytest.raises(policy.CostLimitError, match="exceeds ceiling"):
+            pipeline.speak("A" * 500, cfg_low, today=date(2026, 12, 18), route_catalog=routes)
+
+        # 3. Known prepay balance guard blocks pre-flight before HTTP 402.
+        cfg_bal = api.default_config()
+        cfg_bal["speech"]["route"] = "openrouter:gemini-3.8-flash-lite-tts"
+        cfg_bal["speech"]["play"] = False
+        cfg_bal["routing"]["max_cost_usd"] = 1.0
+        cfg_bal["keys"] = {"openrouter": {"known_balance_usd": 0.000001}}
+        with pytest.raises(policy.PrepayExhaustedError, match="known prepay balance"):
+            pipeline.speak("A" * 500, cfg_bal, today=date(2026, 12, 18), route_catalog=routes)
+    finally:
+        server.shutdown()
+
+
+def test_plausibility_rejects_truncated_cloud_audio():
+    with pytest.raises(policy.PlausibilityError, match="suspiciously short"):
+        policy.check_audio_plausibility("This is a fairly long sentence with plenty of words.", 0.05, 15.0)
+    with pytest.raises(policy.PlausibilityError, match="empty audio"):
+        policy.check_audio_plausibility("Hello", 0.0, 15.0)
+
+
+def test_nested_setups_cast_keys_favorites_and_cli_models_voices(tmp_path, capsys):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[setups.cloud-fast]\n'
+        'route = "openrouter:gemini-3.8-flash-lite-tts"\n'
+        'voice = "Kore"\n'
+        'style = "crisp"\n'
+        'max_cost_usd = 0.5\n\n'
+        '[cast.alice]\n'
+        'voice = "Leda"\n\n'
+        '[keys.gemini]\n'
+        'tier = "paid"\n'
+        'key_fingerprint = "sha256:0123456789abcdef"\n',
+        encoding="utf-8",
+    )
+    loaded, _ = config.load(cfg_path, environ={})
+    assert "cloud-fast" in loaded["setups"]
+    assert loaded["cast"]["alice"]["voice"] == "Leda"
+    config.apply_setup(loaded, "cloud-fast")
+    assert loaded["speech"]["route"] == "openrouter:gemini-3.8-flash-lite-tts"
+    assert loaded["speech"]["gen_voice"] == "Kore"
+    assert loaded["speech"]["style"] == "crisp"
+
+    fav_path = tmp_path / "favorites.toml"
+    favorites.save_favorite(
+        favorites.Favorite(name="emma", route="local:kokoro", voice="bf_emma", note="clear british"),
+        path=fav_path,
+    )
+    loaded_favs = favorites.load_favorites(fav_path)
+    assert loaded_favs["emma"].voice == "bf_emma"
+
+    parser = cli.build_parser(cfg_path, loaded)
+    args_m = parser.parse_args(["models", "--json", "--zdr"])
+    assert cli.models_cmd(args_m, loaded) == 0
+    models_json = json.loads(capsys.readouterr().out)
+    assert all(m["privacy"]["retention"] == "zero" for m in models_json)
+
+    args_v = parser.parse_args(["voices", "--route", "openrouter:gemini-3.8-flash-lite-tts", "--json"])
+    assert cli.voices_cmd(args_v, loaded) == 0
+    voices_json = json.loads(capsys.readouterr().out)
+    assert "Kore" in voices_json["voices"]
+
+
+def test_iter_chunks_linear_time_on_large_unpunctuated_stream():
+    big = "a" * 300_000
+    pieces = [big[i : i + 8] for i in range(0, len(big), 8)]
+    start = time.monotonic()
+    out = list(textlib.iter_chunks(pieces, 100))
+    elapsed = time.monotonic() - start
+    assert out == [big]
+    assert elapsed < 1.5

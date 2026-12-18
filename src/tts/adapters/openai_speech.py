@@ -1,0 +1,227 @@
+"""OpenAI-compatible & OpenRouter /audio/speech streaming PCM adapter."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any
+
+from ..catalog import RouteSpec
+from ..credentials import ResolvedCredential
+from ..policy import PolicyError
+from ..protocol import SAMPLE_WIDTH
+from .contract import CancelToken, SynthesisRequest
+from .http_transport import PersistentHttpsClient, fetch_json
+
+_ZDR_CACHE: dict[str, tuple[float, set[str]]] = {}
+_ZDR_CACHE_TTL = 300.0
+
+
+def fetch_openrouter_zdr_models(
+    base_url: str = "https://openrouter.ai/api/v1",
+    *,
+    fetcher: Callable[[str, str, dict[str, str] | None], Any] | None = None,
+    api_key: str | None = None,
+) -> set[str]:
+    """Return model slugs currently listed on OpenRouter's live ZDR endpoints."""
+    now = time.monotonic()
+    if fetcher is None:
+        cached = _ZDR_CACHE.get(base_url)
+        if cached is not None and now - cached[0] < _ZDR_CACHE_TTL:
+            return cached[1]
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    if fetcher is not None:
+        payload = fetcher(base_url, "/endpoints/zdr", headers)
+    else:
+        payload = fetch_json(base_url, "/endpoints/zdr", headers=headers)
+    models: set[str] = set()
+    for item in payload.get("data", []) if isinstance(payload, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        model_id = str(item.get("model_id") or item.get("id") or "").strip()
+        if model_id:
+            models.add(model_id)
+    if fetcher is None:
+        _ZDR_CACHE[base_url] = (now, models)
+    return models
+
+
+def list_openrouter_speech_models(
+    base_url: str = "https://openrouter.ai/api/v1",
+    *,
+    api_key: str | None = None,
+    fetcher: Callable[[str, str, dict[str, str] | None], Any] | None = None,
+) -> list[dict[str, Any]]:
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    if fetcher is not None:
+        payload = fetcher(base_url, "/audio/speech/models", headers)
+    else:
+        payload = fetch_json(base_url, "/audio/speech/models", headers=headers)
+    data = payload.get("data", []) if isinstance(payload, dict) else []
+    return [item for item in data if isinstance(item, dict)]
+
+
+class OpenAISpeechAdapter:
+    """Streaming 24 kHz PCM adapter for OpenRouter and OpenAI-compatible speech APIs."""
+
+    def __init__(
+        self,
+        spec: RouteSpec,
+        credential: ResolvedCredential,
+        *,
+        zdr: bool = True,
+        voice: str = "",
+        style: str = "",
+        timeout: float = 60.0,
+        client: PersistentHttpsClient | None = None,
+        zdr_fetcher: Callable[[str, str, dict[str, str] | None], Any] | None = None,
+    ) -> None:
+        self.spec = spec
+        self.credential = credential
+        self.route = spec.route
+        self.sample_rate = spec.sample_rate
+        self.source = f"cloud:{spec.provider}"
+        self.use_daemon = False
+        self.zdr = zdr
+        self.voice = voice or spec.default_voice or "alloy"
+        self.style = style
+        self._client = client or PersistentHttpsClient(spec.base_url, timeout=timeout)
+        self._zdr_fetcher = zdr_fetcher
+        self._zdr_verified = False
+        self.last_usage: dict[str, Any] = {}
+        self.last_cost_usd: float | None = None
+
+    def close(self) -> None:
+        self._client.close()
+
+    def identity(self) -> dict[str, Any]:
+        model_str = f"{self.spec.model}@{self.spec.model_revision}" if self.spec.model_revision else self.spec.model
+        return {
+            "engine": self.spec.adapter,
+            "provider": self.spec.provider,
+            "model": model_str,
+            "voice": self.voice,
+            "sample_rate": self.sample_rate,
+        }
+
+    def privacy_claims(self) -> dict[str, Any]:
+        return self.spec.privacy_for_tier(self.credential.declared_tier).as_dict()
+
+    def declared_tier(self) -> str:
+        return self.credential.declared_tier
+
+    def key_fingerprint(self) -> str:
+        return self.credential.fingerprint
+
+    def cost_basis(self) -> str:
+        return "metered" if self.spec.is_metered else "local"
+
+    def render_params(self) -> dict[str, Any]:
+        return {
+            "provider": self.spec.provider,
+            "output": self.spec.output,
+            "zdr": self.zdr,
+        }
+
+    def ping(self) -> bool:
+        return True
+
+    def verify_live_zdr(self) -> None:
+        if not self.zdr or self.spec.provider != "openrouter" or self._zdr_verified:
+            return
+        zdr_models = fetch_openrouter_zdr_models(
+            self.spec.base_url,
+            fetcher=self._zdr_fetcher,
+            api_key=self.credential.secret,
+        )
+        if self.spec.model not in zdr_models:
+            raise PolicyError(
+                f"OpenRouter model {self.spec.model!r} is not currently listed on OpenRouter's "
+                "live /endpoints/zdr list; refusing ZDR request"
+            )
+        self._zdr_verified = True
+
+    def build_payload(self, request: SynthesisRequest) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": self.spec.model,
+            "input": request.text,
+            "voice": request.voice or self.voice,
+            "response_format": "pcm",
+        }
+        instructions = request.style or self.style
+        if instructions and "style" in self.spec.capabilities:
+            payload["instructions"] = instructions
+        if self.spec.provider == "openrouter" and self.zdr:
+            payload["provider"] = {"zdr": True}
+        return payload
+
+    @contextmanager
+    def frames(
+        self,
+        request: SynthesisRequest,
+        cancel: CancelToken | None = None,
+    ) -> Iterator[Iterator[bytes]]:
+        if not request.text.strip():
+            yield iter(())
+            return
+        self.verify_live_zdr()
+        payload = self.build_payload(request)
+        body = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {self.credential.secret}",
+            "Content-Type": "application/json",
+            "Accept": "application/octet-stream",
+        }
+        if self.spec.provider == "openrouter":
+            headers["X-Title"] = "tts"
+
+        self.last_usage = {}
+        self.last_cost_usd = None
+
+        def _stream() -> Iterator[bytes]:
+            total_bytes = 0
+            carry = b""
+            with self._client.request_stream(
+                "POST",
+                "/audio/speech",
+                headers=headers,
+                body=body,
+                cancel=cancel,
+                max_retries=1,
+            ) as (head, resp):
+                cost_hdr = head.headers.get("x-openrouter-cost") or head.headers.get("x-usage-cost")
+                if cost_hdr:
+                    try:
+                        self.last_cost_usd = float(cost_hdr)
+                    except ValueError:
+                        pass
+                while True:
+                    if cancel is not None and cancel.is_cancelled:
+                        break
+                    chunk = resp.read(4096)
+                    if not chunk:
+                        break
+                    data = carry + chunk
+                    rem = len(data) % SAMPLE_WIDTH
+                    if rem:
+                        carry = data[-rem:]
+                        data = data[:-rem]
+                    else:
+                        carry = b""
+                    if data:
+                        total_bytes += len(data)
+                        yield data
+            audio_seconds = total_bytes / (self.sample_rate * SAMPLE_WIDTH)
+            self.last_usage = {
+                "chars": len(request.text),
+                "audio_seconds": round(audio_seconds, 3),
+            }
+            if self.last_cost_usd is None:
+                self.last_cost_usd = self.spec.actual_usd(
+                    chars=len(request.text),
+                    audio_seconds=audio_seconds,
+                )
+
+        yield _stream()

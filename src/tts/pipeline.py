@@ -13,12 +13,13 @@ import time
 from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
+from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import adapters, artifacts, audio, prep, script, synth, text as textlib, usage
+from . import adapters, artifacts, audio, catalog, config as configlib, policy, prep, script, synth, text as textlib, usage
 from .adapters.contract import Adapter, CancelToken, SynthesisRequest
 from .protocol import SAMPLE_RATE, SAMPLE_WIDTH
 
@@ -173,6 +174,7 @@ def _record_prep_receipts(
     ephemeral: bool,
     outcome: str,
     notices: list[str],
+    policy_label: str = "local",
 ) -> None:
     grouped: dict[tuple[str, str], dict[str, int]] = {}
     for item in results:
@@ -195,7 +197,7 @@ def _record_prep_receipts(
             model=model or backend,
             declared_tier="subscription" if cost_basis == "subscription" else "unknown",
             privacy_claims=prep.backend_privacy_claims(backend),
-            policy_satisfied="local" if cost_basis == "local" else "unverified",
+            policy_satisfied="local" if cost_basis == "local" else policy_label,
             cost_basis=cost_basis,
             estimated_units={"chunks": units["chunks"], "chars": units["input_chars"]},
             actual_units=units,
@@ -211,6 +213,66 @@ def _record_prep_receipts(
             notices.append(f"could not record prep receipt: {error}")
 
 
+def _privacy_policy(configuration: dict[str, Any]) -> policy.PrivacyPolicy:
+    routing = configuration.get("routing", {})
+    return policy.PrivacyPolicy(
+        zdr=bool(routing.get("zdr", True)),
+        allow_training=str(routing.get("training", "forbid")).strip().lower() == "allow",
+        allow_batch_retention=str(routing.get("batch_retention", "forbid")).strip().lower() == "allow",
+        allow_subscription_cli=bool(routing.get("allow_subscription_cli", False)),
+        public_preview=bool(routing.get("public_preview", False)),
+    )
+
+
+def _check_prep_policy(
+    configuration: dict[str, Any],
+    priv_policy: policy.PrivacyPolicy,
+    text_sample: str,
+    today: date,
+) -> str:
+    backend = prep.resolve_backend(str(configuration["prep"]["backend"]))
+    if backend == "none":
+        return "local"
+    raw_claims = prep.backend_privacy_claims(backend)
+    claims = catalog.PrivacyClaims(
+        training_claim=str(raw_claims.get("training", "unknown")),
+        retention_claim=str(raw_claims.get("retention", "unknown")),
+        observed_on=today,
+    )
+    is_sub = backend in policy.SUBSCRIPTION_CLI_BACKENDS
+    return policy.check_privacy(
+        stage="prep",
+        route_name=f"prep:{backend}",
+        claims=claims,
+        policy=priv_policy,
+        is_local=False,
+        is_subscription_cli=is_sub,
+        text_sample=text_sample,
+        today=today,
+    )
+
+
+def _route_spec_for(adapter: Adapter, route_catalog: dict[str, catalog.RouteSpec]) -> catalog.RouteSpec:
+    spec = getattr(adapter, "spec", None)
+    if isinstance(spec, catalog.RouteSpec):
+        return spec
+    if adapter.route in route_catalog:
+        return route_catalog[adapter.route]
+    return catalog.RouteSpec(
+        route=adapter.route,
+        adapter="custom",
+        provider="local" if adapter.declared_tier() == "local" else "cloud",
+        model=str(adapter.identity().get("model", adapter.route)),
+        sample_rate=adapter.sample_rate,
+        price_unit="none" if adapter.cost_basis() != "metered" else "per_char",
+        privacy=catalog.PrivacyClaims(
+            training_claim=str(adapter.privacy_claims().get("training", "none")),
+            retention_claim=str(adapter.privacy_claims().get("retention", "zero")),
+            observed_on=date.today(),
+        ),
+    )
+
+
 def speak(
     source_text: str | Iterable[str],
     configuration: dict[str, Any],
@@ -219,6 +281,9 @@ def speak(
     destination: Path | None = None,
     retain_source: bool = True,
     cancel: CancelToken | None = None,
+    *,
+    today: date | None = None,
+    route_catalog: dict[str, catalog.RouteSpec] | None = None,
 ) -> Result:
     """Speak ``source_text`` (string or stream), returning once synthesis completes.
 
@@ -227,7 +292,12 @@ def speak(
     caller often already keeps the input under a name of its own, and clears
     ``retain_source`` rather than have the same text stored twice.
     """
-    clip = textlib.parse_clip(str(configuration["speech"].get("clip", "")))
+    resolved_cfg = deepcopy(configuration)
+    setup_name = str(resolved_cfg.get("routing", {}).get("setup", "")).strip()
+    if setup_name:
+        configlib.apply_setup(resolved_cfg, setup_name)
+
+    clip = textlib.parse_clip(str(resolved_cfg["speech"].get("clip", "")))
     if isinstance(source_text, str):
         if not source_text.strip():
             raise ValueError("no text to speak")
@@ -236,9 +306,61 @@ def speak(
     else:
         opening, stream_source = _peek_stream(source_text)
 
+    now_date = date.today() if today is None else today
+    priv_policy = _privacy_policy(resolved_cfg)
+    prep_policy_label = _check_prep_policy(resolved_cfg, priv_policy, opening, now_date)
+
     timings = Timings(started=time.monotonic())
-    daemon = configuration["daemon"]
-    adapter = adapters.resolve(configuration, kokoro_builder=synth.build)
+    daemon = resolved_cfg["daemon"]
+    loaded_catalog = catalog.load_catalog() if route_catalog is None else route_catalog
+    if route_catalog is None:
+        adapter = adapters.resolve(resolved_cfg, kokoro_builder=synth.build)
+    else:
+        adapter = adapters.resolve(
+            resolved_cfg, kokoro_builder=synth.build, route_catalog=loaded_catalog
+        )
+    spec = _route_spec_for(adapter, loaded_catalog)
+    cred = getattr(adapter, "credential", None)
+    tier_warning = getattr(cred, "tier_warning", None)
+    known_balance = getattr(cred, "known_balance_usd", None)
+    if known_balance is not None and known_balance < 0:
+        known_balance = None
+
+    synth_claims = spec.privacy_for_tier(adapter.declared_tier(), today=now_date)
+    synth_policy_label = policy.check_privacy(
+        stage="synth",
+        route_name=adapter.route,
+        claims=synth_claims,
+        policy=priv_policy,
+        is_local=spec.is_local,
+        text_sample=opening,
+        today=now_date,
+        tier_warning=tier_warning,
+    )
+
+    max_cost_usd = float(resolved_cfg.get("routing", {}).get("max_cost_usd", 0.25))
+    cost_guard = policy.CostGuard(
+        route=spec,
+        max_cost_usd=max_cost_usd,
+        known_balance_usd=known_balance,
+        today=now_date,
+    )
+    est_chars = len(stream_source) if isinstance(stream_source, str) else len(opening)
+    if clip is not None and clip[0] == "chars":
+        est_chars = min(est_chars, int(clip[1]))
+    elif clip is not None and clip[0] == "seconds":
+        est_chars = min(est_chars, max(1, int(round(clip[1] * spec.chars_per_second))))
+    cost_guard.check_preflight(est_chars)
+
+    preflight_notices: list[str] = []
+    if spec.promo_expired(now_date) and spec.promotion is not None:
+        preflight_notices.append(
+            f"promotion for {spec.route} ended {spec.promotion.last_day.isoformat()}; "
+            "using standard pricing without changing route or voice"
+        )
+    if tier_warning and not spec.is_local:
+        preflight_notices.append(tier_warning)
+
     # Start before chunking and file setup. Only routes backed by a resident
     # local daemon incur pre-warming; cloud and fixture routes never touch it.
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts-prewarm") as pool:
@@ -248,17 +370,38 @@ def speak(
         return _speak(
             stream_source,
             opening,
-            configuration,
+            resolved_cfg,
             source,
             play,
             destination,
             retain_source,
             adapter,
+            spec,
+            cost_guard,
+            synth_policy_label,
+            prep_policy_label,
+            preflight_notices,
             warming,
             timings,
             cancel or CancelToken(),
             clip,
         )
+
+
+def _fetch_cloud_chunk(
+    adapter: Adapter,
+    request: SynthesisRequest,
+    cancel: CancelToken,
+) -> tuple[list[bytes], float | None]:
+    """Fetch one cloud chunk's PCM frames for bounded depth-1 lookahead."""
+    frames: list[bytes] = []
+    with adapter.frames(request, cancel) as stream:
+        for frame in stream:
+            if cancel.is_cancelled:
+                break
+            if frame:
+                frames.append(frame)
+    return frames, getattr(adapter, "last_cost_usd", None)
 
 
 def _speak(
@@ -270,6 +413,11 @@ def _speak(
     destination: Path | None,
     retain_source: bool,
     adapter: Adapter,
+    spec: catalog.RouteSpec,
+    cost_guard: policy.CostGuard,
+    synth_policy_label: str,
+    prep_policy_label: str,
+    preflight_notices: list[str],
     warming: Future[bool] | None,
     timings: Timings,
     cancel: CancelToken,
@@ -284,6 +432,13 @@ def _speak(
 
     chunk_limit = int(prep_config["chunk_chars"])
     first_limit = int(prep_config["first_chunk_chars"])
+    if not spec.is_local:
+        if chunk_limit == configlib.DEFAULTS["prep"]["chunk_chars"]:
+            chunk_limit = spec.chunk_chars
+        if first_limit == configlib.DEFAULTS["prep"]["first_chunk_chars"]:
+            first_limit = spec.first_chunk_chars
+        chunk_limit = min(chunk_limit, spec.max_chars)
+        first_limit = min(first_limit, chunk_limit)
 
     spans: list[tuple[int, int] | None] = []
     if not is_streaming:
@@ -331,7 +486,9 @@ def _speak(
         run = artifacts.NullRun()
         directory = None
 
-    notices = [downgrade] if downgrade and directory is not None else []
+    notices = list(preflight_notices)
+    if downgrade and directory is not None:
+        notices.append(downgrade)
     source_path: Path | None = None
     if retain_source:
         source_path = _place(run, directory, "source", "source.txt")
@@ -367,6 +524,7 @@ def _speak(
     lang_code = str(identity.get("lang", speech_config["gen_lang"]))
     gen_speed = float(identity.get("gen_speed", speech_config["gen_speed"]))
     gen_device = str(speech_config["gen_device"])
+    style_text = str(speech_config.get("style", ""))
     render_params = adapter.render_params()
     outcome = "complete"
     try:
@@ -391,9 +549,67 @@ def _speak(
             if sink is not None:
                 stack.callback(sink.close)
 
-            for index, prepared in enumerate(prepared_stream, start=1):
+            prepared_iter = iter(prepared_stream)
+            use_lookahead = not spec.is_local and not is_streaming
+            lookahead_pool = (
+                stack.enter_context(
+                    ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts-synth-ahead")
+                )
+                if use_lookahead
+                else None
+            )
+
+            def _make_segment(idx: int, prep_item: prep.Preparation) -> tuple[script.Segment, SynthesisRequest]:
+                span = spans[idx - 1] if idx - 1 < len(spans) else None
+                seg = script.Segment(
+                    id=f"seg-{idx:04d}",
+                    render_key=script.render_key(
+                        route=adapter.route,
+                        model=model_id,
+                        model_revision=model_revision,
+                        sample_rate=sample_rate,
+                        lang=lang_code,
+                        voice_spec=voice_name,
+                        render_params=render_params,
+                        style=style_text,
+                        cues=(),
+                        text=prep_item.text,
+                    ),
+                    text=prep_item.text,
+                    speaker="narrator",
+                    lang=lang_code,
+                    style=style_text,
+                    cues=(),
+                    kind=script.DEFAULT_KIND,
+                    source_span=span,
+                )
+                req = SynthesisRequest(
+                    segments=(seg,),
+                    voice=voice_name,
+                    lang=lang_code,
+                    speed=gen_speed,
+                    device=gen_device,
+                    style=style_text,
+                )
+                return seg, req
+
+            pending_next: tuple[int, prep.Preparation, script.Segment, Future[tuple[list[bytes], float | None]]] | None = None
+            index = 0
+            while True:
                 if run_cancel.is_cancelled:
                     break
+                if pending_next is not None:
+                    index, prepared, segment, future = pending_next
+                    pending_next = None
+                else:
+                    try:
+                        prepared = next(prepared_iter)
+                    except StopIteration:
+                        break
+                    index += 1
+                    future = None
+                    segment, request = _make_segment(index, prepared)
+
                 if timings.first_prepared is None:
                     timings.first_prepared = timings.mark()
                     if warming is not None and not warming.result():
@@ -405,43 +621,24 @@ def _speak(
                     speech_file.flush()
                 spoken.append(text)
 
-                span = spans[index - 1] if index - 1 < len(spans) else None
-                segment = script.Segment(
-                    id=f"seg-{index:04d}",
-                    render_key=script.render_key(
-                        route=adapter.route,
-                        model=model_id,
-                        model_revision=model_revision,
-                        sample_rate=sample_rate,
-                        lang=lang_code,
-                        voice_spec=voice_name,
-                        render_params=render_params,
-                        style="",
-                        cues=(),
-                        text=prepared.text,
-                    ),
-                    text=prepared.text,
-                    speaker="narrator",
-                    lang=lang_code,
-                    style="",
-                    cues=(),
-                    kind=script.DEFAULT_KIND,
-                    source_span=span,
-                )
                 segments.append(segment)
                 if script_path is not None:
                     script.write_script(script_path, segments)
 
                 start_sample = frames_written // SAMPLE_WIDTH
-                request = SynthesisRequest(
-                    segments=(segment,),
-                    voice=voice_name,
-                    lang=lang_code,
-                    speed=gen_speed,
-                    device=gen_device,
-                )
-                with adapter.frames(request, run_cancel) as stream:
-                    for frame in stream:
+                chunk_cost: float | None = None
+                if future is not None:
+                    prefetched_frames, chunk_cost = future.result()
+                    frame_iter: Iterable[bytes] = prefetched_frames
+                    frame_ctx = None
+                else:
+                    cost_guard.check_before_chunk(len(segment.text))
+                    frame_ctx = adapter.frames(request, run_cancel)
+                    frame_iter = ()
+
+                def _emit_frames(stream_frames: Iterable[bytes]) -> None:
+                    nonlocal frames_written, clip_hit
+                    for frame in stream_frames:
                         if max_audio_bytes is not None:
                             remaining_bytes = max_audio_bytes - frames_written
                             if remaining_bytes <= 0:
@@ -467,7 +664,50 @@ def _speak(
                             break
                         if run_cancel.is_cancelled:
                             break
+
+                # Submit depth-1 cloud lookahead while the current chunk is playing/writing.
+                def _maybe_prefetch_next() -> None:
+                    nonlocal pending_next
+                    if (
+                        lookahead_pool is None
+                        or pending_next is not None
+                        or clip_hit
+                        or run_cancel.is_cancelled
+                        or (player is not None and player.stopped)
+                    ):
+                        return
+                    try:
+                        nxt_prep = next(prepared_iter)
+                    except StopIteration:
+                        return
+                    nxt_index = index + 1
+                    nxt_seg, nxt_req = _make_segment(nxt_index, nxt_prep)
+                    cost_guard.check_before_chunk(len(nxt_seg.text))
+                    nxt_future = lookahead_pool.submit(_fetch_cloud_chunk, adapter, nxt_req, run_cancel)
+                    pending_next = (nxt_index, nxt_prep, nxt_seg, nxt_future)
+
+                if frame_ctx is not None:
+                    with frame_ctx as stream:
+                        _emit_frames(stream)
+                    chunk_cost = getattr(adapter, "last_cost_usd", None)
+                else:
+                    _maybe_prefetch_next()
+                    _emit_frames(frame_iter)
+
                 end_sample = frames_written // SAMPLE_WIDTH
+                seg_seconds = (end_sample - start_sample) / sample_rate
+                if chunk_cost is not None:
+                    cost_guard.record_actual(float(chunk_cost))
+                elif spec.is_metered:
+                    cost_guard.record_actual(
+                        spec.actual_usd(chars=len(segment.text), audio_seconds=seg_seconds)
+                    )
+                if not spec.is_local and not clip_hit and not run_cancel.is_cancelled:
+                    policy.check_audio_plausibility(
+                        segment.text,
+                        seg_seconds,
+                        spec.chars_per_second,
+                    )
                 if end_sample > start_sample:
                     timeline_writer.append(
                         script.TimelineEntry(
@@ -483,6 +723,8 @@ def _speak(
                     )
                 if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
                     break
+                if frame_ctx is not None:
+                    _maybe_prefetch_next()
         if not clip_hit and ((player is not None and player.stopped) or run_cancel.is_cancelled):
             outcome = "stopped"
     except KeyboardInterrupt:
@@ -496,23 +738,31 @@ def _speak(
         run.fail(error)
         raise
     finally:
+        close_adapter = getattr(adapter, "close", None)
+        if callable(close_adapter):
+            try:
+                close_adapter()
+            except Exception:
+                pass
         run_id = run.manifest.get("id") if isinstance(run, artifacts.Run) else None
         seconds_so_far = _seconds(frames_written, sample_rate)
+        key_fp_fn = getattr(adapter, "key_fingerprint", None)
         receipt = usage.Receipt(
             stage="synth",
             route=adapter.route,
             model=model_id,
+            key_fingerprint=key_fp_fn() if callable(key_fp_fn) else None,
             declared_tier=adapter.declared_tier(),
             privacy_claims=adapter.privacy_claims(),
-            policy_satisfied="local" if adapter.declared_tier() == "local" else "zdr",
+            policy_satisfied=synth_policy_label,
             cost_basis=adapter.cost_basis(),
             estimated_units={"chars": source_chars[0]},
             actual_units={
                 "chars": sum(len(s.text) for s in segments),
                 "audio_seconds": round(seconds_so_far, 3),
             },
-            estimated_usd=0.0,
-            actual_usd=0.0,
+            estimated_usd=round(cost_guard.estimated_usd, 6),
+            actual_usd=round(cost_guard.actual_usd, 6),
             run_id=run_id,
             ephemeral=directory is None,
             outcome=outcome,
@@ -531,6 +781,7 @@ def _speak(
             ephemeral=directory is None,
             outcome=outcome,
             notices=notices,
+            policy_label=prep_policy_label,
         )
     if warming is not None and adapter.source == "oneshot":
         notices.append(

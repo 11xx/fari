@@ -1,0 +1,238 @@
+"""Unified privacy, cost ceiling, and audio plausibility guardrails.
+
+Every off-machine request across synthesis, preparation, and OCR passes through
+this policy layer. Built-in defaults stay local; cloud requests default to
+``zdr=True`` (no training, zero retention) and require a bounded cost ceiling.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+
+from .catalog import PrivacyClaims, RouteSpec
+
+BUILTIN_PREVIEW_SENTENCES: tuple[str, ...] = (
+    "The quick brown fox jumps over the lazy dog.",
+    "The harbour was still at first light, and the ferry horn carried across the bay.",
+    "Pack my box with five dozen liquor jugs while the clock strikes twelve.",
+)
+
+SUBSCRIPTION_CLI_BACKENDS = frozenset({"claude", "codex", "gemini-cli", "pi", "antigravity", "agy"})
+
+DEFAULT_RETRY_HEADROOM = 1.5
+
+
+class PolicyError(ValueError):
+    """Raised when a route, prep backend, or key violates active privacy policy."""
+
+
+class CostLimitError(ValueError):
+    """Raised when estimated or actual spend exceeds the configured ceiling or balance."""
+
+
+class PrepayExhaustedError(RuntimeError):
+    """Raised on HTTP 402 or depleted prepay balance; never retried."""
+
+
+class PlausibilityError(RuntimeError):
+    """Raised when synthesized audio duration is implausible for the input text."""
+
+
+@dataclass(frozen=True)
+class PrivacyPolicy:
+    zdr: bool = True
+    allow_training: bool = False
+    allow_batch_retention: bool = False
+    allow_subscription_cli: bool = False
+    public_preview: bool = False
+
+    def policy_label(self) -> str:
+        if self.public_preview:
+            return "public-preview"
+        if self.zdr:
+            return "zdr"
+        if self.allow_training:
+            return "training-allowed"
+        if self.allow_batch_retention:
+            return "batch-retention"
+        return "no-train"
+
+
+def is_builtin_preview_text(text: str) -> bool:
+    return text.strip() in BUILTIN_PREVIEW_SENTENCES
+
+
+def check_privacy(
+    *,
+    stage: str,
+    route_name: str,
+    claims: PrivacyClaims,
+    policy: PrivacyPolicy,
+    is_local: bool = False,
+    is_subscription_cli: bool = False,
+    is_batch: bool = False,
+    text_sample: str | None = None,
+    today: date | None = None,
+    tier_warning: str | None = None,
+) -> str:
+    """Validate privacy claims against ``policy`` and return the satisfied label."""
+    if is_local:
+        return "local"
+
+    if policy.public_preview:
+        if text_sample is None or not is_builtin_preview_text(text_sample):
+            raise PolicyError(
+                "--public-preview may only be used with a fixed built-in preview sentence; "
+                "user-supplied text is always treated as private"
+            )
+        return "public-preview"
+
+    now = date.today() if today is None else today
+    if claims.is_stale(now):
+        raise PolicyError(
+            f"{stage} route {route_name!r} has stale privacy claims "
+            f"(observed_on={claims.observed_on}); refresh catalog before sending text"
+        )
+
+    eff = claims.effective(now)
+    if is_subscription_cli:
+        if policy.zdr and not policy.allow_subscription_cli:
+            raise PolicyError(
+                f"{stage} backend {route_name!r} is a subscription CLI whose retention cannot be "
+                "verified under ZDR; pass --allow-subscription-prep or switch to --prep none"
+            )
+        return "subscription-cli-opted-in" if policy.allow_subscription_cli else "no-zdr"
+
+    if tier_warning and eff.training_claim == "unknown":
+        raise PolicyError(f"{stage} route {route_name!r}: {tier_warning}")
+
+    if eff.training_claim == "unknown":
+        raise PolicyError(
+            f"{stage} route {route_name!r} has unknown training policy; "
+            "confirm key tier or choose a route with verified no-training claims"
+        )
+
+    if eff.training_claim != "none":
+        if is_batch:
+            raise PolicyError(
+                f"batch {stage} route {route_name!r} does not guarantee no-training "
+                f"(training_claim={eff.training_claim!r})"
+            )
+        if not policy.allow_training:
+            raise PolicyError(
+                f"{stage} route {route_name!r} permits provider training "
+                f"(training_claim={eff.training_claim!r}); --no-zdr relaxes retention only — "
+                "pass --allow-training explicitly to permit training"
+            )
+
+    if is_batch:
+        if not policy.allow_batch_retention:
+            raise PolicyError(
+                f"batch {stage} route {route_name!r} stores inputs on the provider; "
+                "pass --allow-batch-retention explicitly"
+            )
+        return "batch-retention"
+
+    if policy.zdr:
+        if eff.retention_claim != "zero":
+            raise PolicyError(
+                f"{stage} route {route_name!r} does not guarantee zero data retention "
+                f"(retention_claim={eff.retention_claim!r}); pass --no-zdr to allow limited "
+                "non-training retention or select a ZDR route"
+            )
+        return "zdr"
+
+    if eff.retention_claim == "unknown":
+        raise PolicyError(
+            f"{stage} route {route_name!r} has unknown retention policy even with --no-zdr"
+        )
+    return "training-allowed" if eff.training_claim != "none" else "no-train"
+
+
+class CostGuard:
+    """Retry-inclusive pre-flight and between-chunk cost ceiling enforcer."""
+
+    def __init__(
+        self,
+        *,
+        route: RouteSpec,
+        max_cost_usd: float,
+        known_balance_usd: float | None = None,
+        retry_headroom: float = DEFAULT_RETRY_HEADROOM,
+        today: date | None = None,
+        batch: bool = False,
+    ) -> None:
+        self.route = route
+        self.max_cost_usd = max(0.0, float(max_cost_usd))
+        self.known_balance_usd = known_balance_usd
+        self.retry_headroom = max(1.0, float(retry_headroom))
+        self.today = date.today() if today is None else today
+        self.batch = batch
+        self.actual_usd = 0.0
+        self.estimated_usd = 0.0
+
+    def check_preflight(self, total_chars: int, *, extra_usd: float = 0.0) -> float:
+        if not self.route.is_metered:
+            self.estimated_usd = 0.0
+            return 0.0
+        if self.route.is_price_stale(self.today):
+            raise CostLimitError(
+                f"route {self.route.route!r} has stale pricing "
+                f"(price_observed_on={self.route.price_observed_on}); refusing metered run"
+            )
+        base = self.route.estimate_usd(total_chars, today=self.today, batch=self.batch) + max(0.0, extra_usd)
+        self.estimated_usd = base
+        ceiling_need = base * self.retry_headroom
+        if ceiling_need > self.max_cost_usd:
+            raise CostLimitError(
+                f"estimated cost ${base:.4f} (with {self.retry_headroom:.1f}x retry headroom: "
+                f"${ceiling_need:.4f}) exceeds ceiling ${self.max_cost_usd:.4f} for {self.route.route}"
+            )
+        if self.known_balance_usd is not None and ceiling_need > self.known_balance_usd:
+            raise PrepayExhaustedError(
+                f"estimated cost ${ceiling_need:.4f} exceeds known prepay balance "
+                f"${self.known_balance_usd:.4f} for {self.route.provider}"
+            )
+        return base
+
+    def check_before_chunk(self, chunk_chars: int) -> None:
+        if not self.route.is_metered:
+            return
+        chunk_est = self.route.estimate_usd(chunk_chars, today=self.today, batch=self.batch)
+        projected = self.actual_usd + chunk_est
+        if projected > self.max_cost_usd:
+            raise CostLimitError(
+                f"cumulative spend ${self.actual_usd:.4f} + next chunk estimate ${chunk_est:.4f} "
+                f"(${projected:.4f}) exceeds ceiling ${self.max_cost_usd:.4f}"
+            )
+        if self.known_balance_usd is not None and projected > self.known_balance_usd:
+            raise PrepayExhaustedError(
+                f"cumulative spend ${projected:.4f} exceeds known prepay balance "
+                f"${self.known_balance_usd:.4f}"
+            )
+
+    def record_actual(self, usd: float) -> None:
+        self.actual_usd += max(0.0, float(usd))
+
+
+def check_audio_plausibility(text: str, audio_seconds: float, chars_per_second: float) -> None:
+    """Reject empty or wildly mis-scaled cloud audio responses."""
+    cleaned = text.strip()
+    if not cleaned:
+        return
+    if audio_seconds <= 0.0:
+        raise PlausibilityError("synthesizer returned empty audio for non-empty text")
+    if len(cleaned) < 20:
+        return
+    expected = len(cleaned) / max(chars_per_second, 1.0)
+    if audio_seconds < expected * 0.1:
+        raise PlausibilityError(
+            f"synthesized audio ({audio_seconds:.2f}s) is suspiciously short for "
+            f"{len(cleaned)} chars (expected ~{expected:.2f}s)"
+        )
+    if audio_seconds > expected * 5.0 + 3.0:
+        raise PlausibilityError(
+            f"synthesized audio ({audio_seconds:.2f}s) is suspiciously long for "
+            f"{len(cleaned)} chars (expected ~{expected:.2f}s)"
+        )
