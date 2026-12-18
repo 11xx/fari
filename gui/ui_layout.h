@@ -23,6 +23,35 @@ typedef enum fari_ui_mode {
     FARI_MODE_CUSTOMIZE = 3,
 } fari_ui_mode;
 
+typedef enum fari_job_state {
+    FARI_JOB_IDLE = 0,
+    FARI_JOB_LOADING,
+    FARI_JOB_PLAYING,
+    FARI_JOB_REFUSED,
+    FARI_JOB_FAILED,
+} fari_job_state;
+
+typedef enum fari_status_event_kind {
+    FARI_STATUS_UNKNOWN = 0,
+    FARI_STATUS_ACCEPTED,
+    FARI_STATUS_REFUSED,
+    FARI_STATUS_PREPPING,
+    FARI_STATUS_SYNTHESIZING,
+    FARI_STATUS_FIRST_AUDIO,
+    FARI_STATUS_PLAYING,
+    FARI_STATUS_COMPLETE,
+    FARI_STATUS_FAILED,
+} fari_status_event_kind;
+
+typedef struct fari_status_event {
+    fari_status_event_kind kind;
+    char route[96];
+    char prep_backend[32];
+    char error_class[64];
+    char message[256];
+    bool stopped;
+} fari_status_event;
+
 typedef enum fari_hit_kind {
     FARI_HIT_NONE = 0,
     FARI_HIT_DRAG,
@@ -47,6 +76,8 @@ typedef enum fari_hit_kind {
     FARI_HIT_BTN_SPEED,
     FARI_HIT_BTN_REPLAY,
     FARI_HIT_BTN_COMPOSE,
+    FARI_HIT_BTN_RETRY,
+    FARI_HIT_BTN_BACK_COMPOSE,
     /* Customize controls */
     FARI_HIT_PRESET,
     FARI_HIT_ACCENT,
@@ -134,6 +165,15 @@ typedef struct fari_playback_layout {
     fari_rect btn_close;
 } fari_playback_layout;
 
+typedef struct fari_job_layout {
+    fari_rect status_bar;
+    fari_rect elapsed_label;
+    fari_rect message_area;
+    fari_rect btn_retry;
+    fari_rect btn_back;
+    fari_rect btn_close;
+} fari_job_layout;
+
 typedef struct fari_customize_layout {
     fari_rect header;
     fari_rect btn_back;
@@ -184,6 +224,7 @@ typedef struct fari_ui_state_store {
 
 /* Mode helpers */
 const char *fari_mode_name(fari_ui_mode mode);
+const char *fari_job_state_name(fari_job_state state);
 bool fari_mode_wants_keyboard(fari_ui_mode mode);
 bool fari_mode_is_resizable(fari_ui_mode mode);
 
@@ -203,12 +244,17 @@ bool fari_rect_contains(fari_rect r, float x, float y);
 fari_compose_layout fari_layout_compose(float width, float height, bool has_audio, bool dropdown_open,
                                         size_t route_count);
 fari_playback_layout fari_layout_playback(float width, float height);
+fari_job_layout fari_layout_job_status(float width, float height, bool show_retry);
 fari_customize_layout fari_layout_customize(float width, float height, bool has_back);
 
 fari_hit_result fari_hit_test(fari_ui_mode mode, float width, float height, float px, float py, bool has_audio,
                               bool dropdown_open, size_t route_count, bool has_back);
+fari_hit_result fari_hit_test_job(fari_job_state job_state, float width, float height, float px, float py);
 fari_cursor_hint fari_cursor_for_hit(fari_hit_kind kind, bool dragging);
 float fari_slider_value_from_x(fari_rect track, float px, float min_val, float max_val);
+
+/* Status channel NDJSON line parser */
+bool fari_status_parse_line(const char *line, fari_status_event *out);
 
 /* Catalog snapshot parsing (supports fari open --snapshot JSON and fari models --json) */
 void fari_catalog_init_fallback(fari_route_catalog *cat);

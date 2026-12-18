@@ -122,6 +122,32 @@ typedef struct draw_ctx {
     float scale;
 } draw_ctx;
 
+typedef struct pump_args {
+    pcm_stream *stream;
+    int fd;
+    bool close_fd;
+} pump_args;
+
+typedef struct supervised_job {
+    pid_t pid;
+    int status_fd;
+    int pcm_fd;
+    int stderr_fd;
+    fari_job_state state;
+    char stage[64];
+    char route_label[96];
+    char error_class[64];
+    char error_msg[256];
+    uint64_t started_ms;
+    char status_buf[4096];
+    size_t status_buf_len;
+    char stderr_buf[1024];
+    size_t stderr_buf_len;
+    bool got_terminal_event;
+    bool got_first_audio;
+    bool audio_started;
+} supervised_job;
+
 typedef struct player_app {
     /* Audio / playback state (lazy: only active when PCM stream is loaded) */
     pcm_stream stream;
@@ -129,6 +155,10 @@ typedef struct player_app {
     bool pump_running;
     pthread_t pump_thread;
     mpv_handle *mpv;
+    const char *audio_device;
+
+    /* Supervised `fari speak` child job */
+    supervised_job job;
 
     /* IPC server */
     int ipc_fd;
@@ -229,8 +259,12 @@ static double mono_now(void) {
 }
 
 static void *pump_thread_main(void *arg) {
-    pcm_stream *s = arg;
-    pcm_stream_pump_fd(s, STDIN_FILENO);
+    pump_args *pa = arg;
+    pcm_stream_pump_fd(pa->stream, pa->fd);
+    if (pa->close_fd && pa->fd >= 0) {
+        close(pa->fd);
+    }
+    free(pa);
     return NULL;
 }
 
@@ -632,6 +666,406 @@ static void apply_toggle_pause(player_app *app) {
 }
 
 static void close_overlay_ui(player_app *app);
+static bool init_playback_from_fd(player_app *app, int fd, bool close_fd);
+static void teardown_playback_pipeline(player_app *app);
+
+static void morph_pill_size(player_app *app, uint32_t target_w, uint32_t target_h) {
+    if (app->mode != FARI_MODE_PLAYBACK) {
+        return;
+    }
+    refresh_output_metrics(app);
+    fari_geom target =
+        fari_morph_target_geometry(app->geom, FARI_MODE_PLAYBACK, target_w, target_h, app->output_w, app->output_h);
+    fari_morph_start(&app->morph, app->geom, target, mono_ms(), app->theme.reduced_motion);
+    if (!app->morph.active) {
+        app->geom = target;
+        apply_surface_geometry(app, true);
+    }
+    app->needs_redraw = true;
+}
+
+static void close_fd_slot(int *fd) {
+    if (*fd >= 0) {
+        close(*fd);
+        *fd = -1;
+    }
+}
+
+static void stop_supervised_job(player_app *app) {
+    close_fd_slot(&app->job.status_fd);
+    close_fd_slot(&app->job.pcm_fd);
+    close_fd_slot(&app->job.stderr_fd);
+    if (app->job.pid <= 0) {
+        return;
+    }
+    (void)kill(app->job.pid, SIGTERM);
+    int wstatus = 0;
+    for (int i = 0; i < 15; ++i) {
+        pid_t r = waitpid(app->job.pid, &wstatus, WNOHANG);
+        if (r == app->job.pid || (r < 0 && errno != EINTR)) {
+            app->job.pid = -1;
+            return;
+        }
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 10000000L};
+        nanosleep(&ts, NULL);
+    }
+    (void)kill(app->job.pid, SIGKILL);
+    while (waitpid(app->job.pid, &wstatus, 0) < 0 && errno == EINTR) {
+    }
+    app->job.pid = -1;
+}
+
+static void set_job_error(player_app *app, fari_job_state state, const char *err_cls, const char *msg) {
+    app->job.state = state;
+    snprintf(app->job.error_class, sizeof app->job.error_class, "%s",
+             (err_cls != NULL && err_cls[0] != '\0') ? err_cls : "Error");
+    snprintf(app->job.error_msg, sizeof app->job.error_msg, "%s",
+             (msg != NULL && msg[0] != '\0') ? msg : "Job failed");
+    morph_pill_size(app, 460U, 88U);
+    app->needs_redraw = true;
+}
+
+static void handle_job_status_event(player_app *app, const fari_status_event *ev) {
+    if (ev->route[0] != '\0') {
+        snprintf(app->job.route_label, sizeof app->job.route_label, "%s", ev->route);
+    }
+    switch (ev->kind) {
+    case FARI_STATUS_ACCEPTED:
+        snprintf(app->job.stage, sizeof app->job.stage, "Accepted...");
+        break;
+    case FARI_STATUS_PREPPING:
+        if (ev->prep_backend[0] != '\0') {
+            snprintf(app->job.stage, sizeof app->job.stage, "Preparing (%s)...", ev->prep_backend);
+        } else {
+            snprintf(app->job.stage, sizeof app->job.stage, "Preparing...");
+        }
+        break;
+    case FARI_STATUS_SYNTHESIZING:
+        snprintf(app->job.stage, sizeof app->job.stage, "Synthesizing...");
+        break;
+    case FARI_STATUS_FIRST_AUDIO:
+        app->job.got_first_audio = true;
+        snprintf(app->job.stage, sizeof app->job.stage, "Starting playback...");
+        break;
+    case FARI_STATUS_PLAYING:
+        snprintf(app->job.stage, sizeof app->job.stage, "Playing");
+        if (app->job.audio_started) {
+            app->job.state = FARI_JOB_PLAYING;
+        }
+        break;
+    case FARI_STATUS_COMPLETE:
+        app->job.got_terminal_event = true;
+        if (app->job.audio_started) {
+            app->job.state = FARI_JOB_PLAYING;
+        }
+        break;
+    case FARI_STATUS_REFUSED:
+        app->job.got_terminal_event = true;
+        set_job_error(app, FARI_JOB_REFUSED, ev->error_class[0] != '\0' ? ev->error_class : "PolicyError",
+                      ev->message[0] != '\0' ? ev->message : "Request refused by policy");
+        return;
+    case FARI_STATUS_FAILED:
+        app->job.got_terminal_event = true;
+        set_job_error(app, FARI_JOB_FAILED, ev->error_class[0] != '\0' ? ev->error_class : "Error",
+                      ev->message[0] != '\0' ? ev->message : "Synthesis failed");
+        return;
+    case FARI_STATUS_UNKNOWN:
+        break;
+    }
+    app->needs_redraw = true;
+}
+
+static void drain_job_status(player_app *app) {
+    if (app->job.status_fd < 0) {
+        return;
+    }
+    for (;;) {
+        size_t avail = sizeof app->job.status_buf - 1U - app->job.status_buf_len;
+        if (avail == 0U) {
+            app->job.status_buf_len = 0U;
+            avail = sizeof app->job.status_buf - 1U;
+        }
+        ssize_t r = read(app->job.status_fd, app->job.status_buf + app->job.status_buf_len, avail);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            close_fd_slot(&app->job.status_fd);
+            break;
+        }
+        if (r == 0) {
+            close_fd_slot(&app->job.status_fd);
+            break;
+        }
+        app->job.status_buf_len += (size_t)r;
+        app->job.status_buf[app->job.status_buf_len] = '\0';
+
+        char *line_start = app->job.status_buf;
+        for (;;) {
+            char *nl = strchr(line_start, '\n');
+            if (nl == NULL) {
+                break;
+            }
+            *nl = '\0';
+            fari_status_event ev = {0};
+            if (fari_status_parse_line(line_start, &ev)) {
+                handle_job_status_event(app, &ev);
+            }
+            line_start = nl + 1;
+        }
+        size_t rem = strlen(line_start);
+        if (rem > 0U && line_start != app->job.status_buf) {
+            memmove(app->job.status_buf, line_start, rem);
+        }
+        app->job.status_buf_len = rem;
+        app->job.status_buf[rem] = '\0';
+    }
+}
+
+static void drain_job_stderr(player_app *app) {
+    if (app->job.stderr_fd < 0) {
+        return;
+    }
+    char chunk[256];
+    for (;;) {
+        ssize_t r = read(app->job.stderr_fd, chunk, sizeof chunk);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            close_fd_slot(&app->job.stderr_fd);
+            break;
+        }
+        if (r == 0) {
+            close_fd_slot(&app->job.stderr_fd);
+            break;
+        }
+        size_t n = (size_t)r;
+        size_t cap = sizeof app->job.stderr_buf - 1U;
+        if (app->job.stderr_buf_len + n > cap) {
+            size_t drop = (app->job.stderr_buf_len + n) - cap;
+            if (drop >= app->job.stderr_buf_len) {
+                app->job.stderr_buf_len = 0U;
+            } else {
+                memmove(app->job.stderr_buf, app->job.stderr_buf + drop, app->job.stderr_buf_len - drop);
+                app->job.stderr_buf_len -= drop;
+            }
+        }
+        size_t copy_n = (n <= cap - app->job.stderr_buf_len) ? n : (cap - app->job.stderr_buf_len);
+        memcpy(app->job.stderr_buf + app->job.stderr_buf_len, chunk, copy_n);
+        app->job.stderr_buf_len += copy_n;
+        app->job.stderr_buf[app->job.stderr_buf_len] = '\0';
+    }
+}
+
+static void extract_last_stderr_line(const char *buf, char *out, size_t cap) {
+    out[0] = '\0';
+    if (buf == NULL || buf[0] == '\0') {
+        return;
+    }
+    const char *end = buf + strlen(buf);
+    while (end > buf && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) {
+        --end;
+    }
+    if (end == buf) {
+        return;
+    }
+    const char *start = end;
+    while (start > buf && start[-1] != '\n' && start[-1] != '\r') {
+        --start;
+    }
+    while (start < end && (*start == ' ' || *start == '\t')) {
+        ++start;
+    }
+    size_t len = (size_t)(end - start);
+    if (len >= cap) {
+        len = cap - 1U;
+    }
+    memcpy(out, start, len);
+    out[len] = '\0';
+}
+
+static void try_start_job_audio(player_app *app) {
+    if (app->job.pcm_fd < 0 || app->job.audio_started) {
+        return;
+    }
+    struct pollfd pfd = {.fd = app->job.pcm_fd, .events = POLLIN};
+    int pr = poll(&pfd, 1, 0);
+    if (pr <= 0) {
+        return;
+    }
+    if ((pfd.revents & POLLIN) != 0) {
+        int fd = app->job.pcm_fd;
+        if (init_playback_from_fd(app, fd, true)) {
+            app->job.pcm_fd = -1;
+            app->job.audio_started = true;
+            app->job.state = FARI_JOB_PLAYING;
+            morph_pill_size(app, app->saved_playback_w, app->saved_playback_h);
+            app->needs_redraw = true;
+        } else {
+            close_fd_slot(&app->job.pcm_fd);
+        }
+    } else if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+        close_fd_slot(&app->job.pcm_fd);
+    }
+}
+
+static void poll_supervised_job(player_app *app) {
+    drain_job_status(app);
+    drain_job_stderr(app);
+    try_start_job_audio(app);
+
+    if (app->job.pid <= 0) {
+        return;
+    }
+    int wstatus = 0;
+    pid_t r = waitpid(app->job.pid, &wstatus, WNOHANG);
+    if (r != app->job.pid) {
+        return;
+    }
+    app->job.pid = -1;
+
+    drain_job_status(app);
+    drain_job_stderr(app);
+    try_start_job_audio(app);
+    close_fd_slot(&app->job.status_fd);
+    close_fd_slot(&app->job.stderr_fd);
+    close_fd_slot(&app->job.pcm_fd);
+
+    if (app->job.state == FARI_JOB_REFUSED || app->job.state == FARI_JOB_FAILED) {
+        return;
+    }
+    if (app->job.audio_started && app->has_audio) {
+        app->job.state = FARI_JOB_PLAYING;
+        app->needs_redraw = true;
+        return;
+    }
+
+    char fallback[256] = "";
+    extract_last_stderr_line(app->job.stderr_buf, fallback, sizeof fallback);
+    if (fallback[0] == '\0') {
+        if (WIFEXITED(wstatus)) {
+            int code = WEXITSTATUS(wstatus);
+            if (code == 0) {
+                snprintf(fallback, sizeof fallback, "Job completed without audio output");
+            } else {
+                snprintf(fallback, sizeof fallback, "fari exited with status %d", code);
+            }
+        } else if (WIFSIGNALED(wstatus)) {
+            snprintf(fallback, sizeof fallback, "fari stopped by signal %d", WTERMSIG(wstatus));
+        } else {
+            snprintf(fallback, sizeof fallback, "fari exited unexpectedly");
+        }
+    }
+    set_job_error(app, FARI_JOB_FAILED, "ProcessExit", fallback);
+}
+
+static int stage_compose_text_fd(ush_text_view tv) {
+    char tmp_path[512];
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt != NULL && rt[0] != '\0') {
+        snprintf(tmp_path, sizeof tmp_path, "%s/fari", rt);
+        mkdir(tmp_path, 0700);
+        snprintf(tmp_path, sizeof tmp_path, "%s/fari/compose-XXXXXX", rt);
+    } else {
+        snprintf(tmp_path, sizeof tmp_path, "/tmp/fari-compose-XXXXXX");
+    }
+    int tfd = mkstemp(tmp_path);
+    if (tfd < 0) {
+        return -1;
+    }
+    unlink(tmp_path);
+    size_t written = 0U;
+    while (written < tv.len) {
+        ssize_t w = write(tfd, tv.data + written, tv.len - written);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(tfd);
+            return -1;
+        }
+        written += (size_t)w;
+    }
+    (void)lseek(tfd, 0, SEEK_SET);
+    return tfd;
+}
+
+static pid_t spawn_supervised_speak_child(int tfd, int status_pipe[2], int pcm_pipe[2], int stderr_pipe[2],
+                                          const fari_route_item *item, const char *prep_val) {
+    char bin_buf[256];
+    char route_buf[128] = "";
+    char prep_buf[64] = "";
+    char status_fd_buf[16];
+    char pcm_fd_buf[16];
+    snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
+    snprintf(prep_buf, sizeof prep_buf, "%s", prep_val);
+    snprintf(status_fd_buf, sizeof status_fd_buf, "%d", status_pipe[1]);
+    snprintf(pcm_fd_buf, sizeof pcm_fd_buf, "%d", pcm_pipe[1]);
+
+    char *argv[20];
+    int argc = 0;
+    char arg_speak[] = "speak";
+    char arg_source[] = "--source";
+    char arg_overlay[] = "overlay";
+    char arg_surface[] = "--surface";
+    char arg_status_fd[] = "--status-fd";
+    char arg_pcm_fd[] = "--pcm-fd";
+    char arg_prep[] = "--prep";
+    char arg_setup[] = "--setup";
+    char arg_route[] = "--route";
+
+    argv[argc++] = bin_buf;
+    argv[argc++] = arg_speak;
+    argv[argc++] = arg_source;
+    argv[argc++] = arg_overlay;
+    argv[argc++] = arg_surface;
+    argv[argc++] = arg_overlay;
+    argv[argc++] = arg_status_fd;
+    argv[argc++] = status_fd_buf;
+    argv[argc++] = arg_pcm_fd;
+    argv[argc++] = pcm_fd_buf;
+    argv[argc++] = arg_prep;
+    argv[argc++] = prep_buf;
+    if (item != NULL && item->id[0] != '\0') {
+        snprintf(route_buf, sizeof route_buf, "%s", item->id);
+        argv[argc++] = item->is_setup ? arg_setup : arg_route;
+        argv[argc++] = route_buf;
+    }
+    argv[argc] = NULL;
+
+    pid_t child = fork();
+    if (child != 0) {
+        return child;
+    }
+    (void)dup2(tfd, STDIN_FILENO);
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+        (void)dup2(devnull, STDOUT_FILENO);
+        if (devnull > 2) {
+            close(devnull);
+        }
+    }
+    (void)dup2(stderr_pipe[1], STDERR_FILENO);
+    (void)fcntl(status_pipe[1], F_SETFD, 0);
+    (void)fcntl(pcm_pipe[1], F_SETFD, 0);
+    close(tfd);
+    close(status_pipe[0]);
+    close(pcm_pipe[0]);
+    close(stderr_pipe[0]);
+    close(stderr_pipe[1]);
+    execvp(argv[0], argv);
+    const char *why = strerror(errno);
+    (void)write(STDERR_FILENO, why, strlen(why));
+    (void)write(STDERR_FILENO, "\n", 1U);
+    _exit(127);
+}
 
 static void submit_compose_speak(player_app *app) {
     if (app->editor == NULL) {
@@ -653,78 +1087,70 @@ static void submit_compose_speak(player_app *app) {
     }
 
     persist_ui_state(app);
+    stop_supervised_job(app);
+    teardown_playback_pipeline(app);
 
-    /* Stage composed text in a private unlinked fd so arbitrarily large text never deadlocks a pipe. */
-    char tmp_path[512];
-    const char *rt = getenv("XDG_RUNTIME_DIR");
-    if (rt != NULL && rt[0] != '\0') {
-        snprintf(tmp_path, sizeof tmp_path, "%s/fari", rt);
-        mkdir(tmp_path, 0700);
-        snprintf(tmp_path, sizeof tmp_path, "%s/fari/compose-XXXXXX", rt);
-    } else {
-        snprintf(tmp_path, sizeof tmp_path, "/tmp/fari-compose-XXXXXX");
-    }
-    int tfd = mkstemp(tmp_path);
+    int tfd = stage_compose_text_fd(tv);
     if (tfd < 0) {
+        morph_to_mode(app, FARI_MODE_PLAYBACK);
+        set_job_error(app, FARI_JOB_FAILED, "OSError", "Could not stage compose text");
         return;
     }
-    unlink(tmp_path);
-    size_t written = 0U;
-    while (written < tv.len) {
-        ssize_t w = write(tfd, tv.data + written, tv.len - written);
-        if (w < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            close(tfd);
-            return;
-        }
-        written += (size_t)w;
+
+    int status_pipe[2] = {-1, -1};
+    int pcm_pipe[2] = {-1, -1};
+    int stderr_pipe[2] = {-1, -1};
+    if (pipe2(status_pipe, O_CLOEXEC) != 0 || pipe2(pcm_pipe, O_CLOEXEC) != 0 || pipe2(stderr_pipe, O_CLOEXEC) != 0) {
+        close(tfd);
+        close_fd_slot(&status_pipe[0]);
+        close_fd_slot(&status_pipe[1]);
+        close_fd_slot(&pcm_pipe[0]);
+        close_fd_slot(&pcm_pipe[1]);
+        close_fd_slot(&stderr_pipe[0]);
+        close_fd_slot(&stderr_pipe[1]);
+        morph_to_mode(app, FARI_MODE_PLAYBACK);
+        set_job_error(app, FARI_JOB_FAILED, "OSError", "Could not open status and audio pipes");
+        return;
     }
-    (void)lseek(tfd, 0, SEEK_SET);
 
     const fari_route_item *item = current_route_item(app);
     const char *prep_val = app->prep_enabled
                                ? (app->catalog.prep_on_backend[0] != '\0' ? app->catalog.prep_on_backend : "gemini")
                                : "none";
-
-    char bin_buf[256];
-    char route_buf[128] = "";
-    char prep_buf[64] = "";
-    snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
-    snprintf(prep_buf, sizeof prep_buf, "%s", prep_val);
-
-    char *argv[16];
-    int argc = 0;
-    char arg_speak[] = "speak";
-    char arg_source[] = "--source";
-    char arg_compose[] = "compose";
-    char arg_prep[] = "--prep";
-    char arg_setup[] = "--setup";
-    char arg_route[] = "--route";
-    char arg_window[] = "--window";
-    char arg_detach[] = "--detach";
-
-    argv[argc++] = bin_buf;
-    argv[argc++] = arg_speak;
-    argv[argc++] = arg_source;
-    argv[argc++] = arg_compose;
-    argv[argc++] = arg_window;
-    argv[argc++] = arg_detach;
-    argv[argc++] = arg_prep;
-    argv[argc++] = prep_buf;
-    if (item != NULL && item->id[0] != '\0') {
-        snprintf(route_buf, sizeof route_buf, "%s", item->id);
-        argv[argc++] = item->is_setup ? arg_setup : arg_route;
-        argv[argc++] = route_buf;
-    }
-    argv[argc] = NULL;
-
-    /* Unmap immediately so focus returns and the incoming Playback pill never stacks with Compose. */
-    close_overlay_ui(app);
-    (void)spawn_detached(argv, tfd);
+    pid_t child = spawn_supervised_speak_child(tfd, status_pipe, pcm_pipe, stderr_pipe, item, prep_val);
     close(tfd);
-    app->quit = true;
+    close(status_pipe[1]);
+    close(pcm_pipe[1]);
+    close(stderr_pipe[1]);
+    if (child < 0) {
+        close(status_pipe[0]);
+        close(pcm_pipe[0]);
+        close(stderr_pipe[0]);
+        morph_to_mode(app, FARI_MODE_PLAYBACK);
+        set_job_error(app, FARI_JOB_FAILED, "OSError", "Failed to start fari speak process");
+        return;
+    }
+
+    (void)fcntl(status_pipe[0], F_SETFL, O_NONBLOCK);
+    (void)fcntl(stderr_pipe[0], F_SETFL, O_NONBLOCK);
+    app->job = (supervised_job){
+        .pid = child,
+        .status_fd = status_pipe[0],
+        .pcm_fd = pcm_pipe[0],
+        .stderr_fd = stderr_pipe[0],
+        .state = FARI_JOB_LOADING,
+        .started_ms = mono_ms(),
+    };
+    snprintf(app->job.stage, sizeof app->job.stage, "Starting...");
+    snprintf(app->job.route_label, sizeof app->job.route_label, "%s",
+             (item != NULL && item->label[0] != '\0') ? item->label : app->catalog.default_route);
+
+    if (app->mode == FARI_MODE_PLAYBACK) {
+        morph_pill_size(app, app->saved_playback_w, app->saved_playback_h);
+    } else {
+        morph_to_mode(app, FARI_MODE_PLAYBACK);
+    }
+    app->needs_redraw = true;
 }
 
 static void trigger_capture_handoff(player_app *app, bool scroll_mode) {
@@ -805,6 +1231,33 @@ static bool extract_json_string(const char *json, const char *key, char *out, si
     return i > 0U;
 }
 
+static void escape_json_str(const char *src, char *dst, size_t cap) {
+    if (cap == 0U) {
+        return;
+    }
+    size_t j = 0U;
+    for (size_t i = 0U; src != NULL && src[i] != '\0' && j + 2U < cap; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') {
+            dst[j++] = '\\';
+            dst[j++] = (char)c;
+        } else if (c == '\n' || c == '\r' || c == '\t') {
+            dst[j++] = ' ';
+        } else if (c >= 0x20U) {
+            dst[j++] = (char)c;
+        }
+    }
+    dst[j] = '\0';
+}
+
+static void handle_job_back_to_compose(player_app *app) {
+    stop_supervised_job(app);
+    app->job.state = app->has_audio ? FARI_JOB_PLAYING : FARI_JOB_IDLE;
+    app->job.error_class[0] = '\0';
+    app->job.error_msg[0] = '\0';
+    morph_to_mode(app, FARI_MODE_COMPOSE);
+}
+
 static void handle_ipc_client(player_app *app, int fd) {
     char req[1024] = "";
     ssize_t n = read(fd, req, sizeof req - 1U);
@@ -850,7 +1303,19 @@ static void handle_ipc_client(player_app *app, int fd) {
     } else if (strcmp(verb, "replay") == 0) {
         apply_replay(app);
     } else if (strcmp(verb, "stop") == 0) {
+        stop_supervised_job(app);
         app->quit = true;
+    } else if (strcmp(verb, "speak") == 0) {
+        char speak_text[512] = "";
+        if (extract_json_string(req, "text", speak_text, sizeof speak_text) && speak_text[0] != '\0' &&
+            app->editor != NULL) {
+            (void)ush_text_area_set_text(app->editor, speak_text, strlen(speak_text));
+        }
+        submit_compose_speak(app);
+    } else if (strcmp(verb, "retry") == 0) {
+        submit_compose_speak(app);
+    } else if (strcmp(verb, "back") == 0) {
+        handle_job_back_to_compose(app);
     } else if (strcmp(verb, "open") == 0) {
         char opt_route[96] = "";
         char opt_setup[96] = "";
@@ -868,19 +1333,33 @@ static void handle_ipc_client(player_app *app, int fd) {
                 snprintf(app->catalog.prep_on_backend, sizeof app->catalog.prep_on_backend, "%s", opt_prep);
             }
         }
+        if (app->job.state == FARI_JOB_REFUSED || app->job.state == FARI_JOB_FAILED) {
+            app->job.state = app->has_audio ? FARI_JOB_PLAYING : FARI_JOB_IDLE;
+        }
         morph_to_mode(app, FARI_MODE_COMPOSE);
     } else if (strcmp(verb, "customize") == 0) {
         morph_to_mode(app, FARI_MODE_CUSTOMIZE);
     }
     refresh_mpv_state(app);
     double buffered = app->has_audio ? pcm_stream_buffered_seconds(&app->stream) : 0.0;
-    char resp[640];
+    size_t compose_len = (app->editor != NULL) ? ush_text_area_text(app->editor).len : 0U;
+    char esc_stage[128] = "";
+    char esc_err_cls[128] = "";
+    char esc_err_msg[512] = "";
+    escape_json_str(app->job.stage, esc_stage, sizeof esc_stage);
+    escape_json_str(app->job.error_class, esc_err_cls, sizeof esc_err_cls);
+    escape_json_str(app->job.error_msg, esc_err_msg, sizeof esc_err_msg);
+    char resp[1408];
     int m = snprintf(resp, sizeof resp,
-                     "{\"ok\": true, \"mode\": \"%s\", \"has_audio\": %s, \"time_pos\": %.3f, \"duration\": %.3f, "
+                     "{\"ok\": true, \"mode\": \"%s\", \"has_audio\": %s, \"job_state\": \"%s\", "
+                     "\"job_running\": %s, \"job_stage\": \"%s\", \"job_error_class\": \"%s\", \"job_error\": \"%s\", "
+                     "\"compose_len\": %zu, \"time_pos\": %.3f, \"duration\": %.3f, "
                      "\"buffered_seconds\": %.3f, \"paused\": %s, \"speed\": %.3f, \"eof_reached\": %s, "
                      "\"seekable_ranges\": [{\"start\": 0.0, \"end\": %.3f}]}\n",
-                     fari_mode_name(app->mode), app->has_audio ? "true" : "false", app->time_pos, buffered, buffered,
-                     app->paused ? "true" : "false", app->speed, app->eof_reached ? "true" : "false", buffered);
+                     fari_mode_name(app->mode), app->has_audio ? "true" : "false", fari_job_state_name(app->job.state),
+                     app->job.pid > 0 ? "true" : "false", esc_stage, esc_err_cls, esc_err_msg, compose_len,
+                     app->time_pos, buffered, buffered, app->paused ? "true" : "false", app->speed,
+                     app->eof_reached ? "true" : "false", buffered);
     if (m > 0) {
         (void)write(fd, resp, (size_t)m);
     }
@@ -995,6 +1474,20 @@ static void apply_waveform_scrub(player_app *app, float px) {
     apply_seek_abs(app, frac * buffered);
 }
 
+static bool playback_showing_job_status(const player_app *app) {
+    return app->mode == FARI_MODE_PLAYBACK &&
+           (app->job.state == FARI_JOB_LOADING || app->job.state == FARI_JOB_REFUSED ||
+            app->job.state == FARI_JOB_FAILED);
+}
+
+static fari_hit_result hit_test_app(const player_app *app, float w, float h, float px, float py) {
+    if (playback_showing_job_status(app)) {
+        return fari_hit_test_job(app->job.state, w, h, px, py);
+    }
+    return fari_hit_test(app->mode, w, h, px, py, app->has_audio, app->dropdown_open, app->catalog.count,
+                         app->has_prev_mode);
+}
+
 /* --- Pointer & keyboard callbacks --- */
 
 static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *ev) {
@@ -1096,8 +1589,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             apply_customizer_slider(app, app->active_action, px);
             return;
         }
-        fari_hit_result hit = fari_hit_test(app->mode, w, h, px, py, app->has_audio, app->dropdown_open,
-                                            app->catalog.count, app->has_prev_mode);
+        fari_hit_result hit = hit_test_app(app, w, h, px, py);
         if (hit.kind != app->hover_hit.kind || hit.item_index != app->hover_hit.item_index) {
             app->hover_hit = hit;
             app->needs_redraw = true;
@@ -1117,15 +1609,13 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             }
             app->active_action = ACTION_NONE;
             app->drag_dirty = false;
-            fari_hit_result hit = fari_hit_test(app->mode, w, h, px, py, app->has_audio, app->dropdown_open,
-                                                app->catalog.count, app->has_prev_mode);
+            fari_hit_result hit = hit_test_app(app, w, h, px, py);
             update_cursor_shape(app, to_layer_cursor(fari_cursor_for_hit(hit.kind, false)));
             app->needs_redraw = true;
             return;
         }
 
-        fari_hit_result hit = fari_hit_test(app->mode, w, h, px, py, app->has_audio, app->dropdown_open,
-                                            app->catalog.count, app->has_prev_mode);
+        fari_hit_result hit = hit_test_app(app, w, h, px, py);
         if (app->dropdown_open && hit.kind != FARI_HIT_ROUTE_ITEM && hit.kind != FARI_HIT_ROUTE_PICKER) {
             app->dropdown_open = false;
             app->needs_redraw = true;
@@ -1234,6 +1724,12 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
         case FARI_HIT_BTN_COMPOSE:
             morph_to_mode(app, FARI_MODE_COMPOSE);
             break;
+        case FARI_HIT_BTN_RETRY:
+            submit_compose_speak(app);
+            break;
+        case FARI_HIT_BTN_BACK_COMPOSE:
+            handle_job_back_to_compose(app);
+            break;
         case FARI_HIT_PRESET:
             if (hit.item_index >= 0 && player_appearance_apply_preset(&app->theme, (uint32_t)hit.item_index)) {
                 (void)player_appearance_save(&app->theme);
@@ -1266,6 +1762,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             }
             break;
         case FARI_HIT_BTN_CLOSE:
+            stop_supervised_job(app);
             persist_ui_state(app);
             app->quit = true;
             break;
@@ -1675,7 +2172,156 @@ static void format_timecode(double secs, char *out, size_t cap) {
     snprintf(out, cap, "%d:%02d", total / 60, total % 60);
 }
 
+static void draw_playback_loading(player_app *app, draw_ctx *d, float w, float h) {
+    const player_appearance *th = &app->theme;
+    float ui_s = (th->scale >= 0.80f && th->scale <= 1.35f) ? th->scale : 1.0f;
+    fari_job_layout L = fari_layout_job_status(w, h, false);
+
+    push_fill(d, L.status_bar, 5.0f, th->dark_theme ? 0x18FFFFFFU : 0x121E1D26U, 0U);
+    const size_t bars = 28U;
+    float step = L.status_bar.w / (float)bars;
+    float bar_w = (step > 3.0f) ? (step - 1.6f) : fmaxf(1.5f, step * 0.72f);
+    float mid_y = L.status_bar.y + L.status_bar.h * 0.5f;
+    float max_bh = fmaxf(4.0f, L.status_bar.h - 6.0f);
+    double elapsed_s = (double)(mono_ms() - app->job.started_ms) / 1000.0;
+    double head = fmod(elapsed_s * 1.15, 1.0);
+    uint32_t dim_col = th->dark_theme ? 0x44FFFFFFU : 0x381E1D26U;
+
+    for (size_t i = 0U; i < bars; ++i) {
+        double pos = (double)i / (double)bars;
+        float energy = 0.28f;
+        uint32_t col = dim_col;
+        if (!th->reduced_motion) {
+            double dist = fabs(pos - head);
+            if (dist > 0.5) {
+                dist = 1.0 - dist;
+            }
+            double pulse = fmax(0.0, 1.0 - dist * 4.5);
+            energy = 0.22f + 0.74f * (float)(pulse * pulse);
+            if (pulse > 0.25) {
+                uint8_t alpha = (uint8_t)(110.0 + 145.0 * pulse);
+                col = blend_alpha(th->accent_rgba, alpha);
+            }
+        } else if (i % 4U == 0U) {
+            energy = 0.55f;
+            col = blend_alpha(th->accent_rgba, 180U);
+        }
+        float bh = energy * max_bh;
+        fari_rect bar = {L.status_bar.x + (float)i * step + 0.5f, mid_y - bh * 0.5f, bar_w, bh};
+        push_fill(d, bar, 1.5f, col, 0U);
+    }
+
+    char el_buf[24];
+    snprintf(el_buf, sizeof el_buf, "%.1fs", elapsed_s);
+    push_text(d, app->graphics, L.elapsed_label, el_buf, 10.5f * ui_s, 500, th->muted_rgba, 0U, true, true);
+
+    char stage_line[180];
+    if (app->job.route_label[0] != '\0') {
+        snprintf(stage_line, sizeof stage_line, "%s  %s",
+                 app->job.stage[0] != '\0' ? app->job.stage : "Starting...", app->job.route_label);
+    } else {
+        snprintf(stage_line, sizeof stage_line, "%s", app->job.stage[0] != '\0' ? app->job.stage : "Starting...");
+    }
+    push_text(d, app->graphics, L.message_area, stage_line, 11.0f * ui_s, 500, th->text_rgba, 0U, false, true);
+
+    uint32_t subtle_btn = th->dark_theme ? 0x24FFFFFFU : 0x181E1D26U;
+    draw_pill_button(d, app->graphics, L.btn_back, "Back", 10.5f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
+                     app->hover_hit.kind == FARI_HIT_BTN_BACK_COMPOSE);
+    draw_pill_button(d, app->graphics, L.btn_close, "x", 10.5f * ui_s, subtle_btn, th->muted_rgba, 0U,
+                     app->hover_hit.kind == FARI_HIT_BTN_CLOSE);
+}
+
+static void copy_bounded(char *dst, size_t cap, const char *src, size_t len) {
+    if (cap == 0U) {
+        return;
+    }
+    size_t n = (len < cap - 1U) ? len : (cap - 1U);
+    if (n > 0U) {
+        memcpy(dst, src, n);
+    }
+    dst[n] = '\0';
+}
+
+static void split_two_lines(const char *msg, size_t target_chars, char *line1, size_t cap1, char *line2, size_t cap2) {
+    line1[0] = '\0';
+    line2[0] = '\0';
+    if (msg == NULL || msg[0] == '\0') {
+        return;
+    }
+    size_t len = strlen(msg);
+    if (len <= target_chars) {
+        copy_bounded(line1, cap1, msg, len);
+        return;
+    }
+    size_t cut = target_chars;
+    while (cut > target_chars / 2U && msg[cut] != ' ') {
+        --cut;
+    }
+    if (msg[cut] != ' ') {
+        cut = target_chars;
+    }
+    copy_bounded(line1, cap1, msg, cut);
+    const char *rest = msg + cut;
+    while (*rest == ' ') {
+        ++rest;
+    }
+    copy_bounded(line2, cap2, rest, strlen(rest));
+}
+
+static void draw_playback_error(player_app *app, draw_ctx *d, float w, float h) {
+    const player_appearance *th = &app->theme;
+    float ui_s = (th->scale >= 0.80f && th->scale <= 1.35f) ? th->scale : 1.0f;
+    fari_job_layout L = fari_layout_job_status(w, h, true);
+    bool is_refused = (app->job.state == FARI_JOB_REFUSED);
+    uint32_t badge_col = is_refused ? 0xFF77C1F6U : 0xFF926FEBU;
+    const char *kind_label = is_refused ? "Refused" : "Failed";
+
+    if (L.message_area.h >= 34.0f) {
+        char header[128];
+        if (app->job.error_class[0] != '\0') {
+            snprintf(header, sizeof header, "%s: %s", kind_label, app->job.error_class);
+        } else {
+            snprintf(header, sizeof header, "%s", kind_label);
+        }
+        fari_rect hdr_box = {L.message_area.x, L.message_area.y, L.message_area.w, 15.0f};
+        push_text(d, app->graphics, hdr_box, header, 11.0f * ui_s, 600, badge_col, 0U, false, true);
+
+        char line1[160];
+        char line2[160];
+        size_t chars_per_line = (size_t)fmaxf(32.0f, L.message_area.w / (6.4f * ui_s));
+        split_two_lines(app->job.error_msg, chars_per_line, line1, sizeof line1, line2, sizeof line2);
+        float row_h = (line2[0] != '\0') ? floorf((L.message_area.h - 16.0f) * 0.5f) : (L.message_area.h - 16.0f);
+        fari_rect r1 = {L.message_area.x, L.message_area.y + 16.0f, L.message_area.w, fmaxf(13.0f, row_h)};
+        push_text(d, app->graphics, r1, line1, 10.4f * ui_s, 400, th->text_rgba, 0U, false, true);
+        if (line2[0] != '\0') {
+            fari_rect r2 = {L.message_area.x, r1.y + r1.h, L.message_area.w, fmaxf(13.0f, row_h)};
+            push_text(d, app->graphics, r2, line2, 10.4f * ui_s, 400, th->muted_rgba, 0U, false, true);
+        }
+    } else {
+        char one_line[300];
+        snprintf(one_line, sizeof one_line, "%s: %s", kind_label, app->job.error_msg);
+        push_text(d, app->graphics, L.message_area, one_line, 10.6f * ui_s, 500, badge_col, 0U, false, true);
+    }
+
+    uint32_t subtle_btn = th->dark_theme ? 0x24FFFFFFU : 0x181E1D26U;
+    draw_pill_button(d, app->graphics, L.btn_retry, "Retry", 11.0f * ui_s, th->accent_rgba, accent_text_colour(th), 0U,
+                     app->hover_hit.kind == FARI_HIT_BTN_RETRY);
+    draw_pill_button(d, app->graphics, L.btn_back, "Back", 11.0f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
+                     app->hover_hit.kind == FARI_HIT_BTN_BACK_COMPOSE);
+    draw_pill_button(d, app->graphics, L.btn_close, "x", 10.5f * ui_s, subtle_btn, th->muted_rgba, 0U,
+                     app->hover_hit.kind == FARI_HIT_BTN_CLOSE);
+}
+
 static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
+    if (app->job.state == FARI_JOB_LOADING) {
+        draw_playback_loading(app, d, w, h);
+        return;
+    }
+    if (app->job.state == FARI_JOB_REFUSED || app->job.state == FARI_JOB_FAILED) {
+        draw_playback_error(app, d, w, h);
+        return;
+    }
+
     const player_appearance *th = &app->theme;
     float ui_s = (th->scale >= 0.80f && th->scale <= 1.35f) ? th->scale : 1.0f;
     fari_playback_layout L = fari_layout_playback(w, h);
@@ -1970,8 +2616,14 @@ static void draw_overlay_frame(player_app *app) {
 
     /* Card backdrop + subtle border */
     fari_rect card = {0.0f, 0.0f, w, h};
+    uint32_t border_col = app->theme.border_rgba;
+    if (app->mode == FARI_MODE_PLAYBACK && app->job.state == FARI_JOB_REFUSED) {
+        border_col = 0xCC77C1F6U;
+    } else if (app->mode == FARI_MODE_PLAYBACK && app->job.state == FARI_JOB_FAILED) {
+        border_col = 0xCC926FEBU;
+    }
     push_fill(&d, card, rad, player_appearance_bg_with_opacity(&app->theme), 0U);
-    push_border(&d, card, rad, 1.25f, app->theme.border_rgba, 0U);
+    push_border(&d, card, rad, 1.25f, border_col, 0U);
 
     if (app->mode == FARI_MODE_COMPOSE) {
         draw_compose_ui(app, &d, w, h);
@@ -2065,33 +2717,69 @@ static int run_headless_self_check(player_app *app) {
     return 0;
 }
 
-static bool init_playback_pipeline(player_app *app, const char *audio_device) {
+static void teardown_playback_pipeline(player_app *app) {
+    if (!app->has_audio) {
+        return;
+    }
+    pcm_stream_cancel(&app->stream);
+    if (app->mpv != NULL) {
+        mpv_terminate_destroy(app->mpv);
+        app->mpv = NULL;
+    }
+    if (app->pump_running) {
+        pthread_join(app->pump_thread, NULL);
+        app->pump_running = false;
+    }
+    pcm_stream_deinit(&app->stream);
+    app->has_audio = false;
+    app->paused = false;
+    app->eof_reached = false;
+    app->time_pos = 0.0;
+    app->eof_since = 0.0;
+}
+
+static bool init_playback_from_fd(player_app *app, int fd, bool close_fd) {
     uint32_t rate = 24000U;
     uint16_t ch = 1U;
     uint16_t width = 2U;
-    if (!pcm_stream_read_header_fd(STDIN_FILENO, &rate, &ch, &width, NULL)) {
-        fprintf(stderr, "fari-ui: missing or invalid FARIPCM1 header on stdin\n");
+    if (!pcm_stream_read_header_fd(fd, &rate, &ch, &width, NULL)) {
         return false;
     }
     if (!pcm_stream_init(&app->stream, rate, ch, width, (size_t)FARI_PCM_DEFAULT_CAP_BYTES)) {
+        if (close_fd && fd >= 0) {
+            close(fd);
+        }
         return false;
     }
     app->has_audio = true;
 
-    if (pthread_create(&app->pump_thread, NULL, pump_thread_main, &app->stream) != 0) {
+    pump_args *pa = calloc(1, sizeof *pa);
+    if (pa == NULL) {
         pcm_stream_deinit(&app->stream);
         app->has_audio = false;
+        if (close_fd && fd >= 0) {
+            close(fd);
+        }
+        return false;
+    }
+    pa->stream = &app->stream;
+    pa->fd = fd;
+    pa->close_fd = close_fd;
+
+    if (pthread_create(&app->pump_thread, NULL, pump_thread_main, pa) != 0) {
+        free(pa);
+        pcm_stream_deinit(&app->stream);
+        app->has_audio = false;
+        if (close_fd && fd >= 0) {
+            close(fd);
+        }
         return false;
     }
     app->pump_running = true;
 
     app->mpv = mpv_create();
     if (app->mpv == NULL) {
-        pcm_stream_cancel(&app->stream);
-        pthread_join(app->pump_thread, NULL);
-        app->pump_running = false;
-        pcm_stream_deinit(&app->stream);
-        app->has_audio = false;
+        teardown_playback_pipeline(app);
         return false;
     }
 
@@ -2109,18 +2797,12 @@ static bool init_playback_pipeline(player_app *app, const char *audio_device) {
     mpv_set_option_string(app->mpv, "audio-pitch-correction", "yes");
     mpv_set_option_string(app->mpv, "speed", speed_str);
     mpv_set_option_string(app->mpv, "keep-open", (app->linger_forever || app->linger_seconds > 0.0) ? "yes" : "no");
-    if (audio_device != NULL) {
-        mpv_set_option_string(app->mpv, "ao", audio_device);
+    if (app->audio_device != NULL) {
+        mpv_set_option_string(app->mpv, "ao", app->audio_device);
     }
 
     if (mpv_initialize(app->mpv) < 0 || mpv_stream_cb_add_ro(app->mpv, "faripcm", &app->stream, cb_open) < 0) {
-        mpv_terminate_destroy(app->mpv);
-        app->mpv = NULL;
-        pcm_stream_cancel(&app->stream);
-        pthread_join(app->pump_thread, NULL);
-        app->pump_running = false;
-        pcm_stream_deinit(&app->stream);
-        app->has_audio = false;
+        teardown_playback_pipeline(app);
         return false;
     }
 
@@ -2129,9 +2811,18 @@ static bool init_playback_pipeline(player_app *app, const char *audio_device) {
     return true;
 }
 
+static bool init_playback_pipeline(player_app *app) {
+    if (!init_playback_from_fd(app, STDIN_FILENO, false)) {
+        fprintf(stderr, "fari-ui: missing or invalid FARIPCM1 header on stdin\n");
+        return false;
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     player_app app = {
         .ipc_fd = -1,
+        .job = {.pid = -1, .status_fd = -1, .pcm_fd = -1, .stderr_fd = -1},
         .overlay_mode = true,
         .linger_seconds = 600.0,
         .speed = 1.0,
@@ -2141,7 +2832,6 @@ int main(int argc, char **argv) {
         .output_h = FARI_DEFAULT_OUTPUT_H,
         .needs_redraw = true,
     };
-    const char *audio_device = NULL;
     bool check_headless = false;
     bool explicit_mode = false;
 
@@ -2182,7 +2872,7 @@ int main(int argc, char **argv) {
                 app.linger_seconds = strtod(v, NULL);
             }
         } else if (strcmp(argv[i], "--audio-device") == 0 && i + 1 < argc) {
-            audio_device = argv[++i];
+            app.audio_device = argv[++i];
         } else if (strcmp(argv[i], "--no-window") == 0) {
             app.overlay_mode = false;
         } else if (strcmp(argv[i], "--overlay") == 0 || strcmp(argv[i], "--window") == 0) {
@@ -2224,7 +2914,7 @@ int main(int argc, char **argv) {
 
     /* Only initialize libmpv and stdin PCM reader in Playback mode (lazy/non-blocking for Compose/Customize). */
     if (app.mode == FARI_MODE_PLAYBACK) {
-        if (!init_playback_pipeline(&app, audio_device)) {
+        if (!init_playback_pipeline(&app)) {
             ush_text_area_close(app.editor);
             return 2;
         }
@@ -2253,10 +2943,9 @@ int main(int argc, char **argv) {
             }
             refresh_mpv_state(&app);
         } else {
-            struct pollfd pfds[2];
+            struct pollfd pfds[6];
             nfds_t nfds = 0;
             int wl_idx = -1;
-            int ipc_idx = -1;
             bool prepared = false;
 
             if (app.layer != NULL) {
@@ -2269,11 +2958,22 @@ int main(int argc, char **argv) {
                 }
             }
             if (app.ipc_fd >= 0) {
-                ipc_idx = (int)nfds;
                 pfds[nfds++] = (struct pollfd){.fd = app.ipc_fd, .events = POLLIN};
             }
+            if (app.job.status_fd >= 0) {
+                pfds[nfds++] = (struct pollfd){.fd = app.job.status_fd, .events = POLLIN};
+            }
+            if (app.job.pcm_fd >= 0) {
+                pfds[nfds++] = (struct pollfd){.fd = app.job.pcm_fd, .events = POLLIN};
+            }
+            if (app.job.stderr_fd >= 0) {
+                pfds[nfds++] = (struct pollfd){.fd = app.job.stderr_fd, .events = POLLIN};
+            }
 
-            int timeout_ms = app.morph.active ? 8 : 30;
+            int timeout_ms = (app.morph.active || app.job.state == FARI_JOB_LOADING) ? 16 : 30;
+            if (app.morph.active) {
+                timeout_ms = 8;
+            }
             if (app.layer != NULL) {
                 int rep_ms = ush_layer_repeat_timeout_ms(app.layer, mono_ms());
                 if (rep_ms >= 0 && rep_ms < timeout_ms) {
@@ -2292,8 +2992,9 @@ int main(int argc, char **argv) {
                 (void)ush_layer_dispatch(app.layer);
                 ush_layer_dispatch_repeat(app.layer, mono_ms());
             }
-            (void)ipc_idx;
         }
+
+        poll_supervised_job(&app);
 
         if (app.ipc_fd >= 0) {
             for (;;) {
@@ -2327,7 +3028,9 @@ int main(int argc, char **argv) {
             break;
         }
 
-        if (app.layer != NULL && (app.needs_redraw || app.morph.active || app.drag_dirty || app.has_audio)) {
+        if (app.layer != NULL &&
+            (app.needs_redraw || app.morph.active || app.drag_dirty || app.has_audio ||
+             app.job.state == FARI_JOB_LOADING)) {
             draw_overlay_frame(&app);
         }
 
@@ -2347,6 +3050,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    stop_supervised_job(&app);
     close_overlay_ui(&app);
     ush_text_area_close(app.editor);
     app.editor = NULL;
@@ -2354,17 +3058,6 @@ int main(int argc, char **argv) {
         close(app.ipc_fd);
         unlink(app.ipc_path);
     }
-    if (app.has_audio) {
-        pcm_stream_cancel(&app.stream);
-        if (app.mpv != NULL) {
-            mpv_terminate_destroy(app.mpv);
-            app.mpv = NULL;
-        }
-        if (app.pump_running) {
-            pthread_join(app.pump_thread, NULL);
-            app.pump_running = false;
-        }
-        pcm_stream_deinit(&app.stream);
-    }
+    teardown_playback_pipeline(&app);
     return 0;
 }

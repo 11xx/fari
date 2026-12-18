@@ -71,6 +71,22 @@ const char *fari_mode_name(fari_ui_mode mode) {
     return "unknown";
 }
 
+const char *fari_job_state_name(fari_job_state state) {
+    switch (state) {
+    case FARI_JOB_IDLE:
+        return "idle";
+    case FARI_JOB_LOADING:
+        return "loading";
+    case FARI_JOB_PLAYING:
+        return "playing";
+    case FARI_JOB_REFUSED:
+        return "refused";
+    case FARI_JOB_FAILED:
+        return "failed";
+    }
+    return "unknown";
+}
+
 bool fari_mode_wants_keyboard(fari_ui_mode mode) {
     return mode == FARI_MODE_COMPOSE || mode == FARI_MODE_CUSTOMIZE;
 }
@@ -363,6 +379,43 @@ fari_playback_layout fari_layout_playback(float width, float height) {
     return L;
 }
 
+fari_job_layout fari_layout_job_status(float width, float height, bool show_retry) {
+    fari_job_layout L = {0};
+    const float pad_x = 10.0f;
+    const float pad_y = 6.0f;
+    const float gap = 6.0f;
+    const float inner_w = fmaxf(60.0f, width - 2.0f * pad_x);
+    const float inner_h = fmaxf(24.0f, height - 2.0f * pad_y);
+
+    if (!show_retry) {
+        const float upper_h = floorf(inner_h * 0.46f);
+        const float lower_y = pad_y + upper_h + 4.0f;
+        const float lower_h = fmaxf(16.0f, height - pad_y - lower_y);
+        float elapsed_w = (inner_w < 180.0f) ? 40.0f : 52.0f;
+        L.status_bar = (fari_rect){pad_x, pad_y, fmaxf(40.0f, inner_w - elapsed_w - gap), upper_h};
+        L.elapsed_label = (fari_rect){L.status_bar.x + L.status_bar.w + gap, pad_y, elapsed_w, upper_h};
+        float close_w = 28.0f;
+        float back_w = 52.0f;
+        L.btn_close = (fari_rect){width - pad_x - close_w, lower_y, close_w, lower_h};
+        L.btn_back = (fari_rect){L.btn_close.x - gap - back_w, lower_y, back_w, lower_h};
+        float msg_w = fmaxf(40.0f, L.btn_back.x - gap - pad_x);
+        L.message_area = (fari_rect){pad_x, lower_y, msg_w, lower_h};
+        return L;
+    }
+
+    const float btn_h = f_clamp(inner_h * 0.32f, 20.0f, 26.0f);
+    const float lower_y = height - pad_y - btn_h;
+    const float msg_h = fmaxf(16.0f, lower_y - pad_y - 4.0f);
+    L.message_area = (fari_rect){pad_x, pad_y, inner_w, msg_h};
+    float retry_w = 72.0f;
+    float back_w = 64.0f;
+    float close_w = 28.0f;
+    L.btn_retry = (fari_rect){pad_x, lower_y, retry_w, btn_h};
+    L.btn_back = (fari_rect){pad_x + retry_w + gap, lower_y, back_w, btn_h};
+    L.btn_close = (fari_rect){width - pad_x - close_w, lower_y, close_w, btn_h};
+    return L;
+}
+
 fari_customize_layout fari_layout_customize(float width, float height, bool has_back) {
     fari_customize_layout L = {0};
     const float pad = 14.0f;
@@ -570,6 +623,44 @@ fari_hit_result fari_hit_test(fari_ui_mode mode, float width, float height, floa
     return res;
 }
 
+fari_hit_result fari_hit_test_job(fari_job_state job_state, float width, float height, float px, float py) {
+    fari_hit_result res = {.kind = FARI_HIT_NONE, .item_index = -1};
+    if (px < 0.0f || py < 0.0f || px >= width || py >= height) {
+        return res;
+    }
+    if (job_state == FARI_JOB_LOADING) {
+        fari_job_layout L = fari_layout_job_status(width, height, false);
+        if (fari_rect_contains(L.btn_close, px, py)) {
+            res.kind = FARI_HIT_BTN_CLOSE;
+            return res;
+        }
+        if (fari_rect_contains(L.btn_back, px, py)) {
+            res.kind = FARI_HIT_BTN_BACK_COMPOSE;
+            return res;
+        }
+        res.kind = FARI_HIT_DRAG;
+        return res;
+    }
+    if (job_state == FARI_JOB_REFUSED || job_state == FARI_JOB_FAILED) {
+        fari_job_layout L = fari_layout_job_status(width, height, true);
+        if (fari_rect_contains(L.btn_retry, px, py)) {
+            res.kind = FARI_HIT_BTN_RETRY;
+            return res;
+        }
+        if (fari_rect_contains(L.btn_back, px, py)) {
+            res.kind = FARI_HIT_BTN_BACK_COMPOSE;
+            return res;
+        }
+        if (fari_rect_contains(L.btn_close, px, py)) {
+            res.kind = FARI_HIT_BTN_CLOSE;
+            return res;
+        }
+        res.kind = FARI_HIT_DRAG;
+        return res;
+    }
+    return fari_hit_test(FARI_MODE_PLAYBACK, width, height, px, py, true, false, 0U, false);
+}
+
 fari_cursor_hint fari_cursor_for_hit(fari_hit_kind kind, bool dragging) {
     if (dragging) {
         return FARI_CURSOR_GRABBING;
@@ -711,6 +802,84 @@ static const char *find_matching_brace(const char *open_brace) {
         }
     }
     return NULL;
+}
+
+static bool extract_obj_bool(const char *obj_start, const char *obj_end, const char *key, bool *out) {
+    char pat[80];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    size_t pat_len = strlen(pat);
+    const char *p = obj_start;
+    while (p < obj_end) {
+        const char *found = strstr(p, pat);
+        if (found == NULL || found >= obj_end) {
+            return false;
+        }
+        const char *after = skip_ws(found + pat_len);
+        if (after < obj_end && *after == ':') {
+            after = skip_ws(after + 1);
+            if (after + 4 <= obj_end && strncmp(after, "true", 4U) == 0) {
+                *out = true;
+                return true;
+            }
+            if (after + 5 <= obj_end && strncmp(after, "false", 5U) == 0) {
+                *out = false;
+                return true;
+            }
+            return false;
+        }
+        p = found + pat_len;
+    }
+    return false;
+}
+
+bool fari_status_parse_line(const char *line, fari_status_event *out) {
+    if (line == NULL || out == NULL) {
+        return false;
+    }
+    const char *start = skip_ws(line);
+    if (*start != '{') {
+        return false;
+    }
+    const char *end = find_matching_brace(start);
+    if (end == NULL) {
+        return false;
+    }
+
+    char ev_name[32] = "";
+    if (!extract_obj_string(start, end, "event", ev_name, sizeof ev_name) || ev_name[0] == '\0') {
+        return false;
+    }
+
+    fari_status_event parsed = {0};
+    if (strcmp(ev_name, "accepted") == 0) {
+        parsed.kind = FARI_STATUS_ACCEPTED;
+    } else if (strcmp(ev_name, "refused") == 0) {
+        parsed.kind = FARI_STATUS_REFUSED;
+    } else if (strcmp(ev_name, "prepping") == 0) {
+        parsed.kind = FARI_STATUS_PREPPING;
+    } else if (strcmp(ev_name, "synthesizing") == 0) {
+        parsed.kind = FARI_STATUS_SYNTHESIZING;
+    } else if (strcmp(ev_name, "first_audio") == 0) {
+        parsed.kind = FARI_STATUS_FIRST_AUDIO;
+    } else if (strcmp(ev_name, "playing") == 0) {
+        parsed.kind = FARI_STATUS_PLAYING;
+    } else if (strcmp(ev_name, "complete") == 0) {
+        parsed.kind = FARI_STATUS_COMPLETE;
+    } else if (strcmp(ev_name, "failed") == 0) {
+        parsed.kind = FARI_STATUS_FAILED;
+    } else {
+        return false;
+    }
+
+    (void)extract_obj_string(start, end, "route", parsed.route, sizeof parsed.route);
+    (void)extract_obj_string(start, end, "prep_backend", parsed.prep_backend, sizeof parsed.prep_backend);
+    (void)extract_obj_string(start, end, "error_class", parsed.error_class, sizeof parsed.error_class);
+    if (!extract_obj_string(start, end, "message", parsed.message, sizeof parsed.message)) {
+        (void)extract_obj_string(start, end, "reason", parsed.message, sizeof parsed.message);
+    }
+    (void)extract_obj_bool(start, end, "stopped", &parsed.stopped);
+    *out = parsed;
+    return true;
 }
 
 static const char *find_matching_bracket(const char *open_br) {

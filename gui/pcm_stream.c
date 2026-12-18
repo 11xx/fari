@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <math.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -206,13 +207,52 @@ void pcm_stream_cancel(pcm_stream *s) {
     pthread_mutex_unlock(&s->mu);
 }
 
+static bool stream_is_cancelled(pcm_stream *s) {
+    pthread_mutex_lock(&s->mu);
+    bool cancelled = s->cancelled;
+    pthread_mutex_unlock(&s->mu);
+    return cancelled;
+}
+
+static bool read_exact_cancellable(pcm_stream *s, int fd, uint8_t *dst, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        if (stream_is_cancelled(s)) {
+            return false;
+        }
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        int pr = poll(&pfd, 1, 40);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (pr == 0) {
+            continue;
+        }
+        ssize_t r = read(fd, dst + got, n - got);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (r == 0) {
+            return false;
+        }
+        got += (size_t)r;
+    }
+    return true;
+}
+
 void pcm_stream_pump_fd(pcm_stream *s, int fd) {
     uint8_t len_buf[4];
     uint8_t *scratch = NULL;
     size_t scratch_cap = 0;
     bool clean_eof = false;
 
-    while (read_exact_fd(fd, len_buf, 4U)) {
+    while (read_exact_cancellable(s, fd, len_buf, 4U)) {
         uint32_t frame_len = read_u32_le(len_buf);
         if (frame_len == 0U) {
             clean_eof = true;
@@ -229,7 +269,7 @@ void pcm_stream_pump_fd(pcm_stream *s, int fd) {
             scratch = grown;
             scratch_cap = (size_t)frame_len;
         }
-        if (!read_exact_fd(fd, scratch, (size_t)frame_len)) {
+        if (!read_exact_cancellable(s, fd, scratch, (size_t)frame_len)) {
             break;
         }
         if (!pcm_stream_append(s, scratch, (size_t)frame_len)) {

@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -507,13 +508,194 @@ static void test_live_compose_mode_lazy_mpv_and_ipc_morph(void) {
     unlink(cat_path);
 }
 
+static void test_status_parser_and_job_layout_hits(void) {
+    fari_status_event ev = {0};
+    assert(fari_status_parse_line(
+        "{\"schema\":\"fari/status-1\",\"event\":\"accepted\",\"route\":\"fixture:tone\",\"prep_backend\":\"none\"}",
+        &ev));
+    assert(ev.kind == FARI_STATUS_ACCEPTED);
+    assert(strcmp(ev.route, "fixture:tone") == 0);
+    assert(strcmp(ev.prep_backend, "none") == 0);
+
+    assert(fari_status_parse_line(
+        "{\"event\":\"refused\",\"error_class\":\"PolicyError\",\"reason\":\"pass --allow-subscription-prep\"}", &ev));
+    assert(ev.kind == FARI_STATUS_REFUSED);
+    assert(strcmp(ev.error_class, "PolicyError") == 0);
+    assert(strcmp(ev.message, "pass --allow-subscription-prep") == 0);
+
+    assert(fari_status_parse_line("{\"event\":\"prepping\",\"prep_backend\":\"groq\"}", &ev));
+    assert(ev.kind == FARI_STATUS_PREPPING && strcmp(ev.prep_backend, "groq") == 0);
+
+    assert(fari_status_parse_line("{\"event\":\"synthesizing\",\"route\":\"local:kokoro\"}", &ev));
+    assert(ev.kind == FARI_STATUS_SYNTHESIZING);
+
+    assert(fari_status_parse_line("{\"event\":\"first_audio\",\"first_audio_seconds\":0.25}", &ev));
+    assert(ev.kind == FARI_STATUS_FIRST_AUDIO);
+
+    assert(fari_status_parse_line("{\"event\":\"playing\",\"sample_rate\":24000}", &ev));
+    assert(ev.kind == FARI_STATUS_PLAYING);
+
+    assert(fari_status_parse_line("{\"event\":\"complete\",\"stopped\":true}", &ev));
+    assert(ev.kind == FARI_STATUS_COMPLETE && ev.stopped);
+
+    assert(fari_status_parse_line(
+        "{\"event\":\"failed\",\"error_class\":\"HttpRequestError\",\"message\":\"route x: HTTP 400: bad voice\"}",
+        &ev));
+    assert(ev.kind == FARI_STATUS_FAILED);
+    assert(strcmp(ev.error_class, "HttpRequestError") == 0);
+    assert(strstr(ev.message, "HTTP 400") != NULL);
+
+    /* Reject malformed or unknown events cleanly. */
+    assert(!fari_status_parse_line("not json", &ev));
+    assert(!fari_status_parse_line("{\"event\":\"unknown_stage\"}", &ev));
+    assert(!fari_status_parse_line("{}", &ev));
+
+    /* Loading state hit routing */
+    fari_job_layout jl_load = fari_layout_job_status(360.0f, 64.0f, false);
+    fari_hit_result h = fari_hit_test_job(FARI_JOB_LOADING, 360.0f, 64.0f, jl_load.btn_back.x + 8.0f,
+                                          jl_load.btn_back.y + 6.0f);
+    assert(h.kind == FARI_HIT_BTN_BACK_COMPOSE);
+    h = fari_hit_test_job(FARI_JOB_LOADING, 360.0f, 64.0f, jl_load.btn_close.x + 6.0f, jl_load.btn_close.y + 6.0f);
+    assert(h.kind == FARI_HIT_BTN_CLOSE);
+    h = fari_hit_test_job(FARI_JOB_LOADING, 360.0f, 64.0f, jl_load.status_bar.x + 12.0f, jl_load.status_bar.y + 6.0f);
+    assert(h.kind == FARI_HIT_DRAG);
+
+    /* Refused / failed state hit routing (Retry, Back, Close) */
+    fari_job_layout jl_err = fari_layout_job_status(460.0f, 88.0f, true);
+    h = fari_hit_test_job(FARI_JOB_REFUSED, 460.0f, 88.0f, jl_err.btn_retry.x + 10.0f, jl_err.btn_retry.y + 8.0f);
+    assert(h.kind == FARI_HIT_BTN_RETRY);
+    h = fari_hit_test_job(FARI_JOB_FAILED, 460.0f, 88.0f, jl_err.btn_back.x + 10.0f, jl_err.btn_back.y + 8.0f);
+    assert(h.kind == FARI_HIT_BTN_BACK_COMPOSE);
+    h = fari_hit_test_job(FARI_JOB_FAILED, 460.0f, 88.0f, jl_err.btn_close.x + 8.0f, jl_err.btn_close.y + 8.0f);
+    assert(h.kind == FARI_HIT_BTN_CLOSE);
+    assert(strcmp(fari_job_state_name(FARI_JOB_REFUSED), "refused") == 0);
+}
+
+static void test_live_supervised_job_failure_and_back_restore(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char sock_path[128];
+    char cat_path[128];
+    char fake_fari[128];
+    snprintf(sock_path, sizeof sock_path, "/tmp/fari-ui-job-%d.sock", (int)getpid());
+    snprintf(cat_path, sizeof cat_path, "/tmp/fari-ui-job-cat-%d.json", (int)getpid());
+    snprintf(fake_fari, sizeof fake_fari, "/tmp/fari-fake-bin-%d.sh", (int)getpid());
+    unlink(sock_path);
+
+    FILE *cf = fopen(cat_path, "w");
+    assert(cf != NULL);
+    fputs("{\"default_route\":\"fixture:tone\",\"default_prep\":\"none\",\"prep_on_backend\":\"antigravity\","
+          "\"items\":[{\"kind\":\"route\",\"id\":\"fixture:tone\",\"label\":\"fixture:tone\","
+          "\"route\":\"fixture:tone\",\"badge\":\"local\",\"price_per_1k\":0.0}]}\n",
+          cf);
+    fclose(cf);
+
+    /* Mock fari that emits a refused status event on --status-fd and exits 2 (no audio). */
+    FILE *ff = fopen(fake_fari, "w");
+    assert(ff != NULL);
+    fputs("#!/bin/sh\n"
+          "SFD=\"\"\n"
+          "while [ $# -gt 0 ]; do\n"
+          "  if [ \"$1\" = \"--status-fd\" ]; then SFD=\"$2\"; shift 2; continue; fi\n"
+          "  shift\n"
+          "done\n"
+          "if [ -n \"$SFD\" ]; then\n"
+          "  printf '{\"event\":\"refused\",\"error_class\":\"PolicyError\",\"reason\":\"subscription prep blocked\"}\\n' >&$SFD\n"
+          "fi\n"
+          "exit 2\n",
+          ff);
+    fclose(ff);
+    assert(chmod(fake_fari, 0755) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        setenv("FARI_BIN", fake_fari, 1);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--mode", "open", "--no-window", "--audio-device", "null", "--control-socket", sock_path,
+              "--catalog-json", cat_path, (char *)NULL);
+        _exit(127);
+    }
+
+    char resp[1408] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+    assert(strstr(resp, "\"mode\": \"compose\"") != NULL);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"speak\", \"text\": \"keep my text\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"mode\": \"playback\"") != NULL);
+
+    bool saw_refused = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"job_state\": \"refused\"") != NULL) {
+            saw_refused = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(saw_refused);
+    assert(strstr(resp, "PolicyError") != NULL);
+    assert(strstr(resp, "subscription prep blocked") != NULL);
+    assert(strstr(resp, "\"compose_len\": 12") != NULL);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"back\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"mode\": \"compose\"") != NULL);
+    assert(strstr(resp, "\"compose_len\": 12") != NULL);
+
+    /* Rewrite mock fari to crash silently without emitting any status event -> fallback Failed state. */
+    ff = fopen(fake_fari, "w");
+    assert(ff != NULL);
+    fputs("#!/bin/sh\necho \"unexpected boom\" >&2\nexit 1\n", ff);
+    fclose(ff);
+    assert(chmod(fake_fari, 0755) == 0);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"speak\"}\n", resp, sizeof resp));
+    bool saw_failed = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"job_state\": \"failed\"") != NULL) {
+            saw_failed = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(saw_failed);
+    assert(strstr(resp, "unexpected boom") != NULL);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    unlink(sock_path);
+    unlink(cat_path);
+    unlink(fake_fari);
+}
+
 int main(void) {
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
     test_viewport_clamping_and_taste_bounds();
     test_hit_testing_and_cursor_routing();
     test_mode_state_catalog_and_persistence();
+    test_status_parser_and_job_layout_hits();
     test_live_libmpv_fari_ui_ipc_roundtrip();
     test_live_compose_mode_lazy_mpv_and_ipc_morph();
+    test_live_supervised_job_failure_and_back_restore();
     puts("test_gui: OK");
     return 0;
 }
