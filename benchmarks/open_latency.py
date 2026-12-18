@@ -1,12 +1,21 @@
-"""Reproducible end-to-end open-latency benchmark for the fari Wayland overlay.
+"""Reproducible end-to-end open-latency and idle-memory benchmark for the fari Wayland overlay.
 
-Measures monotonic time from launching the open command (e.g. ``fari open`` or
-``fari-ui --mode open``) to the first committed Wayland/Vulkan frame reported
-by ``fari-ui`` via ``FARI_UI_FIRST_FRAME_LOG``.
+Measures monotonic time from launching the open command (e.g. ``fari-ui --mode open``
+or ``fari open``) to the first presented Wayland frame reported by ``fari-ui`` via
+``FARI_UI_FIRST_FRAME_LOG``, across every post-login state:
 
-All runs use isolated XDG state, config, cache, and runtime directories so the
-operator's live ``~/.config/fari``, ``~/.local/state/fari``, and
-``$XDG_RUNTIME_DIR/fari`` remain untouched.
+- ``first_after_login``: first open after starting ``fari-ui --mode resident --hidden``;
+- ``wake_after_shed``: wake after the hidden resident has shed its renderer/buffers;
+- ``wake_right_after_close``: wake immediately after hiding the overlay;
+- ``cold_warm_cache`` / ``cold``: cold start with no resident (warm vs empty cache).
+
+Also samples idle memory (deduplicated ``Private_Dirty + Anonymous + Swap`` from
+``/proc/<pid>/smaps``, plus RSS, PSS, and file-backed clean pages) 10 s after hiding
+and again 10 s after 5 open/close cycles.
+
+All runs use isolated XDG state, config, cache, and runtime directories with
+``FARI_DAEMON_ENABLED=0`` so the operator's live state, config, and synth daemon
+remain untouched.
 """
 
 from __future__ import annotations
@@ -84,18 +93,142 @@ def _build_env(
     return env
 
 
-def _count_synthd_processes() -> int:
-    count = 0
+def _count_fari_processes() -> dict[str, int]:
+    fari_ui = 0
+    synthd = 0
+    my_pid = os.getpid()
     for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
+        if not entry.name.isdigit() or int(entry.name) == my_pid:
             continue
         try:
             cmdline = (entry / "cmdline").read_bytes()
         except OSError:
             continue
-        if b"fari.synthd" in cmdline.split(b"\x00"):
-            count += 1
-    return count
+        if not cmdline:
+            continue
+        parts = [p for p in cmdline.split(b"\x00") if p]
+        if not parts:
+            continue
+        argv0_name = Path(parts[0].decode("utf-8", errors="replace")).name
+        if argv0_name == "fari-ui":
+            fari_ui += 1
+        if b"fari.synthd" in parts:
+            synthd += 1
+    return {"fari_ui": fari_ui, "synthd": synthd}
+
+
+def _descendant_pids(root_pid: int) -> list[int]:
+    """Return ``root_pid`` plus all live descendant PIDs."""
+    children: dict[int, list[int]] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            rparen = stat_text.rfind(")")
+            if rparen < 0:
+                continue
+            fields = stat_text[rparen + 2 :].split()
+            if len(fields) >= 2:
+                ppid = int(fields[1])
+                children.setdefault(ppid, []).append(pid)
+        except (OSError, ValueError):
+            continue
+    seen: list[int] = []
+    stack = [root_pid]
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        if Path(f"/proc/{cur}").is_dir():
+            seen.append(cur)
+            stack.extend(children.get(cur, []))
+    return seen
+
+
+def _read_smaps_memory(pid: int) -> dict[str, float] | None:
+    """Read deduplicated private memory and RSS/PSS/file-backed totals in MiB for one PID."""
+    rollup_path = Path(f"/proc/{pid}/smaps_rollup")
+    smaps_path = Path(f"/proc/{pid}/smaps")
+    if not rollup_path.is_file():
+        return None
+    rollup: dict[str, int] = {}
+    try:
+        for line in rollup_path.read_text(encoding="utf-8").splitlines():
+            if ":" not in line:
+                continue
+            key, val = line.split(":", 1)
+            parts = val.strip().split()
+            if parts and parts[0].isdigit():
+                rollup[key] = int(parts[0])
+    except OSError:
+        return None
+
+    dedup_private_kib = 0
+    if smaps_path.is_file():
+        try:
+            in_vma = False
+            v_pd = 0
+            v_anon = 0
+            v_swap = 0
+            for line in smaps_path.read_text(encoding="utf-8").splitlines():
+                head = line.split(None, 1)[0]
+                if "-" in head and not head.endswith(":"):
+                    if in_vma:
+                        dedup_private_kib += max(v_pd, v_anon) + v_swap
+                    in_vma = True
+                    v_pd = v_anon = v_swap = 0
+                elif ":" in line:
+                    key, val = line.split(":", 1)
+                    parts = val.strip().split()
+                    if parts and parts[0].isdigit():
+                        kib = int(parts[0])
+                        if key == "Private_Dirty":
+                            v_pd = kib
+                        elif key == "Anonymous":
+                            v_anon = kib
+                        elif key == "Swap":
+                            v_swap = kib
+            if in_vma:
+                dedup_private_kib += max(v_pd, v_anon) + v_swap
+        except OSError:
+            dedup_private_kib = max(rollup.get("Private_Dirty", 0), rollup.get("Anonymous", 0)) + rollup.get("Swap", 0)
+    else:
+        dedup_private_kib = max(rollup.get("Private_Dirty", 0), rollup.get("Anonymous", 0)) + rollup.get("Swap", 0)
+
+    file_kib = rollup.get("Private_Clean", 0) + rollup.get("Shared_Clean", 0)
+    return {
+        "private_mib": round(dedup_private_kib / 1024.0, 2),
+        "private_dirty_mib": round(rollup.get("Private_Dirty", 0) / 1024.0, 2),
+        "anonymous_mib": round(rollup.get("Anonymous", 0) / 1024.0, 2),
+        "swap_mib": round(rollup.get("Swap", 0) / 1024.0, 2),
+        "rss_mib": round(rollup.get("Rss", 0) / 1024.0, 2),
+        "pss_mib": round(rollup.get("Pss", 0) / 1024.0, 2),
+        "file_backed_mib": round(file_kib / 1024.0, 2),
+    }
+
+
+def _read_tree_memory(root_pid: int) -> dict[str, Any]:
+    pids = _descendant_pids(root_pid)
+    totals = {
+        "private_mib": 0.0,
+        "private_dirty_mib": 0.0,
+        "anonymous_mib": 0.0,
+        "swap_mib": 0.0,
+        "rss_mib": 0.0,
+        "pss_mib": 0.0,
+        "file_backed_mib": 0.0,
+    }
+    alive_pids: list[int] = []
+    for pid in pids:
+        snap = _read_smaps_memory(pid)
+        if snap is None:
+            continue
+        alive_pids.append(pid)
+        for k in totals:
+            totals[k] = round(totals[k] + snap[k], 2)
+    return {"pids": alive_pids, "process_count": len(alive_pids), **totals}
 
 
 def _reap_proc(proc: subprocess.Popen[Any]) -> None:
@@ -156,7 +289,7 @@ def _wait_for_entry(log_path: Path, prev_count: int, timeout_s: float = 10.0) ->
         entries = _read_log_entries(log_path)
         if len(entries) > prev_count:
             return entries[prev_count]
-        time.sleep(0.002)
+        time.sleep(0.001)
     raise TimeoutError(f"timed out waiting for first_frame entry #{prev_count + 1} in {log_path}")
 
 
@@ -197,6 +330,18 @@ def _find_control_socket(runtime_dir: Path) -> Path | None:
     return None
 
 
+def _wait_resident_ready(runtime_dir: Path, timeout_s: float = 10.0) -> Path:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        sock = _find_control_socket(runtime_dir)
+        if sock is not None:
+            resp = _send_ipc(sock, {"verb": "status"}, timeout=1.0)
+            if isinstance(resp, dict) and resp.get("ok") is True:
+                return sock
+        time.sleep(0.01)
+    raise TimeoutError(f"timed out waiting for resident fari-ui IPC socket in {runtime_dir}")
+
+
 def _stop_overlay(pid: int | None, runtime_dir: Path) -> None:
     sock = _find_control_socket(runtime_dir)
     if sock is not None:
@@ -226,39 +371,6 @@ def _stop_overlay(pid: int | None, runtime_dir: Path) -> None:
             pass
 
 
-def _read_memory_mib(pid: int) -> tuple[float | None, float | None]:
-    rss: float | None = None
-    pss: float | None = None
-    status_path = Path(f"/proc/{pid}/status")
-    if status_path.is_file():
-        try:
-            for line in status_path.read_text(encoding="utf-8").splitlines():
-                if line.startswith("VmRSS:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        rss = round(int(parts[1]) / 1024.0, 2)
-                        break
-        except OSError:
-            pass
-    smaps_path = Path(f"/proc/{pid}/smaps_rollup")
-    if smaps_path.is_file():
-        try:
-            for line in smaps_path.read_text(encoding="utf-8").splitlines():
-                if line.startswith("Pss:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        pss = round(int(parts[1]) / 1024.0, 2)
-                        break
-        except OSError:
-            pass
-    return rss, pss
-
-
-def _read_rss_mib(pid: int) -> float | None:
-    rss, _ = _read_memory_mib(pid)
-    return rss
-
-
 def _phase_breakdown(t0_ns: int, entry: dict[str, Any]) -> dict[str, float]:
     out: dict[str, float] = {
         "total_ms": round((int(entry["first_frame_ns"]) - t0_ns) / 1e6, 3),
@@ -269,7 +381,7 @@ def _phase_breakdown(t0_ns: int, entry: dict[str, Any]) -> dict[str, float]:
     prev = start_ns
     for field, label in (
         ("catalog_ns", "catalog_ms"),
-        ("vulkan_ns", "vulkan_ms"),
+        ("vulkan_ns", "backend_ms"),
         ("fonts_ns", "fonts_ms"),
         ("portal_ns", "portal_ms"),
         ("surface_ns", "surface_ms"),
@@ -282,11 +394,14 @@ def _phase_breakdown(t0_ns: int, entry: dict[str, Any]) -> dict[str, float]:
     return out
 
 
-def _open_cmd(entry_mode: str, fari_bin: str, fari_ui_bin: str) -> list[str]:
+def _open_cmd(entry_mode: str, fari_bin: str, fari_ui_bin: str, output_name: str = "") -> list[str]:
     if entry_mode == "fari-open":
         return [fari_bin, "open"]
     if entry_mode == "fari-ui":
-        return [fari_ui_bin, "--mode", "open"]
+        cmd = [fari_ui_bin, "--mode", "open"]
+        if output_name:
+            cmd.extend(["--output", output_name])
+        return cmd
     raise ValueError(f"unknown entry mode: {entry_mode!r}")
 
 
@@ -299,6 +414,7 @@ def _run_cold_iteration(
     orig_runtime: str,
     wayland_display: str,
     seed_catalog: bool,
+    output_name: str = "",
 ) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="fari-open-bench-") as td:
         root = Path(td)
@@ -313,7 +429,6 @@ def _run_cold_iteration(
             wayland_display=wayland_display,
         )
         if seed_catalog:
-            # Seed the catalog cache once outside the timed window for warm-cache cold starts.
             subprocess.run(
                 [fari_bin, "open", "--snapshot"],
                 env=env,
@@ -323,7 +438,7 @@ def _run_cold_iteration(
                 check=False,
                 timeout=10,
             )
-        cmd = _open_cmd(entry_mode, fari_bin, fari_ui_bin)
+        cmd = _open_cmd(entry_mode, fari_bin, fari_ui_bin, output_name)
         t0_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         proc = subprocess.Popen(
             cmd,
@@ -340,7 +455,10 @@ def _run_cold_iteration(
             row = _phase_breakdown(t0_ns, entry)
             row["pid"] = ui_pid
             if ui_pid:
-                row["rss_mib"] = _read_rss_mib(ui_pid)
+                mem = _read_smaps_memory(ui_pid)
+                if mem is not None:
+                    row["rss_mib"] = mem["rss_mib"]
+                    row["private_mib"] = mem["private_mib"]
             return row
         finally:
             _stop_overlay(ui_pid, root / "runtime")
@@ -348,20 +466,18 @@ def _run_cold_iteration(
             _reap_proc(proc)
 
 
-def _run_warm_suite(
+def _run_first_after_login_iteration(
     *,
     entry_mode: str,
-    runs: int,
     fari_bin: str,
     fari_ui_bin: str,
+    cache_dir: Path,
     orig_runtime: str,
     wayland_display: str,
-    hide_between: bool,
-    shared_cache: Path | None = None,
-) -> tuple[list[dict[str, Any]], float | None, float | None]:
-    with tempfile.TemporaryDirectory(prefix="fari-open-warm-") as td:
+    output_name: str = "",
+) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix="fari-open-login-") as td:
         root = Path(td)
-        cache_dir = shared_cache if shared_cache is not None else (root / "cache")
         log_path = root / "first-frame.jsonl"
         env = _build_env(
             root=root,
@@ -372,38 +488,83 @@ def _run_warm_suite(
             orig_runtime=orig_runtime,
             wayland_display=wayland_display,
         )
-        cmd = _open_cmd(entry_mode, fari_bin, fari_ui_bin)
-        # Prime the running / resident fari-ui instance once before timing warm wakes.
-        prime = subprocess.Popen(
-            cmd,
+        resident = subprocess.Popen(
+            [fari_ui_bin, "--mode", "resident", "--hidden"],
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-        ui_pid: int | None = None
-        rows: list[dict[str, Any]] = []
-        idle_rss: float | None = None
-        idle_pss: float | None = None
         try:
-            first = _wait_for_entry(log_path, 0, timeout_s=15.0)
-            ui_pid = int(first.get("pid") or 0) or None
-            sock = _find_control_socket(root / "runtime")
-            # Wait briefly for control socket to be ready.
-            deadline = time.monotonic() + 2.0
-            while sock is None and time.monotonic() < deadline:
-                time.sleep(0.01)
-                sock = _find_control_socket(root / "runtime")
-            if hide_between and sock is not None:
-                _send_ipc(sock, {"verb": "hide"}, timeout=1.0)
-                time.sleep(0.05)
-                if ui_pid:
-                    idle_rss, idle_pss = _read_memory_mib(ui_pid)
-            elif ui_pid:
-                idle_rss, idle_pss = _read_memory_mib(ui_pid)
+            _wait_resident_ready(root / "runtime", timeout_s=10.0)
+            cmd = _open_cmd(entry_mode, fari_bin, fari_ui_bin, output_name)
+            t0_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+            opener = subprocess.Popen(
+                cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            entry = _wait_for_entry(log_path, 0, timeout_s=10.0)
+            try:
+                opener.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                _reap_proc(opener)
+            else:
+                _reap_proc(opener)
+            row = _phase_breakdown(t0_ns, entry)
+            row["wake"] = bool(entry.get("wake", False))
+            return row
+        finally:
+            _stop_overlay(resident.pid, root / "runtime")
+            _stop_isolated_synthd(root / "runtime")
+            _reap_proc(resident)
 
-            for idx in range(runs):
+
+def _run_resident_suite(
+    *,
+    entry_mode: str,
+    runs: int,
+    fari_bin: str,
+    fari_ui_bin: str,
+    orig_runtime: str,
+    wayland_display: str,
+    shared_cache: Path,
+    idle_wait_s: float,
+    memory_cycles: int,
+    output_name: str = "",
+) -> dict[str, Any]:
+    """Measure wake-after-shed, wake-right-after-close, and idle memory (10 s + after 5 cycles)."""
+    with tempfile.TemporaryDirectory(prefix="fari-open-resident-") as td:
+        root = Path(td)
+        log_path = root / "first-frame.jsonl"
+        env = _build_env(
+            root=root,
+            cache_dir=shared_cache,
+            fari_bin=fari_bin,
+            fari_ui_bin=fari_ui_bin,
+            log_path=log_path,
+            orig_runtime=orig_runtime,
+            wayland_display=wayland_display,
+        )
+        cmd = _open_cmd(entry_mode, fari_bin, fari_ui_bin, output_name)
+        resident = subprocess.Popen(
+            [fari_ui_bin, "--mode", "resident", "--hidden"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            sock = _wait_resident_ready(root / "runtime", timeout_s=10.0)
+            time.sleep(0.2)
+            mem_hidden_login = _read_tree_memory(resident.pid)
+
+            def do_open() -> dict[str, Any]:
                 prev_count = len(_read_log_entries(log_path))
                 t0_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
                 proc = subprocess.Popen(
@@ -423,18 +584,61 @@ def _run_warm_suite(
                     _reap_proc(proc)
                 row = _phase_breakdown(t0_ns, entry)
                 row["wake"] = bool(entry.get("wake", False))
+                return row
+
+            # 1. Open once, hide, wait idle_wait_s (10 s) to measure Bound 2 first sample.
+            do_open()
+            _send_ipc(sock, {"verb": "hide"}, timeout=1.0)
+            time.sleep(idle_wait_s)
+            mem_hidden_10s = _read_tree_memory(resident.pid)
+
+            # 2. Wake after shed (hide + settle between every iteration).
+            wake_after_shed_rows: list[dict[str, Any]] = []
+            for idx in range(runs):
+                row = do_open()
                 row["iteration"] = idx + 1
-                rows.append(row)
-                if hide_between and sock is not None:
-                    _send_ipc(sock, {"verb": "hide"}, timeout=1.0)
-                    time.sleep(0.04)
-            if hide_between and ui_pid:
-                idle_rss, idle_pss = _read_memory_mib(ui_pid)
-            return rows, idle_rss, idle_pss
+                wake_after_shed_rows.append(row)
+                _send_ipc(sock, {"verb": "hide"}, timeout=1.0)
+                time.sleep(0.15)
+
+            # 3. Wake right after close (hide -> immediate open with zero sleep).
+            wake_right_after_close_rows: list[dict[str, Any]] = []
+            for idx in range(runs):
+                row = do_open()
+                row["iteration"] = idx + 1
+                wake_right_after_close_rows.append(row)
+                _send_ipc(sock, {"verb": "hide"}, timeout=1.0)
+
+            # 4. Perform N explicit open/close cycles and wait idle_wait_s (10 s) for creep check.
+            for _ in range(memory_cycles):
+                do_open()
+                time.sleep(0.05)
+                _send_ipc(sock, {"verb": "hide"}, timeout=1.0)
+                time.sleep(0.05)
+            time.sleep(idle_wait_s)
+            mem_after_cycles_10s = _read_tree_memory(resident.pid)
+
+            return {
+                "wake_after_shed": {
+                    "summary": _summarize(wake_after_shed_rows),
+                    "samples": wake_after_shed_rows,
+                },
+                "wake_right_after_close": {
+                    "summary": _summarize(wake_right_after_close_rows),
+                    "samples": wake_right_after_close_rows,
+                },
+                "memory": {
+                    "idle_wait_s": idle_wait_s,
+                    "cycles": memory_cycles,
+                    "hidden_at_login": mem_hidden_login,
+                    "hidden_after_wait": mem_hidden_10s,
+                    "after_cycles_wait": mem_after_cycles_10s,
+                },
+            }
         finally:
-            _stop_overlay(ui_pid, root / "runtime")
+            _stop_overlay(resident.pid, root / "runtime")
             _stop_isolated_synthd(root / "runtime")
-            _reap_proc(prime)
+            _reap_proc(resident)
 
 
 def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -450,40 +654,64 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runs", type=int, default=5, help="iterations per mode (default: 5)")
+    parser.add_argument("--runs", type=int, default=10, help="iterations per state (default: 10)")
     parser.add_argument(
         "--entry",
         choices=("fari-open", "fari-ui"),
-        default="fari-open",
-        help="command invoked by the keybind",
+        default="fari-ui",
+        help="command invoked by the keybind (default: fari-ui)",
     )
     parser.add_argument("--fari-bin", default=_default_fari_bin())
     parser.add_argument("--fari-ui-bin", default=_default_fari_ui_bin())
+    parser.add_argument("--output", default="", help="optional wl_output name (e.g. DP-1 or DP-2)")
+    parser.add_argument(
+        "--idle-wait",
+        type=float,
+        default=10.0,
+        help="seconds to wait after hiding before sampling idle memory (default: 10.0)",
+    )
+    parser.add_argument(
+        "--cycles",
+        type=int,
+        default=5,
+        help="open/close cycles before final idle memory sample (default: 5)",
+    )
+    parser.add_argument(
+        "--cold-runs",
+        type=int,
+        default=None,
+        help="iterations for cold no-resident states (defaults to --runs)",
+    )
     parser.add_argument(
         "--hide-between",
         action="store_true",
-        help="send IPC 'hide' between warm iterations to measure resident unmapped->mapped wake",
+        help="kept for CLI compatibility (resident suite always hides between wake iterations)",
     )
     parser.add_argument(
         "--include-warm-cache-cold",
         action="store_true",
-        help="also measure cold process startup with warm XDG_CACHE_HOME",
+        help="kept for CLI compatibility (cold warm-cache state is always measured)",
     )
     args = parser.parse_args()
 
     if args.runs < 1:
         parser.error("--runs must be >= 1")
+    cold_runs = args.runs if args.cold_runs is None else args.cold_runs
+    if cold_runs < 1:
+        parser.error("--cold-runs must be >= 1")
+
     wayland_display = os.environ.get("WAYLAND_DISPLAY", "").strip()
     orig_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if not wayland_display:
         print("WAYLAND_DISPLAY is not set", file=sys.stderr)
         return 1
 
-    synthd_before = _count_synthd_processes()
-    cold_rows: list[dict[str, Any]] = []
-    for _ in range(args.runs):
+    procs_before = _count_fari_processes()
+
+    cold_empty_cache_rows: list[dict[str, Any]] = []
+    for _ in range(cold_runs):
         with tempfile.TemporaryDirectory(prefix="fari-cold-cache-") as cd:
-            cold_rows.append(
+            cold_empty_cache_rows.append(
                 _run_cold_iteration(
                     entry_mode=args.entry,
                     fari_bin=args.fari_bin,
@@ -492,13 +720,13 @@ def main() -> int:
                     orig_runtime=orig_runtime,
                     wayland_display=wayland_display,
                     seed_catalog=False,
+                    output_name=args.output,
                 )
             )
 
-    warm_cache_cold_rows: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="fari-shared-cache-") as cd:
         shared_cache = Path(cd)
-        # Prime Vulkan/catalog cache once outside timed runs.
+        # Prime disk caches (catalog + font list) once outside timed runs.
         _run_cold_iteration(
             entry_mode=args.entry,
             fari_bin=args.fari_bin,
@@ -507,59 +735,82 @@ def main() -> int:
             orig_runtime=orig_runtime,
             wayland_display=wayland_display,
             seed_catalog=True,
+            output_name=args.output,
         )
-        if args.include_warm_cache_cold:
-            for _ in range(args.runs):
-                warm_cache_cold_rows.append(
-                    _run_cold_iteration(
-                        entry_mode=args.entry,
-                        fari_bin=args.fari_bin,
-                        fari_ui_bin=args.fari_ui_bin,
-                        cache_dir=shared_cache,
-                        orig_runtime=orig_runtime,
-                        wayland_display=wayland_display,
-                        seed_catalog=False,
-                    )
-                )
 
-        warm_rows, idle_rss, idle_pss = _run_warm_suite(
+        cold_warm_cache_rows: list[dict[str, Any]] = []
+        for _ in range(cold_runs):
+            cold_warm_cache_rows.append(
+                _run_cold_iteration(
+                    entry_mode=args.entry,
+                    fari_bin=args.fari_bin,
+                    fari_ui_bin=args.fari_ui_bin,
+                    cache_dir=shared_cache,
+                    orig_runtime=orig_runtime,
+                    wayland_display=wayland_display,
+                    seed_catalog=False,
+                    output_name=args.output,
+                )
+            )
+
+        first_after_login_rows: list[dict[str, Any]] = []
+        for idx in range(args.runs):
+            row = _run_first_after_login_iteration(
+                entry_mode=args.entry,
+                fari_bin=args.fari_bin,
+                fari_ui_bin=args.fari_ui_bin,
+                cache_dir=shared_cache,
+                orig_runtime=orig_runtime,
+                wayland_display=wayland_display,
+                output_name=args.output,
+            )
+            row["iteration"] = idx + 1
+            first_after_login_rows.append(row)
+
+        resident_report = _run_resident_suite(
             entry_mode=args.entry,
             runs=args.runs,
             fari_bin=args.fari_bin,
             fari_ui_bin=args.fari_ui_bin,
             orig_runtime=orig_runtime,
             wayland_display=wayland_display,
-            hide_between=args.hide_between,
             shared_cache=shared_cache,
+            idle_wait_s=args.idle_wait,
+            memory_cycles=args.cycles,
+            output_name=args.output,
         )
 
-    synthd_after = _count_synthd_processes()
+    procs_after = _count_fari_processes()
     report: dict[str, Any] = {
         "entry": args.entry,
+        "output": args.output or "default",
         "fari_bin": args.fari_bin,
         "fari_ui_bin": args.fari_ui_bin,
         "wayland_display": wayland_display,
-        "synthd_before": synthd_before,
-        "synthd_after": synthd_after,
-        "cold": {
-            "summary": _summarize(cold_rows),
-            "samples": cold_rows,
+        "processes_before": procs_before,
+        "processes_after": procs_after,
+        "first_after_login": {
+            "summary": _summarize(first_after_login_rows),
+            "samples": first_after_login_rows,
         },
-        "warm": {
-            "summary": _summarize(warm_rows),
-            "idle_rss_mib": idle_rss,
-            "idle_pss_mib": idle_pss,
-            "hide_between": args.hide_between,
-            "samples": warm_rows,
+        "wake_after_shed": resident_report["wake_after_shed"],
+        "wake_right_after_close": resident_report["wake_right_after_close"],
+        "cold_warm_cache": {
+            "summary": _summarize(cold_warm_cache_rows),
+            "samples": cold_warm_cache_rows,
         },
+        "cold_empty_cache": {
+            "summary": _summarize(cold_empty_cache_rows),
+            "samples": cold_empty_cache_rows,
+        },
+        "memory": resident_report["memory"],
     }
-    if warm_cache_cold_rows:
-        report["cold_warm_cache"] = {
-            "summary": _summarize(warm_cache_cold_rows),
-            "samples": warm_cache_cold_rows,
-        }
     print(json.dumps(report, indent=2))
-    return 1 if synthd_after > synthd_before else 0
+    leaked = (
+        procs_after["synthd"] > procs_before["synthd"]
+        or procs_after["fari_ui"] > procs_before["fari_ui"]
+    )
+    return 1 if leaked else 0
 
 
 if __name__ == "__main__":

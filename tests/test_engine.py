@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -178,3 +179,93 @@ def test_a_cold_engine_never_imports_on_two_threads_at_once(synthesis_packages):
     assert list(engine.Engine().synthesize(request)) == []
     assert set(SYNTHESIS_PACKAGES) <= set(sys.modules)
     assert not synthesis_packages.overlapped
+
+
+def test_load_voice_prefers_readonly_memmap_for_nonempty_voice_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    root = engine.model_root()
+    (root / "voices").mkdir(parents=True)
+    voice_file = root / "voices" / "af_heart.bin"
+    voice_file.write_bytes(b"\x00" * (256 * 4))
+    monkeypatch.setitem(engine.DIGESTS, "voices/af_heart.bin", download.digest(voice_file))
+
+    calls = []
+
+    class FakeNumpy:
+        float32 = "float32"
+
+        @staticmethod
+        def memmap(path, dtype, mode):
+            calls.append(("memmap", path, mode))
+            return SimpleNamespace(reshape=lambda *shape: ("memmap_pack", shape))
+
+        @staticmethod
+        def fromfile(path, dtype):
+            calls.append(("fromfile", path))
+            return SimpleNamespace(reshape=lambda *shape: ("fromfile_pack", shape))
+
+    monkeypatch.setitem(sys.modules, "numpy", FakeNumpy)
+    pack = engine.load_voice("af_heart")
+    assert pack == ("memmap_pack", (-1, 1, 256))
+    assert calls == [("memmap", voice_file, "r")]
+
+
+def test_load_model_builds_and_reuses_external_data_mmap_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    root = engine.model_root()
+    (root / "onnx").mkdir(parents=True)
+    model_file = engine.model_path()
+    model_file.write_bytes(b"fake-onnx-model")
+    tok_file = root / engine.TOKENIZER
+    tok_file.write_text(json.dumps({"model": {"vocab": {"a": 1}}}), encoding="utf-8")
+    monkeypatch.setitem(engine.DIGESTS, engine.MODEL, download.digest(model_file))
+    monkeypatch.setitem(engine.DIGESTS, engine.TOKENIZER, download.digest(tok_file))
+
+    session_calls = []
+
+    class FakeGraphOpt:
+        ORT_DISABLE_ALL = 0
+        ORT_ENABLE_ALL = 99
+
+    class FakeSessionOptions:
+        def __init__(self):
+            self.graph_optimization_level = None
+            self.optimized_model_filepath = ""
+            self.log_severity_level = 2
+            self.entries = {}
+
+        def add_session_config_entry(self, key, value):
+            self.entries[key] = value
+
+    def fake_session(path, sess_options=None, providers=None):
+        session_calls.append((path, sess_options.graph_optimization_level if sess_options else None, dict(sess_options.entries) if sess_options else {}))
+        if sess_options and sess_options.optimized_model_filepath:
+            out_onnx = Path(sess_options.optimized_model_filepath)
+            out_onnx.write_bytes(b"opt-graph")
+            ext_name = sess_options.entries["session.optimized_model_external_initializers_file_name"]
+            out_onnx.with_name(ext_name).write_bytes(b"opt-weights")
+        return f"session:{Path(path).name}"
+
+    fake_ort = SimpleNamespace(
+        __version__="1.31.0",
+        GraphOptimizationLevel=FakeGraphOpt,
+        SessionOptions=FakeSessionOptions,
+        get_available_providers=lambda: ["CPUExecutionProvider"],
+        InferenceSession=fake_session,
+        disable_telemetry_events=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    # First call builds external-data cache then opens the mmap'd cached model.
+    sess1, vocab1 = engine.load_model("cpu")
+    assert vocab1 == {"a": 1}
+    assert sess1 == "session:model.onnx"
+    assert len(session_calls) == 2
+    assert session_calls[0][1] == FakeGraphOpt.ORT_ENABLE_ALL
+    assert session_calls[1][1] == FakeGraphOpt.ORT_DISABLE_ALL
+
+    # Second call reuses the cached external-data model directly without rebuilding.
+    sess2, _ = engine.load_model("cpu")
+    assert sess2 == "session:model.onnx"
+    assert len(session_calls) == 3
+    assert session_calls[2][1] == FakeGraphOpt.ORT_DISABLE_ALL

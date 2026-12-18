@@ -29,16 +29,16 @@ def settings(monkeypatch):
 
 
 def test_residency_defaults_and_overrides(settings, tmp_path, monkeypatch):
-    assert settings["daemon"]["idle_timeout"] == 600
+    assert settings["daemon"]["idle_timeout"] == 120
     built = synth.build(settings["speech"], settings["daemon"])
-    assert built.idle_timeout == synth.Synthesizer(built.voice, built.python).idle_timeout == 600
+    assert built.idle_timeout == synth.Synthesizer(built.voice, built.python).idle_timeout == 120
     calls = []
     monkeypatch.setattr(synthd, "serve", lambda path, idle, request: calls.append(idle))
     synthd.main(["--socket", str(tmp_path / "sock")])
-    assert calls == [600]
+    assert calls == [120]
     path = tmp_path / "config.toml"
-    path.write_text("[daemon]\nidle_timeout = 120.0\n")
-    assert config.load(path, {})[0]["daemon"]["idle_timeout"] == 120
+    path.write_text("[daemon]\nidle_timeout = 300.0\n")
+    assert config.load(path, {})[0]["daemon"]["idle_timeout"] == 300
     assert config.load(path, {"FARI_DAEMON_IDLE_TIMEOUT": "15"})[0]["daemon"]["idle_timeout"] == 15
 
 

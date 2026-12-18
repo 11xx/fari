@@ -162,10 +162,12 @@ def _serve(
                 for frame in engine.synthesize(request):
                     send_frame(connection, frame)
             except ConnectionError:
+                deadline = time.monotonic() + idle_timeout
                 continue
             except Exception as failure:  # reported, never fatal to the server
                 error = describe(failure)
             reply(connection, error)
+            deadline = time.monotonic() + idle_timeout
 
 
 def reply(connection: socket.socket, error: str | None) -> None:

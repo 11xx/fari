@@ -8,6 +8,8 @@ CFLAGS_BASE = -std=c11 -O2 -g -I. -isystem $(PREFIX)/include \
 CFLAGS_STRICT = $(CFLAGS_BASE) -Werror
 
 PKG_MPV_CFLAGS := $(shell pkg-config --cflags mpv)
+PKG_WL_CFLAGS := $(shell pkg-config --cflags wayland-client)
+PKG_WL_LIBS := $(shell pkg-config --libs wayland-client)
 PKG_USH_CFLAGS := $(shell PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig pkg-config --cflags umber-shell-host umber)
 PKG_USH_LIBS := $(shell PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig pkg-config --static --libs umber-shell-host umber)
 
@@ -19,8 +21,8 @@ build:
 	mkdir -p build
 
 build/fari-ui: pcm_stream.c pcm_stream.h ui_layout.c ui_layout.h fari_ui.c | build
-	$(CC) $(CFLAGS_STRICT) $(PKG_MPV_CFLAGS) $(PKG_USH_CFLAGS) pcm_stream.c ui_layout.c fari_ui.c \
-		-o $@ -Wl,--as-needed $(PKG_USH_LIBS) -lm -ldl -lpthread
+	$(CC) $(CFLAGS_STRICT) $(PKG_MPV_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) pcm_stream.c ui_layout.c fari_ui.c \
+		-o $@ -Wl,--as-needed $(PKG_USH_LIBS) $(PKG_WL_LIBS) -lm -ldl -lpthread
 
 build/test_gui: pcm_stream.c pcm_stream.h ui_layout.c ui_layout.h test_gui.c | build
 	$(CC) $(CFLAGS_STRICT) pcm_stream.c ui_layout.c test_gui.c -o $@ -lm -lpthread

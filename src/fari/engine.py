@@ -17,8 +17,11 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import platform
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -151,13 +154,179 @@ def providers(device: str) -> list[str]:
     return ["CPUExecutionProvider"]
 
 
+def _ort_cache_root() -> Path:
+    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return base / "fari" / "kokoro-ort"
+
+
+def _ort_cache_dir(device: str, ort_version: str) -> Path:
+    safe_ver = re.sub(r"[^A-Za-z0-9._-]+", "_", ort_version or "unknown")
+    safe_mach = re.sub(r"[^A-Za-z0-9._-]+", "_", platform.machine() or "unknown")
+    safe_dev = re.sub(r"[^A-Za-z0-9._-]+", "_", device or "cpu")
+    digest = DIGESTS.get(MODEL, MODEL_SHA256)[:16]
+    return _ort_cache_root() / f"{digest}-{safe_ver}-{safe_mach}-{safe_dev}"
+
+
+def _stat_fingerprint(path: Path) -> dict[str, int]:
+    st = path.stat()
+    return {
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "ctime_ns": st.st_ctime_ns,
+        "ino": st.st_ino,
+    }
+
+
+def _open_mmap_session(onnxruntime: Any, model_file: Path, provs: list[str]) -> Any:
+    opts = onnxruntime.SessionOptions()
+    opts.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+    return onnxruntime.InferenceSession(str(model_file), sess_options=opts, providers=provs)
+
+
+def _cached_mmap_model(onnxruntime: Any, source: Path, device: str, provs: list[str]) -> Any | None:
+    """Return an InferenceSession backed by an external-data ONNX cache so ORT mmaps weights."""
+    if os.environ.get("FARI_ORT_MMAP", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return None
+    if not (hasattr(onnxruntime, "SessionOptions") and hasattr(onnxruntime, "GraphOptimizationLevel")):
+        return None
+    if not source.is_file():
+        return None
+
+    ort_ver = str(getattr(onnxruntime, "__version__", "unknown"))
+    cache_dir = _ort_cache_dir(device, ort_ver)
+    cached_onnx = cache_dir / "model.onnx"
+    cached_data = cache_dir / "model.data"
+    meta_path = cache_dir / "meta.json"
+    expected_digest = DIGESTS[MODEL]
+
+    try:
+        src_fp = _stat_fingerprint(source)
+    except OSError:
+        return None
+
+    if cached_onnx.is_file() and cached_data.is_file() and meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if (
+                meta.get("schema") == 1
+                and meta.get("source") == str(source)
+                and meta.get("sha256") == expected_digest
+                and meta.get("ort_version") == ort_ver
+                and meta.get("device") == device
+                and meta.get("source_stat") == src_fp
+                and cached_onnx.stat().st_size == meta.get("onnx_size")
+                and cached_data.stat().st_size == meta.get("data_size")
+            ):
+                return _open_mmap_session(onnxruntime, cached_onnx, provs)
+        except Exception:
+            pass
+
+    # Cache miss or stale entry: verify source SHA-256 before exporting external-data cache.
+    verified(MODEL)
+    try:
+        cache_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".{cache_dir.name}-", dir=str(cache_dir.parent)))
+    except OSError:
+        return None
+
+    try:
+        stage_onnx = staging / "model.onnx"
+        stage_data = staging / "model.data"
+        build_opts = onnxruntime.SessionOptions()
+        build_opts.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if hasattr(build_opts, "log_severity_level"):
+            build_opts.log_severity_level = 3
+        build_opts.optimized_model_filepath = str(stage_onnx)
+        build_opts.add_session_config_entry("session.optimized_model_external_initializers_file_name", "model.data")
+        build_opts.add_session_config_entry("session.optimized_model_external_initializers_min_size_in_bytes", "1024")
+        builder = onnxruntime.InferenceSession(str(source), sess_options=build_opts, providers=provs)
+        del builder
+        try:
+            import ctypes
+
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+        if not (stage_onnx.is_file() and stage_data.is_file()):
+            shutil.rmtree(staging, ignore_errors=True)
+            return None
+        meta = {
+            "schema": 1,
+            "source": str(source),
+            "sha256": expected_digest,
+            "ort_version": ort_ver,
+            "device": device,
+            "source_stat": src_fp,
+            "onnx_size": stage_onnx.stat().st_size,
+            "data_size": stage_data.stat().st_size,
+        }
+        (staging / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        if cache_dir.exists():
+            shutil.rmtree(cache_dir, ignore_errors=True)
+        try:
+            os.replace(staging, cache_dir)
+        except OSError:
+            shutil.rmtree(staging, ignore_errors=True)
+            if not (cached_onnx.is_file() and cached_data.is_file()):
+                return None
+        return _open_mmap_session(onnxruntime, cached_onnx, provs)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        return None
+
+
+def _has_verified_cache_entry(source: Path, device: str, expected_digest: str) -> bool:
+    if os.environ.get("FARI_ORT_MMAP", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    if not source.is_file():
+        return False
+    root = _ort_cache_root()
+    if not root.is_dir():
+        return False
+    try:
+        src_fp = _stat_fingerprint(source)
+    except OSError:
+        return False
+    prefix = f"{expected_digest[:16]}-"
+    for entry in root.iterdir():
+        if not entry.is_dir() or not entry.name.startswith(prefix):
+            continue
+        cached_onnx = entry / "model.onnx"
+        cached_data = entry / "model.data"
+        meta_path = entry / "meta.json"
+        if not (cached_onnx.is_file() and cached_data.is_file() and meta_path.is_file()):
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if (
+                meta.get("schema") == 1
+                and meta.get("source") == str(source)
+                and meta.get("sha256") == expected_digest
+                and meta.get("device") == device
+                and meta.get("source_stat") == src_fp
+                and cached_onnx.stat().st_size == meta.get("onnx_size")
+                and cached_data.stat().st_size == meta.get("data_size")
+            ):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def load_model(device: str) -> tuple[Any, dict[str, int]]:
-    path = verified(MODEL)
+    source = model_path()
+    expected_digest = DIGESTS[MODEL]
+    if not _has_verified_cache_entry(source, device, expected_digest):
+        source = verified(MODEL)
     tokenizer = verified(TOKENIZER)
     onnxruntime = runtime()
+    provs = providers(device)
 
     vocab = json.loads(tokenizer.read_text(encoding="utf-8"))["model"]["vocab"]
-    session = onnxruntime.InferenceSession(str(path), providers=providers(device))
+    session = _cached_mmap_model(onnxruntime, source, device, provs)
+    if session is None:
+        path = verified(MODEL)
+        session = onnxruntime.InferenceSession(str(path), providers=provs)
     return session, vocab
 
 
@@ -196,13 +365,22 @@ def fetch_voice(name: str) -> Path:
 
 
 def load_voice(name: str) -> Any:
-    """One voice's style table, or the mean of several joined by commas."""
+    """One voice's style table, or the mean of several joined by commas.
+
+    Single voices stay file-backed via read-only ``numpy.memmap`` so reloads come
+    straight from the OS page cache without heap copies.
+    """
     import numpy as np
 
-    packs = [
-        np.fromfile(verified(voice_asset(voice)), dtype=np.float32).reshape(-1, 1, 256)
-        for voice in name.split(",")
-    ]
+    packs = []
+    use_memmap = hasattr(np, "memmap")
+    for voice in name.split(","):
+        path = verified(voice_asset(voice))
+        if use_memmap and path.stat().st_size > 0:
+            pack = np.memmap(path, dtype=np.float32, mode="r").reshape(-1, 1, 256)
+        else:
+            pack = np.fromfile(path, dtype=np.float32).reshape(-1, 1, 256)
+        packs.append(pack)
     return packs[0] if len(packs) == 1 else np.mean(np.stack(packs), axis=0)
 
 

@@ -7,16 +7,16 @@ voice and pronunciation cache stay in memory between requests from clients
 sharing the same runtime directory, including programs embedding the speech
 pipeline.
 
-The default idle period is ten minutes (600 seconds). A longer period keeps
-memory allocated between readings and avoids more cold starts. The client that
+The default idle period is two minutes (120 seconds). A longer period keeps
+memory allocated between readings and avoids more reloads. The client that
 starts the daemon sets its idle period. To change it for subsequent launches,
 set `daemon.idle_timeout` in the configuration file or export
-`FARI_DAEMON_IDLE_TIMEOUT`. For example, to release memory after two minutes
-of inactivity, use the following setting.
+`FARI_DAEMON_IDLE_TIMEOUT`. For example, to keep the model resident for five
+minutes of inactivity, use the following setting.
 
 ```toml
 [daemon]
-idle_timeout = 120.0
+idle_timeout = 300.0
 ```
 
 Use `fari daemon status` to find the socket and log. A listening socket accepts

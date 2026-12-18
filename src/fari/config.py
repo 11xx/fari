@@ -14,7 +14,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-DEFAULT_IDLE_TIMEOUT = 600.0
+DEFAULT_IDLE_TIMEOUT = 120.0
 
 DEFAULTS: dict[str, dict[str, Any]] = {
     "prep": {

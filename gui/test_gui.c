@@ -971,6 +971,55 @@ static void test_resident_wake_and_stale_socket_recovery(void) {
     rmdir(rt_root);
 }
 
+static void test_resident_hidden_startup_does_not_wake_existing(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+
+    char rt_root[] = "/tmp/fari-s3-hid-XXXXXX";
+    assert(mkdtemp(rt_root) != NULL);
+    char rt_fari[64];
+    char ui_sock[96];
+    snprintf(rt_fari, sizeof rt_fari, "%s/fari", rt_root);
+    assert(mkdir(rt_fari, 0700) == 0);
+    snprintf(ui_sock, sizeof ui_sock, "%s/ui.sock", rt_fari);
+
+    int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(srv >= 0);
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", ui_sock);
+    assert(bind(srv, (struct sockaddr *)&addr, sizeof addr) == 0);
+    assert(listen(srv, 4) == 0);
+
+    mock_wake_server ms = {.srv_fd = srv};
+    pthread_t th;
+    assert(pthread_create(&th, NULL, mock_wake_server_thread, &ms) == 0);
+
+    /* A duplicate `--mode resident --hidden` sends status (never open) and exits 0. */
+    pid_t dup_pid = fork();
+    assert(dup_pid >= 0);
+    if (dup_pid == 0) {
+        setenv("XDG_RUNTIME_DIR", rt_root, 1);
+        setenv("WAYLAND_DISPLAY", "", 1);
+        execl(bin, bin, "--mode", "resident", "--hidden", (char *)NULL);
+        _exit(127);
+    }
+    int wstatus = 0;
+    assert(waitpid(dup_pid, &wstatus, 0) == dup_pid);
+    pthread_join(th, NULL);
+    close(srv);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    assert(ms.accepted);
+    assert(strstr(ms.received, "\"verb\":\"status\"") != NULL);
+    assert(strstr(ms.received, "\"verb\":\"open\"") == NULL);
+
+    unlink(ui_sock);
+    rmdir(rt_fari);
+    rmdir(rt_root);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
@@ -983,6 +1032,7 @@ int main(void) {
     test_live_supervised_job_failure_and_back_restore();
     test_catalog_cache_load_without_python();
     test_resident_wake_and_stale_socket_recovery();
+    test_resident_hidden_startup_does_not_wake_existing();
     puts("test_gui: OK");
     return 0;
 }

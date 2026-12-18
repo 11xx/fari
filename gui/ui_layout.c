@@ -4,10 +4,12 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1066,27 +1068,50 @@ bool fari_catalog_load_file(const char *path, fari_route_catalog *out) {
     if (path == NULL || path[0] == '\0' || out == NULL) {
         return false;
     }
-    FILE *fp = fopen(path, "r");
-    if (fp == NULL) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
         return false;
     }
-    if (fseek(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
+    struct stat st = {0};
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 2L * 1024L * 1024L) {
+        close(fd);
         return false;
     }
-    long sz = ftell(fp);
-    if (sz <= 0 || sz > 2L * 1024L * 1024L) {
-        fclose(fp);
+    size_t sz = (size_t)st.st_size;
+    long page_sz = sysconf(_SC_PAGESIZE);
+    /* Prefer read-only mmap from page cache when a trailing zero byte sits inside the last page. */
+    if (page_sz > 0 && (sz % (size_t)page_sz) != 0U) {
+        void *mapped = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (mapped != MAP_FAILED) {
+            bool ok = fari_catalog_parse_json((const char *)mapped, out);
+            munmap(mapped, sz);
+            return ok;
+        }
         return false;
     }
-    rewind(fp);
-    char *buf = malloc((size_t)sz + 1U);
+    char *buf = malloc(sz + 1U);
     if (buf == NULL) {
-        fclose(fp);
+        close(fd);
         return false;
     }
-    size_t got = fread(buf, 1U, (size_t)sz, fp);
-    fclose(fp);
+    size_t got = 0U;
+    while (got < sz) {
+        ssize_t r = read(fd, buf + got, sz - got);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            free(buf);
+            close(fd);
+            return false;
+        }
+        if (r == 0) {
+            break;
+        }
+        got += (size_t)r;
+    }
+    close(fd);
     buf[got] = '\0';
     bool ok = fari_catalog_parse_json(buf, out);
     free(buf);

@@ -1,5 +1,4 @@
 #define _GNU_SOURCE
-#define VK_USE_PLATFORM_WAYLAND_KHR
 
 #include "pcm_stream.h"
 #include "ui_layout.h"
@@ -9,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <malloc.h>
 #include <math.h>
 #include <mpv/client.h>
 #include <mpv/stream_cb.h>
@@ -21,6 +21,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -31,8 +32,9 @@
 #include <umber-shell/layer.h>
 #include <umber-shell/plat.h>
 #include <umber.h>
-#include <umber_vulkan.h>
+#include <umber/cpu.h>
 #include <unistd.h>
+#include <wayland-client.h>
 
 #if !defined(MPV_CLIENT_API_VERSION) || MPV_CLIENT_API_VERSION < MPV_MAKE_VERSION(2, 0)
 #error "libmpv >= 2.0 (stream_cb.h) is required to build fari-ui"
@@ -188,6 +190,35 @@ typedef struct open_trace {
     uint64_t surface_ns;
 } open_trace;
 
+typedef struct shm_slot {
+    struct wl_shm_pool *pool;
+    struct wl_buffer *buf;
+    uint32_t *pixels;
+    size_t byte_size;
+    int fd;
+    uint32_t w;
+    uint32_t h;
+    bool busy;
+    bool retired;
+    struct shm_slot *next;
+} shm_slot;
+
+typedef struct shm_surface {
+    shm_slot *slots[2];
+    shm_slot *retired_head;
+    uint8_t *rgba;
+    size_t rgba_cap;
+    uint32_t pixel_w;
+    uint32_t pixel_h;
+} shm_surface;
+
+typedef struct cached_font_list {
+    umber_face faces[UMBER_MAX_FACES];
+    char paths[UMBER_MAX_FACES][512];
+    size_t count;
+    bool loaded;
+} cached_font_list;
+
 typedef struct player_app {
     /* Audio / playback state (lazy: only active when PCM stream is loaded) */
     pcm_stream stream;
@@ -217,10 +248,12 @@ typedef struct player_app {
     bool dropdown_open;
     size_t dropdown_scroll;
     bool daemon_warmed;
+    bool need_daemon_warm;
 
     /* Lifecycle & playback controls */
     bool overlay_mode;
     bool resident_mode;
+    bool start_hidden;
     bool mapped;
     bool explicit_speed;
     bool explicit_theme;
@@ -283,14 +316,15 @@ typedef struct player_app {
     bool needs_redraw;
     bool frame_requested;
 
-    /* Wayland layer-shell + umber renderer */
+    /* Wayland layer-shell + wl_shm + umber_cpu renderer */
     ush_layer *layer;
     ush_layer_surface *surface;
-    umber_backend *backend;
+    struct wl_registry *wl_registry;
+    struct wl_shm *wl_shm;
+    shm_surface shm;
+    umber_cpu *cpu;
     umber *graphics;
-    umber_target *target;
-    ush_font_set fonts;
-    bool fonts_loaded;
+    cached_font_list font_cache;
     uint32_t drawn_scale;
     uint32_t drawn_w;
     uint32_t drawn_h;
@@ -945,7 +979,11 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
         ush_text_area_set_focused(app->editor, next_mode == FARI_MODE_COMPOSE, mono_ms());
     }
     if (next_mode == FARI_MODE_COMPOSE) {
-        maybe_warm_kokoro_daemon(app);
+        if (app->overlay_mode && app->layer != NULL) {
+            app->need_daemon_warm = true;
+        } else {
+            maybe_warm_kokoro_daemon(app);
+        }
     }
     app->needs_redraw = true;
 }
@@ -1747,7 +1785,7 @@ static void handle_open_or_customize_ipc(player_app *app, const char *req, fari_
     if (was_mapped || app->layer == NULL) {
         morph_to_mode(app, target_mode);
     } else if (target_mode == FARI_MODE_COMPOSE) {
-        maybe_warm_kokoro_daemon(app);
+        app->need_daemon_warm = true;
     }
     app->needs_redraw = true;
 }
@@ -1844,10 +1882,14 @@ static void handle_ipc_client(player_app *app, int fd) {
     const char *prep_be = active_prep_backend(app);
     uint32_t scale_num =
         (app->surface != NULL) ? ush_layer_surface_scale_num(app->surface) : (uint32_t)USH_LAYER_SCALE_UNIT;
-    int tpw = 0;
-    int tph = 0;
-    if (app->target != NULL) {
-        umber_target_size(app->target, &tpw, &tph);
+    int tpw = (int)app->shm.pixel_w;
+    int tph = (int)app->shm.pixel_h;
+    if ((tpw == 0 || tph == 0) && app->surface != NULL) {
+        uint32_t spw = 0U;
+        uint32_t sph = 0U;
+        ush_layer_surface_pixel_size(app->surface, &spw, &sph);
+        tpw = (int)spw;
+        tph = (int)sph;
     }
     char esc_stage[128] = "";
     char esc_err_cls[128] = "";
@@ -3285,53 +3327,477 @@ static void draw_customize_ui(player_app *app, draw_ctx *d, float w, float h) {
                      th->text_rgba, th->border_rgba, app->hover_hit.kind == FARI_HIT_BTN_RESET_DEFAULTS);
 }
 
-static bool init_overlay_backend(player_app *app) {
-    char why[256] = "";
-    if (!umber_vulkan_load(why, sizeof why)) {
-        return false;
-    }
-    if (ush_layer_open(NULL, &app->layer) != USH_OK || ush_layer_roundtrip(app->layer) != USH_OK) {
-        return false;
-    }
-    if (!ush_layer_has_shell(app->layer)) {
-        return false;
-    }
-    char cache_dir[512] = "";
-    const char *pipeline_cache = NULL;
-    if (resolve_cache_path(cache_dir, sizeof cache_dir, "/umber") && mkdir_p_mode(cache_dir, 0700)) {
-        pipeline_cache = cache_dir;
-    }
-    const char *const exts[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
-    const umber_vulkan_options vk_opts = {
-        .frames_in_flight = 2,
-        .cpu_retry = true,
-        .instance_extensions = exts,
-        .instance_extension_count = 2,
-        .pipeline_cache_dir = pipeline_cache,
-    };
-    app->backend = umber_vulkan_open(&vk_opts, why, sizeof why);
-    if (app->backend == NULL) {
-        return false;
-    }
-    app->trace.vulkan_ns = mono_ns();
+/* --- Wayland wl_shm double-buffered surface + cached out-of-process font list --- */
 
+static void on_shm_buffer_release(void *data, struct wl_buffer *buf) {
+    (void)buf;
+    shm_slot *slot = data;
+    slot->busy = false;
+}
+
+static const struct wl_buffer_listener g_shm_buffer_listener = {
+    .release = on_shm_buffer_release,
+};
+
+static void on_wl_registry_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface,
+                                  uint32_t ver) {
+    player_app *app = data;
+    if (app->wl_shm == NULL && strcmp(iface, wl_shm_interface.name) == 0) {
+        uint32_t bind_ver = (ver < 1U) ? ver : 1U;
+        app->wl_shm = wl_registry_bind(reg, name, &wl_shm_interface, bind_ver);
+    }
+}
+
+static void on_wl_registry_remove(void *data, struct wl_registry *reg, uint32_t name) {
+    (void)data;
+    (void)reg;
+    (void)name;
+}
+
+static const struct wl_registry_listener g_wl_registry_listener = {
+    .global = on_wl_registry_global,
+    .global_remove = on_wl_registry_remove,
+};
+
+static void shm_slot_destroy(shm_slot *slot) {
+    if (slot == NULL) {
+        return;
+    }
+    if (slot->buf != NULL) {
+        wl_buffer_destroy(slot->buf);
+    }
+    if (slot->pool != NULL) {
+        wl_shm_pool_destroy(slot->pool);
+    }
+    if (slot->pixels != NULL && slot->byte_size > 0U) {
+        munmap(slot->pixels, slot->byte_size);
+    }
+    if (slot->fd >= 0) {
+        close(slot->fd);
+    }
+    free(slot);
+}
+
+static shm_slot *shm_slot_create(struct wl_shm *shm, uint32_t w, uint32_t h) {
+    if (shm == NULL || w == 0U || h == 0U || w > 8192U || h > 8192U) {
+        return NULL;
+    }
+    size_t stride = (size_t)w * 4U;
+    size_t byte_size = stride * (size_t)h;
+    int fd = memfd_create("fari-ui-shm", MFD_CLOEXEC);
+    if (fd < 0) {
+        return NULL;
+    }
+    if (ftruncate(fd, (off_t)byte_size) != 0) {
+        close(fd);
+        return NULL;
+    }
+    void *mapped = mmap(NULL, byte_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mapped == MAP_FAILED) {
+        close(fd);
+        return NULL;
+    }
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)byte_size);
+    if (pool == NULL) {
+        munmap(mapped, byte_size);
+        close(fd);
+        return NULL;
+    }
+    struct wl_buffer *buf =
+        wl_shm_pool_create_buffer(pool, 0, (int32_t)w, (int32_t)h, (int32_t)stride, WL_SHM_FORMAT_ARGB8888);
+    if (buf == NULL) {
+        wl_shm_pool_destroy(pool);
+        munmap(mapped, byte_size);
+        close(fd);
+        return NULL;
+    }
+    shm_slot *slot = calloc(1U, sizeof *slot);
+    if (slot == NULL) {
+        wl_buffer_destroy(buf);
+        wl_shm_pool_destroy(pool);
+        munmap(mapped, byte_size);
+        close(fd);
+        return NULL;
+    }
+    slot->pool = pool;
+    slot->buf = buf;
+    slot->pixels = mapped;
+    slot->byte_size = byte_size;
+    slot->fd = fd;
+    slot->w = w;
+    slot->h = h;
+    wl_buffer_add_listener(buf, &g_shm_buffer_listener, slot);
+    return slot;
+}
+
+static void shm_surface_reap_retired(shm_surface *s) {
+    shm_slot **pp = &s->retired_head;
+    while (*pp != NULL) {
+        shm_slot *cur = *pp;
+        if (!cur->busy) {
+            *pp = cur->next;
+            shm_slot_destroy(cur);
+        } else {
+            pp = &cur->next;
+        }
+    }
+}
+
+static void shm_surface_deinit(shm_surface *s) {
+    for (size_t i = 0U; i < 2U; ++i) {
+        shm_slot_destroy(s->slots[i]);
+        s->slots[i] = NULL;
+    }
+    shm_slot *cur = s->retired_head;
+    while (cur != NULL) {
+        shm_slot *next = cur->next;
+        shm_slot_destroy(cur);
+        cur = next;
+    }
+    s->retired_head = NULL;
+    free(s->rgba);
+    s->rgba = NULL;
+    s->rgba_cap = 0U;
+    s->pixel_w = 0U;
+    s->pixel_h = 0U;
+}
+
+static shm_slot *shm_surface_acquire(shm_surface *s, struct wl_shm *shm, uint32_t w, uint32_t h) {
+    shm_surface_reap_retired(s);
+    for (size_t i = 0U; i < 2U; ++i) {
+        shm_slot *cur = s->slots[i];
+        if (cur != NULL && !cur->busy) {
+            if (cur->w == w && cur->h == h) {
+                return cur;
+            }
+            shm_slot_destroy(cur);
+            s->slots[i] = shm_slot_create(shm, w, h);
+            return s->slots[i];
+        }
+    }
+    for (size_t i = 0U; i < 2U; ++i) {
+        if (s->slots[i] == NULL) {
+            s->slots[i] = shm_slot_create(shm, w, h);
+            return s->slots[i];
+        }
+    }
+    /* Both slots are still busy (e.g. rapid resize/morph): retire slot 0 once released and allocate fresh. */
+    shm_slot *old = s->slots[0];
+    old->retired = true;
+    old->next = s->retired_head;
+    s->retired_head = old;
+    s->slots[0] = shm_slot_create(shm, w, h);
+    return s->slots[0];
+}
+
+static void rgba_to_premul_argb8888(const uint8_t *src, uint32_t *dst, size_t count) {
+    for (size_t i = 0U; i < count; ++i) {
+        uint32_t r = src[i * 4U + 0U];
+        uint32_t g = src[i * 4U + 1U];
+        uint32_t b = src[i * 4U + 2U];
+        uint32_t a = src[i * 4U + 3U];
+        if (a == 255U) {
+            dst[i] = (UINT32_C(255) << 24U) | (r << 16U) | (g << 8U) | b;
+        } else if (a == 0U) {
+            dst[i] = 0U;
+        } else {
+            uint32_t rp = (r * a + 127U) / 255U;
+            uint32_t gp = (g * a + 127U) / 255U;
+            uint32_t bp = (b * a + 127U) / 255U;
+            dst[i] = (a << 24U) | (rp << 16U) | (gp << 8U) | bp;
+        }
+    }
+}
+
+static bool parse_font_cache_text(const char *buf, size_t len, cached_font_list *out) {
+    static const char header[] = "FARI_FONTS_V1\n";
+    size_t hlen = sizeof header - 1U;
+    if (buf == NULL || len <= hlen || memcmp(buf, header, hlen) != 0) {
+        return false;
+    }
+    out->count = 0U;
+    out->loaded = false;
+    bool has_sans = false;
+    const char *p = buf + hlen;
+    const char *end = buf + len;
+    while (p < end && out->count < (size_t)UMBER_MAX_FACES) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t llen = (nl != NULL) ? (size_t)(nl - p) : (size_t)(end - p);
+        if (llen > 0U && llen < 600U) {
+            char line[600];
+            memcpy(line, p, llen);
+            line[llen] = '\0';
+            int fam = 0;
+            int wt = 400;
+            int grp = 0;
+            long idx = 0L;
+            int path_off = 0;
+            if (sscanf(line, "%d\t%d\t%d\t%ld\t%n", &fam, &wt, &grp, &idx, &path_off) == 4 && path_off > 0) {
+                const char *fpath = line + path_off;
+                size_t flen = strlen(fpath);
+                if (flen > 0U && flen < sizeof out->paths[0] && access(fpath, R_OK) == 0) {
+                    size_t slot = out->count;
+                    memcpy(out->paths[slot], fpath, flen + 1U);
+                    out->faces[slot] = (umber_face){
+                        .path = out->paths[slot],
+                        .index = idx,
+                        .weight = wt,
+                        .family = fam,
+                        .group = grp,
+                    };
+                    if (fam == (int)USH_FONT_FAMILY_SANS) {
+                        has_sans = true;
+                    }
+                    out->count += 1U;
+                } else {
+                    /* A cached font file disappeared; force fresh discovery. */
+                    out->count = 0U;
+                    return false;
+                }
+            }
+        }
+        if (nl == NULL) {
+            break;
+        }
+        p = nl + 1;
+    }
+    if (out->count == 0U || !has_sans) {
+        out->count = 0U;
+        return false;
+    }
+    out->loaded = true;
+    return true;
+}
+
+static bool load_font_cache_file(const char *path, cached_font_list *out) {
+    if (path == NULL || path[0] == '\0') {
+        return false;
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st = {0};
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 256L * 1024L) {
+        close(fd);
+        return false;
+    }
+    size_t sz = (size_t)st.st_size;
+    void *mapped = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED) {
+        return false;
+    }
+    bool ok = parse_font_cache_text((const char *)mapped, sz, out);
+    munmap(mapped, sz);
+    return ok;
+}
+
+static size_t format_font_set_text(const ush_font_set *fset, char *buf, size_t cap) {
+    size_t pos = 0U;
+    int n = snprintf(buf, cap, "FARI_FONTS_V1\n");
+    if (n <= 0 || (size_t)n >= cap) {
+        return 0U;
+    }
+    pos = (size_t)n;
+    for (size_t i = 0U; i < fset->count && i < (size_t)UMBER_MAX_FACES; ++i) {
+        const umber_face *f = &fset->faces[i];
+        if (f->path == NULL || f->path[0] == '\0') {
+            continue;
+        }
+        n = snprintf(buf + pos, cap - pos, "%d\t%d\t%d\t%ld\t%s\n", f->family, f->weight, f->group, f->index, f->path);
+        if (n <= 0 || pos + (size_t)n >= cap) {
+            break;
+        }
+        pos += (size_t)n;
+    }
+    return pos;
+}
+
+static void save_font_cache_atomic(const char *cache_path, const char *data, size_t len) {
+    if (cache_path == NULL || cache_path[0] == '\0' || data == NULL || len == 0U) {
+        return;
+    }
+    char dir[512];
+    if (!resolve_cache_path(dir, sizeof dir, "") || !mkdir_p_mode(dir, 0700)) {
+        return;
+    }
+    char tmp_path[560];
+    int tn = snprintf(tmp_path, sizeof tmp_path, "%s.%d.tmp", cache_path, (int)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof tmp_path) {
+        return;
+    }
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return;
+    }
+    bool ok = write_all_fd(fd, data, len);
+    close(fd);
+    if (ok) {
+        (void)rename(tmp_path, cache_path);
+    } else {
+        unlink(tmp_path);
+    }
+}
+
+/* Runs Fontconfig discovery in a short-lived child so libfontconfig's heap never bloats the resident process. */
+static bool discover_fonts_out_of_process(const char *cache_path, cached_font_list *out) {
+    int pfd[2] = {-1, -1};
+    if (pipe2(pfd, O_CLOEXEC) != 0) {
+        return false;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        ush_font_discover_config fcfg = {
+            .sans_family = "sans-serif",
+            .mono_family = "monospace",
+            .group = 0,
+        };
+        ush_font_set fset = {0};
+        if (ush_fonts_discover(&fcfg, &fset) == USH_OK && fset.count > 0U) {
+            char *buf = malloc(65536U);
+            if (buf != NULL) {
+                size_t len = format_font_set_text(&fset, buf, 65536U);
+                if (len > 0U) {
+                    save_font_cache_atomic(cache_path, buf, len);
+                    (void)write_all_fd(pfd[1], buf, len);
+                }
+                free(buf);
+            }
+            ush_font_set_deinit(&fset);
+        }
+        close(pfd[1]);
+        _exit(0);
+    }
+    close(pfd[1]);
+    char buf[65536];
+    size_t len = 0U;
+    while (len + 1U < sizeof buf) {
+        ssize_t r = read(pfd[0], buf + len, sizeof buf - 1U - len);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (r == 0) {
+            break;
+        }
+        len += (size_t)r;
+    }
+    close(pfd[0]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    return len > 0U && parse_font_cache_text(buf, len, out);
+}
+
+static bool ensure_font_list(cached_font_list *fc) {
+    if (fc->loaded) {
+        return true;
+    }
+    char cache_path[512] = "";
+    bool has_cache_path = resolve_cache_path(cache_path, sizeof cache_path, "/fonts.cache");
+    if (has_cache_path && load_font_cache_file(cache_path, fc)) {
+        return true;
+    }
+    if (discover_fonts_out_of_process(has_cache_path ? cache_path : NULL, fc)) {
+        return true;
+    }
+    /* Fallback to in-process discovery only if fork failed. */
     ush_font_discover_config fcfg = {
         .sans_family = "sans-serif",
         .mono_family = "monospace",
         .group = 0,
     };
-    if (ush_fonts_discover(&fcfg, &app->fonts) == USH_OK && app->fonts.count > 0U) {
-        app->fonts_loaded = true;
-        app->graphics = umber_open(app->backend, app->fonts.faces, (int)app->fonts.count, why, sizeof why);
+    ush_font_set fset = {0};
+    if (ush_fonts_discover(&fcfg, &fset) == USH_OK && fset.count > 0U) {
+        char buf[65536];
+        size_t len = format_font_set_text(&fset, buf, sizeof buf);
+        ush_font_set_deinit(&fset);
+        if (len > 0U) {
+            if (has_cache_path) {
+                save_font_cache_atomic(cache_path, buf, len);
+            }
+            return parse_font_cache_text(buf, len, fc);
+        }
+    }
+    return false;
+}
+
+static bool ensure_renderer_ready(player_app *app) {
+    if (app->cpu != NULL && app->graphics != NULL) {
+        return true;
+    }
+    (void)ensure_font_list(&app->font_cache);
+    const umber_face *faces = (app->font_cache.count > 0U) ? app->font_cache.faces : NULL;
+    int face_count = (int)app->font_cache.count;
+    char why[256] = "";
+    if (app->cpu == NULL) {
+        app->cpu = umber_cpu_open(faces, face_count, why, sizeof why);
+        if (app->cpu == NULL && faces != NULL) {
+            app->cpu = umber_cpu_open(NULL, 0, why, sizeof why);
+        }
+        if (app->cpu == NULL) {
+            return false;
+        }
+        umber_cpu_set_text_quarter(app->cpu, true);
     }
     if (app->graphics == NULL) {
-        app->graphics = umber_open(app->backend, NULL, 0, why, sizeof why);
+        app->graphics = umber_open(NULL, faces, face_count, why, sizeof why);
+        if (app->graphics == NULL && faces != NULL) {
+            app->graphics = umber_open(NULL, NULL, 0, why, sizeof why);
+        }
+        if (app->graphics == NULL) {
+            umber_cpu_close(app->cpu);
+            app->cpu = NULL;
+            return false;
+        }
+        umber_set_text_quarter(app->graphics, true);
     }
-    if (app->graphics == NULL) {
+    if (app->trace.pending && app->trace.fonts_ns == 0U) {
+        app->trace.fonts_ns = mono_ns();
+    }
+    return true;
+}
+
+static void shed_renderer_resources(player_app *app) {
+    shm_surface_deinit(&app->shm);
+    umber_cpu_close(app->cpu);
+    app->cpu = NULL;
+    umber_close(app->graphics);
+    app->graphics = NULL;
+    (void)malloc_trim(0);
+}
+
+static bool init_overlay_backend(player_app *app) {
+    if (ush_layer_open(NULL, &app->layer) != USH_OK || ush_layer_roundtrip(app->layer) != USH_OK) {
         return false;
     }
-    umber_set_text_quarter(app->graphics, true);
-    app->trace.fonts_ns = mono_ns();
+    if (!ush_layer_has_shell(app->layer) || !ush_layer_has_shm(app->layer)) {
+        return false;
+    }
+    struct wl_display *dpy = ush_layer_wl_display(app->layer);
+    if (dpy == NULL) {
+        return false;
+    }
+    app->wl_registry = wl_display_get_registry(dpy);
+    if (app->wl_registry == NULL) {
+        return false;
+    }
+    wl_registry_add_listener(app->wl_registry, &g_wl_registry_listener, app);
+    if (wl_display_roundtrip(dpy) < 0 || app->wl_shm == NULL) {
+        return false;
+    }
+    app->trace.vulkan_ns = mono_ns();
+
+    (void)ensure_font_list(&app->font_cache);
 
     if (ush_portal_open(&app->portal) == USH_OK && app->portal != NULL) {
         ush_portal_appearance pa = {0};
@@ -3352,6 +3818,9 @@ static bool show_overlay_surface(player_app *app, bool reload_state) {
         return false;
     }
     if (app->surface != NULL) {
+        if (!ensure_renderer_ready(app)) {
+            return false;
+        }
         app->mapped = true;
         app->needs_redraw = true;
         return true;
@@ -3393,6 +3862,13 @@ static bool show_overlay_surface(player_app *app, bool reload_state) {
     if (ush_layer_surface_open(app->layer, &scfg, &app->surface) != USH_OK) {
         return false;
     }
+    /* Flush layer-surface request so compositor configure runs in parallel with FreeType/HarfBuzz init. */
+    (void)ush_layer_flush(app->layer);
+    if (!ensure_renderer_ready(app)) {
+        ush_layer_surface_close(app->surface);
+        app->surface = NULL;
+        return false;
+    }
     if (ush_layer_roundtrip(app->layer) != USH_OK) {
         ush_layer_surface_close(app->surface);
         app->surface = NULL;
@@ -3418,23 +3894,30 @@ static bool show_overlay_surface(player_app *app, bool reload_state) {
 }
 
 static void hide_overlay_surface(player_app *app) {
+    if (!app->mapped && app->surface == NULL && app->cpu == NULL && app->graphics == NULL && !app->has_audio &&
+        app->job.pid <= 0) {
+        return;
+    }
     persist_ui_state(app);
     stop_supervised_job(app);
+    stop_catalog_refresh(app);
     teardown_playback_pipeline(app);
+    unload_mpv(&app->mpv_lib);
     app->job.state = FARI_JOB_IDLE;
     app->job.error_class[0] = '\0';
     app->job.error_msg[0] = '\0';
     if (app->surface != NULL) {
         ush_layer_surface_cancel_frame(app->surface);
     }
-    umber_target_close(app->target);
-    app->target = NULL;
     ush_layer_surface_close(app->surface);
     app->surface = NULL;
     if (app->layer != NULL) {
         (void)ush_layer_flush(app->layer);
     }
+    shed_renderer_resources(app);
     app->mapped = false;
+    app->daemon_warmed = false;
+    app->need_daemon_warm = false;
     app->drawn_scale = 0U;
     app->drawn_w = 0U;
     app->drawn_h = 0U;
@@ -3524,7 +4007,7 @@ static bool surface_needs_geometry_sync(player_app *app) {
     ush_layer_surface_logical_size(app->surface, &srv_w, &srv_h);
     uint32_t log_w = (srv_w > 0U) ? srv_w : app->geom.width;
     uint32_t log_h = (srv_h > 0U) ? srv_h : app->geom.height;
-    return app->target == NULL || scale != app->drawn_scale || log_w != app->drawn_w || log_h != app->drawn_h;
+    return app->cpu == NULL || scale != app->drawn_scale || log_w != app->drawn_w || log_h != app->drawn_h;
 }
 
 static bool playback_visual_changed(player_app *app) {
@@ -3558,6 +4041,10 @@ static void draw_overlay_frame(player_app *app) {
         app->needs_redraw = true;
     }
 
+    if (!ensure_renderer_ready(app)) {
+        return;
+    }
+
     uint32_t scale = ush_layer_surface_scale_num(app->surface);
     uint32_t log_w = app->geom.width;
     uint32_t log_h = app->geom.height;
@@ -3569,26 +4056,19 @@ static void draw_overlay_frame(player_app *app) {
         log_h = srv_h;
     }
 
-    bool scale_changed = (scale != app->drawn_scale);
-    if (app->target == NULL) {
-        if (ush_layer_surface_open_umber_target(app->surface, app->backend, true, false, scale, &app->target) !=
-            USH_OK) {
-            return;
-        }
-        app->drawn_scale = scale;
-        app->drawn_w = log_w;
-        app->drawn_h = log_h;
-        scale_changed = true;
-    } else if (scale != app->drawn_scale || log_w != app->drawn_w || log_h != app->drawn_h) {
-        (void)ush_layer_surface_resize_umber_target(app->surface, app->target, scale);
-        app->drawn_scale = scale;
-        app->drawn_w = log_w;
-        app->drawn_h = log_h;
+    uint32_t target_pw_u = ush_layer_scale_pixels(log_w, scale);
+    uint32_t target_ph_u = ush_layer_scale_pixels(log_h, scale);
+    if (target_pw_u == 0U || target_ph_u == 0U) {
+        return;
     }
 
-    int target_pw = 0;
-    int target_ph = 0;
-    umber_target_size(app->target, &target_pw, &target_ph);
+    bool scale_changed = (app->drawn_scale == 0U || scale != app->drawn_scale);
+    app->drawn_scale = scale;
+    app->drawn_w = log_w;
+    app->drawn_h = log_h;
+
+    int target_pw = (int)target_pw_u;
+    int target_ph = (int)target_ph_u;
     float scale_x = (target_pw > 0 && log_w > 0U) ? ((float)target_pw / (float)log_w)
                                                   : ((float)scale / (float)USH_LAYER_SCALE_UNIT);
     float scale_y = (target_ph > 0 && log_h > 0U) ? ((float)target_ph / (float)log_h)
@@ -3638,6 +4118,20 @@ static void draw_overlay_frame(player_app *app) {
         push_fill(&d, grip, 2.0f, blend_alpha(app->theme.muted_rgba, 110U), 0U);
     }
 
+    size_t rgba_need = (size_t)target_pw_u * (size_t)target_ph_u * 4U;
+    if (rgba_need > app->shm.rgba_cap) {
+        uint8_t *grown = realloc(app->shm.rgba, rgba_need);
+        if (grown == NULL) {
+            return;
+        }
+        app->shm.rgba = grown;
+        app->shm.rgba_cap = rgba_need;
+    }
+    shm_slot *slot = shm_surface_acquire(&app->shm, app->wl_shm, target_pw_u, target_ph_u);
+    if (slot == NULL) {
+        return;
+    }
+
     umber_frame frame = {
         .commands = d.cmds,
         .count = d.count,
@@ -3645,21 +4139,33 @@ static void draw_overlay_frame(player_app *app) {
         .clip_count = d.clip_count,
         .clear = 0x00000000U,
     };
-    (void)umber_draw(app->graphics, app->target, &frame, NULL);
-    bool presented = (umber_vulkan_window_presented(app->target) != 0);
-    if (umber_vulkan_surface_lost(app->target)) {
-        umber_target_close(app->target);
-        app->target = NULL;
-        if (umber_backend_lost(app->backend)) {
-            app->quit = true;
-            return;
+    bool presented = false;
+    if (umber_cpu_draw(app->cpu, &frame, app->shm.rgba, target_pw, target_ph)) {
+        rgba_to_premul_argb8888(app->shm.rgba, slot->pixels, (size_t)target_pw_u * (size_t)target_ph_u);
+        struct wl_surface *wl_surf = ush_layer_surface_wl_surface(app->surface);
+        if (wl_surf != NULL) {
+            (void)ush_layer_surface_apply_buffer_scale(app->surface, scale);
+            wl_surface_attach(wl_surf, slot->buf, 0, 0);
+            if (wl_surface_get_version(wl_surf) >= 4U) {
+                wl_surface_damage_buffer(wl_surf, 0, 0, target_pw, target_ph);
+            } else {
+                wl_surface_damage(wl_surf, 0, 0, (int32_t)log_w, (int32_t)log_h);
+            }
+            wl_surface_commit(wl_surf);
+            (void)ush_layer_flush(app->layer);
+            slot->busy = true;
+            app->shm.pixel_w = target_pw_u;
+            app->shm.pixel_h = target_ph_u;
+            presented = true;
         }
-        app->needs_redraw = true;
-        return;
     }
     if (presented && app->trace.pending && app->trace.log_path != NULL) {
         log_first_frame(&app->trace, app->mode);
         app->trace.pending = false;
+    }
+    if (presented && app->need_daemon_warm) {
+        app->need_daemon_warm = false;
+        maybe_warm_kokoro_daemon(app);
     }
     uint64_t now_ms = mono_ms();
     if (presented && (!app->refresh.started_once || (now_ms - app->last_catalog_refresh_ms) >= 30000U)) {
@@ -3676,36 +4182,28 @@ static void draw_overlay_frame(player_app *app) {
 static void close_overlay_ui(player_app *app) {
     ush_portal_close(app->portal);
     app->portal = NULL;
-    umber_target_close(app->target);
-    app->target = NULL;
     ush_layer_surface_close(app->surface);
     app->surface = NULL;
-    umber_close(app->graphics);
-    app->graphics = NULL;
-    umber_backend_close(app->backend);
-    app->backend = NULL;
+    shed_renderer_resources(app);
+    if (app->wl_shm != NULL) {
+        wl_shm_destroy(app->wl_shm);
+        app->wl_shm = NULL;
+    }
+    if (app->wl_registry != NULL) {
+        wl_registry_destroy(app->wl_registry);
+        app->wl_registry = NULL;
+    }
     ush_layer_close(app->layer);
     app->layer = NULL;
-    if (app->fonts_loaded) {
-        ush_font_set_deinit(&app->fonts);
-        app->fonts_loaded = false;
-    }
 }
 
 static int run_headless_self_check(player_app *app) {
     fari_ui_state_load(&app->state_store);
     load_app_catalog(app);
 
-    ush_font_discover_config fcfg = {
-        .sans_family = "sans-serif",
-        .mono_family = "monospace",
-        .group = 0,
-    };
-    ush_font_set fset = {0};
     size_t font_count = 0U;
-    if (ush_fonts_discover(&fcfg, &fset) == USH_OK) {
-        font_count = fset.count;
-        ush_font_set_deinit(&fset);
+    if (ensure_font_list(&app->font_cache)) {
+        font_count = app->font_cache.count;
     }
 
     ush_text_area *ta = NULL;
@@ -3886,11 +4384,16 @@ int main(int argc, char **argv) {
             explicit_mode = true;
             if (strcmp(m, "open") == 0 || strcmp(m, "compose") == 0) {
                 app.mode = FARI_MODE_COMPOSE;
+            } else if (strcmp(m, "resident") == 0) {
+                app.mode = FARI_MODE_COMPOSE;
+                app.start_hidden = true;
             } else if (strcmp(m, "customize") == 0) {
                 app.mode = FARI_MODE_CUSTOMIZE;
             } else if (strcmp(m, "playback") == 0) {
                 app.mode = FARI_MODE_PLAYBACK;
             }
+        } else if (strcmp(argv[i], "--hidden") == 0) {
+            app.start_hidden = true;
         } else if (strcmp(argv[i], "--control-socket") == 0 && i + 1 < argc) {
             snprintf(app.ipc_path, sizeof app.ipc_path, "%s", argv[++i]);
         } else if (strcmp(argv[i], "--catalog-json") == 0 && i + 1 < argc) {
@@ -3936,11 +4439,17 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--check-headless") == 0) {
             check_headless = true;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("usage: fari-ui [--mode open|playback|customize] [--control-socket PATH] [--catalog-json PATH] "
-                 "[--route R] [--setup S] [--prep P] [--speed RATE] [--theme system|dark|light] [--output NAME] "
-                 "[--linger SEC|never] [--overlay|--no-window] [--no-resident] [--check-headless]");
+            puts("usage: fari-ui [--mode open|resident|playback|customize] [--hidden] [--control-socket PATH] "
+                 "[--catalog-json PATH] [--route R] [--setup S] [--prep P] [--speed RATE] "
+                 "[--theme system|dark|light] [--output NAME] [--linger SEC|never] "
+                 "[--overlay|--no-window] [--no-resident] [--check-headless]");
             return 0;
         }
+    }
+
+    if (app.start_hidden) {
+        app.trace.pending = false;
+        app.needs_redraw = false;
     }
 
     if (check_headless) {
@@ -3959,17 +4468,21 @@ int main(int argc, char **argv) {
     }
 
     app.resident_mode = app.overlay_mode && !no_resident &&
-                        (app.mode == FARI_MODE_COMPOSE || app.mode == FARI_MODE_CUSTOMIZE);
+                        (app.start_hidden || app.mode == FARI_MODE_COMPOSE || app.mode == FARI_MODE_CUSTOMIZE);
     if (app.resident_mode && app.ipc_path[0] == '\0') {
         (void)resolve_runtime_path(app.ipc_path, sizeof app.ipc_path, "ui.sock");
     }
 
     signal(SIGPIPE, SIG_IGN);
 
-    /* Fast path: wake the already-running resident fari-ui before loading Vulkan, Wayland, or fonts. */
+    /* Fast path: wake an already-running resident fari-ui (or exit quietly when starting --hidden). */
     if (app.resident_mode && app.ipc_path[0] != '\0') {
         char wake_req[1024];
-        build_wake_request(&app, has_cli_theme, cli_theme, wake_req, sizeof wake_req);
+        if (app.start_hidden) {
+            snprintf(wake_req, sizeof wake_req, "{\"verb\":\"status\"}\n");
+        } else {
+            build_wake_request(&app, has_cli_theme, cli_theme, wake_req, sizeof wake_req);
+        }
         if (try_wake_existing_ui(app.ipc_path, wake_req)) {
             return 0;
         }
@@ -3997,12 +4510,16 @@ int main(int argc, char **argv) {
     app.trace.catalog_ns = mono_ns();
 
     if (ush_text_area_open(&app.editor) == USH_OK && app.editor != NULL) {
-        ush_text_area_set_focused(app.editor, app.mode == FARI_MODE_COMPOSE, mono_ms());
+        ush_text_area_set_focused(app.editor, !app.start_hidden && app.mode == FARI_MODE_COMPOSE, mono_ms());
     }
 
-    /* Predictive preloading in Compose mode: warm local Kokoro daemon asynchronously without delaying first paint. */
-    if (app.mode == FARI_MODE_COMPOSE) {
-        maybe_warm_kokoro_daemon(&app);
+    /* Predictive preloading in Compose mode: deferred until after first paint so it never delays open latency. */
+    if (!app.start_hidden && app.mode == FARI_MODE_COMPOSE) {
+        if (app.overlay_mode) {
+            app.need_daemon_warm = true;
+        } else {
+            maybe_warm_kokoro_daemon(&app);
+        }
     }
 
     /* Only initialize libmpv and stdin PCM reader in Playback mode (lazy/non-blocking for Compose/Customize). */
@@ -4017,7 +4534,8 @@ int main(int argc, char **argv) {
         app.ipc_fd = open_ipc_server(app.ipc_path);
     }
     if (app.overlay_mode) {
-        if (!open_overlay_ui(&app)) {
+        bool ok = app.start_hidden ? init_overlay_backend(&app) : open_overlay_ui(&app);
+        if (!ok) {
             close_overlay_ui(&app);
             if (!app.has_audio) {
                 fprintf(stderr, "fari-ui: Wayland layer-shell overlay unavailable\n");
@@ -4028,6 +4546,8 @@ int main(int argc, char **argv) {
                 }
                 return 1;
             }
+        } else if (app.start_hidden) {
+            (void)malloc_trim(0);
         }
     }
 
