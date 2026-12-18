@@ -35,6 +35,9 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "timeout": 60.0,
     },
     "speech": {
+        # Synthesis route. Built-in default stays local so callers that build
+        # from DEFAULTS never send text off the machine unexpectedly.
+        "route": "local:kokoro",
         # Generation: what Kokoro is asked for. `gen_speed` is its own rate,
         # which exists for a voice that needs correcting rather than for how
         # fast one wants to listen — generating faster speech changes how words

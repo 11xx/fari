@@ -21,8 +21,9 @@ tts speak --json -i chapter.txt
 # Hear the last run again, instantly.
 tts replay
 
-# Check the configuration and the resident synthesizer.
+# Check the configuration, usage receipts, and the resident synthesizer.
 tts doctor
+tts usage
 tts daemon status
 ```
 
@@ -116,11 +117,16 @@ machine generativelanguage.googleapis.com login apikey password ...
 
 Unless the run is ephemeral, every run keeps a directory under
 `${XDG_DATA_HOME:-~/.local/share}/tts/runs/` holding the exact `source.txt`, the
-`speech.txt` that was actually spoken, the audio, and a `manifest.json`. The
-audio is Opus at `artifacts.opus_bitrate` (24 kbps), encoded from the stream as
-it is spoken: about 10 MB an hour, where WAV would take 165 MB. `speech.txt`
-grows chunk by chunk, so a run cut off midway still says what it was speaking.
-`latest` points at the most recent run.
+`speech.txt` that was actually spoken, `script.json`, `timeline.jsonl`, the
+audio, and a `manifest.json`. The audio is Opus at `artifacts.opus_bitrate`
+(24 kbps), encoded from the stream as it is spoken: about 10 MB an hour, where
+WAV would take 165 MB. `speech.txt` grows chunk by chunk and `timeline.jsonl`
+appends one entry per completed segment, so a run cut off midway still records
+what was spoken. `latest` points at the most recent run.
+
+Every run — including ephemeral and embedded runs — appends one content-free
+usage receipt to `${XDG_DATA_HOME:-~/.local/share}/tts/usage.jsonl` (summarized
+with `tts usage`). External embedders import from `tts.api`.
 
 The manifest names the run by its opening words and records what produced the
 audio (engine, pinned model revision, voice, language and rate), the audio

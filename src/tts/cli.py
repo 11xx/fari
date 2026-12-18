@@ -14,7 +14,7 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
-from . import artifacts, audio, config, pipeline, prep, protocol, runtime, synth
+from . import artifacts, audio, config, pipeline, prep, protocol, runtime, synth, usage
 
 Settings = dict[str, dict[str, Any]]
 
@@ -37,6 +37,7 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
             "first_chunk_chars": args.first_chunk_chars,
         },
         "speech": {
+            "route": args.route,
             "gen_voice": args.gen_voice,
             "gen_speed": args.gen_speed,
             "gen_lang": args.gen_lang,
@@ -174,6 +175,26 @@ def daemon(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
         print("no synthesis daemon is listening")
         return 1
     print("stopped the synthesis daemon")
+    return 0
+
+
+def usage_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Report recorded usage receipts from the standalone ledger."""
+    entries = usage.read_all()
+    summary = usage.summarize(entries)
+    if args.json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+    if not summary["groups"]:
+        print("no usage receipts recorded yet")
+        return 0
+    for group in summary["groups"]:
+        print(
+            f"{group['stage']:<6} {group['route']:<24} "
+            f"{group['calls']:>4} calls  {group['audio_seconds']:>7.1f}s  "
+            f"${group['actual_usd']:.4f}"
+        )
+    print(f"total  {summary['calls']} calls  ${summary['total_usd']:.4f}")
     return 0
 
 
@@ -394,6 +415,11 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
 
     generation = parser.add_argument_group("generation")
     generation.add_argument(
+        "--route",
+        metavar="ROUTE",
+        help=about("speech", "route", "synthesis route (local:kokoro, fixture:silence, fixture:tone)"),
+    )
+    generation.add_argument(
         "--gen-voice",
         "--voice",
         dest="gen_voice",
@@ -581,6 +607,18 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     )
     service.set_defaults(handler=daemon, **_speech_defaults())
 
+    receipts = subcommands.add_parser(
+        "usage",
+        help="summarize recorded synthesis and preparation usage receipts",
+        description=(
+            "Summarize content-free usage receipts from the standalone ledger, "
+            "including ephemeral and embedded runs."
+        ),
+        formatter_class=Help,
+    )
+    receipts.add_argument("--json", action="store_true", help="emit usage summary as JSON")
+    receipts.set_defaults(handler=usage_cmd, **_speech_defaults())
+
     diagnostics = subcommands.add_parser(
         "doctor",
         help="check the active configuration",
@@ -599,7 +637,7 @@ def _speech_defaults() -> dict[str, Any]:
     """Neutral values so shared override folding works for every subcommand."""
     return {
         "prep": None, "prep_model": None, "unwrap": None, "max_edit_ratio": None,
-        "chunk_chars": None, "first_chunk_chars": None, "gen_voice": None,
+        "chunk_chars": None, "first_chunk_chars": None, "route": None, "gen_voice": None,
         "gen_speed": None, "gen_lang": None, "gen_device": None,
         "speed": None, "window": None, "cover": None,
         "audio_format": None, "opus_bitrate": None,
