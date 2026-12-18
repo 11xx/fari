@@ -71,19 +71,20 @@ typedef enum fari_hit_kind {
     /* Playback controls */
     FARI_HIT_WAVEFORM,
     FARI_HIT_BTN_PLAY_PAUSE,
-    FARI_HIT_BTN_SEEK_BACK,
-    FARI_HIT_BTN_SEEK_FWD,
-    FARI_HIT_BTN_SPEED,
+    FARI_HIT_BTN_SPEED_DEC,
+    FARI_HIT_BTN_SPEED_RESET,
+    FARI_HIT_BTN_SPEED_INC,
     FARI_HIT_BTN_REPLAY,
     FARI_HIT_BTN_COMPOSE,
     FARI_HIT_BTN_RETRY,
     FARI_HIT_BTN_BACK_COMPOSE,
     /* Customize controls */
-    FARI_HIT_PRESET,
+    FARI_HIT_THEME_MODE,
     FARI_HIT_ACCENT,
     FARI_HIT_SLIDER_OPACITY,
     FARI_HIT_SLIDER_SCALE,
     FARI_HIT_SLIDER_RADIUS,
+    FARI_HIT_BTN_RESET_DEFAULTS,
     FARI_HIT_BTN_BACK,
     /* Shared */
     FARI_HIT_BTN_CLOSE,
@@ -156,13 +157,15 @@ typedef struct fari_compose_layout {
 typedef struct fari_playback_layout {
     fari_rect waveform;
     fari_rect time_label;
-    fari_rect btn_play_pause;
-    fari_rect btn_seek_back;
-    fari_rect btn_seek_fwd;
-    fari_rect btn_speed;
-    fari_rect btn_replay;
     fari_rect btn_compose;
     fari_rect btn_close;
+    fari_rect btn_play_pause;
+    fari_rect btn_speed;
+    fari_rect btn_speed_dec;
+    fari_rect btn_speed_mid;
+    fari_rect btn_speed_inc;
+    fari_rect btn_replay;
+    fari_rect route_badge;
 } fari_playback_layout;
 
 typedef struct fari_job_layout {
@@ -178,11 +181,12 @@ typedef struct fari_customize_layout {
     fari_rect header;
     fari_rect btn_back;
     fari_rect btn_close;
-    fari_rect presets[FARI_PRESET_COUNT];
+    fari_rect theme_modes[FARI_THEME_MODE_COUNT];
     fari_rect accents[FARI_ACCENT_COUNT];
     fari_rect slider_opacity;
     fari_rect slider_scale;
     fari_rect slider_radius;
+    fari_rect btn_reset_defaults;
 } fari_customize_layout;
 
 typedef struct fari_route_item {
@@ -218,6 +222,12 @@ typedef struct fari_output_state {
 } fari_output_state;
 
 typedef struct fari_ui_state_store {
+    bool has_choice_route;
+    bool choice_is_setup;
+    char choice_route[96];
+    char choice_setup[96];
+    bool has_choice_prep;
+    bool choice_prep_enabled;
     fari_output_state entries[FARI_MAX_SAVED_OUTPUTS];
     size_t count;
 } fari_ui_state_store;
@@ -252,6 +262,8 @@ fari_hit_result fari_hit_test(fari_ui_mode mode, float width, float height, floa
 fari_hit_result fari_hit_test_job(fari_job_state job_state, float width, float height, float px, float py);
 fari_cursor_hint fari_cursor_for_hit(fari_hit_kind kind, bool dragging);
 float fari_slider_value_from_x(fari_rect track, float px, float min_val, float max_val);
+double fari_speed_clamp(double speed);
+double fari_speed_step(double speed, int delta_tenths);
 
 /* Status channel NDJSON line parser */
 bool fari_status_parse_line(const char *line, fari_status_event *out);
@@ -263,9 +275,10 @@ bool fari_catalog_load_file(const char *path, fari_route_catalog *out);
 size_t fari_catalog_find_selection(const fari_route_catalog *cat, const char *route, const char *setup);
 void fari_catalog_format_price(const fari_route_item *item, char *out, size_t cap);
 
-/* Per-output UI state persistence ($XDG_STATE_HOME/fari/ui-state.json) */
+/* Per-output UI state and overlay choices ($XDG_STATE_HOME/fari/ui-state.json) */
 void fari_ui_state_load(fari_ui_state_store *store);
 bool fari_ui_state_save(const fari_ui_state_store *store);
+bool fari_ui_state_reset(fari_ui_state_store *store);
 const fari_output_state *fari_ui_state_find(const fari_ui_state_store *store, const char *output_name);
 void fari_ui_state_upsert(fari_ui_state_store *store, const fari_output_state *entry);
 

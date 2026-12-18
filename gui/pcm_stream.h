@@ -36,13 +36,20 @@ typedef struct pcm_stream {
     float bin_accum_peak;
 } pcm_stream;
 
+typedef enum fari_theme_mode {
+    FARI_THEME_SYSTEM = 0,
+    FARI_THEME_DARK = 1,
+    FARI_THEME_LIGHT = 2,
+} fari_theme_mode;
+
 enum {
-    FARI_PRESET_COUNT = 4,
+    FARI_THEME_MODE_COUNT = FARI_THEME_LIGHT + 1,
     FARI_ACCENT_COUNT = 6,
 };
 
 typedef struct player_appearance {
-    char preset[32];
+    fari_theme_mode theme_mode;
+    bool system_prefers_light;
     uint32_t accent_index;
     float opacity;
     float scale;
@@ -77,21 +84,25 @@ int64_t pcm_stream_read(pcm_stream *s, uint64_t offset, uint8_t *out, size_t n);
 /* Fails (-1) when seeking past written extent rather than blocking. */
 int64_t pcm_stream_seek(pcm_stream *s, int64_t offset);
 double pcm_stream_buffered_seconds(pcm_stream *s);
+size_t pcm_stream_peak_count(pcm_stream *s);
 size_t pcm_stream_copy_peaks(pcm_stream *s, float *dst, size_t max_bins);
 
-/* Speed persistence ($XDG_STATE_HOME/fari/player.json) and appearance ($XDG_CONFIG_HOME/fari/appearance.toml). */
+/* Overlay speed ($XDG_STATE_HOME/fari/player.json) and appearance ($XDG_STATE_HOME/fari/appearance.toml). */
 double player_load_saved_speed(double fallback);
 bool player_save_speed(double speed);
+bool player_reset_saved_speed(void);
 player_appearance player_appearance_default(void);
-bool player_appearance_apply_preset(player_appearance *cfg, uint32_t preset_index);
-bool player_appearance_apply_preset_name(player_appearance *cfg, const char *name);
-uint32_t player_appearance_preset_index(const player_appearance *cfg);
-const char *player_appearance_preset_name(uint32_t preset_index);
-const char *player_appearance_preset_label(uint32_t preset_index);
+const char *player_theme_mode_name(fari_theme_mode mode);
+const char *player_theme_mode_label(fari_theme_mode mode);
+bool player_theme_mode_from_name(const char *name, fari_theme_mode *out);
+void player_appearance_resolve_palette(player_appearance *cfg);
+bool player_appearance_set_theme_mode(player_appearance *cfg, fari_theme_mode mode);
+bool player_appearance_set_system_light(player_appearance *cfg, bool prefers_light);
 uint32_t player_appearance_accent_swatch(uint32_t accent_index);
 bool player_appearance_apply_accent(player_appearance *cfg, uint32_t accent_index);
 uint32_t player_appearance_bg_with_opacity(const player_appearance *cfg);
 bool player_appearance_load(player_appearance *out);
 bool player_appearance_save(const player_appearance *cfg);
+bool player_appearance_reset(player_appearance *out, bool system_prefers_light);
 
 #endif

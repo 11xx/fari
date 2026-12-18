@@ -31,9 +31,11 @@ build/test_gui_asan: pcm_stream.c pcm_stream.h ui_layout.c ui_layout.h test_gui.
 		pcm_stream.c ui_layout.c test_gui.c -o $@ -lm -lpthread
 
 test: all build/test_gui build/test_gui_asan
-	FARI_UI_BIN=./build/fari-ui ./build/test_gui
-	ASAN_OPTIONS=detect_leaks=1 ./build/test_gui_asan
-	./build/fari-ui --check-headless
+	@tmp=$$(mktemp -d /tmp/fari-test-gui-XXXXXX); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" FARI_UI_BIN=./build/fari-ui ./build/test_gui && \
+	XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" ASAN_OPTIONS=detect_leaks=1 ./build/test_gui_asan && \
+	XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" ./build/fari-ui --check-headless
 
 install: all
 	mkdir -p $(PREFIX)/bin

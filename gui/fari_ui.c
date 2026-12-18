@@ -119,7 +119,9 @@ typedef struct draw_ctx {
     uint32_t clip_count;
     char text_arena[TEXT_ARENA_BYTES];
     size_t text_used;
-    float scale;
+    float scale_x;
+    float scale_y;
+    float text_scale;
 } draw_ctx;
 
 typedef struct pump_args {
@@ -179,6 +181,9 @@ typedef struct player_app {
     /* Lifecycle & playback controls */
     bool overlay_mode;
     bool explicit_speed;
+    bool explicit_theme;
+    bool explicit_route;
+    bool explicit_prep;
     bool linger_forever;
     double linger_seconds;
     double eof_since;
@@ -187,8 +192,12 @@ typedef struct player_app {
     bool eof_reached;
     double time_pos;
     double speed;
+    double last_drawn_time_pos;
+    size_t last_drawn_peaks;
+    bool last_drawn_paused;
 
     /* Appearance & mode state machine */
+    ush_portal *portal;
     player_appearance theme;
     fari_ui_state_store state_store;
     fari_ui_mode mode;
@@ -199,6 +208,8 @@ typedef struct player_app {
     uint32_t output_w;
     uint32_t output_h;
     char output_name[64];
+    char requested_output[64];
+    char restored_output_name[64];
     uint32_t saved_compose_w;
     uint32_t saved_compose_h;
     uint32_t saved_customize_w;
@@ -206,6 +217,7 @@ typedef struct player_app {
     uint32_t saved_playback_w;
     uint32_t saved_playback_h;
     bool state_restored;
+    float text_scale;
 
     /* Interactive editor & pointer state */
     ush_text_area *editor;
@@ -324,6 +336,17 @@ static const fari_route_item *current_route_item(const player_app *app) {
     return &app->catalog.items[idx];
 }
 
+static const char *active_prep_backend(const player_app *app) {
+    const fari_route_item *item = current_route_item(app);
+    if (item != NULL && item->prep_backend[0] != '\0' && strcmp(item->prep_backend, "none") != 0) {
+        return item->prep_backend;
+    }
+    if (app->catalog.prep_on_backend[0] != '\0' && strcmp(app->catalog.prep_on_backend, "none") != 0) {
+        return app->catalog.prep_on_backend;
+    }
+    return NULL;
+}
+
 static void maybe_warm_kokoro_daemon(player_app *app) {
     if (app->daemon_warmed) {
         return;
@@ -408,14 +431,26 @@ static void load_app_catalog(player_app *app) {
     if (!loaded) {
         loaded = load_catalog_from_cli(&app->catalog);
     }
-    app->selected_idx = fari_catalog_find_selection(&app->catalog, app->initial_route, app->initial_setup);
-    if (app->initial_prep[0] != '\0') {
+    if (app->explicit_route) {
+        app->selected_idx = fari_catalog_find_selection(&app->catalog, app->initial_route, app->initial_setup);
+    } else if (app->state_store.has_choice_route) {
+        app->selected_idx = fari_catalog_find_selection(&app->catalog,
+                                                        app->state_store.choice_is_setup ? "" : app->state_store.choice_route,
+                                                        app->state_store.choice_is_setup ? app->state_store.choice_setup : "");
+    } else {
+        app->selected_idx = fari_catalog_find_selection(&app->catalog, "", "");
+    }
+
+    if (app->explicit_prep && app->initial_prep[0] != '\0') {
         app->prep_enabled = (strcmp(app->initial_prep, "none") != 0);
         if (app->prep_enabled) {
             snprintf(app->catalog.prep_on_backend, sizeof app->catalog.prep_on_backend, "%s", app->initial_prep);
         }
+    } else if (app->state_store.has_choice_prep) {
+        app->prep_enabled = app->state_store.choice_prep_enabled && (active_prep_backend(app) != NULL);
     } else {
-        app->prep_enabled = (app->catalog.default_prep[0] != '\0' && strcmp(app->catalog.default_prep, "none") != 0);
+        app->prep_enabled = (app->catalog.default_prep[0] != '\0' && strcmp(app->catalog.default_prep, "none") != 0 &&
+                             active_prep_backend(app) != NULL);
     }
 }
 
@@ -440,31 +475,51 @@ static void refresh_output_metrics(player_app *app) {
     }
 }
 
-static void persist_ui_state(player_app *app) {
-    if (app->mode == FARI_MODE_COMPOSE) {
-        app->saved_compose_w = app->geom.width;
-        app->saved_compose_h = app->geom.height;
-    } else if (app->mode == FARI_MODE_CUSTOMIZE) {
-        app->saved_customize_w = app->geom.width;
-        app->saved_customize_h = app->geom.height;
-    } else if (app->mode == FARI_MODE_PLAYBACK) {
-        app->saved_playback_w = app->geom.width;
-        app->saved_playback_h = app->geom.height;
+static void sync_overlay_choices_into_store(player_app *app) {
+    const fari_route_item *sel = current_route_item(app);
+    if (sel != NULL && sel->id[0] != '\0') {
+        app->state_store.has_choice_route = true;
+        app->state_store.choice_is_setup = sel->is_setup;
+        if (sel->is_setup) {
+            snprintf(app->state_store.choice_setup, sizeof app->state_store.choice_setup, "%s", sel->id);
+            snprintf(app->state_store.choice_route, sizeof app->state_store.choice_route, "%s", sel->route);
+        } else {
+            app->state_store.choice_setup[0] = '\0';
+            snprintf(app->state_store.choice_route, sizeof app->state_store.choice_route, "%s", sel->route);
+        }
     }
-    fari_output_state entry = {
-        .margin_left = app->geom.margin_left,
-        .margin_top = app->geom.margin_top,
-        .compose_w = app->saved_compose_w,
-        .compose_h = app->saved_compose_h,
-        .customize_w = app->saved_customize_w,
-        .customize_h = app->saved_customize_h,
-        .playback_w = app->saved_playback_w,
-        .playback_h = app->saved_playback_h,
-        .has_position = true,
-    };
-    snprintf(entry.output_name, sizeof entry.output_name, "%s",
-             app->output_name[0] != '\0' ? app->output_name : "default");
-    fari_ui_state_upsert(&app->state_store, &entry);
+    app->state_store.has_choice_prep = true;
+    app->state_store.choice_prep_enabled = app->prep_enabled && (active_prep_backend(app) != NULL);
+}
+
+static void persist_ui_state(player_app *app) {
+    sync_overlay_choices_into_store(app);
+    if (app->state_restored) {
+        if (app->mode == FARI_MODE_COMPOSE) {
+            app->saved_compose_w = app->geom.width;
+            app->saved_compose_h = app->geom.height;
+        } else if (app->mode == FARI_MODE_CUSTOMIZE) {
+            app->saved_customize_w = app->geom.width;
+            app->saved_customize_h = app->geom.height;
+        } else if (app->mode == FARI_MODE_PLAYBACK) {
+            app->saved_playback_w = app->geom.width;
+            app->saved_playback_h = app->geom.height;
+        }
+        fari_output_state entry = {
+            .margin_left = app->geom.margin_left,
+            .margin_top = app->geom.margin_top,
+            .compose_w = app->saved_compose_w,
+            .compose_h = app->saved_compose_h,
+            .customize_w = app->saved_customize_w,
+            .customize_h = app->saved_customize_h,
+            .playback_w = app->saved_playback_w,
+            .playback_h = app->saved_playback_h,
+            .has_position = true,
+        };
+        snprintf(entry.output_name, sizeof entry.output_name, "%s",
+                 app->output_name[0] != '\0' ? app->output_name : "default");
+        fari_ui_state_upsert(&app->state_store, &entry);
+    }
     (void)fari_ui_state_save(&app->state_store);
 }
 
@@ -497,6 +552,7 @@ static void restore_ui_state_for_output(player_app *app) {
         }
     }
     app->geom = fari_clamp_geometry(app->mode, g, app->output_w, app->output_h);
+    snprintf(app->restored_output_name, sizeof app->restored_output_name, "%s", app->output_name);
     app->state_restored = true;
 }
 
@@ -607,12 +663,7 @@ static void refresh_mpv_state(player_app *app) {
 }
 
 static void apply_speed(player_app *app, double new_speed, bool persist) {
-    if (new_speed < 0.25) {
-        new_speed = 0.25;
-    }
-    if (new_speed > 4.0) {
-        new_speed = 4.0;
-    }
+    new_speed = fari_speed_clamp(new_speed);
     if (app->mpv != NULL) {
         mpv_set_property(app->mpv, "speed", MPV_FORMAT_DOUBLE, &new_speed);
     }
@@ -628,10 +679,9 @@ static void apply_seek_abs(player_app *app, double target_secs) {
         return;
     }
     double buffered = pcm_stream_buffered_seconds(&app->stream);
-    if (target_secs < 0.0) {
+    if (target_secs < 0.0 || buffered <= 0.0) {
         target_secs = 0.0;
-    }
-    if (buffered > 0.0 && target_secs > buffered) {
+    } else if (target_secs > buffered) {
         target_secs = buffered;
     }
     char pos_str[64];
@@ -639,6 +689,55 @@ static void apply_seek_abs(player_app *app, double target_secs) {
     const char *cmd[] = {"seek", pos_str, "absolute", NULL};
     mpv_command(app->mpv, cmd);
     refresh_mpv_state(app);
+    app->needs_redraw = true;
+}
+
+static void apply_portal_appearance(player_app *app, const ush_portal_appearance *pa) {
+    if (app == NULL || pa == NULL) {
+        return;
+    }
+    bool prefers_light = (pa->color_scheme == USH_COLOR_SCHEME_LIGHT);
+    bool theme_changed = player_appearance_set_system_light(&app->theme, prefers_light);
+    if (pa->has_reduced_motion) {
+        app->theme.reduced_motion = pa->reduced_motion;
+    }
+    if (theme_changed) {
+        app->needs_redraw = true;
+    }
+}
+
+static void reset_overlay_defaults(player_app *app) {
+    bool sys_light = app->theme.system_prefers_light;
+    (void)player_appearance_reset(&app->theme, sys_light);
+    (void)player_reset_saved_speed();
+    (void)fari_ui_state_reset(&app->state_store);
+
+    app->explicit_speed = false;
+    app->explicit_theme = false;
+    app->explicit_route = false;
+    app->explicit_prep = false;
+    apply_speed(app, 1.0, false);
+
+    app->selected_idx = fari_catalog_find_selection(&app->catalog, "", "");
+    app->prep_enabled = (app->catalog.default_prep[0] != '\0' && strcmp(app->catalog.default_prep, "none") != 0 &&
+                         active_prep_backend(app) != NULL);
+
+    app->saved_compose_w = 0U;
+    app->saved_compose_h = 0U;
+    app->saved_customize_w = 0U;
+    app->saved_customize_h = 0U;
+    app->saved_playback_w = 0U;
+    app->saved_playback_h = 0U;
+
+    if (app->surface != NULL) {
+        refresh_output_metrics(app);
+        fari_geom def = fari_default_geometry(app->mode, app->output_w, app->output_h);
+        fari_morph_start(&app->morph, app->geom, def, mono_ms(), app->theme.reduced_motion);
+        if (!app->morph.active) {
+            app->geom = def;
+            apply_surface_geometry(app, true);
+        }
+    }
     app->needs_redraw = true;
 }
 
@@ -1114,9 +1213,8 @@ static void submit_compose_speak(player_app *app) {
     }
 
     const fari_route_item *item = current_route_item(app);
-    const char *prep_val = app->prep_enabled
-                               ? (app->catalog.prep_on_backend[0] != '\0' ? app->catalog.prep_on_backend : "gemini")
-                               : "none";
+    const char *backend = active_prep_backend(app);
+    const char *prep_val = (app->prep_enabled && backend != NULL) ? backend : "none";
     pid_t child = spawn_supervised_speak_child(tfd, status_pipe, pcm_pipe, stderr_pipe, item, prep_val);
     close(tfd);
     close(status_pipe[1]);
@@ -1160,9 +1258,8 @@ static void trigger_capture_handoff(player_app *app, bool scroll_mode) {
     close_overlay_ui(app);
 
     const fari_route_item *item = current_route_item(app);
-    const char *prep_val = app->prep_enabled
-                               ? (app->catalog.prep_on_backend[0] != '\0' ? app->catalog.prep_on_backend : "gemini")
-                               : "none";
+    const char *backend = active_prep_backend(app);
+    const char *prep_val = (app->prep_enabled && backend != NULL) ? backend : "none";
 
     char bin_buf[256];
     char route_buf[128] = "";
@@ -1339,27 +1436,56 @@ static void handle_ipc_client(player_app *app, int fd) {
         morph_to_mode(app, FARI_MODE_COMPOSE);
     } else if (strcmp(verb, "customize") == 0) {
         morph_to_mode(app, FARI_MODE_CUSTOMIZE);
+    } else if (strcmp(verb, "theme") == 0 && has_arg) {
+        fari_theme_mode tm = FARI_THEME_SYSTEM;
+        if (player_theme_mode_from_name(arg, &tm) && player_appearance_set_theme_mode(&app->theme, tm)) {
+            if (!app->explicit_theme) {
+                (void)player_appearance_save(&app->theme);
+            }
+            app->needs_redraw = true;
+        }
+    } else if (strcmp(verb, "reset") == 0) {
+        reset_overlay_defaults(app);
     }
     refresh_mpv_state(app);
     double buffered = app->has_audio ? pcm_stream_buffered_seconds(&app->stream) : 0.0;
     size_t compose_len = (app->editor != NULL) ? ush_text_area_text(app->editor).len : 0U;
+    const fari_route_item *sel = current_route_item(app);
+    const char *active_route = (sel != NULL && sel->id[0] != '\0') ? sel->id : app->catalog.default_route;
+    const char *prep_be = active_prep_backend(app);
+    uint32_t scale_num =
+        (app->surface != NULL) ? ush_layer_surface_scale_num(app->surface) : (uint32_t)USH_LAYER_SCALE_UNIT;
+    int tpw = 0;
+    int tph = 0;
+    if (app->target != NULL) {
+        umber_target_size(app->target, &tpw, &tph);
+    }
     char esc_stage[128] = "";
     char esc_err_cls[128] = "";
     char esc_err_msg[512] = "";
+    char esc_route[160] = "";
+    char esc_prep[64] = "";
     escape_json_str(app->job.stage, esc_stage, sizeof esc_stage);
     escape_json_str(app->job.error_class, esc_err_cls, sizeof esc_err_cls);
     escape_json_str(app->job.error_msg, esc_err_msg, sizeof esc_err_msg);
-    char resp[1408];
+    escape_json_str(active_route, esc_route, sizeof esc_route);
+    escape_json_str((prep_be != NULL) ? prep_be : "", esc_prep, sizeof esc_prep);
+    char resp[2048];
     int m = snprintf(resp, sizeof resp,
                      "{\"ok\": true, \"mode\": \"%s\", \"has_audio\": %s, \"job_state\": \"%s\", "
                      "\"job_running\": %s, \"job_stage\": \"%s\", \"job_error_class\": \"%s\", \"job_error\": \"%s\", "
+                     "\"route\": \"%s\", \"prep_enabled\": %s, \"prep_backend\": \"%s\", "
+                     "\"theme_mode\": \"%s\", \"dark_theme\": %s, \"scale_num\": %u, "
+                     "\"pixel_w\": %d, \"pixel_h\": %d, \"margin_left\": %d, \"margin_top\": %d, "
                      "\"compose_len\": %zu, \"time_pos\": %.3f, \"duration\": %.3f, "
                      "\"buffered_seconds\": %.3f, \"paused\": %s, \"speed\": %.3f, \"eof_reached\": %s, "
                      "\"seekable_ranges\": [{\"start\": 0.0, \"end\": %.3f}]}\n",
                      fari_mode_name(app->mode), app->has_audio ? "true" : "false", fari_job_state_name(app->job.state),
-                     app->job.pid > 0 ? "true" : "false", esc_stage, esc_err_cls, esc_err_msg, compose_len,
-                     app->time_pos, buffered, buffered, app->paused ? "true" : "false", app->speed,
-                     app->eof_reached ? "true" : "false", buffered);
+                     app->job.pid > 0 ? "true" : "false", esc_stage, esc_err_cls, esc_err_msg, esc_route,
+                     app->prep_enabled ? "true" : "false", esc_prep, player_theme_mode_name(app->theme.theme_mode),
+                     app->theme.dark_theme ? "true" : "false", scale_num, tpw, tph, app->geom.margin_left,
+                     app->geom.margin_top, compose_len, app->time_pos, buffered, buffered,
+                     app->paused ? "true" : "false", app->speed, app->eof_reached ? "true" : "false", buffered);
     if (m > 0) {
         (void)write(fd, resp, (size_t)m);
     }
@@ -1391,6 +1517,9 @@ static int open_ipc_server(const char *path) {
 /* --- Editor measure ops helper --- */
 
 static float surface_scale_f(const player_app *app) {
+    if (app->text_scale > 0.1f && isfinite(app->text_scale)) {
+        return app->text_scale;
+    }
     if (app->surface == NULL) {
         return 1.0f;
     }
@@ -1398,9 +1527,18 @@ static float surface_scale_f(const player_app *app) {
     return (s > 0.1f) ? s : 1.0f;
 }
 
+static float snap_font_px(float logical_px, float scale) {
+    if (!(logical_px > 0.0f) || !isfinite(logical_px)) {
+        return 1.0f;
+    }
+    float s = (scale > 0.0f && isfinite(scale)) ? scale : 1.0f;
+    float rounded = roundf(logical_px * s);
+    return (rounded < 1.0f) ? 1.0f : rounded;
+}
+
 static float editor_font_px(const player_app *app) {
     float density = (app->theme.scale >= 0.80f && app->theme.scale <= 1.35f) ? app->theme.scale : 1.0f;
-    return 13.5f * density * surface_scale_f(app);
+    return snap_font_px(13.5f * density, surface_scale_f(app));
 }
 
 static ush_text_area_ops build_editor_ops(player_app *app, ush_text_measure_umber_ctx *mctx) {
@@ -1532,9 +1670,23 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 }
                 return;
             }
-        } else if (app->mode == FARI_MODE_PLAYBACK) {
-            double delta = (ev->axis_value < 0.0) ? 0.1 : -0.1;
-            apply_speed(app, app->speed + delta, true);
+        } else if (app->mode == FARI_MODE_PLAYBACK && !playback_showing_job_status(app)) {
+            int steps = 0;
+            if (ev->axis_discrete != 0) {
+                steps = -ev->axis_discrete;
+            } else if (ev->axis_value < 0.0) {
+                steps = 1;
+            } else if (ev->axis_value > 0.0) {
+                steps = -1;
+            }
+            if (steps != 0) {
+                fari_playback_layout L = fari_layout_playback(w, h);
+                if (fari_rect_contains(L.waveform, px, py) && app->has_audio) {
+                    apply_seek_abs(app, app->time_pos + (double)steps * 2.0);
+                } else if (fari_rect_contains(L.btn_speed, px, py)) {
+                    apply_speed(app, fari_speed_step(app->speed, steps), true);
+                }
+            }
         }
         return;
     }
@@ -1594,7 +1746,11 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             app->hover_hit = hit;
             app->needs_redraw = true;
         }
-        update_cursor_shape(app, to_layer_cursor(fari_cursor_for_hit(hit.kind, false)));
+        fari_cursor_hint cur_hint =
+            (hit.kind == FARI_HIT_PREP_TOGGLE && active_prep_backend(app) == NULL)
+                ? FARI_CURSOR_DEFAULT
+                : fari_cursor_for_hit(hit.kind, false);
+        update_cursor_shape(app, to_layer_cursor(cur_hint));
         return;
     }
 
@@ -1607,11 +1763,14 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 app->active_action == ACTION_RESIZE_BOTTOM || app->active_action == ACTION_RESIZE_CORNER) {
                 persist_ui_state(app);
             }
+            bool was_drag = (app->active_action == ACTION_DRAG_SURFACE);
             app->active_action = ACTION_NONE;
             app->drag_dirty = false;
             fari_hit_result hit = hit_test_app(app, w, h, px, py);
             update_cursor_shape(app, to_layer_cursor(fari_cursor_for_hit(hit.kind, false)));
-            app->needs_redraw = true;
+            if (!was_drag) {
+                app->needs_redraw = true;
+            }
             return;
         }
 
@@ -1691,14 +1850,21 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 if (idx < app->catalog.count) {
                     app->selected_idx = idx;
                     app->dropdown_open = false;
+                    if (active_prep_backend(app) == NULL) {
+                        app->prep_enabled = false;
+                    }
+                    persist_ui_state(app);
                     maybe_warm_kokoro_daemon(app);
                     app->needs_redraw = true;
                 }
             }
             break;
         case FARI_HIT_PREP_TOGGLE:
-            app->prep_enabled = !app->prep_enabled;
-            app->needs_redraw = true;
+            if (active_prep_backend(app) != NULL) {
+                app->prep_enabled = !app->prep_enabled;
+                persist_ui_state(app);
+                app->needs_redraw = true;
+            }
             break;
         case FARI_HIT_WAVEFORM:
             app->active_action = ACTION_SCRUB_WAVEFORM;
@@ -1707,17 +1873,15 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
         case FARI_HIT_BTN_PLAY_PAUSE:
             apply_toggle_pause(app);
             break;
-        case FARI_HIT_BTN_SEEK_BACK:
-            apply_seek_abs(app, app->time_pos - 10.0);
+        case FARI_HIT_BTN_SPEED_DEC:
+            apply_speed(app, fari_speed_step(app->speed, -1), true);
             break;
-        case FARI_HIT_BTN_SEEK_FWD:
-            apply_seek_abs(app, app->time_pos + 10.0);
+        case FARI_HIT_BTN_SPEED_RESET:
+            apply_speed(app, 1.0, true);
             break;
-        case FARI_HIT_BTN_SPEED: {
-            double next_sp = (app->speed >= 2.0) ? 1.0 : (app->speed + 0.25);
-            apply_speed(app, next_sp, true);
+        case FARI_HIT_BTN_SPEED_INC:
+            apply_speed(app, fari_speed_step(app->speed, 1), true);
             break;
-        }
         case FARI_HIT_BTN_REPLAY:
             apply_replay(app);
             break;
@@ -1730,8 +1894,10 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
         case FARI_HIT_BTN_BACK_COMPOSE:
             handle_job_back_to_compose(app);
             break;
-        case FARI_HIT_PRESET:
-            if (hit.item_index >= 0 && player_appearance_apply_preset(&app->theme, (uint32_t)hit.item_index)) {
+        case FARI_HIT_THEME_MODE:
+            if (hit.item_index >= 0 &&
+                player_appearance_set_theme_mode(&app->theme, (fari_theme_mode)hit.item_index)) {
+                app->explicit_theme = false;
                 (void)player_appearance_save(&app->theme);
                 app->needs_redraw = true;
             }
@@ -1753,6 +1919,9 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
         case FARI_HIT_SLIDER_RADIUS:
             app->active_action = ACTION_SLIDER_RADIUS;
             apply_customizer_slider(app, ACTION_SLIDER_RADIUS, px);
+            break;
+        case FARI_HIT_BTN_RESET_DEFAULTS:
+            reset_overlay_defaults(app);
             break;
         case FARI_HIT_BTN_BACK:
             if (app->has_prev_mode) {
@@ -1861,50 +2030,67 @@ static const char *arena_copy(draw_ctx *d, const char *src, size_t len) {
     return dst;
 }
 
+static uint32_t pack_ui_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    return (uint32_t)r | ((uint32_t)g << 8U) | ((uint32_t)b << 16U) | ((uint32_t)a << 24U);
+}
+
 static uint16_t push_clip(draw_ctx *d, fari_rect r) {
     if (d->clip_count >= (uint32_t)MAX_DRAW_CLIPS) {
         return 0U;
     }
     int32_t *slot = &d->clips[d->clip_count * 4U];
-    umber_snap_clip(r.x, r.y, r.w, r.h, d->scale, d->scale, slot);
+    umber_snap_clip(r.x, r.y, r.w, r.h, d->scale_x, d->scale_y, slot);
     d->clip_count += 1U;
     return (uint16_t)d->clip_count;
 }
 
-static void push_fill(draw_ctx *d, fari_rect r, float radius, uint32_t colour, uint16_t clip) {
+static void push_fill_radii(draw_ctx *d, fari_rect r, const float radii[4], uint32_t colour, uint16_t clip) {
     if (d->count >= (uint32_t)MAX_DRAW_CMDS || r.w <= 0.0f || r.h <= 0.0f) {
         return;
     }
-    float s = d->scale;
-    float rad = radius * s;
+    umber_rect sr = umber_snap_rect(r.x, r.y, r.w, r.h, d->scale_x, d->scale_y);
+    if (sr.w <= 0.0f || sr.h <= 0.0f) {
+        return;
+    }
+    float ts = d->text_scale;
     d->cmds[d->count++] = (umber_command){
         .kind = UMBER_FILL,
         .clip = clip,
-        .x = r.x * s,
-        .y = r.y * s,
-        .w = r.w * s,
-        .h = r.h * s,
-        .radii = {rad, rad, rad, rad},
+        .x = sr.x,
+        .y = sr.y,
+        .w = sr.w,
+        .h = sr.h,
+        .radii = {radii[0] * ts, radii[1] * ts, radii[2] * ts, radii[3] * ts},
         .colour = colour,
     };
+}
+
+static void push_fill(draw_ctx *d, fari_rect r, float radius, uint32_t colour, uint16_t clip) {
+    float radii[4] = {radius, radius, radius, radius};
+    push_fill_radii(d, r, radii, colour, clip);
 }
 
 static void push_border(draw_ctx *d, fari_rect r, float radius, float width_px, uint32_t colour, uint16_t clip) {
     if (d->count >= (uint32_t)MAX_DRAW_CMDS || r.w <= 0.0f || r.h <= 0.0f) {
         return;
     }
-    float s = d->scale;
-    float rad = radius * s;
+    umber_rect sr = umber_snap_rect(r.x, r.y, r.w, r.h, d->scale_x, d->scale_y);
+    if (sr.w <= 0.0f || sr.h <= 0.0f) {
+        return;
+    }
+    float ts = d->text_scale;
+    float rad = radius * ts;
+    float bw = fmaxf(1.0f, roundf(width_px * ts));
     d->cmds[d->count++] = (umber_command){
         .kind = UMBER_BORDER,
         .clip = clip,
-        .x = r.x * s,
-        .y = r.y * s,
-        .w = r.w * s,
-        .h = r.h * s,
+        .x = sr.x,
+        .y = sr.y,
+        .w = sr.w,
+        .h = sr.h,
         .radii = {rad, rad, rad, rad},
         .colour = colour,
-        .p = {width_px * s, 0.0f, 0.0f, 0.0f},
+        .p = {bw, 0.0f, 0.0f, 0.0f},
     };
 }
 
@@ -1913,20 +2099,19 @@ static void push_text(draw_ctx *d, umber *graphics, fari_rect box, const char *s
     if (d->count >= (uint32_t)MAX_DRAW_CMDS || str == NULL || str[0] == '\0') {
         return;
     }
-    float s = d->scale;
-    float px_size = font_size * s;
-    float bx = box.x * s;
-    float by = box.y * s;
-    float bw = box.w * s;
-    float bh = box.h * s;
+    umber_rect sb = umber_snap_rect(box.x, box.y, box.w, box.h, d->scale_x, d->scale_y);
+    if (sb.w <= 0.0f || sb.h <= 0.0f) {
+        return;
+    }
+    float px_size = snap_font_px(font_size, d->text_scale);
 
     char ellip[192];
     const char *draw_str = str;
     size_t draw_len = strlen(str);
     umber_extent ext = {.width = 0.0f, .line = px_size * 1.25f, .lines = 1U};
 
-    if (graphics != NULL && bw > 4.0f) {
-        if (umber_ellipsize(graphics, str, (uint32_t)draw_len, px_size, weight, USH_FONT_FAMILY_SANS, bw,
+    if (graphics != NULL && sb.w > 4.0f) {
+        if (umber_ellipsize(graphics, str, (uint32_t)draw_len, px_size, weight, USH_FONT_FAMILY_SANS, sb.w,
                             UMBER_ELLIPSIZE_END, ellip, sizeof ellip, &ext)) {
             draw_str = ellip;
             draw_len = strlen(ellip);
@@ -1942,19 +2127,19 @@ static void push_text(draw_ctx *d, umber *graphics, fari_rect box, const char *s
     if (owned == NULL) {
         return;
     }
-    float tx = bx;
-    if (center_x && ext.width > 0.0f && bw > ext.width) {
-        tx = bx + (bw - ext.width) * 0.5f;
+    float tx = sb.x;
+    if (center_x && ext.width > 0.0f && sb.w > ext.width) {
+        tx = floorf(sb.x + (sb.w - ext.width) * 0.5f + 0.5f);
     }
     float lh = (ext.line > 0.0f) ? ext.line : (px_size * 1.25f);
-    float ty = by;
-    float th = center_y ? fmaxf(bh, lh) : lh;
+    float ty = sb.y;
+    float th = center_y ? fmaxf(sb.h, lh) : lh;
     d->cmds[d->count++] = (umber_command){
         .kind = UMBER_TEXT,
         .clip = clip,
         .x = tx,
         .y = ty,
-        .w = fmaxf(bw, ext.width + 2.0f),
+        .w = fmaxf(sb.w, ext.width + 2.0f),
         .h = th,
         .colour = colour,
         .p = {px_size, (float)weight, 0.0f, 0.0f},
@@ -1969,9 +2154,23 @@ static uint32_t blend_alpha(uint32_t rgba, uint8_t alpha) {
 }
 
 static uint32_t accent_text_colour(const player_appearance *theme) {
-    /* High-contrast foreground on bright accent pills */
-    (void)theme;
-    return 0xFF14141CU;
+    uint32_t c = (theme != NULL) ? theme->accent_rgba : pack_ui_rgba(0x4DU, 0xA6U, 0xE8U, 0xFFU);
+    float r = (float)(c & 0xFFU) / 255.0f;
+    float g = (float)((c >> 8U) & 0xFFU) / 255.0f;
+    float b = (float)((c >> 16U) & 0xFFU) / 255.0f;
+    float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    return (luma > 0.45f) ? pack_ui_rgba(0x14U, 0x16U, 0x1CU, 0xFFU) : pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0xFFU);
+}
+
+static uint32_t subtle_button_fill(const player_appearance *th) {
+    return th->dark_theme ? pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0x1AU) : pack_ui_rgba(0x18U, 0x1CU, 0x24U, 0x14U);
+}
+
+static uint32_t status_badge_colour(const player_appearance *th, bool is_refused) {
+    if (th->dark_theme) {
+        return is_refused ? pack_ui_rgba(0xF5U, 0xB9U, 0x71U, 0xFFU) : pack_ui_rgba(0xF0U, 0x71U, 0x78U, 0xFFU);
+    }
+    return is_refused ? pack_ui_rgba(0xB4U, 0x69U, 0x0EU, 0xFFU) : pack_ui_rgba(0xC9U, 0x37U, 0x48U, 0xFFU);
 }
 
 static void draw_pill_button(draw_ctx *d, umber *g, fari_rect r, const char *label, float font_px, uint32_t fill,
@@ -1990,7 +2189,7 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
     float ui_s = (th->scale >= 0.80f && th->scale <= 1.35f) ? th->scale : 1.0f;
     fari_compose_layout L = fari_layout_compose(w, h, app->has_audio, app->dropdown_open, app->catalog.count);
 
-    uint32_t subtle_btn = th->dark_theme ? 0x26FFFFFFU : 0x181E1D26U;
+    uint32_t subtle_btn = subtle_button_fill(th);
     uint32_t accent_btn_fg = accent_text_colour(th);
 
     /* Header */
@@ -2010,15 +2209,17 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
     uint32_t ed_border = (app->editor != NULL && ush_text_area_is_focused(app->editor))
                              ? blend_alpha(th->accent_rgba, 180U)
                              : th->border_rgba;
-    push_border(d, L.text_area, 9.0f, 1.2f, ed_border, 0U);
+    push_border(d, L.text_area, 9.0f, 1.0f, ed_border, 0U);
 
     if (app->editor != NULL) {
         uint16_t clip_id = push_clip(d, L.text_inner);
-        float s = d->scale;
+        umber_rect ti = umber_snap_rect(L.text_inner.x, L.text_inner.y, L.text_inner.w, L.text_inner.h, d->scale_x,
+                                        d->scale_y);
+        float ts = d->text_scale;
         ush_text_measure_umber_ctx mctx = {0};
         ush_text_area_ops ops = build_editor_ops(app, &mctx);
-        float inner_w_px = L.text_inner.w * s;
-        float inner_h_px = L.text_inner.h * s;
+        float inner_w_px = ti.w;
+        float inner_h_px = ti.h;
         ush_text_area_ensure_layout(app->editor, inner_w_px, &ops);
 
         ush_text_view tv = ush_text_area_text(app->editor);
@@ -2035,11 +2236,11 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
                     d->cmds[d->count++] = (umber_command){
                         .kind = UMBER_FILL,
                         .clip = clip_id,
-                        .x = L.text_inner.x * s + sel_rects[i].x,
-                        .y = L.text_inner.y * s + sel_rects[i].y,
-                        .w = sel_rects[i].width,
-                        .h = sel_rects[i].height,
-                        .radii = {2.0f * s, 2.0f * s, 2.0f * s, 2.0f * s},
+                        .x = ti.x + roundf(sel_rects[i].x),
+                        .y = ti.y + roundf(sel_rects[i].y),
+                        .w = fmaxf(1.0f, roundf(sel_rects[i].width)),
+                        .h = fmaxf(1.0f, roundf(sel_rects[i].height)),
+                        .radii = {2.0f * ts, 2.0f * ts, 2.0f * ts, 2.0f * ts},
                         .colour = sel_col,
                     };
                 }
@@ -2068,10 +2269,10 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
                 d->cmds[d->count++] = (umber_command){
                     .kind = UMBER_TEXT,
                     .clip = clip_id,
-                    .x = L.text_inner.x * s,
-                    .y = L.text_inner.y * s + ly,
+                    .x = ti.x,
+                    .y = ti.y + roundf(ly),
                     .w = inner_w_px,
-                    .h = line.height + 2.0f,
+                    .h = ceilf(line.height) + 2.0f,
                     .colour = th->text_rgba,
                     .p = {mctx.size, 400.0f, 1.0f, 0.0f},
                     .ref = USH_FONT_FAMILY_SANS,
@@ -2089,19 +2290,19 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
                 d->cmds[d->count++] = (umber_command){
                     .kind = UMBER_FILL,
                     .clip = clip_id,
-                    .x = L.text_inner.x * s + cr.x,
-                    .y = L.text_inner.y * s + cr.y,
-                    .w = fmaxf(1.5f * s, 2.0f),
-                    .h = fmaxf(cr.height, mctx.size * 1.15f),
+                    .x = ti.x + roundf(cr.x),
+                    .y = ti.y + roundf(cr.y),
+                    .w = fmaxf(1.0f, roundf(1.5f * ts)),
+                    .h = roundf(fmaxf(cr.height, mctx.size * 1.15f)),
                     .colour = th->accent_rgba,
                 };
             }
         }
     }
 
-    /* Two one-shot knobs: (1) Model / Setup selector, (2) Prep toggle */
+    /* Two persisted overlay knobs: (1) Model / Setup selector, (2) Prep toggle */
     const fari_route_item *sel = current_route_item(app);
-    char route_pill_text[160] = "local:kokoro  local  free";
+    char route_pill_text[160] = "local:kokoro  [local  free]";
     if (sel != NULL) {
         char price_buf[32];
         fari_catalog_format_price(sel, price_buf, sizeof price_buf);
@@ -2115,17 +2316,28 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
                           L.route_picker.h};
     push_text(d, app->graphics, rp_inner, route_pill_text, 11.2f * ui_s, 500, th->text_rgba, 0U, false, true);
 
-    char prep_label[48];
-    if (app->prep_enabled) {
-        snprintf(prep_label, sizeof prep_label, "Prep: %s",
-                 app->catalog.prep_on_backend[0] != '\0' ? app->catalog.prep_on_backend : "On");
+    const char *prep_be = active_prep_backend(app);
+    char prep_label[64];
+    uint32_t prep_fill = subtle_btn;
+    uint32_t prep_border = th->border_rgba;
+    uint32_t prep_fg = th->text_rgba;
+    bool prep_hover = false;
+    if (prep_be == NULL) {
+        snprintf(prep_label, sizeof prep_label, "set [prep] backend in config");
+        prep_fill = th->dark_theme ? pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0x0CU) : pack_ui_rgba(0x18U, 0x1CU, 0x24U, 0x0AU);
+        prep_border = blend_alpha(th->border_rgba, 24U);
+        prep_fg = blend_alpha(th->muted_rgba, 185U);
+    } else if (app->prep_enabled) {
+        snprintf(prep_label, sizeof prep_label, "Prep: %s", prep_be);
+        prep_fill = blend_alpha(th->accent_rgba, 55U);
+        prep_border = blend_alpha(th->accent_rgba, 200U);
+        prep_hover = (app->hover_hit.kind == FARI_HIT_PREP_TOGGLE);
     } else {
         snprintf(prep_label, sizeof prep_label, "Prep: Off");
+        prep_hover = (app->hover_hit.kind == FARI_HIT_PREP_TOGGLE);
     }
-    uint32_t prep_fill = app->prep_enabled ? blend_alpha(th->accent_rgba, 55U) : subtle_btn;
-    uint32_t prep_border = app->prep_enabled ? blend_alpha(th->accent_rgba, 200U) : th->border_rgba;
-    draw_pill_button(d, app->graphics, L.prep_toggle, prep_label, 11.2f * ui_s, prep_fill, th->text_rgba, prep_border,
-                     app->hover_hit.kind == FARI_HIT_PREP_TOGGLE);
+    draw_pill_button(d, app->graphics, L.prep_toggle, prep_label, (prep_be == NULL ? 9.8f : 11.0f) * ui_s, prep_fill,
+                     prep_fg, prep_border, prep_hover);
 
     /* Action buttons: Speak, Region, Scroll */
     draw_pill_button(d, app->graphics, L.btn_speak, "Speak", 12.2f * ui_s, th->accent_rgba, accent_btn_fg, 0U,
@@ -2177,7 +2389,8 @@ static void draw_playback_loading(player_app *app, draw_ctx *d, float w, float h
     float ui_s = (th->scale >= 0.80f && th->scale <= 1.35f) ? th->scale : 1.0f;
     fari_job_layout L = fari_layout_job_status(w, h, false);
 
-    push_fill(d, L.status_bar, 5.0f, th->dark_theme ? 0x18FFFFFFU : 0x121E1D26U, 0U);
+    push_fill(d, L.status_bar, 5.0f,
+              th->dark_theme ? pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0x14U) : pack_ui_rgba(0x18U, 0x1CU, 0x24U, 0x12U), 0U);
     const size_t bars = 28U;
     float step = L.status_bar.w / (float)bars;
     float bar_w = (step > 3.0f) ? (step - 1.6f) : fmaxf(1.5f, step * 0.72f);
@@ -2185,7 +2398,8 @@ static void draw_playback_loading(player_app *app, draw_ctx *d, float w, float h
     float max_bh = fmaxf(4.0f, L.status_bar.h - 6.0f);
     double elapsed_s = (double)(mono_ms() - app->job.started_ms) / 1000.0;
     double head = fmod(elapsed_s * 1.15, 1.0);
-    uint32_t dim_col = th->dark_theme ? 0x44FFFFFFU : 0x381E1D26U;
+    uint32_t dim_col =
+        th->dark_theme ? pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0x44U) : pack_ui_rgba(0x18U, 0x1CU, 0x24U, 0x38U);
 
     for (size_t i = 0U; i < bars; ++i) {
         double pos = (double)i / (double)bars;
@@ -2224,7 +2438,7 @@ static void draw_playback_loading(player_app *app, draw_ctx *d, float w, float h
     }
     push_text(d, app->graphics, L.message_area, stage_line, 11.0f * ui_s, 500, th->text_rgba, 0U, false, true);
 
-    uint32_t subtle_btn = th->dark_theme ? 0x24FFFFFFU : 0x181E1D26U;
+    uint32_t subtle_btn = subtle_button_fill(th);
     draw_pill_button(d, app->graphics, L.btn_back, "Back", 10.5f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
                      app->hover_hit.kind == FARI_HIT_BTN_BACK_COMPOSE);
     draw_pill_button(d, app->graphics, L.btn_close, "x", 10.5f * ui_s, subtle_btn, th->muted_rgba, 0U,
@@ -2273,7 +2487,7 @@ static void draw_playback_error(player_app *app, draw_ctx *d, float w, float h) 
     float ui_s = (th->scale >= 0.80f && th->scale <= 1.35f) ? th->scale : 1.0f;
     fari_job_layout L = fari_layout_job_status(w, h, true);
     bool is_refused = (app->job.state == FARI_JOB_REFUSED);
-    uint32_t badge_col = is_refused ? 0xFF77C1F6U : 0xFF926FEBU;
+    uint32_t badge_col = status_badge_colour(th, is_refused);
     const char *kind_label = is_refused ? "Refused" : "Failed";
 
     if (L.message_area.h >= 34.0f) {
@@ -2303,13 +2517,59 @@ static void draw_playback_error(player_app *app, draw_ctx *d, float w, float h) 
         push_text(d, app->graphics, L.message_area, one_line, 10.6f * ui_s, 500, badge_col, 0U, false, true);
     }
 
-    uint32_t subtle_btn = th->dark_theme ? 0x24FFFFFFU : 0x181E1D26U;
+    uint32_t subtle_btn = subtle_button_fill(th);
     draw_pill_button(d, app->graphics, L.btn_retry, "Retry", 11.0f * ui_s, th->accent_rgba, accent_text_colour(th), 0U,
                      app->hover_hit.kind == FARI_HIT_BTN_RETRY);
     draw_pill_button(d, app->graphics, L.btn_back, "Back", 11.0f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
                      app->hover_hit.kind == FARI_HIT_BTN_BACK_COMPOSE);
     draw_pill_button(d, app->graphics, L.btn_close, "x", 10.5f * ui_s, subtle_btn, th->muted_rgba, 0U,
                      app->hover_hit.kind == FARI_HIT_BTN_CLOSE);
+}
+
+static void format_speed_label(double speed, char *out, size_t cap) {
+    double tenths = speed * 10.0;
+    if (fabs(tenths - round(tenths)) < 0.01) {
+        snprintf(out, cap, "%.1fx", speed);
+    } else {
+        snprintf(out, cap, "%.2fx", speed);
+    }
+}
+
+static void draw_speed_segmented(const player_app *app, draw_ctx *d, const fari_playback_layout *L, uint32_t subtle_btn,
+                                 float ui_s) {
+    const player_appearance *th = &app->theme;
+    uint32_t hover_bg =
+        blend_alpha(subtle_btn, (uint8_t)(((subtle_btn >> 24U) < 220U) ? ((subtle_btn >> 24U) + 32U) : 255U));
+    push_fill(d, L->btn_speed, 7.0f, subtle_btn, 0U);
+
+    if (app->hover_hit.kind == FARI_HIT_BTN_SPEED_DEC && app->speed > 0.251) {
+        float r_left[4] = {7.0f, 0.0f, 0.0f, 7.0f};
+        push_fill_radii(d, L->btn_speed_dec, r_left, hover_bg, 0U);
+    } else if (app->hover_hit.kind == FARI_HIT_BTN_SPEED_RESET) {
+        float r_mid[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        push_fill_radii(d, L->btn_speed_mid, r_mid, hover_bg, 0U);
+    } else if (app->hover_hit.kind == FARI_HIT_BTN_SPEED_INC && app->speed < 3.999) {
+        float r_right[4] = {0.0f, 7.0f, 7.0f, 0.0f};
+        push_fill_radii(d, L->btn_speed_inc, r_right, hover_bg, 0U);
+    }
+
+    /* Subtle snapped vertical dividers between -, speed, and + segments */
+    uint32_t div_col = th->border_rgba;
+    fari_rect d1 = {L->btn_speed_mid.x, L->btn_speed.y + 4.0f, 1.0f, fmaxf(4.0f, L->btn_speed.h - 8.0f)};
+    fari_rect d2 = {L->btn_speed_inc.x, L->btn_speed.y + 4.0f, 1.0f, fmaxf(4.0f, L->btn_speed.h - 8.0f)};
+    push_fill(d, d1, 0.0f, div_col, 0U);
+    push_fill(d, d2, 0.0f, div_col, 0U);
+    push_border(d, L->btn_speed, 7.0f, 1.0f, th->border_rgba, 0U);
+
+    uint32_t dec_col = (app->speed <= 0.251) ? blend_alpha(th->muted_rgba, 120U) : th->text_rgba;
+    uint32_t inc_col = (app->speed >= 3.999) ? blend_alpha(th->muted_rgba, 120U) : th->text_rgba;
+    uint32_t mid_col = (fabs(app->speed - 1.0) > 0.01) ? th->accent_rgba : th->text_rgba;
+
+    char speed_buf[24];
+    format_speed_label(app->speed, speed_buf, sizeof speed_buf);
+    push_text(d, app->graphics, L->btn_speed_dec, "-", 11.0f * ui_s, 600, dec_col, 0U, true, true);
+    push_text(d, app->graphics, L->btn_speed_mid, speed_buf, 10.2f * ui_s, 500, mid_col, 0U, true, true);
+    push_text(d, app->graphics, L->btn_speed_inc, "+", 11.0f * ui_s, 600, inc_col, 0U, true, true);
 }
 
 static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
@@ -2325,6 +2585,7 @@ static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
     const player_appearance *th = &app->theme;
     float ui_s = (th->scale >= 0.80f && th->scale <= 1.35f) ? th->scale : 1.0f;
     fari_playback_layout L = fari_layout_playback(w, h);
+    uint32_t subtle_btn = subtle_button_fill(th);
 
     /* 20 ms peak waveform scrubber */
     float peaks[MAX_WAVE_BINS];
@@ -2338,13 +2599,15 @@ static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
         progress = 1.0;
     }
 
-    push_fill(d, L.waveform, 5.0f, th->dark_theme ? 0x18FFFFFFU : 0x121E1D26U, 0U);
+    push_fill(d, L.waveform, 5.0f,
+              th->dark_theme ? pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0x14U) : pack_ui_rgba(0x18U, 0x1CU, 0x24U, 0x12U), 0U);
     if (bins > 0U) {
         float step = L.waveform.w / (float)bins;
         float bar_w = (step > 2.6f) ? (step - 1.2f) : fmaxf(1.0f, step * 0.8f);
         float mid_y = L.waveform.y + L.waveform.h * 0.5f;
         float max_bh = fmaxf(4.0f, L.waveform.h - 4.0f);
-        uint32_t unplayed_col = th->dark_theme ? 0x55FFFFFFU : 0x441E1D26U;
+        uint32_t unplayed_col =
+            th->dark_theme ? pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0x52U) : pack_ui_rgba(0x18U, 0x1CU, 0x24U, 0x42U);
         for (size_t i = 0U; i < bins; ++i) {
             float bh = (0.14f + 0.86f * peaks[i]) * max_bh;
             bool played = ((double)i / (double)bins) <= progress;
@@ -2359,29 +2622,37 @@ static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
     format_timecode(app->time_pos, pos_s, sizeof pos_s);
     format_timecode(buffered, dur_s, sizeof dur_s);
     snprintf(tc, sizeof tc, "%s/%s", pos_s, dur_s);
-    push_text(d, app->graphics, L.time_label, tc, 10.5f * ui_s, 500, th->muted_rgba, 0U, true, true);
+    push_text(d, app->graphics, L.time_label, tc, 10.2f * ui_s, 500, th->muted_rgba, 0U, true, true);
 
-    /* Compact transport buttons */
-    uint32_t subtle_btn = th->dark_theme ? 0x24FFFFFFU : 0x181E1D26U;
+    /* Top-right controls: Expand (back to compose) immediately left of Close (x). */
+    draw_pill_button(d, app->graphics, L.btn_compose, "^", 11.5f * ui_s, subtle_btn, th->accent_rgba, th->border_rgba,
+                     app->hover_hit.kind == FARI_HIT_BTN_COMPOSE);
+    draw_pill_button(d, app->graphics, L.btn_close, "x", 10.8f * ui_s, subtle_btn, th->muted_rgba, th->border_rgba,
+                     app->hover_hit.kind == FARI_HIT_BTN_CLOSE);
+
+    /* Lower transport controls: Play/Pause, segmented speed, Replay, and route/prep badge. */
     uint32_t play_fill = app->paused ? subtle_btn : th->accent_rgba;
     uint32_t play_fg = app->paused ? th->text_rgba : accent_text_colour(th);
-    char speed_buf[24];
-    snprintf(speed_buf, sizeof speed_buf, "%.2gx", app->speed);
-
     draw_pill_button(d, app->graphics, L.btn_play_pause, app->paused ? "Play" : "||", 10.5f * ui_s, play_fill, play_fg,
                      0U, app->hover_hit.kind == FARI_HIT_BTN_PLAY_PAUSE);
-    draw_pill_button(d, app->graphics, L.btn_seek_back, "-10", 10.0f * ui_s, subtle_btn, th->text_rgba, 0U,
-                     app->hover_hit.kind == FARI_HIT_BTN_SEEK_BACK);
-    draw_pill_button(d, app->graphics, L.btn_seek_fwd, "+10", 10.0f * ui_s, subtle_btn, th->text_rgba, 0U,
-                     app->hover_hit.kind == FARI_HIT_BTN_SEEK_FWD);
-    draw_pill_button(d, app->graphics, L.btn_speed, speed_buf, 10.0f * ui_s, subtle_btn, th->text_rgba, 0U,
-                     app->hover_hit.kind == FARI_HIT_BTN_SPEED);
-    draw_pill_button(d, app->graphics, L.btn_replay, "R", 10.0f * ui_s, subtle_btn, th->text_rgba, 0U,
+    draw_speed_segmented(app, d, &L, subtle_btn, ui_s);
+    draw_pill_button(d, app->graphics, L.btn_replay, "R", 10.2f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
                      app->hover_hit.kind == FARI_HIT_BTN_REPLAY);
-    draw_pill_button(d, app->graphics, L.btn_compose, "+", 11.5f * ui_s, subtle_btn, th->accent_rgba, 0U,
-                     app->hover_hit.kind == FARI_HIT_BTN_COMPOSE);
-    draw_pill_button(d, app->graphics, L.btn_close, "x", 10.5f * ui_s, subtle_btn, th->muted_rgba, 0U,
-                     app->hover_hit.kind == FARI_HIT_BTN_CLOSE);
+
+    if (L.route_badge.w > 12.0f) {
+        const fari_route_item *sel = current_route_item(app);
+        const char *route_lbl = (app->job.route_label[0] != '\0')
+                                    ? app->job.route_label
+                                    : ((sel != NULL && sel->label[0] != '\0') ? sel->label : app->catalog.default_route);
+        const char *prep_be = active_prep_backend(app);
+        char badge_text[160];
+        if (app->prep_enabled && prep_be != NULL) {
+            snprintf(badge_text, sizeof badge_text, "%s · %s", route_lbl, prep_be);
+        } else {
+            snprintf(badge_text, sizeof badge_text, "%s · prep off", route_lbl);
+        }
+        push_text(d, app->graphics, L.route_badge, badge_text, 10.0f * ui_s, 400, th->muted_rgba, 0U, false, true);
+    }
 }
 
 static void draw_slider_row(draw_ctx *d, umber *g, const player_appearance *th, fari_rect track, float label_x,
@@ -2391,7 +2662,8 @@ static void draw_slider_row(draw_ctx *d, umber *g, const player_appearance *th, 
 
     float cy = track.y + track.h * 0.5f;
     fari_rect bg_bar = {track.x, cy - 3.0f, track.w, 6.0f};
-    push_fill(d, bg_bar, 3.0f, th->dark_theme ? 0x30FFFFFFU : 0x261E1D26U, 0U);
+    push_fill(d, bg_bar, 3.0f,
+              th->dark_theme ? pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0x30U) : pack_ui_rgba(0x18U, 0x1CU, 0x24U, 0x26U), 0U);
     float fill_w = track.w * frac;
     if (fill_w > 1.0f) {
         fari_rect fg_bar = {track.x, cy - 3.0f, fill_w, 6.0f};
@@ -2399,7 +2671,7 @@ static void draw_slider_row(draw_ctx *d, umber *g, const player_appearance *th, 
     }
     fari_rect knob = {track.x + fill_w - 6.0f, cy - 6.0f, 12.0f, 12.0f};
     push_fill(d, knob, 6.0f, th->text_rgba, 0U);
-    push_border(d, knob, 6.0f, 1.2f, th->accent_rgba, 0U);
+    push_border(d, knob, 6.0f, 1.0f, th->accent_rgba, 0U);
 
     fari_rect val_box = {track.x + track.w + 6.0f, track.y, 44.0f, track.h};
     push_text(d, g, val_box, readout, font_px, 500, th->text_rgba, 0U, false, true);
@@ -2409,7 +2681,7 @@ static void draw_customize_ui(player_app *app, draw_ctx *d, float w, float h) {
     const player_appearance *th = &app->theme;
     float ui_s = (th->scale >= 0.80f && th->scale <= 1.35f) ? th->scale : 1.0f;
     fari_customize_layout L = fari_layout_customize(w, h, app->has_prev_mode);
-    uint32_t subtle_btn = th->dark_theme ? 0x24FFFFFFU : 0x181E1D26U;
+    uint32_t subtle_btn = subtle_button_fill(th);
 
     fari_rect title = {L.header.x, L.header.y, 140.0f, L.header.h};
     push_text(d, app->graphics, title, "Appearance", 13.0f * ui_s, 600, th->text_rgba, 0U, false, true);
@@ -2420,12 +2692,11 @@ static void draw_customize_ui(player_app *app, draw_ctx *d, float w, float h) {
     draw_pill_button(d, app->graphics, L.btn_close, "x", 12.0f * ui_s, subtle_btn, th->muted_rgba, th->border_rgba,
                      app->hover_hit.kind == FARI_HIT_BTN_CLOSE);
 
-    /* Presets */
-    uint32_t active_preset = player_appearance_preset_index(th);
-    for (uint32_t i = 0U; i < (uint32_t)FARI_PRESET_COUNT; ++i) {
-        bool selected = (i == active_preset);
-        bool hovered = (app->hover_hit.kind == FARI_HIT_PRESET && app->hover_hit.item_index == (int32_t)i);
-        draw_pill_button(d, app->graphics, L.presets[i], player_appearance_preset_label(i), 11.2f * ui_s,
+    /* Theme mode: System / Dark / Light */
+    for (uint32_t i = 0U; i < (uint32_t)FARI_THEME_MODE_COUNT; ++i) {
+        bool selected = ((fari_theme_mode)i == th->theme_mode);
+        bool hovered = (app->hover_hit.kind == FARI_HIT_THEME_MODE && app->hover_hit.item_index == (int32_t)i);
+        draw_pill_button(d, app->graphics, L.theme_modes[i], player_theme_mode_label((fari_theme_mode)i), 11.2f * ui_s,
                          selected ? th->accent_rgba : subtle_btn, selected ? accent_text_colour(th) : th->text_rgba,
                          selected ? 0U : th->border_rgba, hovered);
     }
@@ -2438,7 +2709,7 @@ static void draw_customize_ui(player_app *app, draw_ctx *d, float w, float h) {
         float rad = L.accents[i].w * 0.5f;
         push_fill(d, L.accents[i], rad, sw_col, 0U);
         if (i == th->accent_index) {
-            push_border(d, L.accents[i], rad, 2.2f, th->text_rgba, 0U);
+            push_border(d, L.accents[i], rad, 2.0f, th->text_rgba, 0U);
         }
     }
 
@@ -2472,6 +2743,9 @@ static void draw_customize_ui(player_app *app, draw_ctx *d, float w, float h) {
     draw_slider_row(d, app->graphics, th, L.slider_opacity, L.header.x, "Opacity", op_buf, op_frac, 11.5f * ui_s);
     draw_slider_row(d, app->graphics, th, L.slider_scale, L.header.x, "Scale", sc_buf, sc_frac, 11.5f * ui_s);
     draw_slider_row(d, app->graphics, th, L.slider_radius, L.header.x, "Radius", rd_buf, rd_frac, 11.5f * ui_s);
+
+    draw_pill_button(d, app->graphics, L.btn_reset_defaults, "Reset to defaults", 11.0f * ui_s, subtle_btn,
+                     th->text_rgba, th->border_rgba, app->hover_hit.kind == FARI_HIT_BTN_RESET_DEFAULTS);
 }
 
 static bool open_overlay_ui(player_app *app) {
@@ -2512,6 +2786,18 @@ static bool open_overlay_ui(player_app *app) {
     if (app->graphics == NULL) {
         return false;
     }
+    umber_set_text_quarter(app->graphics, true);
+
+    if (ush_portal_open(&app->portal) == USH_OK && app->portal != NULL) {
+        for (int i = 0; i < 8 && !ush_portal_initial_read_done(app->portal); ++i) {
+            struct timespec ts = {.tv_sec = 0, .tv_nsec = 5000000L};
+            nanosleep(&ts, NULL);
+        }
+        ush_portal_appearance pa = {0};
+        if (ush_portal_appearance_get(app->portal, &pa)) {
+            apply_portal_appearance(app, &pa);
+        }
+    }
 
     app->clip_ops = ush_layer_clipboard_ops();
     ush_layer_set_pointer_callback(app->layer, on_overlay_pointer, app);
@@ -2521,6 +2807,9 @@ static bool open_overlay_ui(player_app *app) {
 
     ush_layer_surface_config scfg = ush_layer_surface_config_default();
     scfg.namespace_name = "fari-ui";
+    if (app->requested_output[0] != '\0') {
+        scfg.output_name = app->requested_output;
+    }
     scfg.plane = USH_LAYER_OVERLAY;
     scfg.anchor = USH_LAYER_ANCHOR_TOP | USH_LAYER_ANCHOR_LEFT;
     scfg.margins.left = app->geom.margin_left;
@@ -2534,11 +2823,12 @@ static bool open_overlay_ui(player_app *app) {
     }
     (void)ush_layer_roundtrip(app->layer);
 
-    /* Re-clamp once the compositor reports actual wl_output geometry. */
+    /* Re-clamp once the compositor reports actual wl_output name and geometry. */
     uint32_t prev_ow = app->output_w;
     uint32_t prev_oh = app->output_h;
     refresh_output_metrics(app);
-    if (app->output_w != prev_ow || app->output_h != prev_oh) {
+    if (app->output_w != prev_ow || app->output_h != prev_oh ||
+        strcmp(app->output_name, app->restored_output_name) != 0) {
         restore_ui_state_for_output(app);
         apply_surface_geometry(app, true);
     }
@@ -2546,26 +2836,83 @@ static bool open_overlay_ui(player_app *app) {
     return true;
 }
 
-static void draw_overlay_frame(player_app *app) {
+static void apply_drag_move(player_app *app) {
     if (app->surface == NULL || !ush_layer_surface_is_configured(app->surface)) {
         return;
     }
-
-    /* Apply coalesced drag delta once per compositor frame to avoid surface-local oscillation. */
-    if (app->active_action == ACTION_DRAG_SURFACE && app->drag_dirty &&
-        !ush_layer_surface_frame_pending(app->surface)) {
-        refresh_output_metrics(app);
-        int32_t dx = (int32_t)llround(app->pointer_x - app->grab_local_x);
-        int32_t dy = (int32_t)llround(app->pointer_y - app->grab_local_y);
-        if (dx != 0 || dy != 0) {
-            fari_geom next = app->geom;
-            next.margin_left += dx;
-            next.margin_top += dy;
-            app->geom = fari_clamp_geometry(app->mode, next, app->output_w, app->output_h);
+    if (app->active_action != ACTION_DRAG_SURFACE || !app->drag_dirty ||
+        ush_layer_surface_frame_pending(app->surface)) {
+        return;
+    }
+    refresh_output_metrics(app);
+    int32_t dx = (int32_t)llround(app->pointer_x - app->grab_local_x);
+    int32_t dy = (int32_t)llround(app->pointer_y - app->grab_local_y);
+    if (dx != 0 || dy != 0) {
+        fari_geom next = app->geom;
+        next.margin_left += dx;
+        next.margin_top += dy;
+        next = fari_clamp_geometry(app->mode, next, app->output_w, app->output_h);
+        if (next.margin_left != app->geom.margin_left || next.margin_top != app->geom.margin_top) {
+            app->geom.margin_left = next.margin_left;
+            app->geom.margin_top = next.margin_top;
+            ush_layer_margins m = {
+                .top = app->geom.margin_top,
+                .left = app->geom.margin_left,
+                .right = 0,
+                .bottom = 0,
+            };
             (void)ush_layer_surface_request_frame(app->surface);
-            apply_surface_geometry(app, true);
+            (void)ush_layer_surface_set_margin(app->surface, m);
+            (void)ush_layer_surface_commit(app->surface);
+            (void)ush_layer_flush(app->layer);
+            ush_layer_surface_clear_dirty(app->surface);
         }
-        app->drag_dirty = false;
+    }
+    app->drag_dirty = false;
+}
+
+static bool surface_needs_geometry_sync(player_app *app) {
+    if (app->surface == NULL || !ush_layer_surface_is_configured(app->surface)) {
+        return false;
+    }
+    if (app->active_action == ACTION_NONE) {
+        uint32_t prev_ow = app->output_w;
+        uint32_t prev_oh = app->output_h;
+        refresh_output_metrics(app);
+        if ((app->output_w != prev_ow || app->output_h != prev_oh) ||
+            (strcmp(app->output_name, app->restored_output_name) != 0 && strcmp(app->output_name, "default") != 0)) {
+            restore_ui_state_for_output(app);
+            apply_surface_geometry(app, true);
+            app->needs_redraw = true;
+            return true;
+        }
+    }
+    uint32_t scale = ush_layer_surface_scale_num(app->surface);
+    uint32_t srv_w = 0U;
+    uint32_t srv_h = 0U;
+    ush_layer_surface_logical_size(app->surface, &srv_w, &srv_h);
+    uint32_t log_w = (srv_w > 0U) ? srv_w : app->geom.width;
+    uint32_t log_h = (srv_h > 0U) ? srv_h : app->geom.height;
+    return app->target == NULL || scale != app->drawn_scale || log_w != app->drawn_w || log_h != app->drawn_h;
+}
+
+static bool playback_visual_changed(player_app *app) {
+    if (!app->has_audio || app->mode != FARI_MODE_PLAYBACK || playback_showing_job_status(app)) {
+        return false;
+    }
+    size_t peaks = pcm_stream_peak_count(&app->stream);
+    if (app->paused != app->last_drawn_paused || peaks != app->last_drawn_peaks) {
+        return true;
+    }
+    if (!app->paused && fabs(app->time_pos - app->last_drawn_time_pos) >= 0.04) {
+        return true;
+    }
+    return false;
+}
+
+static void draw_overlay_frame(player_app *app) {
+    if (app->surface == NULL || !ush_layer_surface_is_configured(app->surface)) {
+        return;
     }
 
     /* Advance eased morph animation with strict per-frame viewport clamping. */
@@ -2591,6 +2938,7 @@ static void draw_overlay_frame(player_app *app) {
         log_h = srv_h;
     }
 
+    bool scale_changed = (scale != app->drawn_scale);
     if (app->target == NULL) {
         if (ush_layer_surface_open_umber_target(app->surface, app->backend, true, false, scale, &app->target) !=
             USH_OK) {
@@ -2599,6 +2947,7 @@ static void draw_overlay_frame(player_app *app) {
         app->drawn_scale = scale;
         app->drawn_w = log_w;
         app->drawn_h = log_h;
+        scale_changed = true;
     } else if (scale != app->drawn_scale || log_w != app->drawn_w || log_h != app->drawn_h) {
         (void)ush_layer_surface_resize_umber_target(app->surface, app->target, scale);
         app->drawn_scale = scale;
@@ -2606,7 +2955,26 @@ static void draw_overlay_frame(player_app *app) {
         app->drawn_h = log_h;
     }
 
-    draw_ctx d = {.scale = (float)scale / (float)USH_LAYER_SCALE_UNIT};
+    int target_pw = 0;
+    int target_ph = 0;
+    umber_target_size(app->target, &target_pw, &target_ph);
+    float scale_x = (target_pw > 0 && log_w > 0U) ? ((float)target_pw / (float)log_w)
+                                                  : ((float)scale / (float)USH_LAYER_SCALE_UNIT);
+    float scale_y = (target_ph > 0 && log_h > 0U) ? ((float)target_ph / (float)log_h)
+                                                  : ((float)scale / (float)USH_LAYER_SCALE_UNIT);
+    float max_logical = (log_w >= log_h) ? (float)log_w : (float)log_h;
+    float raw_density = (log_w >= log_h) ? scale_x : scale_y;
+    float snapped_ts = umber_snap_text_scale(raw_density, max_logical, scale_changed ? 0.0f : app->text_scale);
+    if (!(snapped_ts > 0.0f) || !isfinite(snapped_ts)) {
+        snapped_ts = (float)scale / (float)USH_LAYER_SCALE_UNIT;
+    }
+    app->text_scale = snapped_ts;
+
+    draw_ctx d = {
+        .scale_x = scale_x,
+        .scale_y = scale_y,
+        .text_scale = snapped_ts,
+    };
     float w = (float)log_w;
     float h = (float)log_h;
     float rad = app->theme.corner_radius;
@@ -2618,12 +2986,12 @@ static void draw_overlay_frame(player_app *app) {
     fari_rect card = {0.0f, 0.0f, w, h};
     uint32_t border_col = app->theme.border_rgba;
     if (app->mode == FARI_MODE_PLAYBACK && app->job.state == FARI_JOB_REFUSED) {
-        border_col = 0xCC77C1F6U;
+        border_col = blend_alpha(status_badge_colour(&app->theme, true), 204U);
     } else if (app->mode == FARI_MODE_PLAYBACK && app->job.state == FARI_JOB_FAILED) {
-        border_col = 0xCC926FEBU;
+        border_col = blend_alpha(status_badge_colour(&app->theme, false), 204U);
     }
     push_fill(&d, card, rad, player_appearance_bg_with_opacity(&app->theme), 0U);
-    push_border(&d, card, rad, 1.25f, border_col, 0U);
+    push_border(&d, card, rad, 1.0f, border_col, 0U);
 
     if (app->mode == FARI_MODE_COMPOSE) {
         draw_compose_ui(app, &d, w, h);
@@ -2647,10 +3015,16 @@ static void draw_overlay_frame(player_app *app) {
         .clear = 0x00000000U,
     };
     (void)umber_draw(app->graphics, app->target, &frame, NULL);
+    ush_layer_surface_clear_dirty(app->surface);
     app->needs_redraw = false;
+    app->last_drawn_time_pos = app->time_pos;
+    app->last_drawn_paused = app->paused;
+    app->last_drawn_peaks = app->has_audio ? pcm_stream_peak_count(&app->stream) : 0U;
 }
 
 static void close_overlay_ui(player_app *app) {
+    ush_portal_close(app->portal);
+    app->portal = NULL;
     umber_target_close(app->target);
     app->target = NULL;
     ush_layer_surface_close(app->surface);
@@ -2668,8 +3042,8 @@ static void close_overlay_ui(player_app *app) {
 }
 
 static int run_headless_self_check(player_app *app) {
-    load_app_catalog(app);
     fari_ui_state_load(&app->state_store);
+    load_app_catalog(app);
 
     ush_font_discover_config fcfg = {
         .sans_family = "sans-serif",
@@ -2701,14 +3075,15 @@ static int run_headless_self_check(player_app *app) {
 
     const fari_route_item *sel = current_route_item(app);
     printf("{\"ok\": true, \"routes\": %zu, \"selected\": \"%s\", \"fonts\": %zu, "
-           "\"theme\": {\"preset\": \"%s\", \"opacity\": %.2f, \"scale\": %.2f, \"radius\": %.1f}, "
+           "\"theme\": {\"mode\": \"%s\", \"dark\": %s, \"opacity\": %.2f, \"scale\": %.2f, \"radius\": %.1f}, "
            "\"geometry\": {"
            "\"playback_1080p\": [%d, %d, %u, %u], "
            "\"compose_1080p\": [%d, %d, %u, %u], "
            "\"customize_1080p\": [%d, %d, %u, %u], "
            "\"compose_400x300_clamped\": [%d, %d, %u, %u]"
            "}}\n",
-           app->catalog.count, (sel != NULL) ? sel->id : "local:kokoro", font_count, app->theme.preset,
+           app->catalog.count, (sel != NULL) ? sel->id : "local:kokoro", font_count,
+           player_theme_mode_name(app->theme.theme_mode), app->theme.dark_theme ? "true" : "false",
            app->theme.opacity, app->theme.scale, app->theme.corner_radius, pill_1080.margin_left, pill_1080.margin_top,
            pill_1080.width, pill_1080.height, compose_1080.margin_left, compose_1080.margin_top, compose_1080.width,
            compose_1080.height, custom_1080.margin_left, custom_1080.margin_top, custom_1080.width,
@@ -2834,9 +3209,9 @@ int main(int argc, char **argv) {
     };
     bool check_headless = false;
     bool explicit_mode = false;
-
-    (void)player_appearance_load(&app.theme);
-    app.speed = player_load_saved_speed(1.0);
+    bool has_cli_theme = false;
+    fari_theme_mode cli_theme = FARI_THEME_SYSTEM;
+    double cli_speed = 1.0;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
@@ -2855,12 +3230,24 @@ int main(int argc, char **argv) {
             snprintf(app.catalog_json_path, sizeof app.catalog_json_path, "%s", argv[++i]);
         } else if (strcmp(argv[i], "--route") == 0 && i + 1 < argc) {
             snprintf(app.initial_route, sizeof app.initial_route, "%s", argv[++i]);
+            app.explicit_route = true;
         } else if (strcmp(argv[i], "--setup") == 0 && i + 1 < argc) {
             snprintf(app.initial_setup, sizeof app.initial_setup, "%s", argv[++i]);
+            app.explicit_route = true;
         } else if (strcmp(argv[i], "--prep") == 0 && i + 1 < argc) {
             snprintf(app.initial_prep, sizeof app.initial_prep, "%s", argv[++i]);
+            app.explicit_prep = true;
+        } else if (strcmp(argv[i], "--theme") == 0 && i + 1 < argc) {
+            fari_theme_mode tm = FARI_THEME_SYSTEM;
+            if (player_theme_mode_from_name(argv[++i], &tm)) {
+                cli_theme = tm;
+                has_cli_theme = true;
+                app.explicit_theme = true;
+            }
+        } else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
+            snprintf(app.requested_output, sizeof app.requested_output, "%s", argv[++i]);
         } else if (strcmp(argv[i], "--speed") == 0 && i + 1 < argc) {
-            app.speed = strtod(argv[++i], NULL);
+            cli_speed = fari_speed_clamp(strtod(argv[++i], NULL));
             app.explicit_speed = true;
         } else if (strcmp(argv[i], "--linger") == 0 && i + 1 < argc) {
             const char *v = argv[++i];
@@ -2881,14 +3268,29 @@ int main(int argc, char **argv) {
             check_headless = true;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             puts("usage: fari-ui [--mode open|playback|customize] [--control-socket PATH] [--catalog-json PATH] "
-                 "[--route R] [--setup S] [--prep P] [--speed RATE] [--linger SEC|never] [--overlay|--no-window] "
-                 "[--check-headless]");
+                 "[--route R] [--setup S] [--prep P] [--speed RATE] [--theme system|dark|light] [--output NAME] "
+                 "[--linger SEC|never] [--overlay|--no-window] [--check-headless]");
             return 0;
         }
     }
 
     if (check_headless) {
+        if (has_cli_theme) {
+            (void)player_appearance_set_theme_mode(&app.theme, cli_theme);
+        }
+        if (app.explicit_speed) {
+            app.speed = cli_speed;
+        }
         return run_headless_self_check(&app);
+    }
+
+    (void)player_appearance_load(&app.theme);
+    app.speed = player_load_saved_speed(1.0);
+    if (has_cli_theme) {
+        (void)player_appearance_set_theme_mode(&app.theme, cli_theme);
+    }
+    if (app.explicit_speed) {
+        app.speed = cli_speed;
     }
 
     /* Default to Compose when launched directly on a TTY without --mode. */
@@ -3022,15 +3424,26 @@ int main(int argc, char **argv) {
             ush_layer_dispatch_repeat(app.layer, mono_ms());
         }
 
+        if (app.portal != NULL) {
+            ush_portal_appearance pa = {0};
+            if (ush_portal_poll_appearance(app.portal, &pa)) {
+                apply_portal_appearance(&app, &pa);
+            }
+        }
+
         if (app.surface != NULL && ush_layer_surface_is_closed(app.surface)) {
             persist_ui_state(&app);
             app.quit = true;
             break;
         }
 
+        if (app.layer != NULL && app.drag_dirty) {
+            apply_drag_move(&app);
+        }
+
         if (app.layer != NULL &&
-            (app.needs_redraw || app.morph.active || app.drag_dirty || app.has_audio ||
-             app.job.state == FARI_JOB_LOADING)) {
+            (app.needs_redraw || app.morph.active || surface_needs_geometry_sync(&app) ||
+             playback_visual_changed(&app) || app.job.state == FARI_JOB_LOADING)) {
             draw_overlay_frame(&app);
         }
 

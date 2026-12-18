@@ -215,29 +215,77 @@ static void test_hit_testing_and_cursor_routing(void) {
                       cl_open.dropdown_items[1].y + 8.0f, false, true, 4U, false);
     assert(h.kind == FARI_HIT_ROUTE_ITEM && h.item_index == 1);
 
-    /* Playback pill hit routing */
+    /* Playback pill hit routing: top-right Close with Expand to its left, segmented speed control */
     fari_playback_layout pl = fari_layout_playback(360.0f, 64.0f);
+    assert(pl.btn_close.y < pl.btn_play_pause.y);
+    assert(pl.btn_compose.y == pl.btn_close.y);
+    assert(pl.btn_compose.x + pl.btn_compose.w <= pl.btn_close.x);
+    assert(pl.btn_close.x + pl.btn_close.w <= 360.0f);
+
     h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.waveform.x + 10.0f, pl.waveform.y + 8.0f, true, false, 1U,
                       false);
     assert(h.kind == FARI_HIT_WAVEFORM);
     h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_compose.x + 5.0f, pl.btn_compose.y + 5.0f, true, false,
                       1U, false);
     assert(h.kind == FARI_HIT_BTN_COMPOSE);
-    /* Playback pill corner drags rather than resizes */
+    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_close.x + 5.0f, pl.btn_close.y + 5.0f, true, false, 1U,
+                      false);
+    assert(h.kind == FARI_HIT_BTN_CLOSE);
+
+    /* Segmented speed control: left 1/5 '-', middle 3/5 reset (1.0x), right 1/5 '+' */
+    float sy = pl.btn_speed.y + pl.btn_speed.h * 0.5f;
+    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_speed.x + pl.btn_speed.w * 0.05f, sy, true, false, 1U,
+                      false);
+    assert(h.kind == FARI_HIT_BTN_SPEED_DEC);
+    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_speed.x + pl.btn_speed.w * 0.19f, sy, true, false, 1U,
+                      false);
+    assert(h.kind == FARI_HIT_BTN_SPEED_DEC);
+    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_speed.x + pl.btn_speed.w * 0.21f, sy, true, false, 1U,
+                      false);
+    assert(h.kind == FARI_HIT_BTN_SPEED_RESET);
+    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_speed.x + pl.btn_speed.w * 0.50f, sy, true, false, 1U,
+                      false);
+    assert(h.kind == FARI_HIT_BTN_SPEED_RESET);
+    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_speed.x + pl.btn_speed.w * 0.79f, sy, true, false, 1U,
+                      false);
+    assert(h.kind == FARI_HIT_BTN_SPEED_RESET);
+    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_speed.x + pl.btn_speed.w * 0.81f, sy, true, false, 1U,
+                      false);
+    assert(h.kind == FARI_HIT_BTN_SPEED_INC);
+    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_speed.x + pl.btn_speed.w * 0.98f, sy, true, false, 1U,
+                      false);
+    assert(h.kind == FARI_HIT_BTN_SPEED_INC);
+
+    /* Speed step math: 0.1x increments, clamped [0.25, 4.0], no wrap-around */
+    assert(fabs(fari_speed_step(1.0, 1) - 1.1) < 1e-6);
+    assert(fabs(fari_speed_step(1.0, -1) - 0.9) < 1e-6);
+    assert(fabs(fari_speed_step(0.3, -1) - 0.25) < 1e-6);
+    assert(fabs(fari_speed_step(0.25, -1) - 0.25) < 1e-6);
+    assert(fabs(fari_speed_step(4.0, 1) - 4.0) < 1e-6);
+    assert(fabs(fari_speed_step(3.95, 1) - 4.0) < 1e-6);
+
+    /* Playback pill corner and route badge drag rather than resize */
     h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, 358.0f, 62.0f, true, false, 1U, false);
     assert(h.kind == FARI_HIT_DRAG);
+    assert(pl.route_badge.w > 20.0f);
+    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.route_badge.x + 10.0f, pl.route_badge.y + 8.0f, true, false,
+                      1U, false);
+    assert(h.kind == FARI_HIT_DRAG);
 
-    /* Customize hit routing */
+    /* Customize hit routing: System/Dark/Light theme modes + Accent + Sliders + Reset defaults */
     fari_customize_layout cu = fari_layout_customize(400.0f, 300.0f, true);
-    h = fari_hit_test(FARI_MODE_CUSTOMIZE, 400.0f, 300.0f, cu.presets[2].x + 8.0f, cu.presets[2].y + 8.0f, false, false,
-                      1U, true);
-    assert(h.kind == FARI_HIT_PRESET && h.item_index == 2);
+    h = fari_hit_test(FARI_MODE_CUSTOMIZE, 400.0f, 300.0f, cu.theme_modes[2].x + 8.0f, cu.theme_modes[2].y + 8.0f,
+                      false, false, 1U, true);
+    assert(h.kind == FARI_HIT_THEME_MODE && h.item_index == (int32_t)FARI_THEME_LIGHT);
     h = fari_hit_test(FARI_MODE_CUSTOMIZE, 400.0f, 300.0f, cu.accents[3].x + 5.0f, cu.accents[3].y + 5.0f, false, false,
                       1U, true);
     assert(h.kind == FARI_HIT_ACCENT && h.item_index == 3);
     h = fari_hit_test(FARI_MODE_CUSTOMIZE, 400.0f, 300.0f, cu.slider_opacity.x + 20.0f, cu.slider_opacity.y + 8.0f,
                       false, false, 1U, true);
     assert(h.kind == FARI_HIT_SLIDER_OPACITY);
+    h = fari_hit_test(FARI_MODE_CUSTOMIZE, 400.0f, 300.0f, cu.btn_reset_defaults.x + 20.0f,
+                      cu.btn_reset_defaults.y + 8.0f, false, false, 1U, true);
+    assert(h.kind == FARI_HIT_BTN_RESET_DEFAULTS);
 }
 
 static void test_mode_state_catalog_and_persistence(void) {
@@ -275,42 +323,94 @@ static void test_mode_state_catalog_and_persistence(void) {
     fari_catalog_format_price(&cat.items[2], price_str, sizeof price_str);
     assert(strcmp(price_str, "$0.0010/1k") == 0);
 
-    /* Fallback compatibility with `fari models --json` array output */
+    /* Fallback compatibility with `fari models --json` array output; prep_on_backend must NOT default to gemini. */
     const char *models_json =
         "[{\"route\": \"local:kokoro\", \"provider\": \"local\", \"standard_usd_per_1k_chars\": 0.0, \"privacy\": {\"training\": \"none\", \"retention\": \"zero\"}}]";
     fari_route_catalog cat2 = {0};
     assert(fari_catalog_parse_json(models_json, &cat2));
     assert(cat2.count == 1U && strcmp(cat2.items[0].badge, "local") == 0);
+    assert(cat2.prep_on_backend[0] == '\0');
 
-    /* Speed, Appearance preset, and per-output ui-state persistence + re-clamping */
-    char tmpdir[] = "/tmp/fari-gui-test-XXXXXX";
-    assert(mkdtemp(tmpdir) != NULL);
-    setenv("XDG_STATE_HOME", tmpdir, 1);
-    setenv("XDG_CONFIG_HOME", tmpdir, 1);
+    fari_route_catalog fb = {0};
+    fari_catalog_init_fallback(&fb);
+    assert(fb.prep_on_backend[0] == '\0');
 
+    /* Isolated XDG_STATE_HOME and XDG_CONFIG_HOME for migration, persistence, and reset checks. */
+    char state_dir[] = "/tmp/fari-gui-state-XXXXXX";
+    char config_dir[] = "/tmp/fari-gui-cfg-XXXXXX";
+    assert(mkdtemp(state_dir) != NULL);
+    assert(mkdtemp(config_dir) != NULL);
+    setenv("XDG_STATE_HOME", state_dir, 1);
+    setenv("XDG_CONFIG_HOME", config_dir, 1);
+
+    /* 1. Legacy ~/.config/fari/appearance.toml migrates ONCE into $XDG_STATE_HOME/fari/appearance.toml. */
+    char legacy_dir[256];
+    char legacy_file[300];
+    char state_app_file[300];
+    snprintf(legacy_dir, sizeof legacy_dir, "%s/fari", config_dir);
+    assert(mkdir(legacy_dir, 0755) == 0);
+    snprintf(legacy_file, sizeof legacy_file, "%s/appearance.toml", legacy_dir);
+    snprintf(state_app_file, sizeof state_app_file, "%s/fari/appearance.toml", state_dir);
+
+    FILE *lf = fopen(legacy_file, "w");
+    assert(lf != NULL);
+    fputs("preset = \"paper\"\naccent_index = 4\nopacity = 0.84\nscale = 1.10\ncorner_radius = 20.0\ndark_theme = 0\n",
+          lf);
+    fclose(lf);
+
+    player_appearance migrated = {0};
+    assert(player_appearance_load(&migrated));
+    assert(migrated.theme_mode == FARI_THEME_LIGHT);
+    assert(!migrated.dark_theme);
+    assert(migrated.accent_index == 4U);
+    assert(fabsf(migrated.opacity - 0.84f) < 0.01f);
+    assert(fabsf(migrated.scale - 1.10f) < 0.01f);
+    assert(fabsf(migrated.corner_radius - 20.0f) < 0.1f);
+    assert(access(state_app_file, F_OK) == 0);
+
+    /* Mutating the legacy config copy after migration has zero effect; config copy is never read/written again. */
+    lf = fopen(legacy_file, "w");
+    assert(lf != NULL);
+    fputs("preset = \"obsidian\"\naccent_index = 1\ndark_theme = 1\n", lf);
+    fclose(lf);
+
+    player_appearance reloaded_app = {0};
+    assert(player_appearance_load(&reloaded_app));
+    assert(reloaded_app.theme_mode == FARI_THEME_LIGHT);
+    assert(reloaded_app.accent_index == 4U);
+
+    /* Saving updates only state, never config copy. */
+    assert(player_appearance_set_theme_mode(&reloaded_app, FARI_THEME_SYSTEM));
+    assert(player_appearance_set_system_light(&reloaded_app, true));
+    assert(!reloaded_app.dark_theme);
+    assert(player_appearance_set_system_light(&reloaded_app, false));
+    assert(reloaded_app.dark_theme);
+    assert(player_appearance_save(&reloaded_app));
+
+    /* Reset writes clean defaults into state so legacy config copy is still ignored on next load. */
+    assert(player_appearance_reset(&reloaded_app, false));
+    assert(reloaded_app.theme_mode == FARI_THEME_SYSTEM);
+    assert(reloaded_app.accent_index == 0U);
+    player_appearance after_reset = {0};
+    assert(player_appearance_load(&after_reset));
+    assert(after_reset.theme_mode == FARI_THEME_SYSTEM);
+    assert(after_reset.accent_index == 0U);
+
+    /* 2. Speed persistence & reset in $XDG_STATE_HOME/fari/player.json. */
     assert(fabs(player_load_saved_speed(1.0) - 1.0) < 0.001);
     assert(player_save_speed(1.35));
     assert(fabs(player_load_saved_speed(1.0) - 1.35) < 0.001);
+    assert(player_reset_saved_speed());
+    assert(fabs(player_load_saved_speed(1.0) - 1.0) < 0.001);
 
-    player_appearance cfg = player_appearance_default();
-    assert(player_appearance_apply_preset_name(&cfg, "paper"));
-    assert(!cfg.dark_theme);
-    assert(player_appearance_apply_accent(&cfg, 4U));
-    cfg.opacity = 0.84f;
-    cfg.scale = 1.10f;
-    cfg.corner_radius = 20.0f;
-    assert(player_appearance_save(&cfg));
-
-    player_appearance loaded = {0};
-    assert(player_appearance_load(&loaded));
-    assert(strcmp(loaded.preset, "paper") == 0);
-    assert(loaded.accent_index == 4U);
-    assert(fabsf(loaded.opacity - 0.84f) < 0.01f);
-    assert(fabsf(loaded.scale - 1.10f) < 0.01f);
-    assert(fabsf(loaded.corner_radius - 20.0f) < 0.1f);
-    assert(!loaded.dark_theme);
-
+    /* 3. Overlay choices (route/setup, prep on/off) + per-output size/position persistence & reset. */
     fari_ui_state_store store = {0};
+    store.has_choice_route = true;
+    store.choice_is_setup = true;
+    snprintf(store.choice_setup, sizeof store.choice_setup, "fast");
+    snprintf(store.choice_route, sizeof store.choice_route, "local:kokoro");
+    store.has_choice_prep = true;
+    store.choice_prep_enabled = true;
     fari_output_state out_dp1 = {
         .output_name = "DP-1",
         .margin_left = 3200,
@@ -324,6 +424,10 @@ static void test_mode_state_catalog_and_persistence(void) {
 
     fari_ui_state_store reloaded = {0};
     fari_ui_state_load(&reloaded);
+    assert(reloaded.has_choice_route && reloaded.choice_is_setup);
+    assert(strcmp(reloaded.choice_setup, "fast") == 0);
+    assert(strcmp(reloaded.choice_route, "local:kokoro") == 0);
+    assert(reloaded.has_choice_prep && reloaded.choice_prep_enabled);
     const fari_output_state *found = fari_ui_state_find(&reloaded, "DP-1");
     assert(found != NULL);
     assert(found->margin_left == 3200 && found->compose_w == 900U);
@@ -336,6 +440,12 @@ static void test_mode_state_catalog_and_persistence(void) {
     assert(restored.width <= 720U && restored.height <= 432U);
     assert((uint32_t)restored.margin_left + restored.width <= 1280U - FARI_VIEWPORT_MARGIN);
     assert((uint32_t)restored.margin_top + restored.height <= 720U - FARI_VIEWPORT_MARGIN);
+
+    assert(fari_ui_state_reset(&reloaded));
+    fari_ui_state_store empty_after_reset = {0};
+    fari_ui_state_load(&empty_after_reset);
+    assert(!empty_after_reset.has_choice_route && !empty_after_reset.has_choice_prep);
+    assert(empty_after_reset.count == 0U);
 }
 
 static bool send_ipc(const char *sock_path, const char *req, char *resp, size_t cap) {
@@ -405,7 +515,7 @@ static void test_live_libmpv_fari_ui_ipc_roundtrip(void) {
     close(pipefd[1]);
 
     /* Wait up to 2s for IPC socket to appear and verify 8 playback verbs + open/customize morph verbs. */
-    char resp[640] = "";
+    char resp[2048] = "";
     bool ready = false;
     for (int i = 0; i < 100; ++i) {
         if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp)) {
@@ -458,7 +568,7 @@ static void test_live_compose_mode_lazy_mpv_and_ipc_morph(void) {
 
     FILE *cf = fopen(cat_path, "w");
     assert(cf != NULL);
-    fputs("{\"default_route\": \"openrouter:kokoro-82m\", \"default_prep\": \"none\", \"prep_on_backend\": \"gemini\", "
+    fputs("{\"default_route\": \"openrouter:kokoro-82m\", \"default_prep\": \"none\", \"prep_on_backend\": \"\", "
           "\"items\": ["
           "{\"kind\": \"route\", \"id\": \"openrouter:kokoro-82m\", \"label\": \"openrouter:kokoro-82m\", "
           "\"route\": \"openrouter:kokoro-82m\", \"badge\": \"ZDR\", \"price_per_1k\": 0.00099}"
@@ -481,7 +591,7 @@ static void test_live_compose_mode_lazy_mpv_and_ipc_morph(void) {
         _exit(127);
     }
 
-    char resp[640] = "";
+    char resp[2048] = "";
     bool ready = false;
     for (int i = 0; i < 100; ++i) {
         if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp)) {
@@ -494,6 +604,14 @@ static void test_live_compose_mode_lazy_mpv_and_ipc_morph(void) {
     assert(strstr(resp, "\"ok\": true") != NULL);
     assert(strstr(resp, "\"mode\": \"compose\"") != NULL);
     assert(strstr(resp, "\"has_audio\": false") != NULL);
+    assert(strstr(resp, "\"prep_backend\": \"\"") != NULL);
+    assert(strstr(resp, "\"prep_enabled\": false") != NULL);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"theme\", \"arg\": \"light\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"theme_mode\": \"light\"") != NULL);
+    assert(strstr(resp, "\"dark_theme\": false") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"reset\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"theme_mode\": \"system\"") != NULL);
 
     assert(send_ipc(sock_path, "{\"verb\": \"customize\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"mode\": \"customize\"") != NULL);
@@ -625,7 +743,7 @@ static void test_live_supervised_job_failure_and_back_restore(void) {
         _exit(127);
     }
 
-    char resp[1408] = "";
+    char resp[2048] = "";
     bool ready = false;
     for (int i = 0; i < 100; ++i) {
         if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp)) {

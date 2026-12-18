@@ -325,6 +325,16 @@ double pcm_stream_buffered_seconds(pcm_stream *s) {
     return secs;
 }
 
+size_t pcm_stream_peak_count(pcm_stream *s) {
+    if (s == NULL) {
+        return 0U;
+    }
+    pthread_mutex_lock(&s->mu);
+    size_t count = s->peak_count;
+    pthread_mutex_unlock(&s->mu);
+    return count;
+}
+
 size_t pcm_stream_copy_peaks(pcm_stream *s, float *dst, size_t max_bins) {
     if (s == NULL || dst == NULL || max_bins == 0U) {
         return 0U;
@@ -428,82 +438,68 @@ bool player_save_speed(double speed) {
     return rename(tmp, path) == 0;
 }
 
+bool player_reset_saved_speed(void) {
+    char path[4096];
+    player_state_path(path, sizeof path);
+    if (unlink(path) == 0 || errno == ENOENT) {
+        return true;
+    }
+    return false;
+}
+
 static uint32_t pack_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     return (uint32_t)r | ((uint32_t)g << 8U) | ((uint32_t)b << 16U) | ((uint32_t)a << 24U);
 }
 
-typedef struct preset_spec {
-    const char *name;
-    const char *label;
-    uint32_t bg_rgb;
+typedef struct theme_palette {
+    uint8_t bg_r, bg_g, bg_b;
     uint32_t surface_rgba;
     uint32_t text_rgba;
     uint32_t muted_rgba;
     uint32_t border_rgba;
-    uint32_t default_accent;
-    float default_opacity;
-    bool dark_theme;
-} preset_spec;
+} theme_palette;
 
-static const uint32_t k_accent_swatches[FARI_ACCENT_COUNT] = {
-    0xFFE8A64DU, /* Ice (#4DA6E8) */
-    0xFF49A8E8U, /* Amber (#E8A849) */
-    0xFF927ADFU, /* Rose (#DF7A92) */
-    0xFFA8BF38U, /* Mint (#38BFA8) */
-    0xFFF26A7CU, /* Violet (#7C6AF2) */
-    0xFF5C6FEBU, /* Coral (#EB6F5C) */
-};
+static uint32_t accent_swatch_for(uint32_t accent_index) {
+    switch (accent_index) {
+    case 0U:
+        return pack_rgba(0x4DU, 0xA6U, 0xE8U, 0xFFU); /* Ice */
+    case 1U:
+        return pack_rgba(0xE8U, 0xA8U, 0x49U, 0xFFU); /* Amber */
+    case 2U:
+        return pack_rgba(0xDFU, 0x7AU, 0x92U, 0xFFU); /* Rose */
+    case 3U:
+        return pack_rgba(0x38U, 0xBFU, 0xA8U, 0xFFU); /* Mint */
+    case 4U:
+        return pack_rgba(0x7CU, 0x6AU, 0xF2U, 0xFFU); /* Violet */
+    case 5U:
+        return pack_rgba(0xEBU, 0x6FU, 0x5CU, 0xFFU); /* Coral */
+    default:
+        return pack_rgba(0x4DU, 0xA6U, 0xE8U, 0xFFU);
+    }
+}
 
-static const preset_spec k_presets[FARI_PRESET_COUNT] = {
-    {
-        .name = "obsidian",
-        .label = "Obsidian",
-        .bg_rgb = 0x001C1414U,
-        .surface_rgba = 0xF02A1E1EU,
-        .text_rgba = 0xFFE9EFF2U,
-        .muted_rgba = 0xFFB09B9EU,
-        .border_rgba = 0x2AFFFFFFU,
-        .default_accent = 0U,
-        .default_opacity = 0.92f,
-        .dark_theme = true,
-    },
-    {
-        .name = "slate",
-        .label = "Slate",
-        .bg_rgb = 0x002C2118U,
-        .surface_rgba = 0xF03D2E22U,
-        .text_rgba = 0xFFFAF4EEU,
-        .muted_rgba = 0xFFBCA694U,
-        .border_rgba = 0x30F0E4D6U,
-        .default_accent = 3U,
-        .default_opacity = 0.92f,
-        .dark_theme = true,
-    },
-    {
-        .name = "paper",
-        .label = "Paper",
-        .bg_rgb = 0x00ECF3F6U,
-        .surface_rgba = 0xF5FFFFFFU,
-        .text_rgba = 0xFF261D1EU,
-        .muted_rgba = 0xFF756366U,
-        .border_rgba = 0x26261D1EU,
-        .default_accent = 4U,
-        .default_opacity = 0.96f,
-        .dark_theme = false,
-    },
-    {
-        .name = "rose",
-        .label = "Rose",
-        .bg_rgb = 0x002E1D1FU,
-        .surface_rgba = 0xF23F272AU,
-        .text_rgba = 0xFFF4DEE0U,
-        .muted_rgba = 0xFFAA8C90U,
-        .border_rgba = 0x36BABCEBU,
-        .default_accent = 2U,
-        .default_opacity = 0.92f,
-        .dark_theme = true,
-    },
-};
+static theme_palette palette_for(bool dark_theme) {
+    if (dark_theme) {
+        return (theme_palette){
+            .bg_r = 0x16U,
+            .bg_g = 0x18U,
+            .bg_b = 0x1DU,
+            .surface_rgba = pack_rgba(0x20U, 0x24U, 0x2CU, 0xF5U),
+            .text_rgba = pack_rgba(0xEFU, 0xF2U, 0xF7U, 0xFFU),
+            .muted_rgba = pack_rgba(0x9AU, 0xA4U, 0xB2U, 0xFFU),
+            .border_rgba = pack_rgba(0xFFU, 0xFFU, 0xFFU, 0x29U),
+        };
+    }
+    return (theme_palette){
+        .bg_r = 0xF5U,
+        .bg_g = 0xF6U,
+        .bg_b = 0xF8U,
+        .surface_rgba = pack_rgba(0xFFU, 0xFFU, 0xFFU, 0xFAU),
+        .text_rgba = pack_rgba(0x18U, 0x1CU, 0x24U, 0xFFU),
+        .muted_rgba = pack_rgba(0x59U, 0x62U, 0x73U, 0xFFU),
+        .border_rgba = pack_rgba(0x18U, 0x1CU, 0x24U, 0x29U),
+    };
+}
 
 static uint32_t with_alpha(uint32_t rgba, float opacity) {
     if (opacity < 0.60f) {
@@ -519,67 +515,96 @@ static uint32_t with_alpha(uint32_t rgba, float opacity) {
     return (rgba & 0x00FFFFFFU) | (a << 24U);
 }
 
-const char *player_appearance_preset_name(uint32_t preset_index) {
-    if (preset_index >= (uint32_t)FARI_PRESET_COUNT) {
-        return k_presets[0].name;
+const char *player_theme_mode_name(fari_theme_mode mode) {
+    switch (mode) {
+    case FARI_THEME_SYSTEM:
+        return "system";
+    case FARI_THEME_DARK:
+        return "dark";
+    case FARI_THEME_LIGHT:
+        return "light";
     }
-    return k_presets[preset_index].name;
+    return "system";
 }
 
-const char *player_appearance_preset_label(uint32_t preset_index) {
-    if (preset_index >= (uint32_t)FARI_PRESET_COUNT) {
-        return k_presets[0].label;
+const char *player_theme_mode_label(fari_theme_mode mode) {
+    switch (mode) {
+    case FARI_THEME_SYSTEM:
+        return "System";
+    case FARI_THEME_DARK:
+        return "Dark";
+    case FARI_THEME_LIGHT:
+        return "Light";
     }
-    return k_presets[preset_index].label;
+    return "System";
+}
+
+bool player_theme_mode_from_name(const char *name, fari_theme_mode *out) {
+    if (name == NULL || out == NULL) {
+        return false;
+    }
+    if (strcmp(name, "system") == 0) {
+        *out = FARI_THEME_SYSTEM;
+        return true;
+    }
+    if (strcmp(name, "dark") == 0) {
+        *out = FARI_THEME_DARK;
+        return true;
+    }
+    if (strcmp(name, "light") == 0) {
+        *out = FARI_THEME_LIGHT;
+        return true;
+    }
+    return false;
 }
 
 uint32_t player_appearance_accent_swatch(uint32_t accent_index) {
-    if (accent_index >= (uint32_t)FARI_ACCENT_COUNT) {
-        return k_accent_swatches[0];
-    }
-    return k_accent_swatches[accent_index];
+    return accent_swatch_for((accent_index < (uint32_t)FARI_ACCENT_COUNT) ? accent_index : 0U);
 }
 
-uint32_t player_appearance_preset_index(const player_appearance *cfg) {
+void player_appearance_resolve_palette(player_appearance *cfg) {
     if (cfg == NULL) {
-        return 0U;
+        return;
     }
-    for (uint32_t i = 0U; i < (uint32_t)FARI_PRESET_COUNT; ++i) {
-        if (strcmp(cfg->preset, k_presets[i].name) == 0) {
-            return i;
-        }
+    bool dark = true;
+    switch (cfg->theme_mode) {
+    case FARI_THEME_SYSTEM:
+        dark = !cfg->system_prefers_light;
+        break;
+    case FARI_THEME_DARK:
+        dark = true;
+        break;
+    case FARI_THEME_LIGHT:
+        dark = false;
+        break;
     }
-    return 0U;
+    theme_palette pal = palette_for(dark);
+    cfg->dark_theme = dark;
+    cfg->bg_rgba = with_alpha(pack_rgba(pal.bg_r, pal.bg_g, pal.bg_b, 0xFFU), cfg->opacity);
+    cfg->surface_rgba = pal.surface_rgba;
+    cfg->text_rgba = pal.text_rgba;
+    cfg->muted_rgba = pal.muted_rgba;
+    cfg->border_rgba = pal.border_rgba;
+    cfg->accent_rgba = player_appearance_accent_swatch(cfg->accent_index);
 }
 
-bool player_appearance_apply_preset(player_appearance *cfg, uint32_t preset_index) {
-    if (cfg == NULL || preset_index >= (uint32_t)FARI_PRESET_COUNT) {
+bool player_appearance_set_theme_mode(player_appearance *cfg, fari_theme_mode mode) {
+    if (cfg == NULL || (uint32_t)mode >= (uint32_t)FARI_THEME_MODE_COUNT) {
         return false;
     }
-    const preset_spec *p = &k_presets[preset_index];
-    snprintf(cfg->preset, sizeof cfg->preset, "%s", p->name);
-    cfg->opacity = p->default_opacity;
-    cfg->bg_rgba = with_alpha(p->bg_rgb, cfg->opacity);
-    cfg->surface_rgba = p->surface_rgba;
-    cfg->text_rgba = p->text_rgba;
-    cfg->muted_rgba = p->muted_rgba;
-    cfg->border_rgba = p->border_rgba;
-    cfg->accent_index = p->default_accent;
-    cfg->accent_rgba = k_accent_swatches[p->default_accent];
-    cfg->dark_theme = p->dark_theme;
+    cfg->theme_mode = mode;
+    player_appearance_resolve_palette(cfg);
     return true;
 }
 
-bool player_appearance_apply_preset_name(player_appearance *cfg, const char *name) {
-    if (cfg == NULL || name == NULL) {
+bool player_appearance_set_system_light(player_appearance *cfg, bool prefers_light) {
+    if (cfg == NULL) {
         return false;
     }
-    for (uint32_t i = 0U; i < (uint32_t)FARI_PRESET_COUNT; ++i) {
-        if (strcmp(name, k_presets[i].name) == 0) {
-            return player_appearance_apply_preset(cfg, i);
-        }
-    }
-    return false;
+    bool prev_dark = cfg->dark_theme;
+    cfg->system_prefers_light = prefers_light;
+    player_appearance_resolve_palette(cfg);
+    return cfg->dark_theme != prev_dark;
 }
 
 bool player_appearance_apply_accent(player_appearance *cfg, uint32_t accent_index) {
@@ -587,32 +612,45 @@ bool player_appearance_apply_accent(player_appearance *cfg, uint32_t accent_inde
         return false;
     }
     cfg->accent_index = accent_index;
-    cfg->accent_rgba = k_accent_swatches[accent_index];
+    cfg->accent_rgba = player_appearance_accent_swatch(accent_index);
     return true;
 }
 
 uint32_t player_appearance_bg_with_opacity(const player_appearance *cfg) {
     if (cfg == NULL) {
-        return pack_rgba(20U, 20U, 28U, 235U);
+        return pack_rgba(0x16U, 0x18U, 0x1DU, 0xF0U);
     }
     return with_alpha(cfg->bg_rgba, cfg->opacity);
 }
 
 player_appearance player_appearance_default(void) {
     player_appearance cfg = {
+        .theme_mode = FARI_THEME_SYSTEM,
+        .system_prefers_light = false,
+        .accent_index = 0U,
+        .opacity = 0.94f,
+        .scale = 1.0f,
         .width = 360U,
         .height = 64U,
         .bottom_margin = 28,
-        .corner_radius = 16.0f,
-        .scale = 1.0f,
-        .opacity = 0.92f,
+        .corner_radius = 14.0f,
         .reduced_motion = false,
     };
-    (void)player_appearance_apply_preset(&cfg, 0U);
+    player_appearance_resolve_palette(&cfg);
     return cfg;
 }
 
-static void appearance_path(char *buf, size_t cap) {
+static void appearance_state_path(char *buf, size_t cap) {
+    const char *xdg = getenv("XDG_STATE_HOME");
+    if (xdg != NULL && xdg[0] != '\0') {
+        snprintf(buf, cap, "%s/fari/appearance.toml", xdg);
+        return;
+    }
+    const char *home = getenv("HOME");
+    snprintf(buf, cap, "%s/.local/state/fari/appearance.toml", home != NULL ? home : ".");
+}
+
+static void appearance_legacy_config_path(char *buf, size_t cap) {
     const char *xdg = getenv("XDG_CONFIG_HOME");
     if (xdg != NULL && xdg[0] != '\0') {
         snprintf(buf, cap, "%s/fari/appearance.toml", xdg);
@@ -622,30 +660,24 @@ static void appearance_path(char *buf, size_t cap) {
     snprintf(buf, cap, "%s/.config/fari/appearance.toml", home != NULL ? home : ".");
 }
 
-bool player_appearance_load(player_appearance *out) {
-    if (out == NULL) {
-        return false;
-    }
-    *out = player_appearance_default();
-    char path[4096];
-    appearance_path(path, sizeof path);
-    FILE *fp = fopen(path, "r");
-    if (fp == NULL) {
-        return true;
-    }
+static bool parse_appearance_file(FILE *fp, player_appearance *out, bool legacy) {
+    bool explicit_mode = false;
     char line[256];
     while (fgets(line, sizeof line, fp) != NULL) {
         unsigned int u = 0;
         int d = 0;
         float f = 0.0f;
         char str[32] = "";
-        if (sscanf(line, "preset = \"%31[^\"]\"", str) == 1) {
-            (void)player_appearance_apply_preset_name(out, str);
+        fari_theme_mode parsed_mode = FARI_THEME_SYSTEM;
+        if (sscanf(line, "theme_mode = \"%31[^\"]\"", str) == 1 && player_theme_mode_from_name(str, &parsed_mode)) {
+            out->theme_mode = parsed_mode;
+            explicit_mode = true;
+        } else if (legacy && !explicit_mode && sscanf(line, "preset = \"%31[^\"]\"", str) == 1) {
+            out->theme_mode = (strcmp(str, "paper") == 0) ? FARI_THEME_LIGHT : FARI_THEME_DARK;
         } else if (sscanf(line, "accent_index = %u", &u) == 1 && u < (unsigned int)FARI_ACCENT_COUNT) {
-            (void)player_appearance_apply_accent(out, u);
+            out->accent_index = u;
         } else if (sscanf(line, "opacity = %f", &f) == 1 && f >= 0.60f && f <= 1.0f) {
             out->opacity = f;
-            out->bg_rgba = with_alpha(out->bg_rgba, f);
         } else if (sscanf(line, "scale = %f", &f) == 1 && f >= 0.80f && f <= 1.35f) {
             out->scale = f;
         } else if (sscanf(line, "width = %u", &u) == 1 && u >= 240U && u <= 1200U) {
@@ -656,17 +688,43 @@ bool player_appearance_load(player_appearance *out) {
             out->bottom_margin = d;
         } else if (sscanf(line, "corner_radius = %f", &f) == 1 && f >= 0.0f && f <= 48.0f) {
             out->corner_radius = f;
-        } else if (sscanf(line, "bg_rgba = %u", &u) == 1) {
-            out->bg_rgba = u;
-        } else if (sscanf(line, "accent_rgba = %u", &u) == 1) {
-            out->accent_rgba = u;
-        } else if (sscanf(line, "dark_theme = %d", &d) == 1) {
-            out->dark_theme = d != 0;
+        } else if (legacy && !explicit_mode && sscanf(line, "dark_theme = %d", &d) == 1) {
+            out->theme_mode = (d != 0) ? FARI_THEME_DARK : FARI_THEME_LIGHT;
         } else if (sscanf(line, "reduced_motion = %d", &d) == 1) {
             out->reduced_motion = d != 0;
         }
     }
-    fclose(fp);
+    player_appearance_resolve_palette(out);
+    return true;
+}
+
+bool player_appearance_load(player_appearance *out) {
+    if (out == NULL) {
+        return false;
+    }
+    bool prev_sys_light = out->system_prefers_light;
+    *out = player_appearance_default();
+    out->system_prefers_light = prev_sys_light;
+    player_appearance_resolve_palette(out);
+
+    char state_path[4096];
+    appearance_state_path(state_path, sizeof state_path);
+    FILE *fp = fopen(state_path, "r");
+    if (fp != NULL) {
+        (void)parse_appearance_file(fp, out, false);
+        fclose(fp);
+        return true;
+    }
+
+    /* One-time migration from legacy ~/.config/fari/appearance.toml into $XDG_STATE_HOME/fari/. */
+    char legacy_path[4096];
+    appearance_legacy_config_path(legacy_path, sizeof legacy_path);
+    fp = fopen(legacy_path, "r");
+    if (fp != NULL) {
+        (void)parse_appearance_file(fp, out, true);
+        fclose(fp);
+        (void)player_appearance_save(out);
+    }
     return true;
 }
 
@@ -675,7 +733,7 @@ bool player_appearance_save(const player_appearance *cfg) {
         return false;
     }
     char path[3840];
-    appearance_path(path, sizeof path);
+    appearance_state_path(path, sizeof path);
     mkdir_parent(path);
     char tmp[4096];
     snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, (int)getpid());
@@ -684,13 +742,21 @@ bool player_appearance_save(const player_appearance *cfg) {
         return false;
     }
     fprintf(fp,
-            "preset = \"%s\"\naccent_index = %u\nopacity = %.3f\nscale = %.3f\n"
+            "theme_mode = \"%s\"\naccent_index = %u\nopacity = %.3f\nscale = %.3f\n"
             "width = %u\nheight = %u\nbottom_margin = %d\ncorner_radius = %.1f\n"
-            "bg_rgba = %u\naccent_rgba = %u\ndark_theme = %d\nreduced_motion = %d\n",
-            cfg->preset[0] != '\0' ? cfg->preset : "obsidian", cfg->accent_index, cfg->opacity, cfg->scale,
-            cfg->width, cfg->height, cfg->bottom_margin, cfg->corner_radius,
-            player_appearance_bg_with_opacity(cfg), cfg->accent_rgba,
-            cfg->dark_theme ? 1 : 0, cfg->reduced_motion ? 1 : 0);
+            "reduced_motion = %d\n",
+            player_theme_mode_name(cfg->theme_mode), cfg->accent_index, cfg->opacity, cfg->scale, cfg->width,
+            cfg->height, cfg->bottom_margin, cfg->corner_radius, cfg->reduced_motion ? 1 : 0);
     fclose(fp);
     return rename(tmp, path) == 0;
+}
+
+bool player_appearance_reset(player_appearance *out, bool system_prefers_light) {
+    if (out == NULL) {
+        return false;
+    }
+    *out = player_appearance_default();
+    out->system_prefers_light = system_prefers_light;
+    player_appearance_resolve_palette(out);
+    return player_appearance_save(out);
 }
