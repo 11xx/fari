@@ -15,8 +15,9 @@ pandoc -t plain paper.md | tts speak
 # Repair transcription damage first, with a model.
 tts speak --prep groq -i scan.txt
 
-# Report where the time went.
+# Report where the time went, or audition only the first 30 seconds.
 tts speak --json -i chapter.txt
+tts speak --clip 30s -i chapter.txt
 
 # Hear the last run again, instantly.
 tts replay

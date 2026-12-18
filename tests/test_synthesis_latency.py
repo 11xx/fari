@@ -21,7 +21,7 @@ def settings(monkeypatch):
     settings["artifacts"]["retain"] = False
 
     @contextmanager
-    def fake_oneshot(python, request):
+    def fake_oneshot(python, request, on_closer=None):
         yield iter([b"\x01\x00" * 240])
 
     monkeypatch.setattr(synth, "_oneshot", fake_oneshot)

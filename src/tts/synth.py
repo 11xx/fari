@@ -227,9 +227,6 @@ def _oneshot(
             _terminate(process)
 
 
-_default_oneshot = _oneshot
-
-
 @dataclass
 class Synthesizer:
     """Produce PCM frames for text, preferring a warm daemon."""
@@ -298,12 +295,7 @@ class Synthesizer:
                 return
         self.use_daemon = False
         self.source = "oneshot"
-        oneshot_ctx = (
-            _oneshot(self.python, request, on_closer=on_closer)
-            if _oneshot is _default_oneshot
-            else _oneshot(self.python, request)
-        )
-        with oneshot_ctx as stream:
+        with _oneshot(self.python, request, on_closer=on_closer) as stream:
             yield stream
 
 

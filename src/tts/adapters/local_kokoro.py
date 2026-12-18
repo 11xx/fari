@@ -75,13 +75,8 @@ class LocalKokoroAdapter:
                 registered.append(closer)
                 cancel.register_closer(closer)
 
-        ctx = (
-            self._synthesizer.frames(text, on_closer=_attach)
-            if isinstance(self._synthesizer, synth.Synthesizer)
-            else self._synthesizer.frames(text)
-        )
         try:
-            with ctx as stream:
+            with self._synthesizer.frames(text, on_closer=_attach) as stream:
                 def _iter() -> Iterator[bytes]:
                     try:
                         for frame in stream:

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Iterator
 
 # Sentence-shaped runs: everything up to terminal punctuation with its trailing
 # quotes or brackets, or the remaining tail when a paragraph ends unpunctuated.
 SENTENCE = re.compile(r".+?(?:[.!?]+[\"')\]]*(?=\s|$)|$)", re.DOTALL)
+CLIP_SPEC = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smc])\s*$", re.IGNORECASE)
 
 
 def clean(text: str) -> str:
@@ -34,6 +36,60 @@ def sentences(paragraph: str) -> list[str]:
     return [match.group().strip() for match in SENTENCE.finditer(paragraph.strip()) if match.group().strip()]
 
 
+def _split_paragraph(paragraph: str, limit: int) -> Iterator[str]:
+    if not paragraph:
+        return
+    if len(paragraph) <= limit:
+        yield paragraph
+        return
+    current = ""
+    for sentence in sentences(paragraph):
+        if current and len(current) + 1 + len(sentence) > limit:
+            yield current
+            current = sentence
+        else:
+            current = f"{current} {sentence}" if current else sentence
+    if current:
+        yield current
+
+
+def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
+    """Yield ordered units of at most ``limit`` characters from text or a stream.
+
+    When ``source`` is a string, behaves identically to ``chunks``. When
+    ``source`` is an iterable of text pieces, yields units as paragraphs close
+    (or as each piece arrives) so downstream synthesis can begin before the
+    upstream stream finishes.
+    """
+    if limit <= 0:
+        raise ValueError("chunk limit must be positive")
+    if isinstance(source, str):
+        for paragraph in unwrap(source).strip().split("\n\n"):
+            yield from _split_paragraph(paragraph, limit)
+        return
+    pending = ""
+    for piece in source:
+        if not piece:
+            continue
+        pending += piece.replace("\r\n", "\n")
+        if "\n\n" in pending:
+            parts = pending.split("\n\n")
+            pending = parts.pop()
+            for raw in parts:
+                cleaned = unwrap(raw).strip()
+                yield from _split_paragraph(cleaned, limit)
+        elif len(pending) >= limit:
+            cleaned = unwrap(pending).strip()
+            emitted = list(_split_paragraph(cleaned, limit))
+            if len(emitted) > 1:
+                for unit in emitted[:-1]:
+                    yield unit
+                pending = emitted[-1]
+    if pending.strip():
+        for paragraph in unwrap(pending).strip().split("\n\n"):
+            yield from _split_paragraph(paragraph, limit)
+
+
 def chunks(text: str, limit: int) -> list[str]:
     """Split text into ordered units of at most ``limit`` characters.
 
@@ -43,47 +99,72 @@ def chunks(text: str, limit: int) -> list[str]:
     mid-clause. Chunk size is a latency control: the first chunk determines when
     audio can start, so it bounds how long a listener waits.
     """
-    if limit <= 0:
-        raise ValueError("chunk limit must be positive")
-    units: list[str] = []
-    for paragraph in unwrap(text).strip().split("\n\n"):
-        if not paragraph:
-            continue
-        if len(paragraph) <= limit:
-            units.append(paragraph)
-            continue
-        current = ""
-        for sentence in sentences(paragraph):
-            if current and len(current) + 1 + len(sentence) > limit:
-                units.append(current)
-                current = sentence
-            else:
-                current = f"{current} {sentence}" if current else sentence
-        if current:
-            units.append(current)
-    return units
+    return list(iter_chunks(text, limit))
 
 
-def ramp(units: list[str], first: int, limit: int) -> list[str]:
-    """Regroup ordered units so the first chunk is small and later ones are full.
+def iter_ramp(units: Iterable[str], first: int, limit: int) -> Iterator[str]:
+    """Regroup ordered units lazily so the first chunk is small and later ones are full.
 
     Audio starts once the first chunk is prepared and synthesized, so a short
     opening chunk buys a fast start. Once playback is running the pipeline is
     ahead of the listener, and larger chunks give the preparation model more
     context per request and cost fewer round trips.
     """
-    if not units:
-        return []
-    grouped: list[str] = []
     budget = first
     current = ""
     for unit in units:
         if current and len(current) + 2 + len(unit) > budget:
-            grouped.append(current)
+            yield current
             current = unit
             budget = limit
         else:
             current = f"{current}\n\n{unit}" if current else unit
+        if len(current) >= budget:
+            yield current
+            current = ""
+            budget = limit
     if current:
-        grouped.append(current)
-    return grouped
+        yield current
+
+
+def ramp(units: list[str], first: int, limit: int) -> list[str]:
+    """Eager form of ``iter_ramp``."""
+    return list(iter_ramp(units, first, limit))
+
+
+def parse_clip(spec: str) -> tuple[str, float] | None:
+    """Parse ``--clip`` values like ``60s``, ``1.5m``, or ``800c``."""
+    stripped = spec.strip()
+    if not stripped:
+        return None
+    match = CLIP_SPEC.match(stripped)
+    if not match:
+        raise ValueError(
+            f"invalid clip spec {spec!r}; use a positive duration or char count such as 60s, 1.5m, or 800c"
+        )
+    amount = float(match.group(1))
+    unit = match.group(2).lower()
+    if amount <= 0:
+        raise ValueError(f"clip spec must be positive, not {spec!r}")
+    if unit == "s":
+        return ("seconds", amount)
+    if unit == "m":
+        return ("seconds", amount * 60.0)
+    return ("chars", float(int(amount)))
+
+
+def clip_chars(units: Iterable[str], max_chars: int) -> Iterator[str]:
+    """Yield text from ``units`` up to ``max_chars``, cutting at a word boundary."""
+    remaining = max(0, int(max_chars))
+    for unit in units:
+        if remaining <= 0:
+            break
+        if len(unit) <= remaining:
+            yield unit
+            remaining -= len(unit)
+            continue
+        cut = unit.rfind(" ", 0, remaining + 1)
+        trimmed = unit[: cut if cut > 0 else remaining].rstrip()
+        if trimmed:
+            yield trimmed
+        break

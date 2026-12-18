@@ -22,7 +22,7 @@ class FakeSynthesizer:
         return True
 
     @contextmanager
-    def frames(self, text):
+    def frames(self, text, on_closer=None):
         self.spoken.append(text)
         yield iter([b"\x00\x01" * 12_000])
 
@@ -151,7 +151,7 @@ def test_a_failure_marks_the_run_failed(setup, monkeypatch):
     configured, fake = setup
 
     @contextmanager
-    def explode(text):
+    def explode(text, on_closer=None):
         raise RuntimeError("synthesis died")
         yield
 
@@ -183,7 +183,7 @@ def test_an_interrupted_run_says_so_and_keeps_what_it_spoke(setup, monkeypatch):
     spoken = fake.frames
 
     @contextmanager
-    def interrupt_second(text):
+    def interrupt_second(text, on_closer=None):
         if fake.spoken:
             raise KeyboardInterrupt
         with spoken(text) as stream:

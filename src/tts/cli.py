@@ -35,9 +35,11 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
             "max_edit_ratio": args.max_edit_ratio,
             "chunk_chars": args.chunk_chars,
             "first_chunk_chars": args.first_chunk_chars,
+            "max_in_flight": args.prep_max_in_flight,
         },
         "speech": {
             "route": args.route,
+            "clip": args.clip,
             "gen_voice": args.gen_voice,
             "gen_speed": args.gen_speed,
             "gen_lang": args.gen_lang,
@@ -412,12 +414,31 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
             "characters in the opening chunk, which sets time to first audio",
         ),
     )
+    preparation.add_argument(
+        "--prep-max-in-flight",
+        type=int,
+        metavar="N",
+        help=about(
+            "prep",
+            "max_in_flight",
+            "maximum chunks queued in flight ahead of playback",
+        ),
+    )
 
     generation = parser.add_argument_group("generation")
     generation.add_argument(
         "--route",
         metavar="ROUTE",
         help=about("speech", "route", "synthesis route (local:kokoro, fixture:silence, fixture:tone)"),
+    )
+    generation.add_argument(
+        "--clip",
+        metavar="SPEC",
+        help=about(
+            "speech",
+            "clip",
+            "bound a run by duration or characters (e.g. 60s, 1.5m, 800c) for quick auditioning",
+        ),
     )
     generation.add_argument(
         "--gen-voice",
@@ -637,7 +658,8 @@ def _speech_defaults() -> dict[str, Any]:
     """Neutral values so shared override folding works for every subcommand."""
     return {
         "prep": None, "prep_model": None, "unwrap": None, "max_edit_ratio": None,
-        "chunk_chars": None, "first_chunk_chars": None, "route": None, "gen_voice": None,
+        "chunk_chars": None, "first_chunk_chars": None, "prep_max_in_flight": None,
+        "route": None, "clip": None, "gen_voice": None,
         "gen_speed": None, "gen_lang": None, "gen_device": None,
         "speed": None, "window": None, "cover": None,
         "audio_format": None, "opus_bitrate": None,

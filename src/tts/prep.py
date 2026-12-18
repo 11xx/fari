@@ -23,8 +23,9 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from collections import deque
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .text import clean, unwrap
@@ -117,6 +118,28 @@ class Preparation:
     accepted: bool
     edit_ratio: float
     error: str | None = None
+    model: str = ""
+    usage_units: dict[str, int] = field(default_factory=dict)
+
+
+def backend_cost_basis(backend: str) -> str:
+    """Return usage-ledger cost basis for a preparation backend."""
+    canonical = resolve_backend(backend)
+    if canonical in {"none", "deterministic"}:
+        return "local"
+    if canonical in HARNESS_COMMANDS:
+        return "subscription"
+    return "metered"
+
+
+def backend_privacy_claims(backend: str) -> dict[str, str]:
+    """Return baseline privacy claims for a preparation backend."""
+    canonical = resolve_backend(backend)
+    if canonical in {"none", "deterministic"}:
+        return {"training": "none", "retention": "zero"}
+    if canonical in HARNESS_COMMANDS:
+        return {"training": "unknown", "retention": "unknown"}
+    return {"training": "unknown", "retention": "unknown"}
 
 
 def _run_process(
@@ -506,10 +529,12 @@ def _correct(
     max_edit_ratio: float,
     timeout: float,
 ) -> Preparation:
-    candidate = CORRECTORS[backend](baseline, model or DEFAULT_MODELS.get(backend, ""), timeout)
+    resolved_model = model or DEFAULT_MODELS.get(backend, "")
+    candidate = CORRECTORS[backend](baseline, resolved_model, timeout)
     if not candidate.strip():
         raise ValueError(f"{backend} returned empty text")
     ratio = edit_ratio(baseline, candidate)
+    units = {"input_chars": len(baseline), "output_chars": len(candidate)}
     if ratio > max_edit_ratio:
         return Preparation(
             baseline,
@@ -518,8 +543,18 @@ def _correct(
             False,
             ratio,
             f"{backend} edit ratio {ratio:.4f} exceeded {max_edit_ratio:.4f}",
+            model=resolved_model,
+            usage_units=units,
         )
-    return Preparation(candidate, backend, backend, True, ratio)
+    return Preparation(
+        candidate,
+        backend,
+        backend,
+        True,
+        ratio,
+        model=resolved_model,
+        usage_units=units,
+    )
 
 
 def prepare(
@@ -560,38 +595,57 @@ def prepare(
             result.accepted,
             result.edit_ratio,
             primary,
+            model=result.model,
+            usage_units=result.usage_units,
         )
     return Preparation(baseline, backend, "deterministic", False, 0.0, primary)
 
 
 def prepare_stream(
-    chunks: list[str],
+    chunks: Iterable[str],
     backend: str,
     model: str,
     concurrency: int = 3,
+    max_in_flight: int | None = None,
     **options: object,
 ) -> Iterator[Preparation]:
-    """Yield prepared chunks in order while later chunks are still in flight.
+    """Yield prepared chunks in order with a bounded in-flight window.
 
-    Order is what a listener hears, so results are consumed sequentially; the
-    concurrency only decides how far ahead of the speaker preparation may run.
+    Order is what a listener hears, so results are consumed sequentially.
+    Bounding the in-flight window stops a long document from queueing every
+    chunk up front: if the listener stops playback, unsubmitted chunks are
+    never sent to a paid or rate-limited preparation backend.
     """
-    if not chunks:
-        return
+    source = iter(chunks)
     backend = resolve_backend(backend)
     if backend == "none":
-        for chunk in chunks:
+        for chunk in source:
             yield prepare(chunk, backend, model, **options)  # type: ignore[arg-type]
         return
-    workers = max(1, min(concurrency, len(chunks)))
-    pool = concurrent.futures.ThreadPoolExecutor(workers, "tts-prep")
+    window = max(1, concurrency if max_in_flight is None else min(concurrency, max_in_flight))
+    pool = concurrent.futures.ThreadPoolExecutor(window, "tts-prep")
+    pending: deque[concurrent.futures.Future[Preparation]] = deque()
+    exhausted = False
+
+    def fill() -> None:
+        nonlocal exhausted
+        while not exhausted and len(pending) < window:
+            try:
+                chunk = next(source)
+            except StopIteration:
+                exhausted = True
+                break
+            pending.append(
+                pool.submit(prepare, chunk, backend, model, **options)  # type: ignore[arg-type]
+            )
+
     try:
-        futures = [
-            pool.submit(prepare, chunk, backend, model, **options)  # type: ignore[arg-type]
-            for chunk in chunks
-        ]
-        for future in futures:
-            yield future.result()
+        fill()
+        while pending:
+            future = pending.popleft()
+            result = future.result()
+            fill()
+            yield result
     finally:
         # A listener who stops the speech wants nothing more prepared, so
         # chunks not yet sent to a model are dropped rather than waited for.
