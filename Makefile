@@ -10,7 +10,7 @@ SYNTH_ARCHIVE ?= $(SYNTH_ENV)-archive
 SETUP := ORT_DISABLE_TELEMETRY=1 PYTHONPATH=src UV="$(UV)" python3 -m tts.setup
 
 .DEFAULT_GOAL := help
-.PHONY: help install reinstall update synth synth-repair synth-rollback uninstall test doctor status
+.PHONY: help install reinstall update synth synth-repair synth-rollback uninstall test doctor status gui test-gui install-gui clean-gui
 
 help: ## List the targets
 	@bold=; dim=; reset=; \
@@ -59,3 +59,15 @@ doctor: ## Check the interpreter, the player, and the preparation backends
 
 status: ## Report the resident synthesis daemon
 	@$(TOOL) daemon status || true  # no daemon listening is an ordinary answer
+
+gui: ## Build optional C11 desktop UI binaries (tts-player, tts-picker)
+	$(MAKE) -C gui all
+
+test-gui: ## Build and verify optional C11 desktop UI binaries
+	$(MAKE) -C gui test
+
+install-gui: ## Install optional C11 desktop UI binaries into ~/.local/bin
+	$(MAKE) -C gui install
+
+clean-gui: ## Remove optional desktop UI build artifacts
+	$(MAKE) -C gui clean
