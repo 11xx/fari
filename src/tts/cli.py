@@ -25,6 +25,7 @@ from . import (
     credentials,
     jobs,
     pipeline,
+    playback as playback_mod,
     policy,
     prep,
     protocol,
@@ -87,6 +88,8 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
             "gen_lang": args.gen_lang,
             "gen_device": args.gen_device,
             "speed": args.speed,
+            "player": getattr(args, "player", None),
+            "linger": getattr(args, "linger", None),
             "window": args.window,
             "cover": args.cover,
             "play": None if args.no_play is False else False,
@@ -184,7 +187,14 @@ def replay(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
     if recording is None:
         raise FileNotFoundError(f"run {run.path.name} kept no audio")
     print(f"{run.path.name}  {run.title}", file=sys.stderr)
-    player = audio.Player(**pipeline.playback(configured["speech"]))
+    player_opts = pipeline.playback(configured["speech"])
+    player_opts.update(
+        route=str(run.manifest.get("synthesizer", {}).get("route", "replay")),
+        run_path=run.path,
+        timeline_path=(run.path / "timeline.jsonl") if (run.path / "timeline.jsonl").exists() else None,
+        explicit_speed=args.speed is not None,
+    )
+    player = audio.Player(**player_opts)
     try:
         for chunk in audio.decode(recording):
             player.write(chunk)
@@ -406,6 +416,26 @@ def batch_cancel_cmd(args: argparse.Namespace, configured: dict[str, dict[str, A
     return 0
 
 
+def control_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
+    """Send a control verb (pause|resume|toggle|seek|speed|replay|stop|status) to the active player."""
+    result = playback_mod.control_active_session(args.verb, args.arg)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        pos = result.get("time_pos")
+        paused = result.get("paused")
+        speed = result.get("speed")
+        parts = [f"ok ({args.verb})"]
+        if pos is not None:
+            parts.append(f"pos={float(pos):.2f}s")
+        if paused is not None:
+            parts.append("paused" if paused else "playing")
+        if speed is not None:
+            parts.append(f"speed={float(speed):.2f}x")
+        print("  ".join(parts))
+    return 0
+
+
 def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     prep_config = configured["prep"]
     backend = prep.resolve_backend(str(prep_config["backend"]))
@@ -435,10 +465,13 @@ def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         except ValueError as err:
             key_warnings.append(f"[keys.{provider}]: {err}")
 
+    player_name, player_ok, player_detail = playback_mod.active_player_status(
+        str(configured["speech"].get("player", "auto"))
+    )
     checks = [
         ("synthesis interpreter", interpreter is not None, True),
         ("synthesis runtime and Kokoro assets", "error" not in report, True),
-        ("mpv", shutil.which("mpv") is not None, bool(configured["speech"]["play"])),
+        (f"player: {player_name} ({player_detail})", player_ok, bool(configured["speech"]["play"])),
         (
             f"cover art: {cover}",
             cover is not None,
@@ -578,6 +611,16 @@ def add_playback_options(
         help=about(
             "speech", "cover", "image the window displays; unset is the bundled artwork"
         ),
+    )
+    playback.add_argument(
+        "--player",
+        metavar="PLAYER",
+        help=about("speech", "player", "playback backend: auto, tts-player, mpv, or a custom command"),
+    )
+    playback.add_argument(
+        "--linger",
+        metavar="SPEC",
+        help=about("speech", "linger", "seconds a windowed player stays open after EOF (0, seconds, or never)"),
     )
     playback.add_argument(
         "--detach",
@@ -993,6 +1036,20 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     b_cancel.add_argument("--json", action="store_true", help="emit JSON")
     b_cancel.set_defaults(handler=batch_cancel_cmd, **_speech_defaults())
 
+    control_parser = subcommands.add_parser(
+        "control",
+        help="control the active playback session over IPC",
+        formatter_class=Help,
+    )
+    control_parser.add_argument(
+        "verb",
+        choices=("pause", "resume", "toggle", "seek", "speed", "replay", "stop", "status"),
+        help="playback control verb",
+    )
+    control_parser.add_argument("arg", nargs="?", help="optional verb argument (seconds for seek, rate for speed)")
+    control_parser.add_argument("--json", action="store_true", help="emit JSON response")
+    control_parser.set_defaults(handler=control_cmd, **_speech_defaults())
+
     diagnostics = subcommands.add_parser(
         "doctor",
         help="check the active configuration",
@@ -1014,7 +1071,7 @@ def _speech_defaults() -> dict[str, Any]:
         "chunk_chars": None, "first_chunk_chars": None, "prep_max_in_flight": None,
         "setup": None, "route": None, "style": None, "clip": None, "gen_voice": None,
         "gen_speed": None, "gen_lang": None, "gen_device": None,
-        "speed": None, "window": None, "cover": None,
+        "speed": None, "player": None, "linger": None, "window": None, "cover": None,
         "max_cost": None, "zdr": None, "allow_training": False,
         "allow_batch_retention": False,
         "allow_subscription_prep": False, "public_preview": False,

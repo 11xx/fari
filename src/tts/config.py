@@ -52,12 +52,13 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         # Playback: the listening pace, which the player time-stretches with
         # pitch correction, and the surface it plays on.
         "speed": 1.0,
-        "player": "",
+        "player": "auto",
         "play": True,
         "wait": True,
-        # A window gives the speech somewhere to be: artwork, mpv's controls,
-        # and an elapsed-time readout. Callers that speak in the background
-        # turn it off rather than the other way round.
+        "linger": "600",
+        "horizon_seconds": 90.0,
+        # A window gives the speech somewhere to be: artwork, controls, and an
+        # elapsed-time readout. Callers that speak in the background turn it off.
         "window": True,
         # The image the window displays; empty uses the artwork shipped with
         # the package, so a window is never a black rectangle.

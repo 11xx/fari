@@ -26,6 +26,7 @@ from . import (
     catalog,
     config as configlib,
     credentials,
+    playback as playback_mod,
     policy,
     prep,
     script,
@@ -710,12 +711,45 @@ def _speak(
                 stack.callback(lambda: speech_file.write("\n") if any(spoken) else None)
             # Started before the first chunk exists so its own startup overlaps
             # preparation rather than delaying the first audible sample.
-            player = audio.Player(**playback(speech_config)) if should_play else None
+            player_opts = playback(speech_config)
+            player_opts.update(
+                sample_rate=sample_rate,
+                route=adapter.route,
+                setup=str(configuration.get("routing", {}).get("setup", "")),
+                run_path=directory,
+                timeline_path=timeline_path,
+            )
+            player = audio.Player(**player_opts) if should_play else None
             if player is not None:
                 stack.callback(player.close)
-            sink = audio.open_sink(audio_path, audio_format, int(artifact_config["opus_bitrate"]))
+            sink = audio.open_sink(
+                audio_path,
+                audio_format,
+                int(artifact_config["opus_bitrate"]),
+                sample_rate,
+            )
             if sink is not None:
                 stack.callback(sink.close)
+
+            horizon_seconds = float(speech_config.get("horizon_seconds", 90.0))
+
+            def _wait_synthesis_horizon() -> None:
+                if (
+                    player is None
+                    or spec.is_local
+                    or horizon_seconds <= 0.0
+                    or run_cancel.is_cancelled
+                ):
+                    return
+                playhead_fn = getattr(player, "playhead_seconds", None)
+                if not callable(playhead_fn):
+                    return
+                while not run_cancel.is_cancelled and not player.stopped:
+                    synthesized = _seconds(frames_written, sample_rate)
+                    playhead = playhead_fn()
+                    if playhead is None or (synthesized - playhead) <= horizon_seconds:
+                        return
+                    time.sleep(0.1)
 
             prepared_iter = iter(prepared_stream)
             use_lookahead = not spec.is_local and not is_streaming
@@ -824,6 +858,9 @@ def _speak(
                         frame_iter: Iterable[bytes] = prefetched_frames
                         frame_ctx = None
                     else:
+                        _wait_synthesis_horizon()
+                        if run_cancel.is_cancelled or (player is not None and player.stopped):
+                            break
                         cost_guard.check_before_chunk(len(segment.text))
                         frame_ctx = adapter.frames(request, run_cancel)
                         frame_iter = ()
@@ -866,6 +903,9 @@ def _speak(
                             or run_cancel.is_cancelled
                             or (player is not None and player.stopped)
                         ):
+                            return
+                        _wait_synthesis_horizon()
+                        if run_cancel.is_cancelled or (player is not None and player.stopped):
                             return
                         try:
                             nxt_prep = next(prepared_iter)
@@ -1051,13 +1091,15 @@ def _audio(audio_format: str, bitrate: int) -> dict[str, Any]:
 
 
 def playback(speech: dict[str, Any]) -> dict[str, Any]:
-    """How to start the player: the command, and what the window shows."""
+    """How to start the player: the command, linger policy, and what the window shows."""
     window = bool(speech["window"])
+    linger_raw = speech.get("linger", "600")
     return {
         "command": str(speech["player"]),
         "window": window,
         "cover": audio.cover_path(str(speech["cover"])) if window else None,
         "speed": float(speech["speed"]),
+        "linger": playback_mod.parse_linger(linger_raw),
     }
 
 

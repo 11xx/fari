@@ -289,10 +289,11 @@ def test_a_headless_run_resolves_no_image():
     speech = copy.deepcopy(config.DEFAULTS["speech"])
     speech["window"] = False
     assert pipeline.playback(speech) == {
-        "command": "",
+        "command": "auto",
         "window": False,
         "cover": None,
         "speed": 1.0,
+        "linger": 600.0,
     }
 
 
