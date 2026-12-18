@@ -100,6 +100,7 @@ def test_open_snapshot_prep_backend_uses_configured_value_without_gemini_fallbac
     assert snap_default["prep_on_backend"] == ""
 
     cfg_groq = api.default_config()
+    cfg_groq["prep"]["enabled"] = True
     cfg_groq["prep"]["backend"] = "groq"
     snap_groq = playback.build_ui_snapshot(cfg_groq)
     assert snap_groq["default_prep"] == "groq"
