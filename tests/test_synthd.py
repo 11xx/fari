@@ -5,7 +5,9 @@ its lifetime — binding, exclusivity, ping, stop, and idle exit — is testable
 any machine.
 """
 
+import shutil
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -114,3 +116,51 @@ def test_the_socket_answers_while_the_model_is_still_loading(runtime, tmp_path, 
     finally:
         synth.stop()
         thread.join(timeout=10)
+
+
+def test_server_exits_promptly_when_socket_is_unlinked(runtime):
+    path = synth.socket_path()
+    thread = threading.Thread(
+        target=synthd.serve,
+        args=(path, 60.0, None),
+        kwargs={"check_interval": 0.05},
+        daemon=True,
+    )
+    thread.start()
+    for _ in range(200):
+        if path.exists():
+            break
+        threading.Event().wait(0.01)
+    assert path.exists()
+
+    t0 = time.monotonic()
+    path.unlink()
+    thread.join(timeout=2.0)
+    elapsed = time.monotonic() - t0
+    assert not thread.is_alive()
+    assert elapsed < 2.0
+
+
+def test_server_exits_promptly_when_socket_directory_is_removed(tmp_path):
+    subdir = tmp_path / "ephemeral-rt"
+    subdir.mkdir(mode=0o700)
+    path = subdir / "synth.sock"
+    thread = threading.Thread(
+        target=synthd.serve,
+        args=(path, 60.0, None),
+        kwargs={"check_interval": 0.05},
+        daemon=True,
+    )
+    thread.start()
+    for _ in range(200):
+        if path.exists():
+            break
+        threading.Event().wait(0.01)
+    assert path.exists()
+
+    t0 = time.monotonic()
+    shutil.rmtree(subdir)
+    thread.join(timeout=2.0)
+    elapsed = time.monotonic() - t0
+    assert not thread.is_alive()
+    assert elapsed < 2.0

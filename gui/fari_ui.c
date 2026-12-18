@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -419,8 +420,20 @@ static const char *active_prep_backend(const player_app *app) {
     return NULL;
 }
 
+static bool daemon_warmup_enabled(void) {
+    const char *env = getenv("FARI_DAEMON_ENABLED");
+    if (env == NULL || env[0] == '\0') {
+        return true;
+    }
+    if (strcmp(env, "0") == 0 || strcasecmp(env, "false") == 0 || strcasecmp(env, "no") == 0 ||
+        strcasecmp(env, "off") == 0) {
+        return false;
+    }
+    return true;
+}
+
 static void maybe_warm_kokoro_daemon(player_app *app) {
-    if (app->daemon_warmed) {
+    if (app->daemon_warmed || !daemon_warmup_enabled()) {
         return;
     }
     const fari_route_item *item = current_route_item(app);
@@ -606,7 +619,20 @@ static void stop_catalog_refresh(player_app *app) {
     if (app->refresh.pid > 0) {
         (void)kill(app->refresh.pid, SIGTERM);
         int st = 0;
-        while (waitpid(app->refresh.pid, &st, 0) < 0 && errno == EINTR) {
+        bool reaped = false;
+        for (int i = 0; i < 15; ++i) {
+            pid_t r = waitpid(app->refresh.pid, &st, WNOHANG);
+            if (r == app->refresh.pid || (r < 0 && errno != EINTR)) {
+                reaped = true;
+                break;
+            }
+            struct timespec ts = {.tv_sec = 0, .tv_nsec = 10000000L};
+            nanosleep(&ts, NULL);
+        }
+        if (!reaped) {
+            (void)kill(app->refresh.pid, SIGKILL);
+            while (waitpid(app->refresh.pid, &st, 0) < 0 && errno == EINTR) {
+            }
         }
         app->refresh.pid = -1;
     }
@@ -4052,6 +4078,9 @@ int main(int argc, char **argv) {
                     timeout_ms = (app.morph.active || app.job.state == FARI_JOB_LOADING) ? 16 : 250;
                     if (app.morph.active) {
                         timeout_ms = 8;
+                    }
+                    if ((app.job.pid > 0 || app.refresh.pid > 0) && timeout_ms > 50) {
+                        timeout_ms = 50;
                     }
                     if (app.layer != NULL) {
                         int rep_ms = ush_layer_repeat_timeout_ms(app.layer, mono_ms());

@@ -972,6 +972,7 @@ static void test_resident_wake_and_stale_socket_recovery(void) {
 }
 
 int main(void) {
+    setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
     test_viewport_clamping_and_taste_bounds();
     test_hit_testing_and_cursor_routing();

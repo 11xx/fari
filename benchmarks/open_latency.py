@@ -67,7 +67,8 @@ def _build_env(
     config_dir = root / "config"
     runtime_dir = root / "runtime"
     state_dir.mkdir(parents=True, exist_ok=True)
-    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "fari").mkdir(parents=True, exist_ok=True)
+    (config_dir / "fari" / "config.toml").write_text("[daemon]\nenabled = false\n", encoding="utf-8")
     cache_dir.mkdir(parents=True, exist_ok=True)
     _prepare_runtime_dir(runtime_dir, orig_runtime, wayland_display)
 
@@ -76,10 +77,60 @@ def _build_env(
     env["XDG_CONFIG_HOME"] = str(config_dir)
     env["XDG_CACHE_HOME"] = str(cache_dir)
     env["XDG_RUNTIME_DIR"] = str(runtime_dir)
+    env["FARI_DAEMON_ENABLED"] = "0"
     env["FARI_BIN"] = fari_bin
     env["FARI_UI_BIN"] = fari_ui_bin
     env["FARI_UI_FIRST_FRAME_LOG"] = str(log_path)
     return env
+
+
+def _count_synthd_processes() -> int:
+    count = 0
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if b"fari.synthd" in cmdline.split(b"\x00"):
+            count += 1
+    return count
+
+
+def _reap_proc(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    else:
+        try:
+            proc.wait(timeout=0.5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _stop_isolated_synthd(runtime_dir: Path) -> None:
+    synth_sock = runtime_dir / "fari" / "synth.sock"
+    if not synth_sock.exists():
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(0.5)
+            conn.connect(str(synth_sock))
+            conn.sendall(b'{"command": "stop"}\n')
+            conn.recv(256)
+    except OSError:
+        pass
 
 
 def _read_log_entries(log_path: Path) -> list[dict[str, Any]]:
@@ -293,16 +344,8 @@ def _run_cold_iteration(
             return row
         finally:
             _stop_overlay(ui_pid, root / "runtime")
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1.0)
-                except (OSError, subprocess.TimeoutExpired):
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=1.0)
-                    except OSError:
-                        pass
+            _stop_isolated_synthd(root / "runtime")
+            _reap_proc(proc)
 
 
 def _run_warm_suite(
@@ -375,7 +418,9 @@ def _run_warm_suite(
                 try:
                     proc.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
-                    proc.terminate()
+                    _reap_proc(proc)
+                else:
+                    _reap_proc(proc)
                 row = _phase_breakdown(t0_ns, entry)
                 row["wake"] = bool(entry.get("wake", False))
                 row["iteration"] = idx + 1
@@ -388,16 +433,8 @@ def _run_warm_suite(
             return rows, idle_rss, idle_pss
         finally:
             _stop_overlay(ui_pid, root / "runtime")
-            if prime.poll() is None:
-                try:
-                    prime.terminate()
-                    prime.wait(timeout=1.0)
-                except (OSError, subprocess.TimeoutExpired):
-                    try:
-                        prime.kill()
-                        prime.wait(timeout=1.0)
-                    except OSError:
-                        pass
+            _stop_isolated_synthd(root / "runtime")
+            _reap_proc(prime)
 
 
 def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -442,6 +479,7 @@ def main() -> int:
         print("WAYLAND_DISPLAY is not set", file=sys.stderr)
         return 1
 
+    synthd_before = _count_synthd_processes()
     cold_rows: list[dict[str, Any]] = []
     for _ in range(args.runs):
         with tempfile.TemporaryDirectory(prefix="fari-cold-cache-") as cd:
@@ -495,11 +533,14 @@ def main() -> int:
             shared_cache=shared_cache,
         )
 
+    synthd_after = _count_synthd_processes()
     report: dict[str, Any] = {
         "entry": args.entry,
         "fari_bin": args.fari_bin,
         "fari_ui_bin": args.fari_ui_bin,
         "wayland_display": wayland_display,
+        "synthd_before": synthd_before,
+        "synthd_after": synthd_after,
         "cold": {
             "summary": _summarize(cold_rows),
             "samples": cold_rows,
@@ -518,7 +559,7 @@ def main() -> int:
             "samples": warm_cache_cold_rows,
         }
     print(json.dumps(report, indent=2))
-    return 0
+    return 1 if synthd_after > synthd_before else 0
 
 
 if __name__ == "__main__":
