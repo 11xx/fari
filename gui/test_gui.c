@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -1020,6 +1021,135 @@ static void test_resident_hidden_startup_does_not_wake_existing(void) {
     rmdir(rt_root);
 }
 
+static int run_fari_ui_capture_stderr(const char *bin, const char *rt_dir, const char *const argv[], char *err_out,
+                                        size_t err_cap) {
+    int pfd[2] = {-1, -1};
+    assert(pipe(pfd) == 0);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDERR_FILENO);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            dup2(dn, STDOUT_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        close(pfd[1]);
+        setenv("XDG_RUNTIME_DIR", rt_dir, 1);
+        setenv("WAYLAND_DISPLAY", "", 1);
+        setenv("FARI_DAEMON_ENABLED", "0", 1);
+        char *exec_argv[16];
+        size_t i = 0U;
+        for (; argv[i] != NULL && i < 15U; ++i) {
+            /* Safe: execv takes non-const char* by POSIX convention. */
+            memcpy(&exec_argv[i], &argv[i], sizeof exec_argv[i]);
+        }
+        exec_argv[i] = NULL;
+        execv(bin, exec_argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    size_t pos = 0U;
+    while (pos + 1U < err_cap) {
+        ssize_t r = read(pfd[0], err_out + pos, err_cap - 1U - pos);
+        if (r <= 0) {
+            break;
+        }
+        pos += (size_t)r;
+    }
+    err_out[pos] = '\0';
+    close(pfd[0]);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st));
+    return WEXITSTATUS(st);
+}
+
+static size_t count_newlines(const char *s) {
+    size_t n = 0U;
+    for (const char *p = s; *p != '\0'; ++p) {
+        if (*p == '\n') {
+            n++;
+        }
+    }
+    return n;
+}
+
+static void test_resident_socket_guard_overlong_and_dead_lock(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+
+    /* 1. Over-long XDG_RUNTIME_DIR (> 108 bytes for $XDG_RUNTIME_DIR/fari/ui.sock). */
+    char base[] = "/tmp/fari-s4-long-XXXXXX";
+    assert(mkdtemp(base) != NULL);
+    char d1[160];
+    char d2[256];
+    snprintf(d1, sizeof d1, "%s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", base);
+    snprintf(d2, sizeof d2, "%s/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", d1);
+    assert(mkdir(d1, 0700) == 0);
+    assert(mkdir(d2, 0700) == 0);
+    assert(strlen(d2) + strlen("/fari/ui.sock") >= 108U);
+
+    char err[512] = "";
+    const char *argv_hidden[] = {bin, "--mode", "resident", "--hidden", NULL};
+    int rc = run_fari_ui_capture_stderr(bin, d2, argv_hidden, err, sizeof err);
+    assert(rc != 0);
+    assert(err[0] != '\0' && count_newlines(err) == 1U);
+    assert(strstr(err, "sun_path") != NULL || strstr(err, "socket") != NULL);
+
+    err[0] = '\0';
+    const char *argv_open[] = {bin, "--mode", "open", NULL};
+    rc = run_fari_ui_capture_stderr(bin, d2, argv_open, err, sizeof err);
+    assert(rc != 0);
+    assert(err[0] != '\0' && count_newlines(err) == 1U);
+    assert(strstr(err, "sun_path") != NULL || strstr(err, "socket") != NULL);
+
+    char long_fari[280];
+    snprintf(long_fari, sizeof long_fari, "%s/fari", d2);
+    rmdir(long_fari);
+    rmdir(d2);
+    rmdir(d1);
+    rmdir(base);
+
+    /* 2. Exclusive lock held with no answering socket: --mode open and --mode resident --hidden must refuse. */
+    char rt_root[] = "/tmp/fari-s4-lck-XXXXXX";
+    assert(mkdtemp(rt_root) != NULL);
+    char rt_fari[64];
+    char ui_sock[96];
+    char lock_file[112];
+    snprintf(rt_fari, sizeof rt_fari, "%s/fari", rt_root);
+    assert(mkdir(rt_fari, 0700) == 0);
+    snprintf(ui_sock, sizeof ui_sock, "%s/ui.sock", rt_fari);
+    snprintf(lock_file, sizeof lock_file, "%s.lock", ui_sock);
+
+    int lfd = open(lock_file, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    assert(lfd >= 0);
+    assert(flock(lfd, LOCK_EX | LOCK_NB) == 0);
+
+    err[0] = '\0';
+    rc = run_fari_ui_capture_stderr(bin, rt_root, argv_open, err, sizeof err);
+    assert(rc != 0);
+    assert(err[0] != '\0' && count_newlines(err) == 1U);
+    assert(strstr(err, "lock") != NULL);
+    assert(access(ui_sock, F_OK) != 0);
+
+    err[0] = '\0';
+    rc = run_fari_ui_capture_stderr(bin, rt_root, argv_hidden, err, sizeof err);
+    assert(rc != 0);
+    assert(err[0] != '\0' && count_newlines(err) == 1U);
+    assert(strstr(err, "lock") != NULL);
+
+    close(lfd);
+    unlink(lock_file);
+    rmdir(rt_fari);
+    rmdir(rt_root);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
@@ -1033,6 +1163,7 @@ int main(void) {
     test_catalog_cache_load_without_python();
     test_resident_wake_and_stale_socket_recovery();
     test_resident_hidden_startup_does_not_wake_existing();
+    test_resident_socket_guard_overlong_and_dead_lock();
     puts("test_gui: OK");
     return 0;
 }

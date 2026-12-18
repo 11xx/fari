@@ -32,9 +32,7 @@
 #include <umber-shell/layer.h>
 #include <umber-shell/plat.h>
 #include <umber.h>
-#include <umber/cpu.h>
 #include <unistd.h>
-#include <wayland-client.h>
 
 #if !defined(MPV_CLIENT_API_VERSION) || MPV_CLIENT_API_VERSION < MPV_MAKE_VERSION(2, 0)
 #error "libmpv >= 2.0 (stream_cb.h) is required to build fari-ui"
@@ -190,28 +188,6 @@ typedef struct open_trace {
     uint64_t surface_ns;
 } open_trace;
 
-typedef struct shm_slot {
-    struct wl_shm_pool *pool;
-    struct wl_buffer *buf;
-    uint32_t *pixels;
-    size_t byte_size;
-    int fd;
-    uint32_t w;
-    uint32_t h;
-    bool busy;
-    bool retired;
-    struct shm_slot *next;
-} shm_slot;
-
-typedef struct shm_surface {
-    shm_slot *slots[2];
-    shm_slot *retired_head;
-    uint8_t *rgba;
-    size_t rgba_cap;
-    uint32_t pixel_w;
-    uint32_t pixel_h;
-} shm_surface;
-
 typedef struct cached_font_list {
     umber_face faces[UMBER_MAX_FACES];
     char paths[UMBER_MAX_FACES][512];
@@ -235,6 +211,7 @@ typedef struct player_app {
 
     /* IPC server */
     int ipc_fd;
+    int ipc_lock_fd;
     char ipc_path[256];
 
     /* Catalog & selection state */
@@ -316,20 +293,20 @@ typedef struct player_app {
     bool needs_redraw;
     bool frame_requested;
 
-    /* Wayland layer-shell + wl_shm + umber_cpu renderer */
+    /* Wayland layer-shell + umber-shell CPU target */
     ush_layer *layer;
     ush_layer_surface *surface;
-    struct wl_registry *wl_registry;
-    struct wl_shm *wl_shm;
-    shm_surface shm;
-    umber_cpu *cpu;
-    umber *graphics;
+    ush_layer_cpu_target *cpu_target;
     cached_font_list font_cache;
     uint32_t drawn_scale;
     uint32_t drawn_w;
     uint32_t drawn_h;
     open_trace trace;
 } player_app;
+
+static umber *app_measure_core(const player_app *app) {
+    return (app != NULL) ? ush_layer_cpu_target_measure_core(app->cpu_target) : NULL;
+}
 
 static volatile sig_atomic_t g_stop_signal = 0;
 
@@ -1882,8 +1859,10 @@ static void handle_ipc_client(player_app *app, int fd) {
     const char *prep_be = active_prep_backend(app);
     uint32_t scale_num =
         (app->surface != NULL) ? ush_layer_surface_scale_num(app->surface) : (uint32_t)USH_LAYER_SCALE_UNIT;
-    int tpw = (int)app->shm.pixel_w;
-    int tph = (int)app->shm.pixel_h;
+    ush_layer_cpu_stats cstats = {0};
+    ush_layer_cpu_target_stats(app->cpu_target, &cstats);
+    int tpw = (int)cstats.pixel_width;
+    int tph = (int)cstats.pixel_height;
     if ((tpw == 0 || tph == 0) && app->surface != NULL) {
         uint32_t spw = 0U;
         uint32_t sph = 0U;
@@ -1991,54 +1970,119 @@ static bool try_wake_existing_ui(const char *sock_path, const char *req_json) {
     return total > 0U && strstr(resp, "\"ok\": true") != NULL;
 }
 
-static int open_ipc_server(const char *path) {
-    if (path == NULL || path[0] == '\0') {
-        return -1;
+static int open_ipc_server(const char *path, int *out_errno) {
+    if (out_errno != NULL) {
+        *out_errno = 0;
     }
-    unlink(path);
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
+    if (path == NULL || path[0] == '\0') {
+        if (out_errno != NULL) {
+            *out_errno = EINVAL;
+        }
         return -1;
     }
     struct sockaddr_un addr = {0};
     addr.sun_family = AF_UNIX;
     if (strlen(path) >= sizeof addr.sun_path) {
-        close(fd);
+        if (out_errno != NULL) {
+            *out_errno = ENAMETOOLONG;
+        }
+        return -1;
+    }
+    unlink(path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        if (out_errno != NULL) {
+            *out_errno = errno;
+        }
         return -1;
     }
     snprintf(addr.sun_path, sizeof addr.sun_path, "%s", path);
     if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(fd, 8) != 0) {
+        if (out_errno != NULL) {
+            *out_errno = errno;
+        }
         close(fd);
         return -1;
     }
     return fd;
 }
 
-static int bind_resident_ipc_server(const char *sock_path, const char *req_json, bool *woke_existing) {
+static int bind_resident_ipc_server(const char *sock_path, const char *req_json, bool *woke_existing, int *out_lock_fd,
+                                    char *err_buf, size_t err_cap) {
     *woke_existing = false;
+    *out_lock_fd = -1;
+    if (err_buf != NULL && err_cap > 0U) {
+        err_buf[0] = '\0';
+    }
     char lock_path[300];
     int ln = snprintf(lock_path, sizeof lock_path, "%s.lock", sock_path);
-    int lfd = -1;
-    if (ln > 0 && (size_t)ln < sizeof lock_path) {
-        lfd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-        if (lfd >= 0) {
-            while (flock(lfd, LOCK_EX) < 0 && errno == EINTR) {
-            }
-        }
-    }
-    if (try_wake_existing_ui(sock_path, req_json)) {
-        *woke_existing = true;
-        if (lfd >= 0) {
-            (void)flock(lfd, LOCK_UN);
-            close(lfd);
+    if (ln <= 0 || (size_t)ln >= sizeof lock_path) {
+        if (err_buf != NULL && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "resident lock path too long");
         }
         return -1;
     }
-    int srv = open_ipc_server(sock_path);
-    if (lfd >= 0) {
+    int lfd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lfd < 0) {
+        if (err_buf != NULL && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "cannot open resident lock: %s", strerror(errno));
+        }
+        return -1;
+    }
+    bool locked = false;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (flock(lfd, LOCK_EX | LOCK_NB) == 0) {
+            locked = true;
+            break;
+        }
+        int fl_err = errno;
+        if (fl_err == EINTR) {
+            continue;
+        }
+        if (fl_err != EWOULDBLOCK && fl_err != EAGAIN) {
+            if (err_buf != NULL && err_cap > 0U) {
+                snprintf(err_buf, err_cap, "cannot lock resident lockfile: %s", strerror(fl_err));
+            }
+            close(lfd);
+            return -1;
+        }
+        if (try_wake_existing_ui(sock_path, req_json)) {
+            *woke_existing = true;
+            close(lfd);
+            return -1;
+        }
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 15000000L};
+        nanosleep(&ts, NULL);
+    }
+    if (!locked) {
+        if (try_wake_existing_ui(sock_path, req_json)) {
+            *woke_existing = true;
+            close(lfd);
+            return -1;
+        }
+        if (err_buf != NULL && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "resident lock is held but control socket did not answer");
+        }
+        close(lfd);
+        return -1;
+    }
+    if (try_wake_existing_ui(sock_path, req_json)) {
+        *woke_existing = true;
         (void)flock(lfd, LOCK_UN);
         close(lfd);
+        return -1;
     }
+    int bind_err = 0;
+    int srv = open_ipc_server(sock_path, &bind_err);
+    if (srv < 0) {
+        if (err_buf != NULL && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "cannot bind control socket: %s", strerror(bind_err));
+        }
+        (void)flock(lfd, LOCK_UN);
+        close(lfd);
+        return -1;
+    }
+    *out_lock_fd = lfd;
     return srv;
 }
 
@@ -2126,7 +2170,7 @@ static float editor_font_px(const player_app *app) {
 
 static ush_text_area_ops build_editor_ops(player_app *app, ush_text_measure_umber_ctx *mctx) {
     *mctx = (ush_text_measure_umber_ctx){
-        .core = app->graphics,
+        .core = app_measure_core(app),
         .size = editor_font_px(app),
         .weight = 400,
         .family = USH_FONT_FAMILY_SANS,
@@ -2773,14 +2817,14 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
 
     /* Header */
     fari_rect title_box = {L.header.x, L.header.y, 120.0f, L.header.h};
-    push_text(d, app->graphics, title_box, "fari", 13.0f * ui_s, 600, th->text_rgba, 0U, false, true);
+    push_text(d, app_measure_core(app), title_box, "fari", 13.0f * ui_s, 600, th->text_rgba, 0U, false, true);
     if (app->has_audio) {
-        draw_pill_button(d, app->graphics, L.btn_back_playback, "Pill", 11.0f * ui_s, subtle_btn, th->text_rgba,
+        draw_pill_button(d, app_measure_core(app), L.btn_back_playback, "Pill", 11.0f * ui_s, subtle_btn, th->text_rgba,
                          th->border_rgba, app->hover_hit.kind == FARI_HIT_BTN_BACK_PLAYBACK);
     }
-    draw_pill_button(d, app->graphics, L.btn_customize, "UI", 10.5f * ui_s, subtle_btn, th->muted_rgba, th->border_rgba,
+    draw_pill_button(d, app_measure_core(app), L.btn_customize, "UI", 10.5f * ui_s, subtle_btn, th->muted_rgba, th->border_rgba,
                      app->hover_hit.kind == FARI_HIT_BTN_CUSTOMIZE);
-    draw_pill_button(d, app->graphics, L.btn_close, "x", 12.0f * ui_s, subtle_btn, th->muted_rgba, th->border_rgba,
+    draw_pill_button(d, app_measure_core(app), L.btn_close, "x", 12.0f * ui_s, subtle_btn, th->muted_rgba, th->border_rgba,
                      app->hover_hit.kind == FARI_HIT_BTN_CLOSE);
 
     /* Multiline wrapped text area */
@@ -2803,7 +2847,7 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
 
         ush_text_view tv = ush_text_area_text(app->editor);
         if (tv.len == 0U) {
-            push_text(d, app->graphics, L.text_inner, "Type or paste text to speak... (Ctrl+Enter)", 12.5f * ui_s,
+            push_text(d, app_measure_core(app), L.text_inner, "Type or paste text to speak... (Ctrl+Enter)", 12.5f * ui_s,
                       400, th->muted_rgba, clip_id, false, false);
         } else {
             /* Selection highlights */
@@ -2893,7 +2937,7 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
     push_border(d, L.route_picker, 7.0f, 1.0f, app->dropdown_open ? th->accent_rgba : th->border_rgba, 0U);
     fari_rect rp_inner = {L.route_picker.x + 8.0f, L.route_picker.y, fmaxf(10.0f, L.route_picker.w - 16.0f),
                           L.route_picker.h};
-    push_text(d, app->graphics, rp_inner, route_pill_text, 11.2f * ui_s, 500, th->text_rgba, 0U, false, true);
+    push_text(d, app_measure_core(app), rp_inner, route_pill_text, 11.2f * ui_s, 500, th->text_rgba, 0U, false, true);
 
     const char *prep_be = active_prep_backend(app);
     char prep_label[64];
@@ -2915,15 +2959,15 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
         snprintf(prep_label, sizeof prep_label, "Prep: Off");
         prep_hover = (app->hover_hit.kind == FARI_HIT_PREP_TOGGLE);
     }
-    draw_pill_button(d, app->graphics, L.prep_toggle, prep_label, (prep_be == NULL ? 9.8f : 11.0f) * ui_s, prep_fill,
+    draw_pill_button(d, app_measure_core(app), L.prep_toggle, prep_label, (prep_be == NULL ? 9.8f : 11.0f) * ui_s, prep_fill,
                      prep_fg, prep_border, prep_hover);
 
     /* Action buttons: Speak, Region, Scroll */
-    draw_pill_button(d, app->graphics, L.btn_speak, "Speak", 12.2f * ui_s, th->accent_rgba, accent_btn_fg, 0U,
+    draw_pill_button(d, app_measure_core(app), L.btn_speak, "Speak", 12.2f * ui_s, th->accent_rgba, accent_btn_fg, 0U,
                      app->hover_hit.kind == FARI_HIT_BTN_SPEAK);
-    draw_pill_button(d, app->graphics, L.btn_region, "Region", 11.8f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
+    draw_pill_button(d, app_measure_core(app), L.btn_region, "Region", 11.8f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
                      app->hover_hit.kind == FARI_HIT_BTN_REGION);
-    draw_pill_button(d, app->graphics, L.btn_scroll, "Scroll", 11.8f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
+    draw_pill_button(d, app_measure_core(app), L.btn_scroll, "Scroll", 11.8f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
                      app->hover_hit.kind == FARI_HIT_BTN_SCROLL);
 
     /* Inline route/setup selector popover when expanded */
@@ -2949,7 +2993,7 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
                      it->badge[0] != '\0' ? it->badge : "route", price_buf);
             fari_rect tx = {L.dropdown_items[i].x + 6.0f, L.dropdown_items[i].y,
                             fmaxf(12.0f, L.dropdown_items[i].w - 12.0f), L.dropdown_items[i].h};
-            push_text(d, app->graphics, tx, row_label, 11.0f * ui_s, is_sel ? 600 : 400, th->text_rgba, 0U, false,
+            push_text(d, app_measure_core(app), tx, row_label, 11.0f * ui_s, is_sel ? 600 : 400, th->text_rgba, 0U, false,
                       true);
         }
     }
@@ -3006,7 +3050,7 @@ static void draw_playback_loading(player_app *app, draw_ctx *d, float w, float h
 
     char el_buf[24];
     snprintf(el_buf, sizeof el_buf, "%.1fs", elapsed_s);
-    push_text(d, app->graphics, L.elapsed_label, el_buf, 10.5f * ui_s, 500, th->muted_rgba, 0U, true, true);
+    push_text(d, app_measure_core(app), L.elapsed_label, el_buf, 10.5f * ui_s, 500, th->muted_rgba, 0U, true, true);
 
     char stage_line[180];
     if (app->job.route_label[0] != '\0') {
@@ -3015,12 +3059,12 @@ static void draw_playback_loading(player_app *app, draw_ctx *d, float w, float h
     } else {
         snprintf(stage_line, sizeof stage_line, "%s", app->job.stage[0] != '\0' ? app->job.stage : "Starting...");
     }
-    push_text(d, app->graphics, L.message_area, stage_line, 11.0f * ui_s, 500, th->text_rgba, 0U, false, true);
+    push_text(d, app_measure_core(app), L.message_area, stage_line, 11.0f * ui_s, 500, th->text_rgba, 0U, false, true);
 
     uint32_t subtle_btn = subtle_button_fill(th);
-    draw_pill_button(d, app->graphics, L.btn_back, "Back", 10.5f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
+    draw_pill_button(d, app_measure_core(app), L.btn_back, "Back", 10.5f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
                      app->hover_hit.kind == FARI_HIT_BTN_BACK_COMPOSE);
-    draw_pill_button(d, app->graphics, L.btn_close, "x", 10.5f * ui_s, subtle_btn, th->muted_rgba, 0U,
+    draw_pill_button(d, app_measure_core(app), L.btn_close, "x", 10.5f * ui_s, subtle_btn, th->muted_rgba, 0U,
                      app->hover_hit.kind == FARI_HIT_BTN_CLOSE);
 }
 
@@ -3077,7 +3121,7 @@ static void draw_playback_error(player_app *app, draw_ctx *d, float w, float h) 
             snprintf(header, sizeof header, "%s", kind_label);
         }
         fari_rect hdr_box = {L.message_area.x, L.message_area.y, L.message_area.w, 15.0f};
-        push_text(d, app->graphics, hdr_box, header, 11.0f * ui_s, 600, badge_col, 0U, false, true);
+        push_text(d, app_measure_core(app), hdr_box, header, 11.0f * ui_s, 600, badge_col, 0U, false, true);
 
         char line1[160];
         char line2[160];
@@ -3085,23 +3129,23 @@ static void draw_playback_error(player_app *app, draw_ctx *d, float w, float h) 
         split_two_lines(app->job.error_msg, chars_per_line, line1, sizeof line1, line2, sizeof line2);
         float row_h = (line2[0] != '\0') ? floorf((L.message_area.h - 16.0f) * 0.5f) : (L.message_area.h - 16.0f);
         fari_rect r1 = {L.message_area.x, L.message_area.y + 16.0f, L.message_area.w, fmaxf(13.0f, row_h)};
-        push_text(d, app->graphics, r1, line1, 10.4f * ui_s, 400, th->text_rgba, 0U, false, true);
+        push_text(d, app_measure_core(app), r1, line1, 10.4f * ui_s, 400, th->text_rgba, 0U, false, true);
         if (line2[0] != '\0') {
             fari_rect r2 = {L.message_area.x, r1.y + r1.h, L.message_area.w, fmaxf(13.0f, row_h)};
-            push_text(d, app->graphics, r2, line2, 10.4f * ui_s, 400, th->muted_rgba, 0U, false, true);
+            push_text(d, app_measure_core(app), r2, line2, 10.4f * ui_s, 400, th->muted_rgba, 0U, false, true);
         }
     } else {
         char one_line[300];
         snprintf(one_line, sizeof one_line, "%s: %s", kind_label, app->job.error_msg);
-        push_text(d, app->graphics, L.message_area, one_line, 10.6f * ui_s, 500, badge_col, 0U, false, true);
+        push_text(d, app_measure_core(app), L.message_area, one_line, 10.6f * ui_s, 500, badge_col, 0U, false, true);
     }
 
     uint32_t subtle_btn = subtle_button_fill(th);
-    draw_pill_button(d, app->graphics, L.btn_retry, "Retry", 11.0f * ui_s, th->accent_rgba, accent_text_colour(th), 0U,
+    draw_pill_button(d, app_measure_core(app), L.btn_retry, "Retry", 11.0f * ui_s, th->accent_rgba, accent_text_colour(th), 0U,
                      app->hover_hit.kind == FARI_HIT_BTN_RETRY);
-    draw_pill_button(d, app->graphics, L.btn_back, "Back", 11.0f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
+    draw_pill_button(d, app_measure_core(app), L.btn_back, "Back", 11.0f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
                      app->hover_hit.kind == FARI_HIT_BTN_BACK_COMPOSE);
-    draw_pill_button(d, app->graphics, L.btn_close, "x", 10.5f * ui_s, subtle_btn, th->muted_rgba, 0U,
+    draw_pill_button(d, app_measure_core(app), L.btn_close, "x", 10.5f * ui_s, subtle_btn, th->muted_rgba, 0U,
                      app->hover_hit.kind == FARI_HIT_BTN_CLOSE);
 }
 
@@ -3146,9 +3190,9 @@ static void draw_speed_segmented(const player_app *app, draw_ctx *d, const fari_
 
     char speed_buf[24];
     format_speed_label(app->speed, speed_buf, sizeof speed_buf);
-    push_text(d, app->graphics, L->btn_speed_dec, "-", 11.0f * ui_s, 600, dec_col, 0U, true, true);
-    push_text(d, app->graphics, L->btn_speed_mid, speed_buf, 10.2f * ui_s, 500, mid_col, 0U, true, true);
-    push_text(d, app->graphics, L->btn_speed_inc, "+", 11.0f * ui_s, 600, inc_col, 0U, true, true);
+    push_text(d, app_measure_core(app), L->btn_speed_dec, "-", 11.0f * ui_s, 600, dec_col, 0U, true, true);
+    push_text(d, app_measure_core(app), L->btn_speed_mid, speed_buf, 10.2f * ui_s, 500, mid_col, 0U, true, true);
+    push_text(d, app_measure_core(app), L->btn_speed_inc, "+", 11.0f * ui_s, 600, inc_col, 0U, true, true);
 }
 
 static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
@@ -3201,21 +3245,21 @@ static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
     format_timecode(app->time_pos, pos_s, sizeof pos_s);
     format_timecode(buffered, dur_s, sizeof dur_s);
     snprintf(tc, sizeof tc, "%s/%s", pos_s, dur_s);
-    push_text(d, app->graphics, L.time_label, tc, 10.2f * ui_s, 500, th->muted_rgba, 0U, true, true);
+    push_text(d, app_measure_core(app), L.time_label, tc, 10.2f * ui_s, 500, th->muted_rgba, 0U, true, true);
 
     /* Top-right controls: Expand (back to compose) immediately left of Close (x). */
-    draw_pill_button(d, app->graphics, L.btn_compose, "^", 11.5f * ui_s, subtle_btn, th->accent_rgba, th->border_rgba,
+    draw_pill_button(d, app_measure_core(app), L.btn_compose, "^", 11.5f * ui_s, subtle_btn, th->accent_rgba, th->border_rgba,
                      app->hover_hit.kind == FARI_HIT_BTN_COMPOSE);
-    draw_pill_button(d, app->graphics, L.btn_close, "x", 10.8f * ui_s, subtle_btn, th->muted_rgba, th->border_rgba,
+    draw_pill_button(d, app_measure_core(app), L.btn_close, "x", 10.8f * ui_s, subtle_btn, th->muted_rgba, th->border_rgba,
                      app->hover_hit.kind == FARI_HIT_BTN_CLOSE);
 
     /* Lower transport controls: Play/Pause, segmented speed, Replay, and route/prep badge. */
     uint32_t play_fill = app->paused ? subtle_btn : th->accent_rgba;
     uint32_t play_fg = app->paused ? th->text_rgba : accent_text_colour(th);
-    draw_pill_button(d, app->graphics, L.btn_play_pause, app->paused ? "Play" : "||", 10.5f * ui_s, play_fill, play_fg,
+    draw_pill_button(d, app_measure_core(app), L.btn_play_pause, app->paused ? "Play" : "||", 10.5f * ui_s, play_fill, play_fg,
                      0U, app->hover_hit.kind == FARI_HIT_BTN_PLAY_PAUSE);
     draw_speed_segmented(app, d, &L, subtle_btn, ui_s);
-    draw_pill_button(d, app->graphics, L.btn_replay, "R", 10.2f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
+    draw_pill_button(d, app_measure_core(app), L.btn_replay, "R", 10.2f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
                      app->hover_hit.kind == FARI_HIT_BTN_REPLAY);
 
     if (L.route_badge.w > 12.0f) {
@@ -3230,7 +3274,7 @@ static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
         } else {
             snprintf(badge_text, sizeof badge_text, "%s · prep off", route_lbl);
         }
-        push_text(d, app->graphics, L.route_badge, badge_text, 10.0f * ui_s, 400, th->muted_rgba, 0U, false, true);
+        push_text(d, app_measure_core(app), L.route_badge, badge_text, 10.0f * ui_s, 400, th->muted_rgba, 0U, false, true);
     }
 }
 
@@ -3263,26 +3307,26 @@ static void draw_customize_ui(player_app *app, draw_ctx *d, float w, float h) {
     uint32_t subtle_btn = subtle_button_fill(th);
 
     fari_rect title = {L.header.x, L.header.y, 140.0f, L.header.h};
-    push_text(d, app->graphics, title, "Appearance", 13.0f * ui_s, 600, th->text_rgba, 0U, false, true);
+    push_text(d, app_measure_core(app), title, "Appearance", 13.0f * ui_s, 600, th->text_rgba, 0U, false, true);
     if (app->has_prev_mode) {
-        draw_pill_button(d, app->graphics, L.btn_back, "Back", 11.0f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
+        draw_pill_button(d, app_measure_core(app), L.btn_back, "Back", 11.0f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
                          app->hover_hit.kind == FARI_HIT_BTN_BACK);
     }
-    draw_pill_button(d, app->graphics, L.btn_close, "x", 12.0f * ui_s, subtle_btn, th->muted_rgba, th->border_rgba,
+    draw_pill_button(d, app_measure_core(app), L.btn_close, "x", 12.0f * ui_s, subtle_btn, th->muted_rgba, th->border_rgba,
                      app->hover_hit.kind == FARI_HIT_BTN_CLOSE);
 
     /* Theme mode: System / Dark / Light */
     for (uint32_t i = 0U; i < (uint32_t)FARI_THEME_MODE_COUNT; ++i) {
         bool selected = ((fari_theme_mode)i == th->theme_mode);
         bool hovered = (app->hover_hit.kind == FARI_HIT_THEME_MODE && app->hover_hit.item_index == (int32_t)i);
-        draw_pill_button(d, app->graphics, L.theme_modes[i], player_theme_mode_label((fari_theme_mode)i), 11.2f * ui_s,
+        draw_pill_button(d, app_measure_core(app), L.theme_modes[i], player_theme_mode_label((fari_theme_mode)i), 11.2f * ui_s,
                          selected ? th->accent_rgba : subtle_btn, selected ? accent_text_colour(th) : th->text_rgba,
                          selected ? 0U : th->border_rgba, hovered);
     }
 
     /* Accent swatches */
     fari_rect acc_lbl = {L.header.x, L.accents[0].y, 64.0f, L.accents[0].h};
-    push_text(d, app->graphics, acc_lbl, "Accent", 11.5f * ui_s, 500, th->muted_rgba, 0U, false, true);
+    push_text(d, app_measure_core(app), acc_lbl, "Accent", 11.5f * ui_s, 500, th->muted_rgba, 0U, false, true);
     for (uint32_t i = 0U; i < (uint32_t)FARI_ACCENT_COUNT; ++i) {
         uint32_t sw_col = player_appearance_accent_swatch(i);
         float rad = L.accents[i].w * 0.5f;
@@ -3319,195 +3363,15 @@ static void draw_customize_ui(player_app *app, draw_ctx *d, float w, float h) {
         rd_frac = 1.0f;
     }
 
-    draw_slider_row(d, app->graphics, th, L.slider_opacity, L.header.x, "Opacity", op_buf, op_frac, 11.5f * ui_s);
-    draw_slider_row(d, app->graphics, th, L.slider_scale, L.header.x, "Scale", sc_buf, sc_frac, 11.5f * ui_s);
-    draw_slider_row(d, app->graphics, th, L.slider_radius, L.header.x, "Radius", rd_buf, rd_frac, 11.5f * ui_s);
+    draw_slider_row(d, app_measure_core(app), th, L.slider_opacity, L.header.x, "Opacity", op_buf, op_frac, 11.5f * ui_s);
+    draw_slider_row(d, app_measure_core(app), th, L.slider_scale, L.header.x, "Scale", sc_buf, sc_frac, 11.5f * ui_s);
+    draw_slider_row(d, app_measure_core(app), th, L.slider_radius, L.header.x, "Radius", rd_buf, rd_frac, 11.5f * ui_s);
 
-    draw_pill_button(d, app->graphics, L.btn_reset_defaults, "Reset to defaults", 11.0f * ui_s, subtle_btn,
+    draw_pill_button(d, app_measure_core(app), L.btn_reset_defaults, "Reset to defaults", 11.0f * ui_s, subtle_btn,
                      th->text_rgba, th->border_rgba, app->hover_hit.kind == FARI_HIT_BTN_RESET_DEFAULTS);
 }
 
-/* --- Wayland wl_shm double-buffered surface + cached out-of-process font list --- */
-
-static void on_shm_buffer_release(void *data, struct wl_buffer *buf) {
-    (void)buf;
-    shm_slot *slot = data;
-    slot->busy = false;
-}
-
-static const struct wl_buffer_listener g_shm_buffer_listener = {
-    .release = on_shm_buffer_release,
-};
-
-static void on_wl_registry_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface,
-                                  uint32_t ver) {
-    player_app *app = data;
-    if (app->wl_shm == NULL && strcmp(iface, wl_shm_interface.name) == 0) {
-        uint32_t bind_ver = (ver < 1U) ? ver : 1U;
-        app->wl_shm = wl_registry_bind(reg, name, &wl_shm_interface, bind_ver);
-    }
-}
-
-static void on_wl_registry_remove(void *data, struct wl_registry *reg, uint32_t name) {
-    (void)data;
-    (void)reg;
-    (void)name;
-}
-
-static const struct wl_registry_listener g_wl_registry_listener = {
-    .global = on_wl_registry_global,
-    .global_remove = on_wl_registry_remove,
-};
-
-static void shm_slot_destroy(shm_slot *slot) {
-    if (slot == NULL) {
-        return;
-    }
-    if (slot->buf != NULL) {
-        wl_buffer_destroy(slot->buf);
-    }
-    if (slot->pool != NULL) {
-        wl_shm_pool_destroy(slot->pool);
-    }
-    if (slot->pixels != NULL && slot->byte_size > 0U) {
-        munmap(slot->pixels, slot->byte_size);
-    }
-    if (slot->fd >= 0) {
-        close(slot->fd);
-    }
-    free(slot);
-}
-
-static shm_slot *shm_slot_create(struct wl_shm *shm, uint32_t w, uint32_t h) {
-    if (shm == NULL || w == 0U || h == 0U || w > 8192U || h > 8192U) {
-        return NULL;
-    }
-    size_t stride = (size_t)w * 4U;
-    size_t byte_size = stride * (size_t)h;
-    int fd = memfd_create("fari-ui-shm", MFD_CLOEXEC);
-    if (fd < 0) {
-        return NULL;
-    }
-    if (ftruncate(fd, (off_t)byte_size) != 0) {
-        close(fd);
-        return NULL;
-    }
-    void *mapped = mmap(NULL, byte_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (mapped == MAP_FAILED) {
-        close(fd);
-        return NULL;
-    }
-    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)byte_size);
-    if (pool == NULL) {
-        munmap(mapped, byte_size);
-        close(fd);
-        return NULL;
-    }
-    struct wl_buffer *buf =
-        wl_shm_pool_create_buffer(pool, 0, (int32_t)w, (int32_t)h, (int32_t)stride, WL_SHM_FORMAT_ARGB8888);
-    if (buf == NULL) {
-        wl_shm_pool_destroy(pool);
-        munmap(mapped, byte_size);
-        close(fd);
-        return NULL;
-    }
-    shm_slot *slot = calloc(1U, sizeof *slot);
-    if (slot == NULL) {
-        wl_buffer_destroy(buf);
-        wl_shm_pool_destroy(pool);
-        munmap(mapped, byte_size);
-        close(fd);
-        return NULL;
-    }
-    slot->pool = pool;
-    slot->buf = buf;
-    slot->pixels = mapped;
-    slot->byte_size = byte_size;
-    slot->fd = fd;
-    slot->w = w;
-    slot->h = h;
-    wl_buffer_add_listener(buf, &g_shm_buffer_listener, slot);
-    return slot;
-}
-
-static void shm_surface_reap_retired(shm_surface *s) {
-    shm_slot **pp = &s->retired_head;
-    while (*pp != NULL) {
-        shm_slot *cur = *pp;
-        if (!cur->busy) {
-            *pp = cur->next;
-            shm_slot_destroy(cur);
-        } else {
-            pp = &cur->next;
-        }
-    }
-}
-
-static void shm_surface_deinit(shm_surface *s) {
-    for (size_t i = 0U; i < 2U; ++i) {
-        shm_slot_destroy(s->slots[i]);
-        s->slots[i] = NULL;
-    }
-    shm_slot *cur = s->retired_head;
-    while (cur != NULL) {
-        shm_slot *next = cur->next;
-        shm_slot_destroy(cur);
-        cur = next;
-    }
-    s->retired_head = NULL;
-    free(s->rgba);
-    s->rgba = NULL;
-    s->rgba_cap = 0U;
-    s->pixel_w = 0U;
-    s->pixel_h = 0U;
-}
-
-static shm_slot *shm_surface_acquire(shm_surface *s, struct wl_shm *shm, uint32_t w, uint32_t h) {
-    shm_surface_reap_retired(s);
-    for (size_t i = 0U; i < 2U; ++i) {
-        shm_slot *cur = s->slots[i];
-        if (cur != NULL && !cur->busy) {
-            if (cur->w == w && cur->h == h) {
-                return cur;
-            }
-            shm_slot_destroy(cur);
-            s->slots[i] = shm_slot_create(shm, w, h);
-            return s->slots[i];
-        }
-    }
-    for (size_t i = 0U; i < 2U; ++i) {
-        if (s->slots[i] == NULL) {
-            s->slots[i] = shm_slot_create(shm, w, h);
-            return s->slots[i];
-        }
-    }
-    /* Both slots are still busy (e.g. rapid resize/morph): retire slot 0 once released and allocate fresh. */
-    shm_slot *old = s->slots[0];
-    old->retired = true;
-    old->next = s->retired_head;
-    s->retired_head = old;
-    s->slots[0] = shm_slot_create(shm, w, h);
-    return s->slots[0];
-}
-
-static void rgba_to_premul_argb8888(const uint8_t *src, uint32_t *dst, size_t count) {
-    for (size_t i = 0U; i < count; ++i) {
-        uint32_t r = src[i * 4U + 0U];
-        uint32_t g = src[i * 4U + 1U];
-        uint32_t b = src[i * 4U + 2U];
-        uint32_t a = src[i * 4U + 3U];
-        if (a == 255U) {
-            dst[i] = (UINT32_C(255) << 24U) | (r << 16U) | (g << 8U) | b;
-        } else if (a == 0U) {
-            dst[i] = 0U;
-        } else {
-            uint32_t rp = (r * a + 127U) / 255U;
-            uint32_t gp = (g * a + 127U) / 255U;
-            uint32_t bp = (b * a + 127U) / 255U;
-            dst[i] = (a << 24U) | (rp << 16U) | (gp << 8U) | bp;
-        }
-    }
-}
+/* --- Cached out-of-process font list --- */
 
 static bool parse_font_cache_text(const char *buf, size_t len, cached_font_list *out) {
     static const char header[] = "FARI_FONTS_V1\n";
@@ -3732,34 +3596,29 @@ static bool ensure_font_list(cached_font_list *fc) {
 }
 
 static bool ensure_renderer_ready(player_app *app) {
-    if (app->cpu != NULL && app->graphics != NULL) {
+    if (app->surface == NULL) {
+        return false;
+    }
+    if (app->cpu_target != NULL) {
+        if (!ush_layer_cpu_target_is_shed(app->cpu_target)) {
+            return true;
+        }
+        if (ush_layer_cpu_target_restore(app->cpu_target, app->surface) != USH_OK) {
+            return false;
+        }
+        if (app->trace.pending && app->trace.fonts_ns == 0U) {
+            app->trace.fonts_ns = mono_ns();
+        }
         return true;
     }
     (void)ensure_font_list(&app->font_cache);
-    const umber_face *faces = (app->font_cache.count > 0U) ? app->font_cache.faces : NULL;
-    int face_count = (int)app->font_cache.count;
-    char why[256] = "";
-    if (app->cpu == NULL) {
-        app->cpu = umber_cpu_open(faces, face_count, why, sizeof why);
-        if (app->cpu == NULL && faces != NULL) {
-            app->cpu = umber_cpu_open(NULL, 0, why, sizeof why);
-        }
-        if (app->cpu == NULL) {
-            return false;
-        }
-        umber_cpu_set_text_quarter(app->cpu, true);
-    }
-    if (app->graphics == NULL) {
-        app->graphics = umber_open(NULL, faces, face_count, why, sizeof why);
-        if (app->graphics == NULL && faces != NULL) {
-            app->graphics = umber_open(NULL, NULL, 0, why, sizeof why);
-        }
-        if (app->graphics == NULL) {
-            umber_cpu_close(app->cpu);
-            app->cpu = NULL;
-            return false;
-        }
-        umber_set_text_quarter(app->graphics, true);
+    ush_layer_cpu_config ccfg = ush_layer_cpu_config_default();
+    ccfg.faces = (app->font_cache.count > 0U) ? app->font_cache.faces : NULL;
+    ccfg.face_count = (int)app->font_cache.count;
+    ccfg.transparent = true;
+    ccfg.text_quarter = true;
+    if (ush_layer_surface_open_cpu_target(app->surface, &ccfg, &app->cpu_target) != USH_OK) {
+        return false;
     }
     if (app->trace.pending && app->trace.fonts_ns == 0U) {
         app->trace.fonts_ns = mono_ns();
@@ -3767,32 +3626,11 @@ static bool ensure_renderer_ready(player_app *app) {
     return true;
 }
 
-static void shed_renderer_resources(player_app *app) {
-    shm_surface_deinit(&app->shm);
-    umber_cpu_close(app->cpu);
-    app->cpu = NULL;
-    umber_close(app->graphics);
-    app->graphics = NULL;
-    (void)malloc_trim(0);
-}
-
 static bool init_overlay_backend(player_app *app) {
     if (ush_layer_open(NULL, &app->layer) != USH_OK || ush_layer_roundtrip(app->layer) != USH_OK) {
         return false;
     }
     if (!ush_layer_has_shell(app->layer) || !ush_layer_has_shm(app->layer)) {
-        return false;
-    }
-    struct wl_display *dpy = ush_layer_wl_display(app->layer);
-    if (dpy == NULL) {
-        return false;
-    }
-    app->wl_registry = wl_display_get_registry(dpy);
-    if (app->wl_registry == NULL) {
-        return false;
-    }
-    wl_registry_add_listener(app->wl_registry, &g_wl_registry_listener, app);
-    if (wl_display_roundtrip(dpy) < 0 || app->wl_shm == NULL) {
         return false;
     }
     app->trace.vulkan_ns = mono_ns();
@@ -3870,6 +3708,7 @@ static bool show_overlay_surface(player_app *app, bool reload_state) {
         return false;
     }
     if (ush_layer_roundtrip(app->layer) != USH_OK) {
+        ush_layer_cpu_target_shed(app->cpu_target);
         ush_layer_surface_close(app->surface);
         app->surface = NULL;
         return false;
@@ -3894,7 +3733,8 @@ static bool show_overlay_surface(player_app *app, bool reload_state) {
 }
 
 static void hide_overlay_surface(player_app *app) {
-    if (!app->mapped && app->surface == NULL && app->cpu == NULL && app->graphics == NULL && !app->has_audio &&
+    if (!app->mapped && app->surface == NULL &&
+        (app->cpu_target == NULL || ush_layer_cpu_target_is_shed(app->cpu_target)) && !app->has_audio &&
         app->job.pid <= 0) {
         return;
     }
@@ -3914,7 +3754,7 @@ static void hide_overlay_surface(player_app *app) {
     if (app->layer != NULL) {
         (void)ush_layer_flush(app->layer);
     }
-    shed_renderer_resources(app);
+    ush_layer_cpu_target_shed(app->cpu_target);
     app->mapped = false;
     app->daemon_warmed = false;
     app->need_daemon_warm = false;
@@ -4007,7 +3847,8 @@ static bool surface_needs_geometry_sync(player_app *app) {
     ush_layer_surface_logical_size(app->surface, &srv_w, &srv_h);
     uint32_t log_w = (srv_w > 0U) ? srv_w : app->geom.width;
     uint32_t log_h = (srv_h > 0U) ? srv_h : app->geom.height;
-    return app->cpu == NULL || scale != app->drawn_scale || log_w != app->drawn_w || log_h != app->drawn_h;
+    return app->cpu_target == NULL || ush_layer_cpu_target_is_shed(app->cpu_target) || scale != app->drawn_scale ||
+           log_w != app->drawn_w || log_h != app->drawn_h;
 }
 
 static bool playback_visual_changed(player_app *app) {
@@ -4118,20 +3959,6 @@ static void draw_overlay_frame(player_app *app) {
         push_fill(&d, grip, 2.0f, blend_alpha(app->theme.muted_rgba, 110U), 0U);
     }
 
-    size_t rgba_need = (size_t)target_pw_u * (size_t)target_ph_u * 4U;
-    if (rgba_need > app->shm.rgba_cap) {
-        uint8_t *grown = realloc(app->shm.rgba, rgba_need);
-        if (grown == NULL) {
-            return;
-        }
-        app->shm.rgba = grown;
-        app->shm.rgba_cap = rgba_need;
-    }
-    shm_slot *slot = shm_surface_acquire(&app->shm, app->wl_shm, target_pw_u, target_ph_u);
-    if (slot == NULL) {
-        return;
-    }
-
     umber_frame frame = {
         .commands = d.cmds,
         .count = d.count,
@@ -4139,26 +3966,10 @@ static void draw_overlay_frame(player_app *app) {
         .clip_count = d.clip_count,
         .clear = 0x00000000U,
     };
-    bool presented = false;
-    if (umber_cpu_draw(app->cpu, &frame, app->shm.rgba, target_pw, target_ph)) {
-        rgba_to_premul_argb8888(app->shm.rgba, slot->pixels, (size_t)target_pw_u * (size_t)target_ph_u);
-        struct wl_surface *wl_surf = ush_layer_surface_wl_surface(app->surface);
-        if (wl_surf != NULL) {
-            (void)ush_layer_surface_apply_buffer_scale(app->surface, scale);
-            wl_surface_attach(wl_surf, slot->buf, 0, 0);
-            if (wl_surface_get_version(wl_surf) >= 4U) {
-                wl_surface_damage_buffer(wl_surf, 0, 0, target_pw, target_ph);
-            } else {
-                wl_surface_damage(wl_surf, 0, 0, (int32_t)log_w, (int32_t)log_h);
-            }
-            wl_surface_commit(wl_surf);
-            (void)ush_layer_flush(app->layer);
-            slot->busy = true;
-            app->shm.pixel_w = target_pw_u;
-            app->shm.pixel_h = target_ph_u;
-            presented = true;
-        }
+    if (scale_changed) {
+        (void)ush_layer_cpu_target_resize(app->cpu_target, scale);
     }
+    bool presented = (ush_layer_cpu_target_draw(app->cpu_target, &frame) == USH_OK);
     if (presented && app->trace.pending && app->trace.log_path != NULL) {
         log_first_frame(&app->trace, app->mode);
         app->trace.pending = false;
@@ -4182,17 +3993,10 @@ static void draw_overlay_frame(player_app *app) {
 static void close_overlay_ui(player_app *app) {
     ush_portal_close(app->portal);
     app->portal = NULL;
+    ush_layer_cpu_target_close(app->cpu_target);
+    app->cpu_target = NULL;
     ush_layer_surface_close(app->surface);
     app->surface = NULL;
-    shed_renderer_resources(app);
-    if (app->wl_shm != NULL) {
-        wl_shm_destroy(app->wl_shm);
-        app->wl_shm = NULL;
-    }
-    if (app->wl_registry != NULL) {
-        wl_registry_destroy(app->wl_registry);
-        app->wl_registry = NULL;
-    }
     ush_layer_close(app->layer);
     app->layer = NULL;
 }
@@ -4354,6 +4158,7 @@ static bool init_playback_pipeline(player_app *app) {
 int main(int argc, char **argv) {
     player_app app = {
         .ipc_fd = -1,
+        .ipc_lock_fd = -1,
         .job = {.pid = -1, .status_fd = -1, .pcm_fd = -1, .stderr_fd = -1},
         .refresh = {.pid = -1, .fd = -1},
         .overlay_mode = true,
@@ -4469,14 +4274,24 @@ int main(int argc, char **argv) {
 
     app.resident_mode = app.overlay_mode && !no_resident &&
                         (app.start_hidden || app.mode == FARI_MODE_COMPOSE || app.mode == FARI_MODE_CUSTOMIZE);
-    if (app.resident_mode && app.ipc_path[0] == '\0') {
-        (void)resolve_runtime_path(app.ipc_path, sizeof app.ipc_path, "ui.sock");
+    if ((app.resident_mode || app.start_hidden) && app.ipc_path[0] == '\0') {
+        if (!resolve_runtime_path(app.ipc_path, sizeof app.ipc_path, "ui.sock")) {
+            fprintf(stderr, "fari-ui: cannot resolve control socket path under XDG_RUNTIME_DIR\n");
+            return 1;
+        }
     }
 
     signal(SIGPIPE, SIG_IGN);
 
-    /* Fast path: wake an already-running resident fari-ui (or exit quietly when starting --hidden). */
-    if (app.resident_mode && app.ipc_path[0] != '\0') {
+    /* Fast path: wake an already-running resident fari-ui, or bind exclusively (never idle without a socket). */
+    if (app.resident_mode || app.start_hidden) {
+        size_t max_sun = sizeof((struct sockaddr_un){0}.sun_path) - 1U;
+        size_t path_len = strlen(app.ipc_path);
+        if (path_len == 0U || path_len > max_sun) {
+            fprintf(stderr, "fari-ui: control socket path exceeds %zu-byte sun_path limit (%zu bytes): %s\n", max_sun,
+                    path_len, app.ipc_path);
+            return 1;
+        }
         char wake_req[1024];
         if (app.start_hidden) {
             snprintf(wake_req, sizeof wake_req, "{\"verb\":\"status\"}\n");
@@ -4487,9 +4302,16 @@ int main(int argc, char **argv) {
             return 0;
         }
         bool woke = false;
-        app.ipc_fd = bind_resident_ipc_server(app.ipc_path, wake_req, &woke);
+        char bind_err[256] = "";
+        app.ipc_fd =
+            bind_resident_ipc_server(app.ipc_path, wake_req, &woke, &app.ipc_lock_fd, bind_err, sizeof bind_err);
         if (woke) {
             return 0;
+        }
+        if (app.ipc_fd < 0) {
+            fprintf(stderr, "fari-ui: %s (%s)\n",
+                    bind_err[0] != '\0' ? bind_err : "cannot bind resident control socket", app.ipc_path);
+            return 1;
         }
     }
 
@@ -4531,7 +4353,7 @@ int main(int argc, char **argv) {
     }
 
     if (app.ipc_fd < 0 && app.ipc_path[0] != '\0') {
-        app.ipc_fd = open_ipc_server(app.ipc_path);
+        app.ipc_fd = open_ipc_server(app.ipc_path, NULL);
     }
     if (app.overlay_mode) {
         bool ok = app.start_hidden ? init_overlay_backend(&app) : open_overlay_ui(&app);
@@ -4543,6 +4365,9 @@ int main(int argc, char **argv) {
                 if (app.ipc_fd >= 0) {
                     close(app.ipc_fd);
                     unlink(app.ipc_path);
+                }
+                if (app.ipc_lock_fd >= 0) {
+                    close(app.ipc_lock_fd);
                 }
                 return 1;
             }
@@ -4727,6 +4552,9 @@ int main(int argc, char **argv) {
     if (app.ipc_fd >= 0) {
         close(app.ipc_fd);
         unlink(app.ipc_path);
+    }
+    if (app.ipc_lock_fd >= 0) {
+        close(app.ipc_lock_fd);
     }
     teardown_playback_pipeline(&app);
     unload_mpv(&app.mpv_lib);
