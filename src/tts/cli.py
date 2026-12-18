@@ -29,6 +29,7 @@ from . import (
     policy,
     prep,
     protocol,
+    region,
     runtime,
     synth,
     usage,
@@ -414,6 +415,49 @@ def batch_cancel_cmd(args: argparse.Namespace, configured: dict[str, dict[str, A
     job = batch.cancel_job(args.job, configured)
     _print_job_summary(job, as_json=args.json)
     return 0
+
+
+def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    region_cfg = configured.setdefault("region", dict(config.DEFAULTS["region"]))
+    if getattr(args, "ocr", None) is not None:
+        region_cfg["ocr"] = args.ocr
+    if getattr(args, "language", None) is not None:
+        region_cfg["language"] = args.language
+    if getattr(args, "psm", None) is not None:
+        region_cfg["psm"] = args.psm
+    if getattr(args, "image_format", None) is not None:
+        region_cfg["image_format"] = args.image_format
+    if getattr(args, "refuse_gaps", False):
+        region_cfg["refuse_gaps"] = True
+    if getattr(args, "region_route", None) is not None:
+        region_cfg["route"] = args.region_route
+    if getattr(args, "region_setup", None) is not None:
+        region_cfg["setup"] = args.region_setup
+    if getattr(args, "overlay", None) is not None:
+        region_cfg["overlay"] = args.overlay
+
+    action = args.region_action
+    if action == "single":
+        run_dir = region.cmd_single(configured, geometry=args.geometry)
+        print(run_dir)
+        return 0
+    if action == "scroll":
+        return region.cmd_scroll_toggle(configured, geometry=args.geometry)
+    if action == "cancel":
+        return region.cmd_cancel()
+    if action == "status":
+        return region.cmd_status()
+    if action == "doctor":
+        cap_bin = region.capture_binary()
+        cap_ok = shutil.which(cap_bin) is not None or Path(cap_bin).is_file()
+        print(f"capture: {cap_bin}")
+        print(f"region route: {region_cfg.get('route', 'local:kokoro')}")
+        print(f"ocr: {region_cfg.get('ocr', 'tesseract')}")
+        print(f"{'ok' if cap_ok else 'missing':8} capture backend ({Path(cap_bin).name})")
+        print(f"{'ok' if shutil.which('slurp') else 'missing':8} slurp")
+        print(f"{'ok' if shutil.which('tesseract') else 'missing':8} tesseract")
+        return 0 if (cap_ok and shutil.which("slurp") and shutil.which("tesseract")) else 1
+    raise ValueError(f"unknown region action: {action}")
 
 
 def control_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
@@ -1049,6 +1093,42 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     control_parser.add_argument("arg", nargs="?", help="optional verb argument (seconds for seek, rate for speed)")
     control_parser.add_argument("--json", action="store_true", help="emit JSON response")
     control_parser.set_defaults(handler=control_cmd, **_speech_defaults())
+
+    region_parser = subcommands.add_parser(
+        "region",
+        help="capture screen text via rotulus/scrollshot, OCR strips, and read aloud",
+        formatter_class=Help,
+    )
+    region_sub = region_parser.add_subparsers(dest="region_action", required=True)
+    for rname, rhelp in (
+        ("single", "capture one selected region and speak its text"),
+        ("scroll", "start a scrolling region capture, or finish the active one"),
+        ("status", "show active scrolling region capture"),
+        ("cancel", "cancel active scrolling region capture"),
+        ("doctor", "check region capture and OCR dependencies"),
+    ):
+        rp = region_sub.add_parser(rname, help=rhelp, formatter_class=Help)
+        rp.add_argument("--geometry", help='logical Wayland region "X,Y WxH"')
+        rp.add_argument("--ocr", choices=("tesseract", "luna"), help="OCR backend")
+        rp.add_argument("--language", help="Tesseract language")
+        rp.add_argument("--psm", type=int, help="Tesseract page segmentation mode")
+        rp.add_argument("--image-format", choices=("png", "jxl"), help="captured image format")
+        rp.add_argument("--overlay", action=argparse.BooleanOptionalAction, default=None)
+        rp.add_argument("--refuse-gaps", action="store_true", help="refuse capture if tracking gaps occurred")
+        rp.add_argument("--route", dest="region_route", help="explicit synthesis route override for region")
+        rp.add_argument("--setup", dest="region_setup", help="explicit named setup override for region")
+        rp.add_argument("--no-play", action="store_true", help="save audio without playing")
+        rp.add_argument("--voice", dest="gen_voice", help="voice override")
+        rp.add_argument("--speed", type=float, help="playback speed override")
+        rp.add_argument("--window", action=argparse.BooleanOptionalAction, default=None)
+        rp.add_argument(
+            "--allow-subscription-ocr",
+            "--allow-subscription-prep",
+            dest="allow_subscription_prep",
+            action="store_true",
+            help="allow subscription CLI OCR/prep (such as luna)",
+        )
+        rp.set_defaults(handler=region_cmd, **_speech_defaults())
 
     diagnostics = subcommands.add_parser(
         "doctor",

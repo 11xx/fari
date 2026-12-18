@@ -1,0 +1,650 @@
+"""Screen-region capture and OCR pipeline (`tts region`) over rotulus/capture-1."""
+
+from __future__ import annotations
+
+import csv
+import fcntl
+import io
+import json
+import os
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from copy import deepcopy
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+from . import artifacts, catalog, config as configlib, pipeline, policy, usage
+
+CONTRACT_SCHEMA = "rotulus/capture-1"
+
+
+class CaptureCancelled(RuntimeError):
+    """Raised when a screen capture is cancelled before finishing."""
+
+
+def capture_binary() -> str:
+    """Resolve capture executable: env override -> rotulus -> scrollshot."""
+    override = os.environ.get("TTS_REGION_CAPTURE_BIN", "").strip()
+    if override:
+        return override
+    for candidate in ("rotulus", "scrollshot"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    return "rotulus"
+
+
+def runtime_root() -> Path:
+    configured = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    root = Path(configured) / "tts" / "region" if configured else Path(f"/tmp/tts-region-{os.getuid()}")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return root
+
+
+def legacy_runs_root() -> Path:
+    base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    return base / "tts-region" / "runs"
+
+
+def list_region_runs() -> list[Path]:
+    """List region runs across both current tts runs and legacy tts-region runs."""
+    found: list[Path] = []
+    tts_runs = artifacts.data_root() / "runs"
+    if tts_runs.is_dir():
+        for entry in tts_runs.iterdir():
+            if entry.is_dir() and "-region" in entry.name:
+                found.append(entry)
+    legacy = legacy_runs_root()
+    if legacy.is_dir():
+        for entry in legacy.iterdir():
+            if entry.is_dir() and (entry / "manifest.json").exists():
+                found.append(entry)
+    found.sort(key=lambda p: p.name, reverse=True)
+    return found
+
+
+def notify(summary: str, body: str = "", urgency: str = "normal", tag: str | None = "tts-region-run") -> None:
+    if not shutil.which("notify-send"):
+        return
+    cmd = ["notify-send", "-u", urgency, "-a", "tts"]
+    if tag:
+        cmd += [
+            "-h", f"string:x-canonical-private-synchronous:{tag}",
+            "-h", f"string:x-dunst-stack-tag:{tag}",
+        ]
+    cmd += [summary, body]
+    subprocess.run(cmd, check=False)
+
+
+def resolve_geometry(geometry: str | None) -> str:
+    if geometry:
+        return geometry.strip()
+    proc = subprocess.run(
+        ["slurp", "-f", "%x,%y %wx%h"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise CaptureCancelled(proc.stderr.strip() or "region selection cancelled")
+    return proc.stdout.strip()
+
+
+def clean_text(text: str) -> str:
+    lines = [line.rstrip() for line in text.replace("\r\n", "\n").splitlines()]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def _norm_line(line: str) -> str:
+    return " ".join(line.split()).casefold()
+
+
+def deduplicate_overlap_text(previous: str, following: str, max_lines: int = 8) -> str:
+    prev_lines = [line for line in previous.splitlines() if line.strip()]
+    next_lines = following.splitlines()
+    if not prev_lines or not next_lines:
+        return following
+    prev_norm = [_norm_line(line) for line in prev_lines]
+    next_ne = [(idx, _norm_line(line)) for idx, line in enumerate(next_lines) if line.strip()]
+    if not next_ne:
+        return ""
+    limit = min(max_lines, len(prev_norm), len(next_ne))
+    for k in range(limit, 0, -1):
+        if prev_norm[-k:] == [n for _, n in next_ne[:k]]:
+            rem = next_lines[next_ne[k - 1][0] + 1 :]
+            while rem and not rem[0].strip():
+                rem.pop(0)
+            return "\n".join(rem) + ("\n" if rem else "")
+    return following
+
+
+def parse_tesseract_tsv_lines(tsv_text: str) -> list[tuple[int, int, str]]:
+    """Group Tesseract TSV words into ``(y_top, y_bottom, line_text)`` tuples."""
+    reader = csv.DictReader(io.StringIO(tsv_text), delimiter="\t")
+    grouped: dict[tuple[str, str, str, str], list[tuple[int, int, str]]] = {}
+    order: list[tuple[str, str, str, str]] = []
+    for row in reader:
+        word = (row.get("text") or "").strip()
+        if not word:
+            continue
+        key = (
+            row.get("page_num", "0"),
+            row.get("block_num", "0"),
+            row.get("par_num", "0"),
+            row.get("line_num", "0"),
+        )
+        try:
+            top = int(float(row.get("top", "0")))
+            height = int(float(row.get("height", "0")))
+        except ValueError:
+            top, height = 0, 0
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append((top, top + height, word))
+    lines: list[tuple[int, int, str]] = []
+    for key in order:
+        words = grouped[key]
+        y0 = min(w[0] for w in words)
+        y1 = max(w[1] for w in words)
+        lines.append((y0, y1, " ".join(w[2] for w in words)))
+    return lines
+
+
+def deduplicate_overlap_tsv(
+    previous_text: str,
+    tsv_lines: Sequence[tuple[int, int, str]],
+    overlap_px: int,
+) -> str:
+    """Drop leading lines inside ``overlap_px`` whose text duplicates the previous strip tail."""
+    if not tsv_lines:
+        return ""
+    prev_tail = {_norm_line(line) for line in previous_text.splitlines()[-10:] if line.strip()}
+    kept: list[str] = []
+    skipping = True
+    for y0, y1, line in tsv_lines:
+        mid_y = (y0 + y1) // 2
+        if skipping and overlap_px > 0 and mid_y <= overlap_px and _norm_line(line) in prev_tail:
+            continue
+        skipping = False
+        kept.append(line)
+    plain = "\n".join(kept) + ("\n" if kept else "")
+    return deduplicate_overlap_text(previous_text, plain)
+
+
+def tesseract_strip(path: Path, language: str = "eng", psm: int = 6, *, tsv: bool = False) -> str:
+    cmd = ["tesseract", str(path), "stdout", "-l", language, "--psm", str(psm)]
+    if tsv:
+        cmd.append("tsv")
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    decoded = result.stdout.decode("utf-8", errors="replace")
+    return decoded if tsv else clean_text(decoded)
+
+
+def check_ocr_policy(
+    backend: str,
+    priv_policy: policy.PrivacyPolicy,
+    *,
+    today: date | None = None,
+) -> tuple[str, str, dict[str, Any]]:
+    """Enforce unified privacy policy on OCR egress and return ``(label, tier, claims)``."""
+    now = date.today() if today is None else today
+    if backend == "tesseract":
+        claims = {"training": "none", "retention": "zero"}
+        return "local", "local", claims
+    if backend == "luna":
+        claims_obj = catalog.PrivacyClaims("unknown", "unknown", now)
+        label = policy.check_privacy(
+            stage="ocr",
+            route_name="ocr:luna",
+            claims=claims_obj,
+            policy=priv_policy,
+            is_local=False,
+            is_subscription_cli=True,
+            today=now,
+        )
+        return label, "subscription", {"training": "unknown", "retention": "unknown"}
+    raise ValueError(f"unknown OCR backend: {backend!r}")
+
+
+def recognize_strips(
+    strips: Sequence[dict[str, Any]],
+    backend: str,
+    language: str = "eng",
+    psm: int = 6,
+    *,
+    priv_policy: policy.PrivacyPolicy | None = None,
+    run_id: str | None = None,
+    ephemeral: bool = False,
+    max_workers: int = 4,
+    today: date | None = None,
+) -> str:
+    """Run privacy-gated ordered OCR over ``rotulus/capture-1`` strips and record a usage receipt."""
+    pol = priv_policy or policy.PrivacyPolicy()
+    pol_label, tier, claims_dict = check_ocr_policy(backend, pol, today=today)
+    if not strips:
+        return ""
+
+    outcome = "complete"
+    text_out = ""
+    try:
+        if backend == "tesseract":
+            tasks: list[tuple[int, Path, bool]] = []
+            for idx, item in enumerate(strips):
+                need_tsv = idx > 0 and str(strips[idx - 1].get("cut_kind", "")) == "overlap"
+                tasks.append((idx, Path(item["path"]), need_tsv))
+            workers = max(1, min(max_workers, len(tasks)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                raw_outputs = list(
+                    pool.map(
+                        lambda t: tesseract_strip(t[1], language=language, psm=psm, tsv=t[2]),
+                        tasks,
+                    )
+                )
+            merged: list[str] = []
+            for idx, item in enumerate(strips):
+                raw = raw_outputs[idx]
+                prev_overlap = idx > 0 and str(strips[idx - 1].get("cut_kind", "")) == "overlap"
+                if prev_overlap and merged:
+                    prev_end = int(strips[idx - 1].get("y_end", 0))
+                    curr_start = int(item.get("y_start", prev_end))
+                    overlap_px = max(0, prev_end - curr_start)
+                    tsv_lines = parse_tesseract_tsv_lines(raw)
+                    piece = (
+                        deduplicate_overlap_tsv(merged[-1], tsv_lines, overlap_px)
+                        if tsv_lines
+                        else deduplicate_overlap_text(merged[-1], clean_text(raw))
+                    )
+                else:
+                    piece = clean_text(raw)
+                if piece:
+                    merged.append(piece.rstrip("\n"))
+            text_out = clean_text("\n".join(merged))
+        else:
+            # Luna batch OCR over all strip PNGs
+            schema = {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+                "additionalProperties": False,
+            }
+            prompt = (
+                "Transcribe all visible text in these vertically ordered image strips "
+                "exactly as written. Preserve paragraph and line order, punctuation, and "
+                "capitalization. Deduplicate any text repeated across strip boundaries. "
+                "Return only the schema result."
+            )
+            with tempfile.TemporaryDirectory(prefix="tts-region-luna-") as tmpdir:
+                root = Path(tmpdir)
+                image_args: list[str] = []
+                for item in strips:
+                    image_args.extend(["--image", str(item["path"])])
+                schema_path = root / "schema.json"
+                schema_path.write_text(json.dumps(schema), encoding="utf-8")
+                out_path = root / "output.json"
+                cmd = [
+                    "codex", "exec", "-m", "gpt-5.6-luna",
+                    "-c", 'model_reasoning_effort="low"',
+                    "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
+                    "--sandbox", "read-only",
+                    "--output-schema", str(schema_path),
+                    "--output-last-message", str(out_path),
+                    prompt, *image_args,
+                ]
+                subprocess.run(cmd, check=True)
+                parsed = json.loads(out_path.read_text(encoding="utf-8"))
+            text_out = clean_text(str(parsed["text"]))
+        return text_out
+    except BaseException:
+        outcome = "failed"
+        raise
+    finally:
+        cost_basis = "local" if backend == "tesseract" else "subscription"
+        try:
+            usage.record(
+                usage.Receipt(
+                    stage="ocr",
+                    route=f"ocr:{backend}",
+                    model="tesseract" if backend == "tesseract" else "gpt-5.6-luna",
+                    key_fingerprint=None,
+                    declared_tier=tier,
+                    privacy_claims=claims_dict,
+                    policy_satisfied=pol_label,
+                    cost_basis=cost_basis,
+                    estimated_units={"strips": len(strips)},
+                    actual_units={"strips": len(strips), "chars": len(text_out)},
+                    estimated_usd=0.0,
+                    actual_usd=0.0,
+                    run_id=run_id,
+                    ephemeral=ephemeral,
+                    outcome=outcome,
+                )
+            )
+        except OSError:
+            pass
+
+
+def build_region_speech_config(configured: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Build an isolated speech configuration for ``tts region``.
+
+    Built-in region defaults stay strictly local: a user's top-level cloud
+    ``[speech].route`` is never inherited unless explicitly configured under
+    ``[region]`` (``region.route`` or ``region.setup``).
+    """
+    region_cfg = configured.get("region", configlib.DEFAULTS["region"])
+    speech_cfg = deepcopy(configlib.DEFAULTS)
+    # Preserve daemon/keys/setups/cast/artifacts from user config, but keep route local by default.
+    speech_cfg["daemon"] = deepcopy(configured.get("daemon", configlib.DEFAULTS["daemon"]))
+    speech_cfg["artifacts"] = deepcopy(configured.get("artifacts", configlib.DEFAULTS["artifacts"]))
+    speech_cfg["prep"] = deepcopy(configured.get("prep", configlib.DEFAULTS["prep"]))
+    speech_cfg["routing"] = deepcopy(configured.get("routing", configlib.DEFAULTS["routing"]))
+    for nested in ("setups", "cast", "keys"):
+        if nested in configured:
+            speech_cfg[nested] = deepcopy(configured[nested])
+
+    speech_cfg["speech"]["route"] = str(region_cfg.get("route", "local:kokoro")) or "local:kokoro"
+    speech_cfg["speech"]["window"] = bool(region_cfg.get("window", False))
+    speech_cfg["speech"]["speed"] = float(configured["speech"]["speed"])
+    speech_cfg["speech"]["play"] = bool(configured["speech"]["play"])
+    speech_cfg["speech"]["wait"] = bool(configured["speech"]["wait"])
+    speech_cfg["speech"]["gen_voice"] = str(configured["speech"]["gen_voice"])
+    speech_cfg["routing"]["setup"] = str(region_cfg.get("setup", "")).strip()
+    return speech_cfg
+
+
+def run_capture_shot(
+    geometry: str,
+    output_path: Path,
+    image_format: str,
+    strips_dir: Path,
+    result_json: Path,
+    *,
+    binary: str | None = None,
+) -> dict[str, Any]:
+    exe = binary or capture_binary()
+    cmd = [
+        exe, "shot",
+        "--geometry", geometry,
+        "-o", str(output_path),
+        "--format", image_format,
+        "--strips-dir", str(strips_dir),
+        "--result-json", str(result_json),
+        "--copy", "none",
+        "--no-notify",
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or f"{exe} shot failed (exit {proc.returncode})")
+    data = json.loads(result_json.read_text(encoding="utf-8"))
+    if data.get("schema") != CONTRACT_SCHEMA:
+        raise RuntimeError(f"unexpected capture schema: {data.get('schema')!r}")
+    return data
+
+
+def _session_path() -> Path:
+    return runtime_root() / "scroll.json"
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def read_scroll_session() -> dict[str, Any] | None:
+    path = _session_path()
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not _pid_alive(int(data.get("pid", 0))):
+            path.unlink(missing_ok=True)
+            return None
+        return data
+    except (OSError, ValueError, json.JSONDecodeError):
+        path.unlink(missing_ok=True)
+        return None
+
+
+def _write_scroll_session(data: dict[str, Any]) -> None:
+    path = _session_path()
+    tmp = path.with_name(f".scroll.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def speak_captured_record(
+    record: dict[str, Any],
+    configured: dict[str, dict[str, Any]],
+    *,
+    run_dir: Path | None,
+    mode: str,
+    binary_label: str = "rotulus",
+) -> pipeline.Result:
+    region_cfg = configured.get("region", configlib.DEFAULTS["region"])
+    gaps = list(record.get("gaps", []))
+    if gaps:
+        if bool(region_cfg.get("refuse_gaps", False)):
+            raise RuntimeError(f"refusing capture with {len(gaps)} unrecovered tracking gap(s)")
+        notify(
+            "Scroll capture had unrecovered tracking loss",
+            f"{len(gaps)} gap(s) detected; reading captured portion",
+            urgency="critical",
+        )
+
+    strips = list(record.get("strips", []))
+    if not strips and record.get("path"):
+        strips = [{"index": 1, "path": str(record["path"]), "cut_kind": "end"}]
+
+    routing = configured.get("routing", {})
+    priv_policy = policy.PrivacyPolicy(
+        zdr=bool(routing.get("zdr", True)),
+        allow_training=str(routing.get("training", "forbid")).strip().lower() == "allow",
+        allow_batch_retention=str(routing.get("batch_retention", "forbid")).strip().lower() == "allow",
+        allow_subscription_cli=bool(routing.get("allow_subscription_cli", False)),
+        public_preview=bool(routing.get("public_preview", False)),
+    )
+    ocr_backend = str(region_cfg.get("ocr", "tesseract"))
+    text = recognize_strips(
+        strips,
+        ocr_backend,
+        language=str(region_cfg.get("language", "eng")),
+        psm=int(region_cfg.get("psm", 6)),
+        priv_policy=priv_policy,
+        run_id=run_dir.name if run_dir is not None else None,
+        ephemeral=run_dir is None,
+    )
+    if run_dir is not None:
+        (run_dir / "ocr.txt").write_text(text, encoding="utf-8")
+    if not text.strip():
+        raise RuntimeError("OCR found no text")
+
+    speech_cfg = build_region_speech_config(configured)
+    return pipeline.speak(
+        text,
+        speech_cfg,
+        source=f"region-{mode}",
+        destination=run_dir,
+        retain_source=False,
+    )
+
+
+def cmd_single(
+    configured: dict[str, dict[str, Any]],
+    *,
+    geometry: str | None = None,
+    binary: str | None = None,
+) -> Path:
+    selected = resolve_geometry(geometry)
+    region_cfg = configured.get("region", configlib.DEFAULTS["region"])
+    img_fmt = str(region_cfg.get("image_format", "png"))
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    run_id = f"{stamp}-{secrets.token_hex(3)}-region-single"
+    run_dir = artifacts.data_root() / "runs" / run_id
+    run_dir.mkdir(mode=0o700, parents=True)
+    record = run_capture_shot(
+        selected,
+        run_dir / f"capture.{img_fmt}",
+        img_fmt,
+        run_dir / "strips",
+        run_dir / "capture.json",
+        binary=binary,
+    )
+    speak_captured_record(record, configured, run_dir=run_dir, mode="single")
+    return run_dir
+
+
+def cmd_scroll_toggle(
+    configured: dict[str, dict[str, Any]],
+    *,
+    geometry: str | None = None,
+    binary: str | None = None,
+) -> int:
+    active = read_scroll_session()
+    if active is not None:
+        pid = int(active["pid"])
+        try:
+            os.kill(pid, signal.SIGUSR1)
+        except ProcessLookupError:
+            _session_path().unlink(missing_ok=True)
+            return 0
+        notify("Finishing text capture", "Assembling, preparing, and speaking")
+        print(active.get("run_path", ""))
+        return 0
+
+    selected = resolve_geometry(geometry)
+    region_cfg = configured.get("region", configlib.DEFAULTS["region"])
+    img_fmt = str(region_cfg.get("image_format", "png"))
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    run_id = f"{stamp}-{secrets.token_hex(3)}-region-scroll"
+    run_dir = artifacts.data_root() / "runs" / run_id
+    run_dir.mkdir(mode=0o700, parents=True)
+    (run_dir / "worker-config.json").write_text(
+        json.dumps(
+            {
+                "geometry": selected,
+                "image_format": img_fmt,
+                "binary": binary or capture_binary(),
+                "configured": configured,
+            }
+        ),
+        encoding="utf-8",
+    )
+    log_path = run_dir / "worker.log"
+    with log_path.open("ab", buffering=0) as log_stream:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "tts.region", "_worker", str(run_dir)],
+            stdin=subprocess.DEVNULL,
+            stdout=log_stream,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    _write_scroll_session(
+        {"id": run_id, "pid": proc.pid, "run_path": str(run_dir), "geometry": selected, "phase": "capturing"}
+    )
+    notify("Scroll capture starting", "Wait for the outline before scrolling")
+    print(run_dir)
+    return 0
+
+
+def _run_scroll_worker(run_dir: Path) -> int:
+    meta = json.loads((run_dir / "worker-config.json").read_text(encoding="utf-8"))
+    configured = meta["configured"]
+    region_cfg = configured.get("region", configlib.DEFAULTS["region"])
+    exe = meta["binary"]
+    ready_file = runtime_root() / f"ready-{run_dir.name}"
+    result_json = run_dir / "capture.json"
+    cmd = [
+        exe, "scroll", "--foreground",
+        "--geometry", meta["geometry"],
+        "-o", str(run_dir / f"scroll.{meta['image_format']}"),
+        "--format", meta["image_format"],
+        "--strips-dir", str(run_dir / "strips"),
+        "--result-json", str(result_json),
+        "--ready-file", str(ready_file),
+        "--copy", "none",
+        "--no-notify",
+        "--fps", str(region_cfg.get("fps", 15.0)),
+        "--mask-cursor" if region_cfg.get("mask_cursor", True) else "--no-mask-cursor",
+        "--overlay" if region_cfg.get("overlay", True) else "--no-overlay",
+    ]
+    child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    signal.signal(signal.SIGUSR1, lambda *_: child.send_signal(signal.SIGUSR1) if child.poll() is None else None)
+    signal.signal(signal.SIGTERM, lambda *_: child.terminate() if child.poll() is None else None)
+    ready_sent = False
+    try:
+        while child.poll() is None:
+            if not ready_sent and ready_file.exists():
+                ready_sent = True
+                notify("Scroll capture ready", "Scroll the outlined text, then press the same chord to finish")
+            time.sleep(0.02)
+        _, stderr = child.communicate()
+        if child.returncode == 130:
+            return 130
+        if child.returncode != 0:
+            notify("Scroll capture failed", stderr.strip() or f"exit {child.returncode}", urgency="critical")
+            return 1
+        record = json.loads(result_json.read_text(encoding="utf-8"))
+        speak_captured_record(record, configured, run_dir=run_dir, mode="scroll")
+        return 0
+    finally:
+        ready_file.unlink(missing_ok=True)
+        sess = read_scroll_session()
+        if sess and int(sess.get("pid", 0)) == os.getpid():
+            _session_path().unlink(missing_ok=True)
+
+
+def cmd_cancel() -> int:
+    active = read_scroll_session()
+    if active is None:
+        print("no active scroll capture")
+        return 1
+    try:
+        os.kill(int(active["pid"]), signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    _session_path().unlink(missing_ok=True)
+    notify("Scroll capture cancelled")
+    return 0
+
+
+def cmd_status() -> int:
+    active = read_scroll_session()
+    if active is None:
+        print("no active scroll capture")
+        return 1
+    print(json.dumps(active, indent=2))
+    return 0
+
+
+def shim_main() -> None:
+    """One-release `tts-region` wrapper shim preserving existing Hyprland keybindings."""
+    from . import cli
+
+    argv = ["region", *sys.argv[1:]]
+    sys.argv = ["tts", *argv]
+    cli.main()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "_worker":
+        raise SystemExit(_run_scroll_worker(Path(sys.argv[2])))
+    shim_main()

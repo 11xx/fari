@@ -89,6 +89,23 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "public_preview": False,
         "max_cost_usd": 0.25,
     },
+    "region": {
+        # Screen-region OCR defaults stay strictly local and never inherit a
+        # top-level cloud [speech].route unless configured explicitly here.
+        "setup": "",
+        "route": "local:kokoro",
+        "ocr": "tesseract",
+        "language": "eng",
+        "psm": 6,
+        "image_format": "png",
+        "fps": 15.0,
+        "overlay": True,
+        "overlay_color": "#f6c177",
+        "overlay_width": 4,
+        "mask_cursor": True,
+        "refuse_gaps": False,
+        "window": False,
+    },
 }
 
 NESTED_SECTIONS: dict[str, dict[str, Any]] = {
