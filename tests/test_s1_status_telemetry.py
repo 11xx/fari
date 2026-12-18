@@ -245,6 +245,7 @@ def test_status_channel_emits_prepping_event(monkeypatch):
     cfg["speech"]["route"] = "fixture:silence"
     cfg["speech"]["play"] = False
     cfg["artifacts"]["retain"] = False
+    cfg["prep"]["enabled"] = True
     cfg["prep"]["backend"] = "groq"
     cfg["routing"]["zdr"] = False
 
@@ -264,7 +265,6 @@ def test_status_channel_emits_prepping_event(monkeypatch):
                 applied_backend="groq",
                 model="test-model",
                 accepted=True,
-                edit_ratio=0.0,
             )
 
         def close(self):
