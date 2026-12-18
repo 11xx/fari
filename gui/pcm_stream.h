@@ -36,14 +36,26 @@ typedef struct pcm_stream {
     float bin_accum_peak;
 } pcm_stream;
 
+enum {
+    FARI_PRESET_COUNT = 4,
+    FARI_ACCENT_COUNT = 6,
+};
+
 typedef struct player_appearance {
+    char preset[32];
+    uint32_t accent_index;
+    float opacity;
+    float scale;
     uint32_t width;
     uint32_t height;
     int32_t bottom_margin;
     float corner_radius;
     uint32_t bg_rgba;
+    uint32_t surface_rgba;
     uint32_t accent_rgba;
     uint32_t text_rgba;
+    uint32_t muted_rgba;
+    uint32_t border_rgba;
     bool dark_theme;
     bool reduced_motion;
 } player_appearance;
@@ -71,6 +83,14 @@ size_t pcm_stream_copy_peaks(pcm_stream *s, float *dst, size_t max_bins);
 double player_load_saved_speed(double fallback);
 bool player_save_speed(double speed);
 player_appearance player_appearance_default(void);
+bool player_appearance_apply_preset(player_appearance *cfg, uint32_t preset_index);
+bool player_appearance_apply_preset_name(player_appearance *cfg, const char *name);
+uint32_t player_appearance_preset_index(const player_appearance *cfg);
+const char *player_appearance_preset_name(uint32_t preset_index);
+const char *player_appearance_preset_label(uint32_t preset_index);
+uint32_t player_appearance_accent_swatch(uint32_t accent_index);
+bool player_appearance_apply_accent(player_appearance *cfg, uint32_t accent_index);
+uint32_t player_appearance_bg_with_opacity(const player_appearance *cfg);
 bool player_appearance_load(player_appearance *out);
 bool player_appearance_save(const player_appearance *cfg);
 

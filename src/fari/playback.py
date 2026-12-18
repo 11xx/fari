@@ -5,6 +5,7 @@ from __future__ import annotations
 import array
 import json
 import os
+import secrets
 import shutil
 import signal
 import socket
@@ -13,10 +14,11 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
+from . import catalog, prep
 from .protocol import CHANNELS, SAMPLE_RATE, SAMPLE_WIDTH
 
 PCM_STREAM_MAGIC = b"FARIPCM1"
@@ -25,6 +27,7 @@ PCM_FRAME_STRUCT = struct.Struct("<I")
 
 SESSION_SCHEMA = "fari/session-1"
 CONTROL_VERBS = frozenset({"pause", "resume", "toggle", "seek", "speed", "replay", "stop", "status"})
+UI_MODE_VERBS = frozenset({"open", "customize"})
 OPUS_VALID_RATES = frozenset({8000, 12000, 16000, 24000, 48000})
 
 
@@ -401,3 +404,213 @@ def spawn_linger_watchdog(pid: int, linger_seconds: float, sock_path: Path | Non
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+
+
+def _privacy_badge(spec: catalog.RouteSpec, today: date) -> str:
+    if spec.is_local:
+        return "local"
+    eff = spec.privacy.effective(today)
+    if eff.training_claim == "none" and eff.retention_claim == "zero":
+        return "ZDR"
+    if eff.training_claim == "none":
+        return f"no-train/{eff.retention_claim}"
+    return "cloud"
+
+
+def build_ui_snapshot(
+    configured: dict[str, Any],
+    *,
+    today: date | None = None,
+    route_catalog: dict[str, catalog.RouteSpec] | None = None,
+) -> dict[str, Any]:
+    """Build the JSON snapshot of configured setups, catalog routes, badges, and prices for ``fari-ui``."""
+    now = date.today() if today is None else today
+    loaded = catalog.load_catalog() if route_catalog is None else route_catalog
+    ranked = catalog.rank_routes(loaded, include_fixtures=False, today=now)
+
+    items: list[dict[str, Any]] = []
+    setups = configured.get("setups") or {}
+    if isinstance(setups, dict):
+        for name in sorted(setups):
+            entry = setups[name]
+            if not isinstance(entry, dict):
+                continue
+            route_id = str(entry.get("route", "")).strip() or "local:kokoro"
+            spec = loaded.get(route_id)
+            badge = _privacy_badge(spec, now) if spec is not None else "cloud"
+            price = round(spec.estimate_usd(1000, today=now, use_standard_only=True), 5) if spec is not None else 0.0
+            items.append(
+                {
+                    "kind": "setup",
+                    "id": name,
+                    "label": name,
+                    "route": route_id,
+                    "badge": badge,
+                    "price_per_1k": price,
+                    "prep_backend": str(entry.get("prep_backend", "")).strip(),
+                }
+            )
+
+    for spec in ranked:
+        items.append(
+            {
+                "kind": "route",
+                "id": spec.route,
+                "label": spec.route,
+                "route": spec.route,
+                "badge": _privacy_badge(spec, now),
+                "price_per_1k": round(spec.estimate_usd(1000, today=now, use_standard_only=True), 5),
+                "prep_backend": "",
+            }
+        )
+
+    speech_cfg = configured.get("speech", {})
+    routing_cfg = configured.get("routing", {})
+    prep_cfg = configured.get("prep", {})
+    default_prep = prep.resolve_backend(str(prep_cfg.get("backend", "none")))
+    fallback_prep = prep.resolve_backend(str(prep_cfg.get("fallback_backend", "gemini")))
+    prep_on = default_prep if default_prep != "none" else (fallback_prep if fallback_prep != "none" else "gemini")
+
+    return {
+        "schema": "fari/ui-catalog-1",
+        "default_route": str(speech_cfg.get("route", "local:kokoro")) or "local:kokoro",
+        "default_setup": str(routing_cfg.get("setup", "")).strip(),
+        "default_prep": default_prep,
+        "prep_on_backend": prep_on,
+        "items": items,
+    }
+
+
+def write_ui_snapshot(
+    configured: dict[str, Any],
+    *,
+    today: date | None = None,
+    route_catalog: dict[str, catalog.RouteSpec] | None = None,
+) -> Path:
+    """Atomically write the live route/setup snapshot for ``fari-ui`` under ``XDG_RUNTIME_DIR/fari``."""
+    snapshot = build_ui_snapshot(configured, today=today, route_catalog=route_catalog)
+    path = runtime_dir() / "ui-catalog.json"
+    tmp = path.with_name(f".ui-catalog.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def send_ui_verb(
+    verb: str,
+    *,
+    route: str = "",
+    setup: str = "",
+    prep_backend: str = "",
+    timeout: float = 1.0,
+) -> dict[str, Any] | None:
+    """Send a mode-morph verb (``open`` or ``customize``) to an active ``fari-ui`` session if listening."""
+    if verb not in UI_MODE_VERBS:
+        raise ValueError(f"unknown UI mode verb: {verb!r}")
+    sess = read_session()
+    if sess is None or str(sess.get("player_kind", "")) != "fari-ui":
+        return None
+    sock_raw = str(sess.get("control_socket", "")).strip()
+    if not sock_raw:
+        return None
+    sock = Path(sock_raw)
+    if not sock.exists():
+        return None
+    req: dict[str, Any] = {"verb": verb}
+    if route:
+        req["route"] = route
+    if setup:
+        req["setup"] = setup
+    if prep_backend:
+        req["prep"] = prep_backend
+    try:
+        resp = _ipc_exchange(sock, req, timeout=timeout)
+    except OSError:
+        return None
+    if resp.get("ok") is True:
+        resp["session"] = sess
+        return resp
+    return None
+
+
+def launch_ui(
+    mode: str,
+    configured: dict[str, Any],
+    *,
+    route: str = "",
+    setup: str = "",
+    prep_backend: str = "",
+    wait: bool = False,
+) -> dict[str, Any]:
+    """Open or morph the unified ``fari-ui`` floating overlay into ``open`` or ``customize`` mode."""
+    if mode not in UI_MODE_VERBS:
+        raise ValueError(f"unknown UI mode: {mode!r}")
+
+    # Refresh the catalog snapshot before IPC or launch so an existing overlay also sees fresh routes.
+    snap_path: Path | None = None
+    try:
+        snap_path = write_ui_snapshot(configured)
+    except OSError:
+        snap_path = None
+
+    ipc_resp = send_ui_verb(mode, route=route, setup=setup, prep_backend=prep_backend)
+    if ipc_resp is not None:
+        return {"ok": True, "action": "ipc", "mode": mode, "response": ipc_resp}
+
+    exe = fari_ui_binary()
+    if not exe:
+        raise FileNotFoundError("fari-ui not found on PATH; build it with `make gui`")
+
+    sock_path = runtime_dir() / f"ui-{os.getpid()}-{secrets.token_hex(3)}.sock"
+    sock_path.unlink(missing_ok=True)
+    linger = parse_linger(configured.get("speech", {}).get("linger", "600"))
+    cmd = [
+        exe,
+        "--mode",
+        mode,
+        "--control-socket",
+        str(sock_path),
+        "--overlay",
+        "--linger",
+        "never" if linger is None else str(int(round(linger))),
+    ]
+    if snap_path is not None:
+        cmd.extend(["--catalog-json", str(snap_path)])
+    if route:
+        cmd.extend(["--route", route])
+    if setup:
+        cmd.extend(["--setup", setup])
+    if prep_backend:
+        cmd.extend(["--prep", prep_backend])
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    write_session(
+        {
+            "pid": proc.pid,
+            "player_kind": "fari-ui",
+            "mode": mode,
+            "route": route or str(configured.get("speech", {}).get("route", "local:kokoro")),
+            "setup": setup or str(configured.get("routing", {}).get("setup", "")),
+            "run_path": None,
+            "sample_rate": SAMPLE_RATE,
+            "control_socket": str(sock_path),
+            "timeline_path": None,
+            "linger_seconds": linger,
+        }
+    )
+    if wait:
+        proc.wait()
+    return {
+        "ok": True,
+        "action": "spawn",
+        "mode": mode,
+        "pid": proc.pid,
+        "control_socket": str(sock_path),
+        "command": cmd,
+    }

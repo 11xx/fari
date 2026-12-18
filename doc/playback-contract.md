@@ -50,7 +50,7 @@ Players expose a Unix domain socket named in `session.json`'s `control_socket` s
 - `stop` (terminates the player)
 - `status` (returns `time_pos`, `paused`, `speed`, `eof_reached`, `seekable_ranges`)
 
-`fari-ui` speaks JSON lines (`{"verb": "...", "arg": "..."}`) directly on `control_socket`. The plain `mpv` fallback translates these verbs over `mpv`'s `--input-ipc-server` socket.
+`fari-ui` speaks JSON lines (`{"verb": "...", "arg": "..."}`) directly on `control_socket` and also handles `open` and `customize` mode-morph verbs from `fari open` / `fari customize` so an active overlay morphs in place rather than stacking a second surface. The plain `mpv` fallback translates the eight playback verbs over `mpv`'s `--input-ipc-server` socket.
 
 ## 4. Lifecycle: `speech.wait`, `speech.linger`, Horizon, and Player Selection
 

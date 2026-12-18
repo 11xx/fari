@@ -1,0 +1,211 @@
+"""Tests for verb-first CLI (`fari open`, `fari customize`), region `--prep`, and IPC mode routing."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import threading
+from pathlib import Path
+
+import pytest
+
+from fari import api, audio, cli, playback, region
+
+
+def _start_mock_fari_ui_ipc(sock_path: Path):
+    received: list[dict[str, object]] = []
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    srv.listen(8)
+    srv.settimeout(0.1)
+    stop_ev = threading.Event()
+
+    def loop():
+        while not stop_ev.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                raw = conn.recv(4096).decode("utf-8").strip()
+                if not raw:
+                    continue
+                req = json.loads(raw)
+                received.append(req)
+                verb = req.get("verb", "")
+                mode = "compose" if verb == "open" else ("customize" if verb == "customize" else "playback")
+                conn.sendall((json.dumps({"ok": True, "mode": mode, "echo": req}) + "\n").encode("utf-8"))
+
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+    return received, stop_ev, srv, t
+
+
+def test_verb_first_cli_open_and_customize_no_customize_flag(tmp_path):
+    cfg = api.default_config()
+    p = cli.build_parser(tmp_path / "config.toml", cfg)
+
+    a_open = p.parse_args(["open", "--route", "openrouter:kokoro-82m", "--prep", "agy"])
+    assert a_open.handler is cli.open_cmd
+    assert a_open.open_route == "openrouter:kokoro-82m"
+    assert a_open.open_prep == "antigravity"
+
+    a_cust = p.parse_args(["customize"])
+    assert a_cust.handler is cli.customize_cmd
+
+    # Customize is strictly a top-level verb, never a --customize flag.
+    with pytest.raises(SystemExit):
+        p.parse_args(["--customize"])
+    with pytest.raises(SystemExit):
+        p.parse_args(["open", "--customize"])
+
+
+def test_open_snapshot_emits_real_setups_routes_badges_and_prices(tmp_path, capsys):
+    cfg = api.default_config()
+    cfg.setdefault("setups", {})["story"] = {
+        "route": "openrouter:kokoro-82m",
+        "voice": "af_heart",
+        "prep_backend": "gemini",
+    }
+    p = cli.build_parser(tmp_path / "config.toml", cfg)
+    args = p.parse_args(["open", "--snapshot"])
+    assert args.handler(args, cfg) == 0
+
+    snap = json.loads(capsys.readouterr().out)
+    assert snap["schema"] == "fari/ui-catalog-1"
+    assert snap["default_route"] == "local:kokoro"
+    assert snap["default_prep"] == "none"
+    items = snap["items"]
+    assert items[0]["kind"] == "setup"
+    assert items[0]["id"] == "story"
+    assert items[0]["badge"] == "ZDR"
+    assert items[0]["price_per_1k"] > 0.0
+
+    route_ids = [it["id"] for it in items if it["kind"] == "route"]
+    assert "local:kokoro" in route_ids
+    assert "openrouter:kokoro-82m" in route_ids
+    local_item = next(it for it in items if it["kind"] == "route" and it["id"] == "local:kokoro")
+    assert local_item["badge"] == "local"
+    assert local_item["price_per_1k"] == 0.0
+
+
+def test_open_and_customize_route_over_ipc_to_active_fari_ui_instead_of_stacking(runtime, monkeypatch):
+    sock = runtime / "active-fari-ui.sock"
+    received, stop_ev, srv, t = _start_mock_fari_ui_ipc(sock)
+    try:
+        playback.write_session(
+            {
+                "pid": os.getpid(),
+                "player_kind": "fari-ui",
+                "route": "local:kokoro",
+                "setup": "",
+                "run_path": None,
+                "sample_rate": 24000,
+                "control_socket": str(sock),
+                "timeline_path": None,
+                "linger_seconds": 600.0,
+            }
+        )
+        monkeypatch.setattr(
+            playback.subprocess,
+            "Popen",
+            lambda *a, **k: pytest.fail("must morph active fari-ui via IPC instead of spawning a second overlay"),
+        )
+        cfg = api.default_config()
+        res_open = playback.launch_ui("open", cfg, route="openrouter:kokoro-82m", prep_backend="none")
+        assert res_open["action"] == "ipc"
+        assert res_open["response"]["mode"] == "compose"
+
+        res_cust = playback.launch_ui("customize", cfg)
+        assert res_cust["action"] == "ipc"
+        assert res_cust["response"]["mode"] == "customize"
+
+        assert received[0] == {"verb": "open", "route": "openrouter:kokoro-82m", "prep": "none"}
+        assert received[1] == {"verb": "customize"}
+    finally:
+        stop_ev.set()
+        srv.close()
+        t.join(timeout=1.0)
+        playback.clear_session()
+
+
+def test_open_and_customize_spawn_fari_ui_with_catalog_snapshot_when_no_active_session(runtime, monkeypatch):
+    playback.clear_session()
+    spawned: list[list[str]] = []
+
+    class DummyProc:
+        pid = os.getpid()
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(playback, "fari_ui_binary", lambda: "/usr/local/bin/fari-ui")
+    monkeypatch.setattr(playback.subprocess, "Popen", lambda cmd, **kw: spawned.append(cmd) or DummyProc())
+
+    cfg = api.default_config()
+    res = playback.launch_ui("open", cfg, setup="fast", prep_backend="gemini")
+    assert res["action"] == "spawn"
+    assert "--mode" in spawned[0] and spawned[0][spawned[0].index("--mode") + 1] == "open"
+    assert "--setup" in spawned[0] and spawned[0][spawned[0].index("--setup") + 1] == "fast"
+    assert "--prep" in spawned[0] and spawned[0][spawned[0].index("--prep") + 1] == "gemini"
+    assert "--catalog-json" in spawned[0]
+    snap_path = Path(spawned[0][spawned[0].index("--catalog-json") + 1])
+    assert snap_path.is_file()
+    assert json.loads(snap_path.read_text(encoding="utf-8"))["schema"] == "fari/ui-catalog-1"
+
+    # Clear session and test customize spawn
+    playback.clear_session()
+    res2 = playback.launch_ui("customize", cfg)
+    assert res2["action"] == "spawn"
+    assert spawned[1][spawned[1].index("--mode") + 1] == "customize"
+    playback.clear_session()
+
+
+def test_region_single_and_scroll_accept_prep_override_and_playback_uses_playback_mode(tmp_path, monkeypatch):
+    cfg = api.default_config()
+    cfg["prep"]["backend"] = "gemini"
+    p = cli.build_parser(tmp_path / "config.toml", cfg)
+
+    # One-shot --prep none overrides configured prep backend for region single
+    args_single = p.parse_args(["region", "single", "--prep", "none", "--window"])
+    assert args_single.region_prep == "none"
+    assert args_single.window is True
+    captured: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        cli.region,
+        "cmd_single",
+        lambda c, geometry=None: captured.append(region.build_region_speech_config(c)) or tmp_path,
+    )
+    assert cli.region_cmd(args_single, cfg) == 0
+    assert captured[0]["prep"]["backend"] == "none"
+    assert captured[0]["speech"]["window"] is True
+
+    # One-shot --prep agy aliases antigravity for region scroll
+    args_scroll = p.parse_args(["region", "scroll", "--prep", "agy"])
+    assert args_scroll.region_prep == "antigravity"
+    monkeypatch.setattr(
+        cli.region,
+        "cmd_scroll_toggle",
+        lambda c, geometry=None: captured.append(region.build_region_speech_config(c)) or 0,
+    )
+    assert cli.region_cmd(args_scroll, cfg) == 0
+    assert captured[1]["prep"]["backend"] == "antigravity"
+
+    # Playback runs open fari-ui directly in playback pill mode (no launcher chrome)
+    monkeypatch.setattr(playback, "fari_ui_binary", lambda: "/usr/local/bin/fari-ui")
+    cmd = audio.fari_ui_command(
+        window=True,
+        speed=1.0,
+        explicit_speed=False,
+        control_socket=tmp_path / "p.sock",
+        route="local:kokoro",
+        setup="",
+        linger=600.0,
+        catalog_json=tmp_path / "cat.json",
+    )
+    assert cmd[cmd.index("--mode") + 1] == "playback"
+    assert "--overlay" in cmd
+    assert "--catalog-json" in cmd

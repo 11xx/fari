@@ -363,6 +363,9 @@ def build_region_speech_config(configured: dict[str, dict[str, Any]]) -> dict[st
     speech_cfg["speech"]["wait"] = bool(configured["speech"]["wait"])
     speech_cfg["speech"]["gen_voice"] = str(configured["speech"]["gen_voice"])
     speech_cfg["routing"]["setup"] = str(region_cfg.get("setup", "")).strip()
+    region_prep = str(region_cfg.get("prep", "")).strip()
+    if region_prep:
+        speech_cfg["prep"]["backend"] = region_prep
     return speech_cfg
 
 

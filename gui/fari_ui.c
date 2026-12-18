@@ -2,7 +2,9 @@
 #define VK_USE_PLATFORM_WAYLAND_KHR
 
 #include "pcm_stream.h"
+#include "ui_layout.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -17,9 +19,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <umber-shell/controls.h>
 #include <umber-shell/layer.h>
+#include <umber-shell/plat.h>
 #include <umber.h>
 #include <umber_vulkan.h>
 #include <unistd.h>
@@ -30,8 +36,24 @@
 
 enum {
     MAX_WAVE_BINS = 96,
-    MAX_DRAW_CMDS = 256,
+    MAX_DRAW_CMDS = 768,
+    MAX_DRAW_CLIPS = 16,
+    TEXT_ARENA_BYTES = 8192,
+    BTN_LEFT = 272U,
 };
+
+typedef enum pointer_action {
+    ACTION_NONE = 0,
+    ACTION_DRAG_SURFACE,
+    ACTION_RESIZE_RIGHT,
+    ACTION_RESIZE_BOTTOM,
+    ACTION_RESIZE_CORNER,
+    ACTION_TEXT_SELECT,
+    ACTION_SCRUB_WAVEFORM,
+    ACTION_SLIDER_OPACITY,
+    ACTION_SLIDER_SCALE,
+    ACTION_SLIDER_RADIUS,
+} pointer_action;
 
 typedef struct stream_cookie {
     pcm_stream *stream;
@@ -90,13 +112,41 @@ static int cb_open(void *user_data, char *uri, mpv_stream_cb_info *info) {
     return 0;
 }
 
+typedef struct draw_ctx {
+    umber_command cmds[MAX_DRAW_CMDS];
+    uint32_t count;
+    int32_t clips[MAX_DRAW_CLIPS * 4];
+    uint32_t clip_count;
+    char text_arena[TEXT_ARENA_BYTES];
+    size_t text_used;
+    float scale;
+} draw_ctx;
+
 typedef struct player_app {
+    /* Audio / playback state (lazy: only active when PCM stream is loaded) */
     pcm_stream stream;
+    bool has_audio;
+    bool pump_running;
+    pthread_t pump_thread;
     mpv_handle *mpv;
+
+    /* IPC server */
     int ipc_fd;
     char ipc_path[256];
-    char route_label[128];
-    char setup_label[128];
+
+    /* Catalog & selection state */
+    fari_route_catalog catalog;
+    size_t selected_idx;
+    bool prep_enabled;
+    char initial_route[96];
+    char initial_setup[96];
+    char initial_prep[32];
+    char catalog_json_path[512];
+    bool dropdown_open;
+    size_t dropdown_scroll;
+    bool daemon_warmed;
+
+    /* Lifecycle & playback controls */
     bool overlay_mode;
     bool explicit_speed;
     bool linger_forever;
@@ -107,13 +157,58 @@ typedef struct player_app {
     bool eof_reached;
     double time_pos;
     double speed;
+
+    /* Appearance & mode state machine */
     player_appearance theme;
+    fari_ui_state_store state_store;
+    fari_ui_mode mode;
+    fari_ui_mode prev_mode;
+    bool has_prev_mode;
+    fari_geom geom;
+    fari_morph morph;
+    uint32_t output_w;
+    uint32_t output_h;
+    char output_name[64];
+    uint32_t saved_compose_w;
+    uint32_t saved_compose_h;
+    uint32_t saved_customize_w;
+    uint32_t saved_customize_h;
+    uint32_t saved_playback_w;
+    uint32_t saved_playback_h;
+    bool state_restored;
+
+    /* Interactive editor & pointer state */
+    ush_text_area *editor;
+    ush_clipboard_ops clip_ops;
+    pointer_action active_action;
+    double pointer_x;
+    double pointer_y;
+    double grab_local_x;
+    double grab_local_y;
+    bool drag_dirty;
+    uint32_t resize_start_w;
+    uint32_t resize_start_h;
+    double resize_start_x;
+    double resize_start_y;
+    uint32_t pointer_enter_serial;
+    ush_layer_cursor last_cursor;
+    bool has_last_cursor;
+    fari_hit_result hover_hit;
+    uint32_t active_mods;
+    bool needs_redraw;
+    bool frame_requested;
+
+    /* Wayland layer-shell + umber renderer */
     ush_layer *layer;
     ush_layer_surface *surface;
     umber_backend *backend;
     umber *graphics;
     umber_target *target;
+    ush_font_set fonts;
+    bool fonts_loaded;
     uint32_t drawn_scale;
+    uint32_t drawn_w;
+    uint32_t drawn_h;
 } player_app;
 
 static volatile sig_atomic_t g_stop_signal = 0;
@@ -123,10 +218,14 @@ static void on_stop_sig(int sig) {
     g_stop_signal = 1;
 }
 
-static double mono_now(void) {
+static uint64_t mono_ms(void) {
     struct timespec ts = {0};
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+    return (uint64_t)ts.tv_sec * 1000U + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static double mono_now(void) {
+    return (double)mono_ms() / 1000.0;
 }
 
 static void *pump_thread_main(void *arg) {
@@ -135,7 +234,326 @@ static void *pump_thread_main(void *arg) {
     return NULL;
 }
 
+static const char *fari_cli_bin(void) {
+    const char *env = getenv("FARI_BIN");
+    if (env != NULL && env[0] != '\0') {
+        return env;
+    }
+    return "fari";
+}
+
+/* Spawns a detached command via double-fork so the parent never creates zombie processes. */
+static bool spawn_detached(char *const argv[], int stdin_fd) {
+    pid_t mid = fork();
+    if (mid < 0) {
+        return false;
+    }
+    if (mid == 0) {
+        (void)setsid();
+        pid_t child = fork();
+        if (child < 0) {
+            _exit(127);
+        }
+        if (child == 0) {
+            int devnull = open("/dev/null", O_RDWR);
+            if (stdin_fd >= 0) {
+                (void)dup2(stdin_fd, STDIN_FILENO);
+                if (stdin_fd > 2) {
+                    close(stdin_fd);
+                }
+            } else if (devnull >= 0) {
+                (void)dup2(devnull, STDIN_FILENO);
+            }
+            if (devnull >= 0) {
+                (void)dup2(devnull, STDOUT_FILENO);
+                (void)dup2(devnull, STDERR_FILENO);
+                if (devnull > 2) {
+                    close(devnull);
+                }
+            }
+            execvp(argv[0], argv);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    int status = 0;
+    while (waitpid(mid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return true;
+}
+
+static const fari_route_item *current_route_item(const player_app *app) {
+    if (app->catalog.count == 0U) {
+        return NULL;
+    }
+    size_t idx = (app->selected_idx < app->catalog.count) ? app->selected_idx : 0U;
+    return &app->catalog.items[idx];
+}
+
+static void maybe_warm_kokoro_daemon(player_app *app) {
+    if (app->daemon_warmed) {
+        return;
+    }
+    const fari_route_item *item = current_route_item(app);
+    const char *route = (item != NULL && item->route[0] != '\0') ? item->route : app->catalog.default_route;
+    if (route != NULL && strcmp(route, "local:kokoro") == 0) {
+        app->daemon_warmed = true;
+        char bin_buf[256];
+        snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
+        char arg1[] = "daemon";
+        char arg2[] = "start";
+        char *argv[] = {bin_buf, arg1, arg2, NULL};
+        (void)spawn_detached(argv, -1);
+    }
+}
+
+static bool run_catalog_cli_cmd(const char *cmd, fari_route_catalog *out) {
+    FILE *fp = popen(cmd, "r");
+    if (fp == NULL) {
+        return false;
+    }
+    size_t cap = 16384U;
+    size_t len = 0U;
+    char *buf = malloc(cap);
+    if (buf == NULL) {
+        (void)pclose(fp);
+        return false;
+    }
+    for (;;) {
+        if (len + 4096U >= cap) {
+            if (cap >= 256U * 1024U) {
+                break;
+            }
+            size_t ncap = cap * 2U;
+            char *grown = realloc(buf, ncap);
+            if (grown == NULL) {
+                break;
+            }
+            buf = grown;
+            cap = ncap;
+        }
+        size_t got = fread(buf + len, 1U, cap - len - 1U, fp);
+        len += got;
+        if (got == 0U) {
+            break;
+        }
+    }
+    buf[len] = '\0';
+    int rc = pclose(fp);
+    bool ok = (rc == 0 && len > 0U && fari_catalog_parse_json(buf, out));
+    free(buf);
+    return ok;
+}
+
+static bool load_catalog_from_cli(fari_route_catalog *out) {
+    char cmd[384];
+    snprintf(cmd, sizeof cmd, "%s open --snapshot 2>/dev/null", fari_cli_bin());
+    if (run_catalog_cli_cmd(cmd, out)) {
+        return true;
+    }
+    snprintf(cmd, sizeof cmd, "%s models --json 2>/dev/null", fari_cli_bin());
+    return run_catalog_cli_cmd(cmd, out);
+}
+
+static void load_app_catalog(player_app *app) {
+    fari_catalog_init_fallback(&app->catalog);
+    const char *env_path = getenv("FARI_UI_CATALOG_JSON");
+    const char *path = (app->catalog_json_path[0] != '\0') ? app->catalog_json_path : env_path;
+    bool loaded = false;
+    if (path != NULL && path[0] != '\0') {
+        loaded = fari_catalog_load_file(path, &app->catalog);
+    }
+    if (!loaded) {
+        const char *rt = getenv("XDG_RUNTIME_DIR");
+        if (rt != NULL && rt[0] != '\0') {
+            char runtime_snap[512];
+            snprintf(runtime_snap, sizeof runtime_snap, "%s/fari/ui-catalog.json", rt);
+            loaded = fari_catalog_load_file(runtime_snap, &app->catalog);
+        }
+    }
+    if (!loaded) {
+        loaded = load_catalog_from_cli(&app->catalog);
+    }
+    app->selected_idx = fari_catalog_find_selection(&app->catalog, app->initial_route, app->initial_setup);
+    if (app->initial_prep[0] != '\0') {
+        app->prep_enabled = (strcmp(app->initial_prep, "none") != 0);
+        if (app->prep_enabled) {
+            snprintf(app->catalog.prep_on_backend, sizeof app->catalog.prep_on_backend, "%s", app->initial_prep);
+        }
+    } else {
+        app->prep_enabled = (app->catalog.default_prep[0] != '\0' && strcmp(app->catalog.default_prep, "none") != 0);
+    }
+}
+
+static void refresh_output_metrics(player_app *app) {
+    uint32_t ow = 0U;
+    uint32_t oh = 0U;
+    if (app->surface != NULL && ush_layer_surface_output_size(app->surface, &ow, &oh) && ow > 0U && oh > 0U) {
+        app->output_w = ow;
+        app->output_h = oh;
+    } else if (app->output_w == 0U || app->output_h == 0U) {
+        app->output_w = FARI_DEFAULT_OUTPUT_W;
+        app->output_h = FARI_DEFAULT_OUTPUT_H;
+    }
+    if (app->surface != NULL) {
+        const char *oname = ush_layer_surface_output_name(app->surface);
+        if (oname != NULL && oname[0] != '\0') {
+            snprintf(app->output_name, sizeof app->output_name, "%s", oname);
+        }
+    }
+    if (app->output_name[0] == '\0') {
+        snprintf(app->output_name, sizeof app->output_name, "default");
+    }
+}
+
+static void persist_ui_state(player_app *app) {
+    if (app->mode == FARI_MODE_COMPOSE) {
+        app->saved_compose_w = app->geom.width;
+        app->saved_compose_h = app->geom.height;
+    } else if (app->mode == FARI_MODE_CUSTOMIZE) {
+        app->saved_customize_w = app->geom.width;
+        app->saved_customize_h = app->geom.height;
+    } else if (app->mode == FARI_MODE_PLAYBACK) {
+        app->saved_playback_w = app->geom.width;
+        app->saved_playback_h = app->geom.height;
+    }
+    fari_output_state entry = {
+        .margin_left = app->geom.margin_left,
+        .margin_top = app->geom.margin_top,
+        .compose_w = app->saved_compose_w,
+        .compose_h = app->saved_compose_h,
+        .customize_w = app->saved_customize_w,
+        .customize_h = app->saved_customize_h,
+        .playback_w = app->saved_playback_w,
+        .playback_h = app->saved_playback_h,
+        .has_position = true,
+    };
+    snprintf(entry.output_name, sizeof entry.output_name, "%s",
+             app->output_name[0] != '\0' ? app->output_name : "default");
+    fari_ui_state_upsert(&app->state_store, &entry);
+    (void)fari_ui_state_save(&app->state_store);
+}
+
+static void restore_ui_state_for_output(player_app *app) {
+    refresh_output_metrics(app);
+    const fari_output_state *saved = fari_ui_state_find(&app->state_store, app->output_name);
+    if (saved != NULL) {
+        app->saved_compose_w = saved->compose_w;
+        app->saved_compose_h = saved->compose_h;
+        app->saved_customize_w = saved->customize_w;
+        app->saved_customize_h = saved->customize_h;
+        app->saved_playback_w = saved->playback_w;
+        app->saved_playback_h = saved->playback_h;
+    }
+    fari_geom g = fari_default_geometry(app->mode, app->output_w, app->output_h);
+    if (saved != NULL) {
+        if (saved->has_position) {
+            g.margin_left = saved->margin_left;
+            g.margin_top = saved->margin_top;
+        }
+        if (app->mode == FARI_MODE_COMPOSE && saved->compose_w > 0U && saved->compose_h > 0U) {
+            g.width = saved->compose_w;
+            g.height = saved->compose_h;
+        } else if (app->mode == FARI_MODE_CUSTOMIZE && saved->customize_w > 0U && saved->customize_h > 0U) {
+            g.width = saved->customize_w;
+            g.height = saved->customize_h;
+        } else if (app->mode == FARI_MODE_PLAYBACK && saved->playback_w > 0U && saved->playback_h > 0U) {
+            g.width = saved->playback_w;
+            g.height = saved->playback_h;
+        }
+    }
+    app->geom = fari_clamp_geometry(app->mode, g, app->output_w, app->output_h);
+    app->state_restored = true;
+}
+
+static void apply_surface_geometry(player_app *app, bool commit_now) {
+    if (app->surface == NULL) {
+        return;
+    }
+    ush_layer_margins m = {
+        .top = app->geom.margin_top,
+        .left = app->geom.margin_left,
+        .right = 0,
+        .bottom = 0,
+    };
+    (void)ush_layer_surface_set_anchor(app->surface, USH_LAYER_ANCHOR_TOP | USH_LAYER_ANCHOR_LEFT);
+    (void)ush_layer_surface_set_size(app->surface, app->geom.width, app->geom.height);
+    (void)ush_layer_surface_set_margin(app->surface, m);
+    if (commit_now) {
+        (void)ush_layer_surface_commit(app->surface);
+        (void)ush_layer_flush(app->layer);
+    }
+}
+
+static void apply_surface_keyboard_mode(player_app *app) {
+    if (app->surface == NULL) {
+        return;
+    }
+    ush_layer_keyboard kb = fari_mode_wants_keyboard(app->mode) ? USH_LAYER_KEYBOARD_ON_DEMAND : USH_LAYER_KEYBOARD_NONE;
+    (void)ush_layer_surface_set_keyboard_interactivity(app->surface, kb);
+    (void)ush_layer_surface_commit(app->surface);
+    (void)ush_layer_flush(app->layer);
+}
+
+static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
+    if (app->mode == next_mode) {
+        apply_surface_keyboard_mode(app);
+        if (next_mode == FARI_MODE_COMPOSE && app->editor != NULL) {
+            ush_text_area_set_focused(app->editor, true, mono_ms());
+        }
+        app->needs_redraw = true;
+        return;
+    }
+    if (app->mode == FARI_MODE_COMPOSE) {
+        app->saved_compose_w = app->geom.width;
+        app->saved_compose_h = app->geom.height;
+    } else if (app->mode == FARI_MODE_CUSTOMIZE) {
+        app->saved_customize_w = app->geom.width;
+        app->saved_customize_h = app->geom.height;
+    } else if (app->mode == FARI_MODE_PLAYBACK) {
+        app->saved_playback_w = app->geom.width;
+        app->saved_playback_h = app->geom.height;
+    }
+    app->prev_mode = app->mode;
+    app->has_prev_mode = true;
+    app->mode = next_mode;
+    app->dropdown_open = false;
+    app->active_action = ACTION_NONE;
+
+    refresh_output_metrics(app);
+    uint32_t tw = 0U;
+    uint32_t th = 0U;
+    if (next_mode == FARI_MODE_COMPOSE) {
+        tw = app->saved_compose_w;
+        th = app->saved_compose_h;
+    } else if (next_mode == FARI_MODE_CUSTOMIZE) {
+        tw = app->saved_customize_w;
+        th = app->saved_customize_h;
+    } else if (next_mode == FARI_MODE_PLAYBACK) {
+        tw = app->saved_playback_w;
+        th = app->saved_playback_h;
+    }
+    fari_geom target = fari_morph_target_geometry(app->geom, next_mode, tw, th, app->output_w, app->output_h);
+    fari_morph_start(&app->morph, app->geom, target, mono_ms(), app->theme.reduced_motion);
+    if (!app->morph.active) {
+        app->geom = target;
+        apply_surface_geometry(app, false);
+    }
+    apply_surface_keyboard_mode(app);
+
+    if (app->editor != NULL) {
+        ush_text_area_set_focused(app->editor, next_mode == FARI_MODE_COMPOSE, mono_ms());
+    }
+    if (next_mode == FARI_MODE_COMPOSE) {
+        maybe_warm_kokoro_daemon(app);
+    }
+    app->needs_redraw = true;
+}
+
 static void refresh_mpv_state(player_app *app) {
+    if (app->mpv == NULL) {
+        return;
+    }
     int p = 0;
     if (mpv_get_property(app->mpv, "pause", MPV_FORMAT_FLAG, &p) == 0) {
         app->paused = p != 0;
@@ -161,14 +579,20 @@ static void apply_speed(player_app *app, double new_speed, bool persist) {
     if (new_speed > 4.0) {
         new_speed = 4.0;
     }
-    mpv_set_property(app->mpv, "speed", MPV_FORMAT_DOUBLE, &new_speed);
+    if (app->mpv != NULL) {
+        mpv_set_property(app->mpv, "speed", MPV_FORMAT_DOUBLE, &new_speed);
+    }
     app->speed = new_speed;
     if (persist && !app->explicit_speed) {
-        player_save_speed(new_speed);
+        (void)player_save_speed(new_speed);
     }
+    app->needs_redraw = true;
 }
 
 static void apply_seek_abs(player_app *app, double target_secs) {
+    if (app->mpv == NULL || !app->has_audio) {
+        return;
+    }
     double buffered = pcm_stream_buffered_seconds(&app->stream);
     if (target_secs < 0.0) {
         target_secs = 0.0;
@@ -181,22 +605,173 @@ static void apply_seek_abs(player_app *app, double target_secs) {
     const char *cmd[] = {"seek", pos_str, "absolute", NULL};
     mpv_command(app->mpv, cmd);
     refresh_mpv_state(app);
+    app->needs_redraw = true;
 }
 
 static void apply_replay(player_app *app) {
+    if (app->mpv == NULL || !app->has_audio) {
+        return;
+    }
     apply_seek_abs(app, 0.0);
     int flag = 0;
     mpv_set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &flag);
     app->paused = false;
     app->eof_reached = false;
     app->eof_since = 0.0;
+    app->needs_redraw = true;
 }
 
 static void apply_toggle_pause(player_app *app) {
+    if (app->mpv == NULL || !app->has_audio) {
+        return;
+    }
     int flag = app->paused ? 0 : 1;
     mpv_set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &flag);
     app->paused = flag != 0;
+    app->needs_redraw = true;
 }
+
+static void close_overlay_ui(player_app *app);
+
+static void submit_compose_speak(player_app *app) {
+    if (app->editor == NULL) {
+        return;
+    }
+    ush_text_view tv = ush_text_area_text(app->editor);
+    if (tv.data == NULL || tv.len == 0U) {
+        return;
+    }
+    bool any_non_ws = false;
+    for (size_t i = 0U; i < tv.len; ++i) {
+        if (!isspace((unsigned char)tv.data[i])) {
+            any_non_ws = true;
+            break;
+        }
+    }
+    if (!any_non_ws) {
+        return;
+    }
+
+    persist_ui_state(app);
+
+    /* Stage composed text in a private unlinked fd so arbitrarily large text never deadlocks a pipe. */
+    char tmp_path[512];
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt != NULL && rt[0] != '\0') {
+        snprintf(tmp_path, sizeof tmp_path, "%s/fari", rt);
+        mkdir(tmp_path, 0700);
+        snprintf(tmp_path, sizeof tmp_path, "%s/fari/compose-XXXXXX", rt);
+    } else {
+        snprintf(tmp_path, sizeof tmp_path, "/tmp/fari-compose-XXXXXX");
+    }
+    int tfd = mkstemp(tmp_path);
+    if (tfd < 0) {
+        return;
+    }
+    unlink(tmp_path);
+    size_t written = 0U;
+    while (written < tv.len) {
+        ssize_t w = write(tfd, tv.data + written, tv.len - written);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(tfd);
+            return;
+        }
+        written += (size_t)w;
+    }
+    (void)lseek(tfd, 0, SEEK_SET);
+
+    const fari_route_item *item = current_route_item(app);
+    const char *prep_val = app->prep_enabled
+                               ? (app->catalog.prep_on_backend[0] != '\0' ? app->catalog.prep_on_backend : "gemini")
+                               : "none";
+
+    char bin_buf[256];
+    char route_buf[128] = "";
+    char prep_buf[64] = "";
+    snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
+    snprintf(prep_buf, sizeof prep_buf, "%s", prep_val);
+
+    char *argv[16];
+    int argc = 0;
+    char arg_speak[] = "speak";
+    char arg_source[] = "--source";
+    char arg_compose[] = "compose";
+    char arg_prep[] = "--prep";
+    char arg_setup[] = "--setup";
+    char arg_route[] = "--route";
+    char arg_window[] = "--window";
+    char arg_detach[] = "--detach";
+
+    argv[argc++] = bin_buf;
+    argv[argc++] = arg_speak;
+    argv[argc++] = arg_source;
+    argv[argc++] = arg_compose;
+    argv[argc++] = arg_window;
+    argv[argc++] = arg_detach;
+    argv[argc++] = arg_prep;
+    argv[argc++] = prep_buf;
+    if (item != NULL && item->id[0] != '\0') {
+        snprintf(route_buf, sizeof route_buf, "%s", item->id);
+        argv[argc++] = item->is_setup ? arg_setup : arg_route;
+        argv[argc++] = route_buf;
+    }
+    argv[argc] = NULL;
+
+    /* Unmap immediately so focus returns and the incoming Playback pill never stacks with Compose. */
+    close_overlay_ui(app);
+    (void)spawn_detached(argv, tfd);
+    close(tfd);
+    app->quit = true;
+}
+
+static void trigger_capture_handoff(player_app *app, bool scroll_mode) {
+    persist_ui_state(app);
+    app->mode = FARI_MODE_CAPTURE_HANDOFF;
+    /* Hide/unmap the Wayland layer-shell surface BEFORE slurp/rotulus starts capturing. */
+    close_overlay_ui(app);
+
+    const fari_route_item *item = current_route_item(app);
+    const char *prep_val = app->prep_enabled
+                               ? (app->catalog.prep_on_backend[0] != '\0' ? app->catalog.prep_on_backend : "gemini")
+                               : "none";
+
+    char bin_buf[256];
+    char route_buf[128] = "";
+    char prep_buf[64] = "";
+    snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
+    snprintf(prep_buf, sizeof prep_buf, "%s", prep_val);
+
+    char *argv[16];
+    int argc = 0;
+    char arg_region[] = "region";
+    char arg_action_single[] = "single";
+    char arg_action_scroll[] = "scroll";
+    char arg_window[] = "--window";
+    char arg_prep[] = "--prep";
+    char arg_setup[] = "--setup";
+    char arg_route[] = "--route";
+
+    argv[argc++] = bin_buf;
+    argv[argc++] = arg_region;
+    argv[argc++] = scroll_mode ? arg_action_scroll : arg_action_single;
+    argv[argc++] = arg_window;
+    argv[argc++] = arg_prep;
+    argv[argc++] = prep_buf;
+    if (item != NULL && item->id[0] != '\0') {
+        snprintf(route_buf, sizeof route_buf, "%s", item->id);
+        argv[argc++] = item->is_setup ? arg_setup : arg_route;
+        argv[argc++] = route_buf;
+    }
+    argv[argc] = NULL;
+
+    (void)spawn_detached(argv, -1);
+    app->quit = true;
+}
+
+/* --- IPC server (8 playback verbs + open/customize mode morph) --- */
 
 static bool extract_json_string(const char *json, const char *key, char *out, size_t cap) {
     char pat[64];
@@ -223,7 +798,7 @@ static bool extract_json_string(const char *json, const char *key, char *out, si
         return true;
     }
     size_t i = 0;
-    while (*p != '\0' && *p != ',' && *p != '}' && *p != ' ' && i + 1U < cap) {
+    while (*p != '\0' && *p != ',' && *p != '}' && *p != ' ' && *p != '\r' && *p != '\n' && i + 1U < cap) {
         out[i++] = *p++;
     }
     out[i] = '\0';
@@ -248,13 +823,19 @@ static void handle_ipc_client(player_app *app, int fd) {
 
     refresh_mpv_state(app);
     if (strcmp(verb, "pause") == 0) {
-        int f = 1;
-        mpv_set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &f);
+        if (app->mpv != NULL) {
+            int f = 1;
+            mpv_set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &f);
+        }
         app->paused = true;
+        app->needs_redraw = true;
     } else if (strcmp(verb, "resume") == 0) {
-        int f = 0;
-        mpv_set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &f);
+        if (app->mpv != NULL) {
+            int f = 0;
+            mpv_set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &f);
+        }
         app->paused = false;
+        app->needs_redraw = true;
     } else if (strcmp(verb, "toggle") == 0) {
         apply_toggle_pause(app);
     } else if (strcmp(verb, "speed") == 0 && has_arg) {
@@ -270,16 +851,36 @@ static void handle_ipc_client(player_app *app, int fd) {
         apply_replay(app);
     } else if (strcmp(verb, "stop") == 0) {
         app->quit = true;
+    } else if (strcmp(verb, "open") == 0) {
+        char opt_route[96] = "";
+        char opt_setup[96] = "";
+        char opt_prep[32] = "";
+        bool has_route = extract_json_string(req, "route", opt_route, sizeof opt_route) && opt_route[0] != '\0';
+        bool has_setup = extract_json_string(req, "setup", opt_setup, sizeof opt_setup) && opt_setup[0] != '\0';
+        bool has_prep = extract_json_string(req, "prep", opt_prep, sizeof opt_prep) && opt_prep[0] != '\0';
+        if (has_route || has_setup) {
+            app->selected_idx = fari_catalog_find_selection(&app->catalog, has_route ? opt_route : "",
+                                                            has_setup ? opt_setup : "");
+        }
+        if (has_prep) {
+            app->prep_enabled = (strcmp(opt_prep, "none") != 0);
+            if (app->prep_enabled) {
+                snprintf(app->catalog.prep_on_backend, sizeof app->catalog.prep_on_backend, "%s", opt_prep);
+            }
+        }
+        morph_to_mode(app, FARI_MODE_COMPOSE);
+    } else if (strcmp(verb, "customize") == 0) {
+        morph_to_mode(app, FARI_MODE_CUSTOMIZE);
     }
     refresh_mpv_state(app);
-    double buffered = pcm_stream_buffered_seconds(&app->stream);
-    char resp[512];
+    double buffered = app->has_audio ? pcm_stream_buffered_seconds(&app->stream) : 0.0;
+    char resp[640];
     int m = snprintf(resp, sizeof resp,
-                     "{\"ok\": true, \"time_pos\": %.3f, \"duration\": %.3f, \"buffered_seconds\": %.3f, "
-                     "\"paused\": %s, \"speed\": %.3f, \"eof_reached\": %s, "
+                     "{\"ok\": true, \"mode\": \"%s\", \"has_audio\": %s, \"time_pos\": %.3f, \"duration\": %.3f, "
+                     "\"buffered_seconds\": %.3f, \"paused\": %s, \"speed\": %.3f, \"eof_reached\": %s, "
                      "\"seekable_ranges\": [{\"start\": 0.0, \"end\": %.3f}]}\n",
-                     app->time_pos, buffered, buffered, app->paused ? "true" : "false", app->speed,
-                     app->eof_reached ? "true" : "false", buffered);
+                     fari_mode_name(app->mode), app->has_audio ? "true" : "false", app->time_pos, buffered, buffered,
+                     app->paused ? "true" : "false", app->speed, app->eof_reached ? "true" : "false", buffered);
     if (m > 0) {
         (void)write(fd, resp, (size_t)m);
     }
@@ -308,46 +909,925 @@ static int open_ipc_server(const char *path) {
     return fd;
 }
 
+/* --- Editor measure ops helper --- */
+
+static float surface_scale_f(const player_app *app) {
+    if (app->surface == NULL) {
+        return 1.0f;
+    }
+    float s = ush_layer_surface_scale(app->surface);
+    return (s > 0.1f) ? s : 1.0f;
+}
+
+static float editor_font_px(const player_app *app) {
+    float density = (app->theme.scale >= 0.80f && app->theme.scale <= 1.35f) ? app->theme.scale : 1.0f;
+    return 13.5f * density * surface_scale_f(app);
+}
+
+static ush_text_area_ops build_editor_ops(player_app *app, ush_text_measure_umber_ctx *mctx) {
+    *mctx = (ush_text_measure_umber_ctx){
+        .core = app->graphics,
+        .size = editor_font_px(app),
+        .weight = 400,
+        .family = USH_FONT_FAMILY_SANS,
+    };
+    return ush_text_area_ops_from_umber(mctx);
+}
+
+static ush_layer_cursor to_layer_cursor(fari_cursor_hint h) {
+    switch (h) {
+    case FARI_CURSOR_POINTER:
+        return USH_LAYER_CURSOR_POINTER;
+    case FARI_CURSOR_TEXT:
+        return USH_LAYER_CURSOR_TEXT;
+    case FARI_CURSOR_GRAB:
+        return USH_LAYER_CURSOR_GRAB;
+    case FARI_CURSOR_GRABBING:
+        return USH_LAYER_CURSOR_GRABBING;
+    case FARI_CURSOR_EW_RESIZE:
+        return USH_LAYER_CURSOR_EW_RESIZE;
+    case FARI_CURSOR_NS_RESIZE:
+        return USH_LAYER_CURSOR_NS_RESIZE;
+    case FARI_CURSOR_NWSE_RESIZE:
+        return USH_LAYER_CURSOR_NWSE_RESIZE;
+    case FARI_CURSOR_DEFAULT:
+    default:
+        return USH_LAYER_CURSOR_DEFAULT;
+    }
+}
+
+static void update_cursor_shape(player_app *app, ush_layer_cursor shape) {
+    if (app->layer == NULL || app->pointer_enter_serial == 0U || (app->has_last_cursor && shape == app->last_cursor)) {
+        return;
+    }
+    app->last_cursor = shape;
+    app->has_last_cursor = true;
+    (void)ush_layer_set_cursor_shape(app->layer, app->pointer_enter_serial, shape);
+}
+
+static void apply_customizer_slider(player_app *app, pointer_action act, float px) {
+    fari_customize_layout L = fari_layout_customize((float)app->geom.width, (float)app->geom.height, app->has_prev_mode);
+    if (act == ACTION_SLIDER_OPACITY) {
+        app->theme.opacity = fari_slider_value_from_x(L.slider_opacity, px, 0.65f, 1.00f);
+        app->theme.bg_rgba = player_appearance_bg_with_opacity(&app->theme);
+    } else if (act == ACTION_SLIDER_SCALE) {
+        app->theme.scale = fari_slider_value_from_x(L.slider_scale, px, 0.85f, 1.20f);
+    } else if (act == ACTION_SLIDER_RADIUS) {
+        app->theme.corner_radius = fari_slider_value_from_x(L.slider_radius, px, 6.0f, 26.0f);
+    }
+    (void)player_appearance_save(&app->theme);
+    app->needs_redraw = true;
+}
+
+static void apply_waveform_scrub(player_app *app, float px) {
+    fari_playback_layout L = fari_layout_playback((float)app->geom.width, (float)app->geom.height);
+    if (L.waveform.w <= 0.0f) {
+        return;
+    }
+    double frac = (double)(px - L.waveform.x) / (double)L.waveform.w;
+    if (frac < 0.0) {
+        frac = 0.0;
+    }
+    if (frac > 1.0) {
+        frac = 1.0;
+    }
+    double buffered = pcm_stream_buffered_seconds(&app->stream);
+    apply_seek_abs(app, frac * buffered);
+}
+
+/* --- Pointer & keyboard callbacks --- */
+
 static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *ev) {
     player_app *app = user_data;
-    if (ev->kind == USH_LAYER_POINTER_AXIS) {
-        double delta = (ev->axis_value < 0.0) ? 0.1 : -0.1;
-        apply_speed(app, app->speed + delta, true);
+    if (ev->kind == USH_LAYER_POINTER_ENTER) {
+        app->pointer_enter_serial = ev->serial;
+        app->pointer_x = ev->x;
+        app->pointer_y = ev->y;
+        app->has_last_cursor = false;
+    } else if (ev->kind == USH_LAYER_POINTER_LEAVE) {
+        app->hover_hit = (fari_hit_result){.kind = FARI_HIT_NONE, .item_index = -1};
+        app->needs_redraw = true;
         return;
+    } else if (ev->kind == USH_LAYER_POINTER_MOTION) {
+        app->pointer_x = ev->x;
+        app->pointer_y = ev->y;
     }
-    if (ev->kind != USH_LAYER_POINTER_BUTTON || !ev->pressed || ev->button != 272U) {
-        return;
-    }
-    float w = (float)app->theme.width;
-    float h = (float)app->theme.height;
+
+    float w = (float)app->geom.width;
+    float h = (float)app->geom.height;
     float px = (float)ev->x;
     float py = (float)ev->y;
 
-    /* Upper band: click-to-scrub waveform area. */
-    if (py >= 10.0f && py <= h * 0.56f && px >= 16.0f && px <= w - 16.0f) {
-        double frac = (double)(px - 16.0f) / (double)(w - 32.0f);
-        double buffered = pcm_stream_buffered_seconds(&app->stream);
-        apply_seek_abs(app, frac * buffered);
+    if (ev->kind == USH_LAYER_POINTER_AXIS) {
+        if (app->mode == FARI_MODE_COMPOSE) {
+            fari_compose_layout L = fari_layout_compose(w, h, app->has_audio, app->dropdown_open, app->catalog.count);
+            if (app->dropdown_open && fari_rect_contains(L.dropdown_panel, px, py)) {
+                if (ev->axis_value > 0.0 && app->dropdown_scroll + L.dropdown_visible_count < app->catalog.count) {
+                    app->dropdown_scroll += 1U;
+                    app->needs_redraw = true;
+                } else if (ev->axis_value < 0.0 && app->dropdown_scroll > 0U) {
+                    app->dropdown_scroll -= 1U;
+                    app->needs_redraw = true;
+                }
+                return;
+            }
+            if (app->editor != NULL && fari_rect_contains(L.text_area, px, py)) {
+                float s = surface_scale_f(app);
+                float delta = (float)ev->axis_value * 2.5f * s;
+                if (ush_text_area_scroll_wheel(app->editor, delta, L.text_inner.h * s)) {
+                    app->needs_redraw = true;
+                }
+                return;
+            }
+        } else if (app->mode == FARI_MODE_PLAYBACK) {
+            double delta = (ev->axis_value < 0.0) ? 0.1 : -0.1;
+            apply_speed(app, app->speed + delta, true);
+        }
         return;
     }
-    /* Lower toolbar: 6 clickable buttons (Play/Pause, -10s, +10s, Speed+, Replay, Close). */
-    if (py > h * 0.56f && px >= 16.0f && px <= w - 16.0f) {
-        int slot = (int)(((px - 16.0f) / (w - 32.0f)) * 6.0f);
-        if (slot == 0) {
+
+    if (ev->kind == USH_LAYER_POINTER_MOTION) {
+        if (app->active_action == ACTION_DRAG_SURFACE) {
+            app->drag_dirty = true;
+            update_cursor_shape(app, USH_LAYER_CURSOR_GRABBING);
+            return;
+        }
+        if (app->active_action == ACTION_RESIZE_RIGHT || app->active_action == ACTION_RESIZE_BOTTOM ||
+            app->active_action == ACTION_RESIZE_CORNER) {
+            refresh_output_metrics(app);
+            int32_t nw = (int32_t)app->resize_start_w;
+            int32_t nh = (int32_t)app->resize_start_h;
+            if (app->active_action == ACTION_RESIZE_RIGHT || app->active_action == ACTION_RESIZE_CORNER) {
+                nw += (int32_t)llround(ev->x - app->resize_start_x);
+            }
+            if (app->active_action == ACTION_RESIZE_BOTTOM || app->active_action == ACTION_RESIZE_CORNER) {
+                nh += (int32_t)llround(ev->y - app->resize_start_y);
+            }
+            fari_geom req = {
+                .margin_left = app->geom.margin_left,
+                .margin_top = app->geom.margin_top,
+                .width = (nw > 1) ? (uint32_t)nw : 1U,
+                .height = (nh > 1) ? (uint32_t)nh : 1U,
+            };
+            app->geom = fari_clamp_geometry(app->mode, req, app->output_w, app->output_h);
+            app->morph.active = false;
+            apply_surface_geometry(app, true);
+            app->needs_redraw = true;
+            return;
+        }
+        if (app->active_action == ACTION_TEXT_SELECT && app->editor != NULL) {
+            fari_compose_layout L = fari_layout_compose(w, h, app->has_audio, false, app->catalog.count);
+            float s = surface_scale_f(app);
+            ush_text_measure_umber_ctx mctx = {0};
+            ush_text_area_ops ops = build_editor_ops(app, &mctx);
+            if (ush_text_area_mouse_move(app->editor, (px - L.text_inner.x) * s, (py - L.text_inner.y) * s,
+                                         L.text_inner.w * s, L.text_inner.h * s, &ops)) {
+                app->needs_redraw = true;
+            }
+            update_cursor_shape(app, USH_LAYER_CURSOR_TEXT);
+            return;
+        }
+        if (app->active_action == ACTION_SCRUB_WAVEFORM) {
+            apply_waveform_scrub(app, px);
+            return;
+        }
+        if (app->active_action == ACTION_SLIDER_OPACITY || app->active_action == ACTION_SLIDER_SCALE ||
+            app->active_action == ACTION_SLIDER_RADIUS) {
+            apply_customizer_slider(app, app->active_action, px);
+            return;
+        }
+        fari_hit_result hit = fari_hit_test(app->mode, w, h, px, py, app->has_audio, app->dropdown_open,
+                                            app->catalog.count, app->has_prev_mode);
+        if (hit.kind != app->hover_hit.kind || hit.item_index != app->hover_hit.item_index) {
+            app->hover_hit = hit;
+            app->needs_redraw = true;
+        }
+        update_cursor_shape(app, to_layer_cursor(fari_cursor_for_hit(hit.kind, false)));
+        return;
+    }
+
+    if (ev->kind == USH_LAYER_POINTER_BUTTON && ev->button == BTN_LEFT) {
+        if (!ev->pressed) {
+            if (app->active_action == ACTION_TEXT_SELECT && app->editor != NULL) {
+                (void)ush_text_area_mouse_up(app->editor);
+            }
+            if (app->active_action == ACTION_DRAG_SURFACE || app->active_action == ACTION_RESIZE_RIGHT ||
+                app->active_action == ACTION_RESIZE_BOTTOM || app->active_action == ACTION_RESIZE_CORNER) {
+                persist_ui_state(app);
+            }
+            app->active_action = ACTION_NONE;
+            app->drag_dirty = false;
+            fari_hit_result hit = fari_hit_test(app->mode, w, h, px, py, app->has_audio, app->dropdown_open,
+                                                app->catalog.count, app->has_prev_mode);
+            update_cursor_shape(app, to_layer_cursor(fari_cursor_for_hit(hit.kind, false)));
+            app->needs_redraw = true;
+            return;
+        }
+
+        fari_hit_result hit = fari_hit_test(app->mode, w, h, px, py, app->has_audio, app->dropdown_open,
+                                            app->catalog.count, app->has_prev_mode);
+        if (app->dropdown_open && hit.kind != FARI_HIT_ROUTE_ITEM && hit.kind != FARI_HIT_ROUTE_PICKER) {
+            app->dropdown_open = false;
+            app->needs_redraw = true;
+        }
+
+        switch (hit.kind) {
+        case FARI_HIT_DRAG:
+            app->active_action = ACTION_DRAG_SURFACE;
+            app->grab_local_x = ev->x;
+            app->grab_local_y = ev->y;
+            app->drag_dirty = false;
+            app->morph.active = false;
+            update_cursor_shape(app, USH_LAYER_CURSOR_GRABBING);
+            break;
+        case FARI_HIT_RESIZE_RIGHT:
+        case FARI_HIT_RESIZE_BOTTOM:
+        case FARI_HIT_RESIZE_CORNER:
+            app->active_action = (hit.kind == FARI_HIT_RESIZE_RIGHT)
+                                     ? ACTION_RESIZE_RIGHT
+                                     : ((hit.kind == FARI_HIT_RESIZE_BOTTOM) ? ACTION_RESIZE_BOTTOM : ACTION_RESIZE_CORNER);
+            app->resize_start_w = app->geom.width;
+            app->resize_start_h = app->geom.height;
+            app->resize_start_x = ev->x;
+            app->resize_start_y = ev->y;
+            app->morph.active = false;
+            break;
+        case FARI_HIT_TEXT_AREA:
+            if (app->editor != NULL) {
+                fari_compose_layout L = fari_layout_compose(w, h, app->has_audio, false, app->catalog.count);
+                float s = surface_scale_f(app);
+                ush_text_measure_umber_ctx mctx = {0};
+                ush_text_area_ops ops = build_editor_ops(app, &mctx);
+                ush_text_area_set_focused(app->editor, true, mono_ms());
+                (void)ush_text_area_mouse_down(app->editor, (px - L.text_inner.x) * s, (py - L.text_inner.y) * s,
+                                               L.text_inner.w * s, L.text_inner.h * s,
+                                               (app->active_mods & USH_MOD_SHIFT) != 0U, mono_ms(), &ops);
+                app->active_action = ACTION_TEXT_SELECT;
+                update_cursor_shape(app, USH_LAYER_CURSOR_TEXT);
+                app->needs_redraw = true;
+            }
+            break;
+        case FARI_HIT_BTN_SPEAK:
+            submit_compose_speak(app);
+            break;
+        case FARI_HIT_BTN_REGION:
+            trigger_capture_handoff(app, false);
+            break;
+        case FARI_HIT_BTN_SCROLL:
+            trigger_capture_handoff(app, true);
+            break;
+        case FARI_HIT_BTN_CUSTOMIZE:
+            morph_to_mode(app, FARI_MODE_CUSTOMIZE);
+            break;
+        case FARI_HIT_BTN_BACK_PLAYBACK:
+            if (app->has_audio) {
+                morph_to_mode(app, FARI_MODE_PLAYBACK);
+            }
+            break;
+        case FARI_HIT_ROUTE_PICKER:
+            if (app->catalog.count > 1U) {
+                app->dropdown_open = !app->dropdown_open;
+                if (app->dropdown_open && app->selected_idx >= (size_t)FARI_MAX_DROPDOWN_VISIBLE) {
+                    app->dropdown_scroll = app->selected_idx - (size_t)FARI_MAX_DROPDOWN_VISIBLE + 1U;
+                } else {
+                    app->dropdown_scroll = 0U;
+                }
+                app->needs_redraw = true;
+            }
+            break;
+        case FARI_HIT_ROUTE_ITEM:
+            if (hit.item_index >= 0) {
+                size_t idx = app->dropdown_scroll + (size_t)hit.item_index;
+                if (idx < app->catalog.count) {
+                    app->selected_idx = idx;
+                    app->dropdown_open = false;
+                    maybe_warm_kokoro_daemon(app);
+                    app->needs_redraw = true;
+                }
+            }
+            break;
+        case FARI_HIT_PREP_TOGGLE:
+            app->prep_enabled = !app->prep_enabled;
+            app->needs_redraw = true;
+            break;
+        case FARI_HIT_WAVEFORM:
+            app->active_action = ACTION_SCRUB_WAVEFORM;
+            apply_waveform_scrub(app, px);
+            break;
+        case FARI_HIT_BTN_PLAY_PAUSE:
             apply_toggle_pause(app);
-        } else if (slot == 1) {
+            break;
+        case FARI_HIT_BTN_SEEK_BACK:
             apply_seek_abs(app, app->time_pos - 10.0);
-        } else if (slot == 2) {
+            break;
+        case FARI_HIT_BTN_SEEK_FWD:
             apply_seek_abs(app, app->time_pos + 10.0);
-        } else if (slot == 3) {
+            break;
+        case FARI_HIT_BTN_SPEED: {
             double next_sp = (app->speed >= 2.0) ? 1.0 : (app->speed + 0.25);
             apply_speed(app, next_sp, true);
-        } else if (slot == 4) {
+            break;
+        }
+        case FARI_HIT_BTN_REPLAY:
             apply_replay(app);
-        } else if (slot >= 5) {
+            break;
+        case FARI_HIT_BTN_COMPOSE:
+            morph_to_mode(app, FARI_MODE_COMPOSE);
+            break;
+        case FARI_HIT_PRESET:
+            if (hit.item_index >= 0 && player_appearance_apply_preset(&app->theme, (uint32_t)hit.item_index)) {
+                (void)player_appearance_save(&app->theme);
+                app->needs_redraw = true;
+            }
+            break;
+        case FARI_HIT_ACCENT:
+            if (hit.item_index >= 0 && player_appearance_apply_accent(&app->theme, (uint32_t)hit.item_index)) {
+                (void)player_appearance_save(&app->theme);
+                app->needs_redraw = true;
+            }
+            break;
+        case FARI_HIT_SLIDER_OPACITY:
+            app->active_action = ACTION_SLIDER_OPACITY;
+            apply_customizer_slider(app, ACTION_SLIDER_OPACITY, px);
+            break;
+        case FARI_HIT_SLIDER_SCALE:
+            app->active_action = ACTION_SLIDER_SCALE;
+            apply_customizer_slider(app, ACTION_SLIDER_SCALE, px);
+            break;
+        case FARI_HIT_SLIDER_RADIUS:
+            app->active_action = ACTION_SLIDER_RADIUS;
+            apply_customizer_slider(app, ACTION_SLIDER_RADIUS, px);
+            break;
+        case FARI_HIT_BTN_BACK:
+            if (app->has_prev_mode) {
+                morph_to_mode(app, app->prev_mode);
+            } else {
+                morph_to_mode(app, app->has_audio ? FARI_MODE_PLAYBACK : FARI_MODE_COMPOSE);
+            }
+            break;
+        case FARI_HIT_BTN_CLOSE:
+            persist_ui_state(app);
             app->quit = true;
+            break;
+        case FARI_HIT_NONE:
+        default:
+            break;
         }
     }
+}
+
+static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
+    player_app *app = user_data;
+    if (ev->kind == USH_LAYER_KEY_ENTER) {
+        if (app->editor != NULL && app->mode == FARI_MODE_COMPOSE) {
+            ush_text_area_set_focused(app->editor, true, mono_ms());
+            app->needs_redraw = true;
+        }
+        return;
+    }
+    if (ev->kind == USH_LAYER_KEY_LEAVE) {
+        app->active_mods = 0U;
+        if (app->editor != NULL) {
+            ush_text_area_set_focused(app->editor, false, mono_ms());
+            app->needs_redraw = true;
+        }
+        return;
+    }
+    app->active_mods = ev->mods;
+    if (!ev->pressed) {
+        return;
+    }
+
+    if (ev->key == USH_KEY_ESCAPE) {
+        if (app->mode == FARI_MODE_COMPOSE) {
+            if (app->dropdown_open) {
+                app->dropdown_open = false;
+                app->needs_redraw = true;
+            } else if (app->has_audio) {
+                morph_to_mode(app, FARI_MODE_PLAYBACK);
+            } else {
+                persist_ui_state(app);
+                app->quit = true;
+            }
+        } else if (app->mode == FARI_MODE_CUSTOMIZE) {
+            if (app->has_prev_mode) {
+                morph_to_mode(app, app->prev_mode);
+            } else {
+                persist_ui_state(app);
+                app->quit = true;
+            }
+        }
+        return;
+    }
+
+    if (app->mode == FARI_MODE_COMPOSE && app->editor != NULL) {
+        if (ev->key == USH_KEY_ENTER && (ev->mods & USH_MOD_CTRL) != 0U) {
+            submit_compose_speak(app);
+            return;
+        }
+        fari_compose_layout L = fari_layout_compose((float)app->geom.width, (float)app->geom.height, app->has_audio,
+                                                    app->dropdown_open, app->catalog.count);
+        float s = surface_scale_f(app);
+        ush_text_measure_umber_ctx mctx = {0};
+        ush_text_area_ops ops = build_editor_ops(app, &mctx);
+        bool changed = false;
+        ush_key_event kev = {.key = ev->key, .mods = ev->mods};
+        bool handled = false;
+        if (ev->key != USH_KEY_NONE) {
+            handled = ush_text_area_handle_key(app->editor, kev, &app->clip_ops, mono_ms(), L.text_inner.w * s,
+                                               L.text_inner.h * s, &ops, &changed);
+        }
+        if (!handled && ev->utf8_len > 0U && (ev->mods & (USH_MOD_CTRL | USH_MOD_ALT | USH_MOD_SUPER)) == 0U) {
+            (void)ush_text_area_insert_utf8(app->editor, ev->utf8, ev->utf8_len, mono_ms(), L.text_inner.w * s,
+                                            L.text_inner.h * s, &ops, &changed);
+            handled = true;
+        }
+        if (handled || changed) {
+            app->needs_redraw = true;
+        }
+    }
+}
+
+/* --- Drawing helpers (umber GPU command list) --- */
+
+static const char *arena_copy(draw_ctx *d, const char *src, size_t len) {
+    if (src == NULL || len == 0U) {
+        return NULL;
+    }
+    if (d->text_used + len + 1U > sizeof d->text_arena) {
+        return NULL;
+    }
+    char *dst = d->text_arena + d->text_used;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+    d->text_used += len + 1U;
+    return dst;
+}
+
+static uint16_t push_clip(draw_ctx *d, fari_rect r) {
+    if (d->clip_count >= (uint32_t)MAX_DRAW_CLIPS) {
+        return 0U;
+    }
+    int32_t *slot = &d->clips[d->clip_count * 4U];
+    umber_snap_clip(r.x, r.y, r.w, r.h, d->scale, d->scale, slot);
+    d->clip_count += 1U;
+    return (uint16_t)d->clip_count;
+}
+
+static void push_fill(draw_ctx *d, fari_rect r, float radius, uint32_t colour, uint16_t clip) {
+    if (d->count >= (uint32_t)MAX_DRAW_CMDS || r.w <= 0.0f || r.h <= 0.0f) {
+        return;
+    }
+    float s = d->scale;
+    float rad = radius * s;
+    d->cmds[d->count++] = (umber_command){
+        .kind = UMBER_FILL,
+        .clip = clip,
+        .x = r.x * s,
+        .y = r.y * s,
+        .w = r.w * s,
+        .h = r.h * s,
+        .radii = {rad, rad, rad, rad},
+        .colour = colour,
+    };
+}
+
+static void push_border(draw_ctx *d, fari_rect r, float radius, float width_px, uint32_t colour, uint16_t clip) {
+    if (d->count >= (uint32_t)MAX_DRAW_CMDS || r.w <= 0.0f || r.h <= 0.0f) {
+        return;
+    }
+    float s = d->scale;
+    float rad = radius * s;
+    d->cmds[d->count++] = (umber_command){
+        .kind = UMBER_BORDER,
+        .clip = clip,
+        .x = r.x * s,
+        .y = r.y * s,
+        .w = r.w * s,
+        .h = r.h * s,
+        .radii = {rad, rad, rad, rad},
+        .colour = colour,
+        .p = {width_px * s, 0.0f, 0.0f, 0.0f},
+    };
+}
+
+static void push_text(draw_ctx *d, umber *graphics, fari_rect box, const char *str, float font_size, int weight,
+                      uint32_t colour, uint16_t clip, bool center_x, bool center_y) {
+    if (d->count >= (uint32_t)MAX_DRAW_CMDS || str == NULL || str[0] == '\0') {
+        return;
+    }
+    float s = d->scale;
+    float px_size = font_size * s;
+    float bx = box.x * s;
+    float by = box.y * s;
+    float bw = box.w * s;
+    float bh = box.h * s;
+
+    char ellip[192];
+    const char *draw_str = str;
+    size_t draw_len = strlen(str);
+    umber_extent ext = {.width = 0.0f, .line = px_size * 1.25f, .lines = 1U};
+
+    if (graphics != NULL && bw > 4.0f) {
+        if (umber_ellipsize(graphics, str, (uint32_t)draw_len, px_size, weight, USH_FONT_FAMILY_SANS, bw,
+                            UMBER_ELLIPSIZE_END, ellip, sizeof ellip, &ext)) {
+            draw_str = ellip;
+            draw_len = strlen(ellip);
+        } else {
+            ext = umber_measure(graphics, str, (uint32_t)draw_len, px_size, weight, USH_FONT_FAMILY_SANS, 0.0f, NULL,
+                                0U);
+        }
+    }
+    if (draw_len == 0U) {
+        return;
+    }
+    const char *owned = arena_copy(d, draw_str, draw_len);
+    if (owned == NULL) {
+        return;
+    }
+    float tx = bx;
+    if (center_x && ext.width > 0.0f && bw > ext.width) {
+        tx = bx + (bw - ext.width) * 0.5f;
+    }
+    float ty = by;
+    float lh = (ext.line > 0.0f) ? ext.line : (px_size * 1.25f);
+    if (center_y && bh > lh) {
+        ty = by + (bh - lh) * 0.5f;
+    }
+    d->cmds[d->count++] = (umber_command){
+        .kind = UMBER_TEXT,
+        .clip = clip,
+        .x = tx,
+        .y = ty,
+        .w = fmaxf(bw, ext.width + 2.0f),
+        .h = fmaxf(bh, lh + 2.0f),
+        .colour = colour,
+        .p = {px_size, (float)weight, 0.0f, 0.0f},
+        .ref = USH_FONT_FAMILY_SANS,
+        .length = (uint32_t)draw_len,
+        .text = owned,
+    };
+}
+
+static uint32_t blend_alpha(uint32_t rgba, uint8_t alpha) {
+    return (rgba & 0x00FFFFFFU) | ((uint32_t)alpha << 24U);
+}
+
+static uint32_t accent_text_colour(const player_appearance *theme) {
+    /* High-contrast foreground on bright accent pills */
+    (void)theme;
+    return 0xFF14141CU;
+}
+
+static void draw_pill_button(draw_ctx *d, umber *g, fari_rect r, const char *label, float font_px, uint32_t fill,
+                             uint32_t text_col, uint32_t border_col, bool hovered) {
+    uint32_t bg = hovered ? blend_alpha(fill, (uint8_t)(((fill >> 24U) < 220U) ? ((fill >> 24U) + 32U) : 255U)) : fill;
+    push_fill(d, r, 7.0f, bg, 0U);
+    if ((border_col >> 24U) > 0U) {
+        push_border(d, r, 7.0f, 1.0f, border_col, 0U);
+    }
+    fari_rect inner = {r.x + 5.0f, r.y, fmaxf(4.0f, r.w - 10.0f), r.h};
+    push_text(d, g, inner, label, font_px, 500, text_col, 0U, true, true);
+}
+
+static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
+    const player_appearance *th = &app->theme;
+    float ui_s = (th->scale >= 0.80f && th->scale <= 1.35f) ? th->scale : 1.0f;
+    fari_compose_layout L = fari_layout_compose(w, h, app->has_audio, app->dropdown_open, app->catalog.count);
+
+    uint32_t subtle_btn = th->dark_theme ? 0x26FFFFFFU : 0x181E1D26U;
+    uint32_t accent_btn_fg = accent_text_colour(th);
+
+    /* Header */
+    fari_rect title_box = {L.header.x, L.header.y, 120.0f, L.header.h};
+    push_text(d, app->graphics, title_box, "fari", 13.0f * ui_s, 600, th->text_rgba, 0U, false, true);
+    if (app->has_audio) {
+        draw_pill_button(d, app->graphics, L.btn_back_playback, "Pill", 11.0f * ui_s, subtle_btn, th->text_rgba,
+                         th->border_rgba, app->hover_hit.kind == FARI_HIT_BTN_BACK_PLAYBACK);
+    }
+    draw_pill_button(d, app->graphics, L.btn_customize, "UI", 10.5f * ui_s, subtle_btn, th->muted_rgba, th->border_rgba,
+                     app->hover_hit.kind == FARI_HIT_BTN_CUSTOMIZE);
+    draw_pill_button(d, app->graphics, L.btn_close, "x", 12.0f * ui_s, subtle_btn, th->muted_rgba, th->border_rgba,
+                     app->hover_hit.kind == FARI_HIT_BTN_CLOSE);
+
+    /* Multiline wrapped text area */
+    push_fill(d, L.text_area, 9.0f, th->surface_rgba, 0U);
+    uint32_t ed_border = (app->editor != NULL && ush_text_area_is_focused(app->editor))
+                             ? blend_alpha(th->accent_rgba, 180U)
+                             : th->border_rgba;
+    push_border(d, L.text_area, 9.0f, 1.2f, ed_border, 0U);
+
+    if (app->editor != NULL) {
+        uint16_t clip_id = push_clip(d, L.text_inner);
+        float s = d->scale;
+        ush_text_measure_umber_ctx mctx = {0};
+        ush_text_area_ops ops = build_editor_ops(app, &mctx);
+        float inner_w_px = L.text_inner.w * s;
+        float inner_h_px = L.text_inner.h * s;
+        ush_text_area_ensure_layout(app->editor, inner_w_px, &ops);
+
+        ush_text_view tv = ush_text_area_text(app->editor);
+        if (tv.len == 0U) {
+            push_text(d, app->graphics, L.text_inner, "Type or paste text to speak... (Ctrl+Enter)", 12.5f * ui_s,
+                      400, th->muted_rgba, clip_id, false, false);
+        } else {
+            /* Selection highlights */
+            if (ush_text_area_has_selection(app->editor)) {
+                ush_rect sel_rects[32];
+                size_t sc = ush_text_area_selection_rects(app->editor, inner_w_px, inner_h_px, &ops, sel_rects, 32U);
+                uint32_t sel_col = blend_alpha(th->accent_rgba, 96U);
+                for (size_t i = 0U; i < sc && d->count < (uint32_t)MAX_DRAW_CMDS; ++i) {
+                    d->cmds[d->count++] = (umber_command){
+                        .kind = UMBER_FILL,
+                        .clip = clip_id,
+                        .x = L.text_inner.x * s + sel_rects[i].x,
+                        .y = L.text_inner.y * s + sel_rects[i].y,
+                        .w = sel_rects[i].width,
+                        .h = sel_rects[i].height,
+                        .radii = {2.0f * s, 2.0f * s, 2.0f * s, 2.0f * s},
+                        .colour = sel_col,
+                    };
+                }
+            }
+
+            /* Wrapped text lines */
+            float scroll_y = ush_text_area_scroll_y(app->editor);
+            size_t lcount = ush_text_area_line_count(app->editor);
+            for (size_t i = 0U; i < lcount && d->count < (uint32_t)MAX_DRAW_CMDS; ++i) {
+                ush_text_area_line line = {0};
+                if (!ush_text_area_line_at(app->editor, i, &line)) {
+                    continue;
+                }
+                float ly = line.y - scroll_y;
+                if (ly + line.height < 0.0f || ly > inner_h_px) {
+                    continue;
+                }
+                size_t llen = (line.byte_end > line.byte_start) ? (line.byte_end - line.byte_start) : 0U;
+                if (llen == 0U || line.byte_end > tv.len) {
+                    continue;
+                }
+                const char *owned = arena_copy(d, tv.data + line.byte_start, llen);
+                if (owned == NULL) {
+                    break;
+                }
+                d->cmds[d->count++] = (umber_command){
+                    .kind = UMBER_TEXT,
+                    .clip = clip_id,
+                    .x = L.text_inner.x * s,
+                    .y = L.text_inner.y * s + ly,
+                    .w = inner_w_px,
+                    .h = line.height + 2.0f,
+                    .colour = th->text_rgba,
+                    .p = {mctx.size, 400.0f, 1.0f, 0.0f},
+                    .ref = USH_FONT_FAMILY_SANS,
+                    .length = (uint32_t)llen,
+                    .text = owned,
+                };
+            }
+        }
+
+        /* Caret */
+        if (ush_text_area_is_focused(app->editor)) {
+            ush_rect cr = {0};
+            if (ush_text_area_caret_rect(app->editor, inner_w_px, &ops, &cr) &&
+                d->count < (uint32_t)MAX_DRAW_CMDS) {
+                d->cmds[d->count++] = (umber_command){
+                    .kind = UMBER_FILL,
+                    .clip = clip_id,
+                    .x = L.text_inner.x * s + cr.x,
+                    .y = L.text_inner.y * s + cr.y,
+                    .w = fmaxf(1.5f * s, 2.0f),
+                    .h = fmaxf(cr.height, mctx.size * 1.15f),
+                    .colour = th->accent_rgba,
+                };
+            }
+        }
+    }
+
+    /* Two one-shot knobs: (1) Model / Setup selector, (2) Prep toggle */
+    const fari_route_item *sel = current_route_item(app);
+    char route_pill_text[160] = "local:kokoro  local  free";
+    if (sel != NULL) {
+        char price_buf[32];
+        fari_catalog_format_price(sel, price_buf, sizeof price_buf);
+        snprintf(route_pill_text, sizeof route_pill_text, "%s%s  [%s  %s]", sel->is_setup ? "setup:" : "", sel->label,
+                 sel->badge[0] != '\0' ? sel->badge : "route", price_buf);
+    }
+    push_fill(d, L.route_picker, 7.0f,
+              app->hover_hit.kind == FARI_HIT_ROUTE_PICKER ? blend_alpha(th->surface_rgba, 255U) : subtle_btn, 0U);
+    push_border(d, L.route_picker, 7.0f, 1.0f, app->dropdown_open ? th->accent_rgba : th->border_rgba, 0U);
+    fari_rect rp_inner = {L.route_picker.x + 8.0f, L.route_picker.y, fmaxf(10.0f, L.route_picker.w - 16.0f),
+                          L.route_picker.h};
+    push_text(d, app->graphics, rp_inner, route_pill_text, 11.2f * ui_s, 500, th->text_rgba, 0U, false, true);
+
+    char prep_label[48];
+    if (app->prep_enabled) {
+        snprintf(prep_label, sizeof prep_label, "Prep: %s",
+                 app->catalog.prep_on_backend[0] != '\0' ? app->catalog.prep_on_backend : "On");
+    } else {
+        snprintf(prep_label, sizeof prep_label, "Prep: Off");
+    }
+    uint32_t prep_fill = app->prep_enabled ? blend_alpha(th->accent_rgba, 55U) : subtle_btn;
+    uint32_t prep_border = app->prep_enabled ? blend_alpha(th->accent_rgba, 200U) : th->border_rgba;
+    draw_pill_button(d, app->graphics, L.prep_toggle, prep_label, 11.2f * ui_s, prep_fill, th->text_rgba, prep_border,
+                     app->hover_hit.kind == FARI_HIT_PREP_TOGGLE);
+
+    /* Action buttons: Speak, Region, Scroll */
+    draw_pill_button(d, app->graphics, L.btn_speak, "Speak", 12.2f * ui_s, th->accent_rgba, accent_btn_fg, 0U,
+                     app->hover_hit.kind == FARI_HIT_BTN_SPEAK);
+    draw_pill_button(d, app->graphics, L.btn_region, "Region", 11.8f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
+                     app->hover_hit.kind == FARI_HIT_BTN_REGION);
+    draw_pill_button(d, app->graphics, L.btn_scroll, "Scroll", 11.8f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
+                     app->hover_hit.kind == FARI_HIT_BTN_SCROLL);
+
+    /* Inline route/setup selector popover when expanded */
+    if (app->dropdown_open && L.dropdown_visible_count > 0U) {
+        push_fill(d, L.dropdown_panel, 9.0f, blend_alpha(th->bg_rgba, 250U), 0U);
+        push_border(d, L.dropdown_panel, 9.0f, 1.2f, th->accent_rgba, 0U);
+        for (uint32_t i = 0U; i < L.dropdown_visible_count; ++i) {
+            size_t idx = app->dropdown_scroll + (size_t)i;
+            if (idx >= app->catalog.count) {
+                break;
+            }
+            const fari_route_item *it = &app->catalog.items[idx];
+            bool is_sel = (idx == app->selected_idx);
+            bool is_hov = (app->hover_hit.kind == FARI_HIT_ROUTE_ITEM && app->hover_hit.item_index == (int32_t)i);
+            if (is_sel || is_hov) {
+                push_fill(d, L.dropdown_items[i], 5.0f,
+                          is_sel ? blend_alpha(th->accent_rgba, 72U) : subtle_btn, 0U);
+            }
+            char price_buf[32];
+            char row_label[160];
+            fari_catalog_format_price(it, price_buf, sizeof price_buf);
+            snprintf(row_label, sizeof row_label, "%s%s  [%s  %s]", it->is_setup ? "setup:" : "", it->label,
+                     it->badge[0] != '\0' ? it->badge : "route", price_buf);
+            fari_rect tx = {L.dropdown_items[i].x + 6.0f, L.dropdown_items[i].y,
+                            fmaxf(12.0f, L.dropdown_items[i].w - 12.0f), L.dropdown_items[i].h};
+            push_text(d, app->graphics, tx, row_label, 11.0f * ui_s, is_sel ? 600 : 400, th->text_rgba, 0U, false,
+                      true);
+        }
+    }
+}
+
+static void format_timecode(double secs, char *out, size_t cap) {
+    if (secs < 0.0 || !isfinite(secs)) {
+        secs = 0.0;
+    }
+    int total = (int)floor(secs + 0.5);
+    snprintf(out, cap, "%d:%02d", total / 60, total % 60);
+}
+
+static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
+    const player_appearance *th = &app->theme;
+    float ui_s = (th->scale >= 0.80f && th->scale <= 1.35f) ? th->scale : 1.0f;
+    fari_playback_layout L = fari_layout_playback(w, h);
+
+    /* 20 ms peak waveform scrubber */
+    float peaks[MAX_WAVE_BINS];
+    size_t bins = app->has_audio ? pcm_stream_copy_peaks(&app->stream, peaks, 56U) : 0U;
+    double buffered = app->has_audio ? pcm_stream_buffered_seconds(&app->stream) : 0.0;
+    double progress = (buffered > 0.0) ? (app->time_pos / buffered) : 0.0;
+    if (progress < 0.0) {
+        progress = 0.0;
+    }
+    if (progress > 1.0) {
+        progress = 1.0;
+    }
+
+    push_fill(d, L.waveform, 5.0f, th->dark_theme ? 0x18FFFFFFU : 0x121E1D26U, 0U);
+    if (bins > 0U) {
+        float step = L.waveform.w / (float)bins;
+        float bar_w = (step > 2.6f) ? (step - 1.2f) : fmaxf(1.0f, step * 0.8f);
+        float mid_y = L.waveform.y + L.waveform.h * 0.5f;
+        float max_bh = fmaxf(4.0f, L.waveform.h - 4.0f);
+        uint32_t unplayed_col = th->dark_theme ? 0x55FFFFFFU : 0x441E1D26U;
+        for (size_t i = 0U; i < bins; ++i) {
+            float bh = (0.14f + 0.86f * peaks[i]) * max_bh;
+            bool played = ((double)i / (double)bins) <= progress;
+            fari_rect bar = {L.waveform.x + (float)i * step, mid_y - bh * 0.5f, bar_w, bh};
+            push_fill(d, bar, 1.5f, played ? th->accent_rgba : unplayed_col, 0U);
+        }
+    }
+
+    char pos_s[24];
+    char dur_s[24];
+    char tc[56];
+    format_timecode(app->time_pos, pos_s, sizeof pos_s);
+    format_timecode(buffered, dur_s, sizeof dur_s);
+    snprintf(tc, sizeof tc, "%s/%s", pos_s, dur_s);
+    push_text(d, app->graphics, L.time_label, tc, 10.5f * ui_s, 500, th->muted_rgba, 0U, true, true);
+
+    /* Compact transport buttons */
+    uint32_t subtle_btn = th->dark_theme ? 0x24FFFFFFU : 0x181E1D26U;
+    uint32_t play_fill = app->paused ? subtle_btn : th->accent_rgba;
+    uint32_t play_fg = app->paused ? th->text_rgba : accent_text_colour(th);
+    char speed_buf[24];
+    snprintf(speed_buf, sizeof speed_buf, "%.2gx", app->speed);
+
+    draw_pill_button(d, app->graphics, L.btn_play_pause, app->paused ? "Play" : "||", 10.5f * ui_s, play_fill, play_fg,
+                     0U, app->hover_hit.kind == FARI_HIT_BTN_PLAY_PAUSE);
+    draw_pill_button(d, app->graphics, L.btn_seek_back, "-10", 10.0f * ui_s, subtle_btn, th->text_rgba, 0U,
+                     app->hover_hit.kind == FARI_HIT_BTN_SEEK_BACK);
+    draw_pill_button(d, app->graphics, L.btn_seek_fwd, "+10", 10.0f * ui_s, subtle_btn, th->text_rgba, 0U,
+                     app->hover_hit.kind == FARI_HIT_BTN_SEEK_FWD);
+    draw_pill_button(d, app->graphics, L.btn_speed, speed_buf, 10.0f * ui_s, subtle_btn, th->text_rgba, 0U,
+                     app->hover_hit.kind == FARI_HIT_BTN_SPEED);
+    draw_pill_button(d, app->graphics, L.btn_replay, "R", 10.0f * ui_s, subtle_btn, th->text_rgba, 0U,
+                     app->hover_hit.kind == FARI_HIT_BTN_REPLAY);
+    draw_pill_button(d, app->graphics, L.btn_compose, "+", 11.5f * ui_s, subtle_btn, th->accent_rgba, 0U,
+                     app->hover_hit.kind == FARI_HIT_BTN_COMPOSE);
+    draw_pill_button(d, app->graphics, L.btn_close, "x", 10.5f * ui_s, subtle_btn, th->muted_rgba, 0U,
+                     app->hover_hit.kind == FARI_HIT_BTN_CLOSE);
+}
+
+static void draw_slider_row(draw_ctx *d, umber *g, const player_appearance *th, fari_rect track, float label_x,
+                            const char *label, const char *readout, float frac, float font_px) {
+    fari_rect lbl = {label_x, track.y, 64.0f, track.h};
+    push_text(d, g, lbl, label, font_px, 500, th->muted_rgba, 0U, false, true);
+
+    float cy = track.y + track.h * 0.5f;
+    fari_rect bg_bar = {track.x, cy - 3.0f, track.w, 6.0f};
+    push_fill(d, bg_bar, 3.0f, th->dark_theme ? 0x30FFFFFFU : 0x261E1D26U, 0U);
+    float fill_w = track.w * frac;
+    if (fill_w > 1.0f) {
+        fari_rect fg_bar = {track.x, cy - 3.0f, fill_w, 6.0f};
+        push_fill(d, fg_bar, 3.0f, th->accent_rgba, 0U);
+    }
+    fari_rect knob = {track.x + fill_w - 6.0f, cy - 6.0f, 12.0f, 12.0f};
+    push_fill(d, knob, 6.0f, th->text_rgba, 0U);
+    push_border(d, knob, 6.0f, 1.2f, th->accent_rgba, 0U);
+
+    fari_rect val_box = {track.x + track.w + 6.0f, track.y, 44.0f, track.h};
+    push_text(d, g, val_box, readout, font_px, 500, th->text_rgba, 0U, false, true);
+}
+
+static void draw_customize_ui(player_app *app, draw_ctx *d, float w, float h) {
+    const player_appearance *th = &app->theme;
+    float ui_s = (th->scale >= 0.80f && th->scale <= 1.35f) ? th->scale : 1.0f;
+    fari_customize_layout L = fari_layout_customize(w, h, app->has_prev_mode);
+    uint32_t subtle_btn = th->dark_theme ? 0x24FFFFFFU : 0x181E1D26U;
+
+    fari_rect title = {L.header.x, L.header.y, 140.0f, L.header.h};
+    push_text(d, app->graphics, title, "Appearance", 13.0f * ui_s, 600, th->text_rgba, 0U, false, true);
+    if (app->has_prev_mode) {
+        draw_pill_button(d, app->graphics, L.btn_back, "Back", 11.0f * ui_s, subtle_btn, th->text_rgba, th->border_rgba,
+                         app->hover_hit.kind == FARI_HIT_BTN_BACK);
+    }
+    draw_pill_button(d, app->graphics, L.btn_close, "x", 12.0f * ui_s, subtle_btn, th->muted_rgba, th->border_rgba,
+                     app->hover_hit.kind == FARI_HIT_BTN_CLOSE);
+
+    /* Presets */
+    uint32_t active_preset = player_appearance_preset_index(th);
+    for (uint32_t i = 0U; i < (uint32_t)FARI_PRESET_COUNT; ++i) {
+        bool selected = (i == active_preset);
+        bool hovered = (app->hover_hit.kind == FARI_HIT_PRESET && app->hover_hit.item_index == (int32_t)i);
+        draw_pill_button(d, app->graphics, L.presets[i], player_appearance_preset_label(i), 11.2f * ui_s,
+                         selected ? th->accent_rgba : subtle_btn, selected ? accent_text_colour(th) : th->text_rgba,
+                         selected ? 0U : th->border_rgba, hovered);
+    }
+
+    /* Accent swatches */
+    fari_rect acc_lbl = {L.header.x, L.accents[0].y, 64.0f, L.accents[0].h};
+    push_text(d, app->graphics, acc_lbl, "Accent", 11.5f * ui_s, 500, th->muted_rgba, 0U, false, true);
+    for (uint32_t i = 0U; i < (uint32_t)FARI_ACCENT_COUNT; ++i) {
+        uint32_t sw_col = player_appearance_accent_swatch(i);
+        float rad = L.accents[i].w * 0.5f;
+        push_fill(d, L.accents[i], rad, sw_col, 0U);
+        if (i == th->accent_index) {
+            push_border(d, L.accents[i], rad, 2.2f, th->text_rgba, 0U);
+        }
+    }
+
+    /* Sliders: Opacity, Scale, Corner Radius */
+    char op_buf[16];
+    char sc_buf[16];
+    char rd_buf[16];
+    snprintf(op_buf, sizeof op_buf, "%d%%", (int)lroundf(th->opacity * 100.0f));
+    snprintf(sc_buf, sizeof sc_buf, "%.2fx", th->scale);
+    snprintf(rd_buf, sizeof rd_buf, "%dpx", (int)lroundf(th->corner_radius));
+
+    float op_frac = (th->opacity - 0.65f) / 0.35f;
+    float sc_frac = (th->scale - 0.85f) / 0.35f;
+    float rd_frac = (th->corner_radius - 6.0f) / 20.0f;
+    if (op_frac < 0.0f) {
+        op_frac = 0.0f;
+    } else if (op_frac > 1.0f) {
+        op_frac = 1.0f;
+    }
+    if (sc_frac < 0.0f) {
+        sc_frac = 0.0f;
+    } else if (sc_frac > 1.0f) {
+        sc_frac = 1.0f;
+    }
+    if (rd_frac < 0.0f) {
+        rd_frac = 0.0f;
+    } else if (rd_frac > 1.0f) {
+        rd_frac = 1.0f;
+    }
+
+    draw_slider_row(d, app->graphics, th, L.slider_opacity, L.header.x, "Opacity", op_buf, op_frac, 11.5f * ui_s);
+    draw_slider_row(d, app->graphics, th, L.slider_scale, L.header.x, "Scale", sc_buf, sc_frac, 11.5f * ui_s);
+    draw_slider_row(d, app->graphics, th, L.slider_radius, L.header.x, "Radius", rd_buf, rd_frac, 11.5f * ui_s);
 }
 
 static bool open_overlay_ui(player_app *app) {
@@ -372,24 +1852,53 @@ static bool open_overlay_ui(player_app *app) {
     if (app->backend == NULL) {
         return false;
     }
-    app->graphics = umber_open(app->backend, NULL, 0, why, sizeof why);
+
+    ush_font_discover_config fcfg = {
+        .sans_family = "sans-serif",
+        .mono_family = "monospace",
+        .group = 0,
+    };
+    if (ush_fonts_discover(&fcfg, &app->fonts) == USH_OK && app->fonts.count > 0U) {
+        app->fonts_loaded = true;
+        app->graphics = umber_open(app->backend, app->fonts.faces, (int)app->fonts.count, why, sizeof why);
+    }
+    if (app->graphics == NULL) {
+        app->graphics = umber_open(app->backend, NULL, 0, why, sizeof why);
+    }
     if (app->graphics == NULL) {
         return false;
     }
+
+    app->clip_ops = ush_layer_clipboard_ops();
     ush_layer_set_pointer_callback(app->layer, on_overlay_pointer, app);
+    ush_layer_set_keyboard_callback(app->layer, on_overlay_key, app);
+
+    restore_ui_state_for_output(app);
+
     ush_layer_surface_config scfg = ush_layer_surface_config_default();
     scfg.namespace_name = "fari-ui";
     scfg.plane = USH_LAYER_OVERLAY;
-    scfg.anchor = USH_LAYER_ANCHOR_BOTTOM;
-    scfg.margins.bottom = app->theme.bottom_margin;
-    scfg.width = app->theme.width;
-    scfg.height = app->theme.height;
-    scfg.keyboard = USH_LAYER_KEYBOARD_NONE;
+    scfg.anchor = USH_LAYER_ANCHOR_TOP | USH_LAYER_ANCHOR_LEFT;
+    scfg.margins.left = app->geom.margin_left;
+    scfg.margins.top = app->geom.margin_top;
+    scfg.width = app->geom.width;
+    scfg.height = app->geom.height;
+    scfg.keyboard = fari_mode_wants_keyboard(app->mode) ? USH_LAYER_KEYBOARD_ON_DEMAND : USH_LAYER_KEYBOARD_NONE;
     scfg.input_mode = USH_LAYER_INPUT_FULL;
     if (ush_layer_surface_open(app->layer, &scfg, &app->surface) != USH_OK) {
         return false;
     }
-    ush_layer_roundtrip(app->layer);
+    (void)ush_layer_roundtrip(app->layer);
+
+    /* Re-clamp once the compositor reports actual wl_output geometry. */
+    uint32_t prev_ow = app->output_w;
+    uint32_t prev_oh = app->output_h;
+    refresh_output_metrics(app);
+    if (app->output_w != prev_ow || app->output_h != prev_oh) {
+        restore_ui_state_for_output(app);
+        apply_surface_geometry(app, true);
+    }
+    app->needs_redraw = true;
     return true;
 }
 
@@ -397,102 +1906,98 @@ static void draw_overlay_frame(player_app *app) {
     if (app->surface == NULL || !ush_layer_surface_is_configured(app->surface)) {
         return;
     }
+
+    /* Apply coalesced drag delta once per compositor frame to avoid surface-local oscillation. */
+    if (app->active_action == ACTION_DRAG_SURFACE && app->drag_dirty &&
+        !ush_layer_surface_frame_pending(app->surface)) {
+        refresh_output_metrics(app);
+        int32_t dx = (int32_t)llround(app->pointer_x - app->grab_local_x);
+        int32_t dy = (int32_t)llround(app->pointer_y - app->grab_local_y);
+        if (dx != 0 || dy != 0) {
+            fari_geom next = app->geom;
+            next.margin_left += dx;
+            next.margin_top += dy;
+            app->geom = fari_clamp_geometry(app->mode, next, app->output_w, app->output_h);
+            (void)ush_layer_surface_request_frame(app->surface);
+            apply_surface_geometry(app, true);
+        }
+        app->drag_dirty = false;
+    }
+
+    /* Advance eased morph animation with strict per-frame viewport clamping. */
+    if (app->morph.active) {
+        refresh_output_metrics(app);
+        fari_geom sampled = fari_morph_sample(&app->morph, app->mode, mono_ms(), app->output_w, app->output_h);
+        if (sampled.margin_left != app->geom.margin_left || sampled.margin_top != app->geom.margin_top ||
+            sampled.width != app->geom.width || sampled.height != app->geom.height) {
+            app->geom = sampled;
+            apply_surface_geometry(app, true);
+        }
+        app->needs_redraw = true;
+    }
+
     uint32_t scale = ush_layer_surface_scale_num(app->surface);
+    uint32_t log_w = app->geom.width;
+    uint32_t log_h = app->geom.height;
+    uint32_t srv_w = 0U;
+    uint32_t srv_h = 0U;
+    ush_layer_surface_logical_size(app->surface, &srv_w, &srv_h);
+    if (srv_w > 0U && srv_h > 0U) {
+        log_w = srv_w;
+        log_h = srv_h;
+    }
+
     if (app->target == NULL) {
         if (ush_layer_surface_open_umber_target(app->surface, app->backend, true, false, scale, &app->target) !=
             USH_OK) {
             return;
         }
-    } else if (scale != app->drawn_scale) {
+        app->drawn_scale = scale;
+        app->drawn_w = log_w;
+        app->drawn_h = log_h;
+    } else if (scale != app->drawn_scale || log_w != app->drawn_w || log_h != app->drawn_h) {
         (void)ush_layer_surface_resize_umber_target(app->surface, app->target, scale);
-    }
-    app->drawn_scale = scale;
-
-    float s = (float)scale / (float)USH_LAYER_SCALE_UNIT;
-    float w = (float)app->theme.width * s;
-    float h = (float)app->theme.height * s;
-    float r = app->theme.corner_radius * s;
-
-    umber_command cmds[MAX_DRAW_CMDS];
-    uint32_t n = 0;
-
-    /* Pill card background + rim border. */
-    cmds[n++] = (umber_command){
-        .kind = UMBER_FILL,
-        .x = 0.0f,
-        .y = 0.0f,
-        .w = w,
-        .h = h,
-        .radii = {r, r, r, r},
-        .colour = app->theme.bg_rgba,
-    };
-    cmds[n++] = (umber_command){
-        .kind = UMBER_BORDER,
-        .x = 0.0f,
-        .y = 0.0f,
-        .w = w,
-        .h = h,
-        .radii = {r, r, r, r},
-        .colour = 0x44FFFFFFU,
-        .p = {1.5f * s, 0.0f, 0.0f, 0.0f},
-    };
-
-    /* 20 ms peak waveform bars with played vs buffered accent tint. */
-    float peaks[MAX_WAVE_BINS];
-    size_t bins = pcm_stream_copy_peaks(&app->stream, peaks, 64U);
-    double buffered = pcm_stream_buffered_seconds(&app->stream);
-    double progress = (buffered > 0.0) ? (app->time_pos / buffered) : 0.0;
-    if (progress < 0.0) {
-        progress = 0.0;
-    }
-    if (progress > 1.0) {
-        progress = 1.0;
-    }
-    float wx = 16.0f * s;
-    float ww = w - 32.0f * s;
-    float wy_mid = h * 0.34f;
-    float max_bh = h * 0.42f;
-    if (bins > 0U) {
-        float step = ww / (float)bins;
-        float bar_w = (step > 3.0f * s) ? (step - 1.5f * s) : step;
-        for (size_t i = 0; i < bins && n + 1U < MAX_DRAW_CMDS; ++i) {
-            float bh = (0.12f + 0.88f * peaks[i]) * max_bh;
-            bool played = ((double)i / (double)bins) <= progress;
-            cmds[n++] = (umber_command){
-                .kind = UMBER_FILL,
-                .x = wx + (float)i * step,
-                .y = wy_mid - bh * 0.5f,
-                .w = bar_w,
-                .h = bh,
-                .radii = {2.0f * s, 2.0f * s, 2.0f * s, 2.0f * s},
-                .colour = played ? app->theme.accent_rgba : 0x55FFFFFFU,
-            };
-        }
+        app->drawn_scale = scale;
+        app->drawn_w = log_w;
+        app->drawn_h = log_h;
     }
 
-    /* 6 clickable toolbar pill buttons along bottom strip. */
-    float ty = h * 0.64f;
-    float th = h * 0.24f;
-    float bw = (ww - 5.0f * 6.0f * s) / 6.0f;
-    for (int i = 0; i < 6 && n + 1U < MAX_DRAW_CMDS; ++i) {
-        uint32_t col = (i == 0 && !app->paused) ? app->theme.accent_rgba : 0x33FFFFFFU;
-        cmds[n++] = (umber_command){
-            .kind = UMBER_FILL,
-            .x = wx + (float)i * (bw + 6.0f * s),
-            .y = ty,
-            .w = bw,
-            .h = th,
-            .radii = {6.0f * s, 6.0f * s, 6.0f * s, 6.0f * s},
-            .colour = col,
-        };
+    draw_ctx d = {.scale = (float)scale / (float)USH_LAYER_SCALE_UNIT};
+    float w = (float)log_w;
+    float h = (float)log_h;
+    float rad = app->theme.corner_radius;
+    if (rad > h * 0.45f) {
+        rad = h * 0.45f;
+    }
+
+    /* Card backdrop + subtle border */
+    fari_rect card = {0.0f, 0.0f, w, h};
+    push_fill(&d, card, rad, player_appearance_bg_with_opacity(&app->theme), 0U);
+    push_border(&d, card, rad, 1.25f, app->theme.border_rgba, 0U);
+
+    if (app->mode == FARI_MODE_COMPOSE) {
+        draw_compose_ui(app, &d, w, h);
+    } else if (app->mode == FARI_MODE_PLAYBACK) {
+        draw_playback_ui(app, &d, w, h);
+    } else if (app->mode == FARI_MODE_CUSTOMIZE) {
+        draw_customize_ui(app, &d, w, h);
+    }
+
+    /* Subtle corner resize grip indicator in Compose & Customize */
+    if (fari_mode_is_resizable(app->mode)) {
+        fari_rect grip = {w - 9.0f, h - 9.0f, 4.0f, 4.0f};
+        push_fill(&d, grip, 2.0f, blend_alpha(app->theme.muted_rgba, 110U), 0U);
     }
 
     umber_frame frame = {
-        .commands = cmds,
-        .count = n,
+        .commands = d.cmds,
+        .count = d.count,
+        .clips = (d.clip_count > 0U) ? d.clips : NULL,
+        .clip_count = d.clip_count,
         .clear = 0x00000000U,
     };
     (void)umber_draw(app->graphics, app->target, &frame, NULL);
+    app->needs_redraw = false;
 }
 
 static void close_overlay_ui(player_app *app) {
@@ -506,6 +2011,124 @@ static void close_overlay_ui(player_app *app) {
     app->backend = NULL;
     ush_layer_close(app->layer);
     app->layer = NULL;
+    if (app->fonts_loaded) {
+        ush_font_set_deinit(&app->fonts);
+        app->fonts_loaded = false;
+    }
+}
+
+static int run_headless_self_check(player_app *app) {
+    load_app_catalog(app);
+    fari_ui_state_load(&app->state_store);
+
+    ush_font_discover_config fcfg = {
+        .sans_family = "sans-serif",
+        .mono_family = "monospace",
+        .group = 0,
+    };
+    ush_font_set fset = {0};
+    size_t font_count = 0U;
+    if (ush_fonts_discover(&fcfg, &fset) == USH_OK) {
+        font_count = fset.count;
+        ush_font_set_deinit(&fset);
+    }
+
+    ush_text_area *ta = NULL;
+    if (ush_text_area_open(&ta) != USH_OK || ta == NULL) {
+        fprintf(stderr, "fari-ui: ush_text_area_open failed\n");
+        return 1;
+    }
+    bool changed = false;
+    (void)ush_text_area_insert_utf8(ta, "headless check", 14U, 0U, 360.0f, 120.0f, NULL, &changed);
+    ush_text_area_close(ta);
+
+    fari_geom pill_1080 = fari_default_geometry(FARI_MODE_PLAYBACK, 1920U, 1080U);
+    fari_geom compose_1080 = fari_default_geometry(FARI_MODE_COMPOSE, 1920U, 1080U);
+    fari_geom custom_1080 = fari_default_geometry(FARI_MODE_CUSTOMIZE, 1920U, 1080U);
+    fari_geom compose_tiny = fari_clamp_geometry(FARI_MODE_COMPOSE,
+                                                 (fari_geom){.margin_left = -50, .margin_top = 999, .width = 900U, .height = 800U},
+                                                 400U, 300U);
+
+    const fari_route_item *sel = current_route_item(app);
+    printf("{\"ok\": true, \"routes\": %zu, \"selected\": \"%s\", \"fonts\": %zu, "
+           "\"theme\": {\"preset\": \"%s\", \"opacity\": %.2f, \"scale\": %.2f, \"radius\": %.1f}, "
+           "\"geometry\": {"
+           "\"playback_1080p\": [%d, %d, %u, %u], "
+           "\"compose_1080p\": [%d, %d, %u, %u], "
+           "\"customize_1080p\": [%d, %d, %u, %u], "
+           "\"compose_400x300_clamped\": [%d, %d, %u, %u]"
+           "}}\n",
+           app->catalog.count, (sel != NULL) ? sel->id : "local:kokoro", font_count, app->theme.preset,
+           app->theme.opacity, app->theme.scale, app->theme.corner_radius, pill_1080.margin_left, pill_1080.margin_top,
+           pill_1080.width, pill_1080.height, compose_1080.margin_left, compose_1080.margin_top, compose_1080.width,
+           compose_1080.height, custom_1080.margin_left, custom_1080.margin_top, custom_1080.width,
+           custom_1080.height, compose_tiny.margin_left, compose_tiny.margin_top, compose_tiny.width,
+           compose_tiny.height);
+    return 0;
+}
+
+static bool init_playback_pipeline(player_app *app, const char *audio_device) {
+    uint32_t rate = 24000U;
+    uint16_t ch = 1U;
+    uint16_t width = 2U;
+    if (!pcm_stream_read_header_fd(STDIN_FILENO, &rate, &ch, &width, NULL)) {
+        fprintf(stderr, "fari-ui: missing or invalid FARIPCM1 header on stdin\n");
+        return false;
+    }
+    if (!pcm_stream_init(&app->stream, rate, ch, width, (size_t)FARI_PCM_DEFAULT_CAP_BYTES)) {
+        return false;
+    }
+    app->has_audio = true;
+
+    if (pthread_create(&app->pump_thread, NULL, pump_thread_main, &app->stream) != 0) {
+        pcm_stream_deinit(&app->stream);
+        app->has_audio = false;
+        return false;
+    }
+    app->pump_running = true;
+
+    app->mpv = mpv_create();
+    if (app->mpv == NULL) {
+        pcm_stream_cancel(&app->stream);
+        pthread_join(app->pump_thread, NULL);
+        app->pump_running = false;
+        pcm_stream_deinit(&app->stream);
+        app->has_audio = false;
+        return false;
+    }
+
+    char rate_str[32];
+    char speed_str[32];
+    snprintf(rate_str, sizeof rate_str, "%u", rate);
+    snprintf(speed_str, sizeof speed_str, "%.3f", app->speed);
+
+    mpv_set_option_string(app->mpv, "terminal", "no");
+    mpv_set_option_string(app->mpv, "video", "no");
+    mpv_set_option_string(app->mpv, "demuxer", "rawaudio");
+    mpv_set_option_string(app->mpv, "demuxer-rawaudio-format", "s16le");
+    mpv_set_option_string(app->mpv, "demuxer-rawaudio-channels", "1");
+    mpv_set_option_string(app->mpv, "demuxer-rawaudio-rate", rate_str);
+    mpv_set_option_string(app->mpv, "audio-pitch-correction", "yes");
+    mpv_set_option_string(app->mpv, "speed", speed_str);
+    mpv_set_option_string(app->mpv, "keep-open", (app->linger_forever || app->linger_seconds > 0.0) ? "yes" : "no");
+    if (audio_device != NULL) {
+        mpv_set_option_string(app->mpv, "ao", audio_device);
+    }
+
+    if (mpv_initialize(app->mpv) < 0 || mpv_stream_cb_add_ro(app->mpv, "faripcm", &app->stream, cb_open) < 0) {
+        mpv_terminate_destroy(app->mpv);
+        app->mpv = NULL;
+        pcm_stream_cancel(&app->stream);
+        pthread_join(app->pump_thread, NULL);
+        app->pump_running = false;
+        pcm_stream_deinit(&app->stream);
+        app->has_audio = false;
+        return false;
+    }
+
+    const char *load_cmd[] = {"loadfile", "faripcm://live", NULL};
+    mpv_command(app->mpv, load_cmd);
+    return true;
 }
 
 int main(int argc, char **argv) {
@@ -515,18 +2138,39 @@ int main(int argc, char **argv) {
         .linger_seconds = 600.0,
         .speed = 1.0,
         .theme = player_appearance_default(),
+        .mode = FARI_MODE_PLAYBACK,
+        .output_w = FARI_DEFAULT_OUTPUT_W,
+        .output_h = FARI_DEFAULT_OUTPUT_H,
+        .needs_redraw = true,
     };
     const char *audio_device = NULL;
-    player_appearance_load(&app.theme);
+    bool check_headless = false;
+    bool explicit_mode = false;
+
+    (void)player_appearance_load(&app.theme);
     app.speed = player_load_saved_speed(1.0);
 
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--control-socket") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+            const char *m = argv[++i];
+            explicit_mode = true;
+            if (strcmp(m, "open") == 0 || strcmp(m, "compose") == 0) {
+                app.mode = FARI_MODE_COMPOSE;
+            } else if (strcmp(m, "customize") == 0) {
+                app.mode = FARI_MODE_CUSTOMIZE;
+            } else if (strcmp(m, "playback") == 0) {
+                app.mode = FARI_MODE_PLAYBACK;
+            }
+        } else if (strcmp(argv[i], "--control-socket") == 0 && i + 1 < argc) {
             snprintf(app.ipc_path, sizeof app.ipc_path, "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--catalog-json") == 0 && i + 1 < argc) {
+            snprintf(app.catalog_json_path, sizeof app.catalog_json_path, "%s", argv[++i]);
         } else if (strcmp(argv[i], "--route") == 0 && i + 1 < argc) {
-            snprintf(app.route_label, sizeof app.route_label, "%s", argv[++i]);
+            snprintf(app.initial_route, sizeof app.initial_route, "%s", argv[++i]);
         } else if (strcmp(argv[i], "--setup") == 0 && i + 1 < argc) {
-            snprintf(app.setup_label, sizeof app.setup_label, "%s", argv[++i]);
+            snprintf(app.initial_setup, sizeof app.initial_setup, "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--prep") == 0 && i + 1 < argc) {
+            snprintf(app.initial_prep, sizeof app.initial_prep, "%s", argv[++i]);
         } else if (strcmp(argv[i], "--speed") == 0 && i + 1 < argc) {
             app.speed = strtod(argv[++i], NULL);
             app.explicit_speed = true;
@@ -545,66 +2189,47 @@ int main(int argc, char **argv) {
             app.overlay_mode = false;
         } else if (strcmp(argv[i], "--overlay") == 0 || strcmp(argv[i], "--window") == 0) {
             app.overlay_mode = true;
+        } else if (strcmp(argv[i], "--check-headless") == 0) {
+            check_headless = true;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("usage: fari-ui [--control-socket PATH] [--route R] [--setup S] [--speed RATE] [--linger "
-                 "SEC|never] [--overlay|--window|--no-window]");
+            puts("usage: fari-ui [--mode open|playback|customize] [--control-socket PATH] [--catalog-json PATH] "
+                 "[--route R] [--setup S] [--prep P] [--speed RATE] [--linger SEC|never] [--overlay|--no-window] "
+                 "[--check-headless]");
             return 0;
         }
+    }
+
+    if (check_headless) {
+        return run_headless_self_check(&app);
+    }
+
+    /* Default to Compose when launched directly on a TTY without --mode. */
+    if (!explicit_mode && isatty(STDIN_FILENO)) {
+        app.mode = FARI_MODE_COMPOSE;
     }
 
     signal(SIGTERM, on_stop_sig);
     signal(SIGINT, on_stop_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    uint32_t rate = 24000U;
-    uint16_t ch = 1U;
-    uint16_t width = 2U;
-    if (!pcm_stream_read_header_fd(STDIN_FILENO, &rate, &ch, &width, NULL)) {
-        fprintf(stderr, "fari-ui: missing or invalid FARIPCM1 header on stdin\n");
-        return 2;
-    }
-    if (!pcm_stream_init(&app.stream, rate, ch, width, (size_t)FARI_PCM_DEFAULT_CAP_BYTES)) {
-        return 2;
+    fari_ui_state_load(&app.state_store);
+    load_app_catalog(&app);
+
+    if (ush_text_area_open(&app.editor) == USH_OK && app.editor != NULL) {
+        ush_text_area_set_focused(app.editor, app.mode == FARI_MODE_COMPOSE, mono_ms());
     }
 
-    pthread_t pump_thread;
-    if (pthread_create(&pump_thread, NULL, pump_thread_main, &app.stream) != 0) {
-        pcm_stream_deinit(&app.stream);
-        return 2;
+    /* Predictive preloading in Compose mode: warm local Kokoro daemon asynchronously without delaying first paint. */
+    if (app.mode == FARI_MODE_COMPOSE) {
+        maybe_warm_kokoro_daemon(&app);
     }
 
-    app.mpv = mpv_create();
-    if (app.mpv == NULL) {
-        pcm_stream_cancel(&app.stream);
-        pthread_join(pump_thread, NULL);
-        pcm_stream_deinit(&app.stream);
-        return 2;
-    }
-
-    char rate_str[32];
-    char speed_str[32];
-    snprintf(rate_str, sizeof rate_str, "%u", rate);
-    snprintf(speed_str, sizeof speed_str, "%.3f", app.speed);
-
-    mpv_set_option_string(app.mpv, "terminal", "no");
-    mpv_set_option_string(app.mpv, "video", "no");
-    mpv_set_option_string(app.mpv, "demuxer", "rawaudio");
-    mpv_set_option_string(app.mpv, "demuxer-rawaudio-format", "s16le");
-    mpv_set_option_string(app.mpv, "demuxer-rawaudio-channels", "1");
-    mpv_set_option_string(app.mpv, "demuxer-rawaudio-rate", rate_str);
-    mpv_set_option_string(app.mpv, "audio-pitch-correction", "yes");
-    mpv_set_option_string(app.mpv, "speed", speed_str);
-    mpv_set_option_string(app.mpv, "keep-open", (app.linger_forever || app.linger_seconds > 0.0) ? "yes" : "no");
-    if (audio_device != NULL) {
-        mpv_set_option_string(app.mpv, "ao", audio_device);
-    }
-
-    if (mpv_initialize(app.mpv) < 0 || mpv_stream_cb_add_ro(app.mpv, "faripcm", &app.stream, cb_open) < 0) {
-        mpv_terminate_destroy(app.mpv);
-        pcm_stream_cancel(&app.stream);
-        pthread_join(pump_thread, NULL);
-        pcm_stream_deinit(&app.stream);
-        return 2;
+    /* Only initialize libmpv and stdin PCM reader in Playback mode (lazy/non-blocking for Compose/Customize). */
+    if (app.mode == FARI_MODE_PLAYBACK) {
+        if (!init_playback_pipeline(&app, audio_device)) {
+            ush_text_area_close(app.editor);
+            return 2;
+        }
     }
 
     if (app.ipc_path[0] != '\0') {
@@ -613,21 +2238,64 @@ int main(int argc, char **argv) {
     if (app.overlay_mode) {
         if (!open_overlay_ui(&app)) {
             close_overlay_ui(&app);
+            if (!app.has_audio && app.ipc_fd < 0) {
+                fprintf(stderr, "fari-ui: Wayland layer-shell overlay unavailable\n");
+                ush_text_area_close(app.editor);
+                return 1;
+            }
         }
     }
 
-    const char *load_cmd[] = {"loadfile", "faripcm://live", NULL};
-    mpv_command(app.mpv, load_cmd);
-
     while (!app.quit && !g_stop_signal) {
-        mpv_event *ev = mpv_wait_event(app.mpv, 0.03);
-        if (ev != NULL) {
-            if (ev->event_id == MPV_EVENT_SHUTDOWN) {
+        if (app.mpv != NULL) {
+            mpv_event *ev = mpv_wait_event(app.mpv, app.morph.active ? 0.008 : 0.025);
+            if (ev != NULL && ev->event_id == MPV_EVENT_SHUTDOWN) {
                 app.quit = true;
                 break;
             }
+            refresh_mpv_state(&app);
+        } else {
+            struct pollfd pfds[2];
+            nfds_t nfds = 0;
+            int wl_idx = -1;
+            int ipc_idx = -1;
+            bool prepared = false;
+
+            if (app.layer != NULL) {
+                (void)ush_layer_dispatch(app.layer);
+                (void)ush_layer_flush(app.layer);
+                if (ush_layer_prepare_read(app.layer) == USH_OK) {
+                    prepared = true;
+                    wl_idx = (int)nfds;
+                    pfds[nfds++] = (struct pollfd){.fd = ush_layer_display_fd(app.layer), .events = POLLIN};
+                }
+            }
+            if (app.ipc_fd >= 0) {
+                ipc_idx = (int)nfds;
+                pfds[nfds++] = (struct pollfd){.fd = app.ipc_fd, .events = POLLIN};
+            }
+
+            int timeout_ms = app.morph.active ? 8 : 30;
+            if (app.layer != NULL) {
+                int rep_ms = ush_layer_repeat_timeout_ms(app.layer, mono_ms());
+                if (rep_ms >= 0 && rep_ms < timeout_ms) {
+                    timeout_ms = rep_ms;
+                }
+            }
+            int pr = (nfds > 0U) ? poll(pfds, nfds, timeout_ms) : 0;
+            if (prepared) {
+                if (pr > 0 && wl_idx >= 0 && (pfds[wl_idx].revents & POLLIN) != 0) {
+                    (void)ush_layer_read_events(app.layer);
+                } else {
+                    ush_layer_cancel_read(app.layer);
+                }
+            }
+            if (app.layer != NULL) {
+                (void)ush_layer_dispatch(app.layer);
+                ush_layer_dispatch_repeat(app.layer, mono_ms());
+            }
+            (void)ipc_idx;
         }
-        refresh_mpv_state(&app);
 
         if (app.ipc_fd >= 0) {
             for (;;) {
@@ -640,7 +2308,7 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (app.layer != NULL) {
+        if (app.layer != NULL && app.mpv != NULL) {
             (void)ush_layer_dispatch(app.layer);
             (void)ush_layer_flush(app.layer);
             if (ush_layer_prepare_read(app.layer) == USH_OK) {
@@ -652,14 +2320,20 @@ int main(int argc, char **argv) {
                 }
             }
             (void)ush_layer_dispatch(app.layer);
-            if (app.surface != NULL && ush_layer_surface_is_closed(app.surface)) {
-                app.quit = true;
-                break;
-            }
+            ush_layer_dispatch_repeat(app.layer, mono_ms());
+        }
+
+        if (app.surface != NULL && ush_layer_surface_is_closed(app.surface)) {
+            persist_ui_state(&app);
+            app.quit = true;
+            break;
+        }
+
+        if (app.layer != NULL && (app.needs_redraw || app.morph.active || app.drag_dirty || app.has_audio)) {
             draw_overlay_frame(&app);
         }
 
-        if (app.eof_reached) {
+        if (app.has_audio && app.eof_reached) {
             if (!app.linger_forever && app.linger_seconds <= 0.0) {
                 app.quit = true;
                 break;
@@ -676,13 +2350,23 @@ int main(int argc, char **argv) {
     }
 
     close_overlay_ui(&app);
+    ush_text_area_close(app.editor);
+    app.editor = NULL;
     if (app.ipc_fd >= 0) {
         close(app.ipc_fd);
         unlink(app.ipc_path);
     }
-    pcm_stream_cancel(&app.stream);
-    mpv_terminate_destroy(app.mpv);
-    pthread_join(pump_thread, NULL);
-    pcm_stream_deinit(&app.stream);
+    if (app.has_audio) {
+        pcm_stream_cancel(&app.stream);
+        if (app.mpv != NULL) {
+            mpv_terminate_destroy(app.mpv);
+            app.mpv = NULL;
+        }
+        if (app.pump_running) {
+            pthread_join(app.pump_thread, NULL);
+            app.pump_running = false;
+        }
+        pcm_stream_deinit(&app.stream);
+    }
     return 0;
 }

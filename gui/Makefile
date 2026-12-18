@@ -19,20 +19,21 @@ all: build/fari-ui
 build:
 	mkdir -p build
 
-build/fari-ui: pcm_stream.c pcm_stream.h fari_ui.c | build
-	$(CC) $(CFLAGS_STRICT) $(PKG_MPV_CFLAGS) $(PKG_USH_CFLAGS) pcm_stream.c fari_ui.c \
+build/fari-ui: pcm_stream.c pcm_stream.h ui_layout.c ui_layout.h fari_ui.c | build
+	$(CC) $(CFLAGS_STRICT) $(PKG_MPV_CFLAGS) $(PKG_USH_CFLAGS) pcm_stream.c ui_layout.c fari_ui.c \
 		-o $@ $(PKG_MPV_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
 
-build/test_gui: pcm_stream.c pcm_stream.h test_gui.c | build
-	$(CC) $(CFLAGS_STRICT) pcm_stream.c test_gui.c -o $@ -lm -lpthread
+build/test_gui: pcm_stream.c pcm_stream.h ui_layout.c ui_layout.h test_gui.c | build
+	$(CC) $(CFLAGS_STRICT) pcm_stream.c ui_layout.c test_gui.c -o $@ -lm -lpthread
 
-build/test_gui_asan: pcm_stream.c pcm_stream.h test_gui.c | build
+build/test_gui_asan: pcm_stream.c pcm_stream.h ui_layout.c ui_layout.h test_gui.c | build
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -fsanitize=address,undefined -fno-omit-frame-pointer \
-		pcm_stream.c test_gui.c -o $@ -lm -lpthread
+		pcm_stream.c ui_layout.c test_gui.c -o $@ -lm -lpthread
 
 test: all build/test_gui build/test_gui_asan
 	FARI_UI_BIN=./build/fari-ui ./build/test_gui
 	ASAN_OPTIONS=detect_leaks=1 ./build/test_gui_asan
+	./build/fari-ui --check-headless
 
 install: all
 	mkdir -p $(PREFIX)/bin

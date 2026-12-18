@@ -128,12 +128,15 @@ def fari_ui_command(
     route: str,
     setup: str,
     linger: float | None,
+    catalog_json: Path | None = None,
 ) -> list[str]:
     exe = playback_mod.fari_ui_binary()
     if not exe:
         raise FileNotFoundError("fari-ui executable not found on PATH")
     cmd = [
         exe,
+        "--mode",
+        "playback",
         "--control-socket",
         str(control_socket),
         "--route",
@@ -141,6 +144,8 @@ def fari_ui_command(
     ]
     if setup:
         cmd.extend(["--setup", setup])
+    if catalog_json is not None:
+        cmd.extend(["--catalog-json", str(catalog_json)])
     if window:
         cmd.append("--overlay")
     else:
@@ -172,6 +177,7 @@ class Player:
         timeline_path: Path | None = None,
         explicit_speed: bool = False,
         preempt: bool = True,
+        catalog_json: Path | None = None,
     ) -> None:
         self.sample_rate = sample_rate
         self.window = window
@@ -211,6 +217,7 @@ class Player:
                 route=route,
                 setup=setup,
                 linger=linger,
+                catalog_json=catalog_json,
             )
         else:
             self.command = default_player(

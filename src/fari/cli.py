@@ -433,6 +433,10 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         region_cfg["route"] = args.region_route
     if getattr(args, "region_setup", None) is not None:
         region_cfg["setup"] = args.region_setup
+    if getattr(args, "region_prep", None) is not None:
+        region_cfg["prep"] = args.region_prep
+    if getattr(args, "window", None) is not None:
+        region_cfg["window"] = args.window
     if getattr(args, "overlay", None) is not None:
         region_cfg["overlay"] = args.overlay
 
@@ -458,6 +462,31 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         print(f"{'ok' if shutil.which('tesseract') else 'missing':8} tesseract")
         return 0 if (cap_ok and shutil.which("slurp") and shutil.which("tesseract")) else 1
     raise ValueError(f"unknown region action: {action}")
+
+
+def open_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
+    """Open the unified floating helper in Compose / Launcher mode, or morph an active session."""
+    if getattr(args, "snapshot", False):
+        print(json.dumps(playback_mod.build_ui_snapshot(configured), indent=2, ensure_ascii=False))
+        return 0
+    result = playback_mod.launch_ui(
+        "open",
+        configured,
+        route=getattr(args, "open_route", None) or "",
+        setup=getattr(args, "open_setup", None) or "",
+        prep_backend=getattr(args, "open_prep", None) or "",
+    )
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+def customize_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
+    """Open the unified floating helper directly in Appearance Customizer mode."""
+    result = playback_mod.launch_ui("customize", configured)
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
 
 
 def control_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
@@ -935,6 +964,45 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     add_speech_options(say, settings)
     say.set_defaults(handler=speak)
 
+    open_parser = subcommands.add_parser(
+        "open",
+        help="open the floating Compose / Launcher overlay (or focus an active one)",
+        description=(
+            "Launch the unified floating helper in Compose mode, or send the open verb "
+            "over IPC to morph an already-running fari-ui overlay."
+        ),
+        formatter_class=Help,
+    )
+    open_parser.add_argument("--route", dest="open_route", metavar="ROUTE", help="initial route selection")
+    open_parser.add_argument("--setup", dest="open_setup", metavar="NAME", help="initial named setup selection")
+    open_parser.add_argument(
+        "--prep",
+        dest="open_prep",
+        type=prep.resolve_backend,
+        choices=prep.BACKENDS,
+        metavar="BACKEND",
+        help="initial preparation backend selection (or none)",
+    )
+    open_parser.add_argument(
+        "--snapshot",
+        action="store_true",
+        help="print the JSON route/setup catalog snapshot for fari-ui and exit",
+    )
+    open_parser.add_argument("--json", action="store_true", help="emit launch or IPC response as JSON")
+    open_parser.set_defaults(handler=open_cmd, **_speech_defaults())
+
+    customize_parser = subcommands.add_parser(
+        "customize",
+        help="open the floating Appearance Customizer overlay",
+        description=(
+            "Launch fari-ui directly in Appearance Customizer mode, or send the customize "
+            "verb over IPC to morph an already-running fari-ui overlay."
+        ),
+        formatter_class=Help,
+    )
+    customize_parser.add_argument("--json", action="store_true", help="emit launch or IPC response as JSON")
+    customize_parser.set_defaults(handler=customize_cmd, **_speech_defaults())
+
     listing = subcommands.add_parser(
         "runs",
         help="list retained runs, or compact their audio",
@@ -1117,6 +1185,14 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         rp.add_argument("--refuse-gaps", action="store_true", help="refuse capture if tracking gaps occurred")
         rp.add_argument("--route", dest="region_route", help="explicit synthesis route override for region")
         rp.add_argument("--setup", dest="region_setup", help="explicit named setup override for region")
+        rp.add_argument(
+            "--prep",
+            dest="region_prep",
+            type=prep.resolve_backend,
+            choices=prep.BACKENDS,
+            metavar="BACKEND",
+            help="one-shot preparation backend override for region (e.g. none, gemini, groq)",
+        )
         rp.add_argument("--no-play", action="store_true", help="save audio without playing")
         rp.add_argument("--voice", dest="gen_voice", help="voice override")
         rp.add_argument("--speed", type=float, help="playback speed override")

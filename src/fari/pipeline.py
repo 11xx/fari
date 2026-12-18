@@ -712,12 +712,19 @@ def _speak(
             # Started before the first chunk exists so its own startup overlaps
             # preparation rather than delaying the first audible sample.
             player_opts = playback(speech_config)
+            catalog_json: Path | None = None
+            if should_play:
+                try:
+                    catalog_json = playback_mod.write_ui_snapshot(configuration)
+                except OSError:
+                    catalog_json = None
             player_opts.update(
                 sample_rate=sample_rate,
                 route=adapter.route,
                 setup=str(configuration.get("routing", {}).get("setup", "")),
                 run_path=directory,
                 timeline_path=timeline_path,
+                catalog_json=catalog_json,
             )
             player = audio.Player(**player_opts) if should_play else None
             if player is not None:

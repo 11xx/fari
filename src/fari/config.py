@@ -94,6 +94,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         # top-level cloud [speech].route unless configured explicitly here.
         "setup": "",
         "route": "local:kokoro",
+        "prep": "",
         "ocr": "tesseract",
         "language": "eng",
         "psm": 6,

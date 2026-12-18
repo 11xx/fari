@@ -1,8 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "pcm_stream.h"
+#include "ui_layout.h"
 
 #include <assert.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -76,7 +78,210 @@ static void test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup(void) {
     pcm_stream_deinit(&s);
 }
 
-static void test_speed_and_appearance_persistence(void) {
+static void test_viewport_clamping_and_taste_bounds(void) {
+    /* 1. Playback pill defaults & bounds on 1920x1080 */
+    fari_geom pill = fari_default_geometry(FARI_MODE_PLAYBACK, 1920U, 1080U);
+    assert(pill.width == 360U && pill.height == 64U);
+    assert(pill.margin_left >= FARI_VIEWPORT_MARGIN);
+    assert(pill.margin_top >= FARI_VIEWPORT_MARGIN);
+    assert((uint32_t)pill.margin_left + pill.width <= 1920U - FARI_VIEWPORT_MARGIN);
+    assert((uint32_t)pill.margin_top + pill.height <= 1080U - FARI_VIEWPORT_MARGIN);
+
+    /* Oversized resize on Playback pill clamps to 560x112 */
+    fari_geom pill_big = fari_clamp_geometry(FARI_MODE_PLAYBACK,
+                                             (fari_geom){.margin_left = 100, .margin_top = 100, .width = 1200U, .height = 500U},
+                                             1920U, 1080U);
+    assert(pill_big.width == 560U && pill_big.height == 112U);
+
+    /* Undersized resize on Playback pill clamps to 300x52 */
+    fari_geom pill_small = fari_clamp_geometry(FARI_MODE_PLAYBACK,
+                                               (fari_geom){.margin_left = 100, .margin_top = 100, .width = 50U, .height = 10U},
+                                               1920U, 1080U);
+    assert(pill_small.width == 300U && pill_small.height == 52U);
+
+    /* 2. Compose bounds on 1920x1080: max 720x540, default 460x240 */
+    fari_geom comp_def = fari_default_geometry(FARI_MODE_COMPOSE, 1920U, 1080U);
+    assert(comp_def.width == 460U && comp_def.height == 240U);
+    fari_geom comp_over = fari_clamp_geometry(FARI_MODE_COMPOSE,
+                                              (fari_geom){.margin_left = -500, .margin_top = -300, .width = 1800U, .height = 999U},
+                                              1920U, 1080U);
+    assert(comp_over.width == 720U && comp_over.height == 540U);
+    assert(comp_over.margin_left == FARI_VIEWPORT_MARGIN);
+    assert(comp_over.margin_top == FARI_VIEWPORT_MARGIN);
+
+    /* 3. Customize bounds on 1000x800: <= min(460, 55%)=460 x <= min(380, 55%)=380 */
+    fari_geom cust_over = fari_clamp_geometry(FARI_MODE_CUSTOMIZE,
+                                              (fari_geom){.margin_left = 9999, .margin_top = 9999, .width = 900U, .height = 900U},
+                                              1000U, 800U);
+    assert(cust_over.width == 460U && cust_over.height == 380U);
+    assert(cust_over.margin_left == 1000 - 460 - FARI_VIEWPORT_MARGIN);
+    assert(cust_over.margin_top == 800 - 380 - FARI_VIEWPORT_MARGIN);
+
+    /* 4. Tiny 400x300 monitor: overlay and margins NEVER escape monitor */
+    fari_geom tiny_comp = fari_clamp_geometry(FARI_MODE_COMPOSE,
+                                              (fari_geom){.margin_left = 350, .margin_top = 280, .width = 720U, .height = 540U},
+                                              400U, 300U);
+    assert(tiny_comp.width <= 400U - 2U * FARI_VIEWPORT_MARGIN);
+    assert(tiny_comp.height <= 300U - 2U * FARI_VIEWPORT_MARGIN);
+    assert(tiny_comp.width == 260U && tiny_comp.height == 180U);
+    assert(tiny_comp.margin_left >= FARI_VIEWPORT_MARGIN);
+    assert(tiny_comp.margin_top >= FARI_VIEWPORT_MARGIN);
+    assert((uint32_t)tiny_comp.margin_left + tiny_comp.width <= 400U - FARI_VIEWPORT_MARGIN);
+    assert((uint32_t)tiny_comp.margin_top + tiny_comp.height <= 300U - FARI_VIEWPORT_MARGIN);
+
+    fari_geom tiny_cust = fari_clamp_geometry(FARI_MODE_CUSTOMIZE,
+                                              (fari_geom){.margin_left = -100, .margin_top = 999, .width = 500U, .height = 500U},
+                                              400U, 300U);
+    assert(tiny_cust.width == 220U && tiny_cust.height == 165U);
+    assert(tiny_cust.margin_left == FARI_VIEWPORT_MARGIN);
+    assert((uint32_t)tiny_cust.margin_top + tiny_cust.height == 300U - FARI_VIEWPORT_MARGIN);
+
+    /* 5. Morph expansion near bottom-right corner shifts inward and clamps every frame */
+    fari_geom corner_pill = {.margin_left = 1548, .margin_top = 1004, .width = 360U, .height = 64U};
+    corner_pill = fari_clamp_geometry(FARI_MODE_PLAYBACK, corner_pill, 1920U, 1080U);
+    fari_geom target = fari_morph_target_geometry(corner_pill, FARI_MODE_COMPOSE, 460U, 240U, 1920U, 1080U);
+    assert((uint32_t)target.margin_left + target.width <= 1920U - FARI_VIEWPORT_MARGIN);
+    assert((uint32_t)target.margin_top + target.height <= 1080U - FARI_VIEWPORT_MARGIN);
+    assert(target.margin_left >= FARI_VIEWPORT_MARGIN && target.margin_top >= FARI_VIEWPORT_MARGIN);
+
+    fari_morph m = {0};
+    fari_morph_start(&m, corner_pill, target, 1000U, false);
+    assert(m.active);
+    for (uint64_t t = 1000U; t <= 1220U; t += 15U) {
+        fari_geom s = fari_morph_sample(&m, FARI_MODE_COMPOSE, t, 1920U, 1080U);
+        assert(s.margin_left >= FARI_VIEWPORT_MARGIN);
+        assert(s.margin_top >= FARI_VIEWPORT_MARGIN);
+        assert((uint32_t)s.margin_left + s.width <= 1920U - FARI_VIEWPORT_MARGIN);
+        assert((uint32_t)s.margin_top + s.height <= 1080U - FARI_VIEWPORT_MARGIN);
+    }
+    assert(!m.active);
+}
+
+static void test_hit_testing_and_cursor_routing(void) {
+    /* Compose hit routing */
+    fari_compose_layout cl = fari_layout_compose(460.0f, 240.0f, true, false, 4U);
+    fari_hit_result h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f,
+                                      cl.text_area.x + cl.text_area.w * 0.5f, cl.text_area.y + cl.text_area.h * 0.5f,
+                                      true, false, 4U, false);
+    assert(h.kind == FARI_HIT_TEXT_AREA);
+    assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_TEXT);
+
+    /* Non-interactive chrome routes to whole-surface drag */
+    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, 40.0f, 16.0f, true, false, 4U, false);
+    assert(h.kind == FARI_HIT_DRAG);
+    assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_GRAB);
+    assert(fari_cursor_for_hit(h.kind, true) == FARI_CURSOR_GRABBING);
+
+    /* Resize zones: right edge, bottom edge, bottom-right corner */
+    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, 458.0f, 100.0f, true, false, 4U, false);
+    assert(h.kind == FARI_HIT_RESIZE_RIGHT);
+    assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_EW_RESIZE);
+
+    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, 200.0f, 238.0f, true, false, 4U, false);
+    assert(h.kind == FARI_HIT_RESIZE_BOTTOM);
+    assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_NS_RESIZE);
+
+    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, 456.0f, 236.0f, true, false, 4U, false);
+    assert(h.kind == FARI_HIT_RESIZE_CORNER);
+    assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_NWSE_RESIZE);
+
+    /* Buttons & two knobs in Compose */
+    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, cl.btn_speak.x + 10.0f, cl.btn_speak.y + 10.0f, true, false,
+                      4U, false);
+    assert(h.kind == FARI_HIT_BTN_SPEAK);
+    assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_POINTER);
+
+    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, cl.btn_region.x + 10.0f, cl.btn_region.y + 10.0f, true, false,
+                      4U, false);
+    assert(h.kind == FARI_HIT_BTN_REGION);
+
+    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, cl.btn_scroll.x + 10.0f, cl.btn_scroll.y + 10.0f, true, false,
+                      4U, false);
+    assert(h.kind == FARI_HIT_BTN_SCROLL);
+
+    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, cl.route_picker.x + 10.0f, cl.route_picker.y + 10.0f, true,
+                      false, 4U, false);
+    assert(h.kind == FARI_HIT_ROUTE_PICKER);
+
+    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, cl.prep_toggle.x + 10.0f, cl.prep_toggle.y + 10.0f, true,
+                      false, 4U, false);
+    assert(h.kind == FARI_HIT_PREP_TOGGLE);
+
+    /* Expanded inline route dropdown takes precedence over text area underneath */
+    fari_compose_layout cl_open = fari_layout_compose(460.0f, 240.0f, false, true, 4U);
+    assert(cl_open.dropdown_visible_count >= 2U);
+    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, cl_open.dropdown_items[1].x + 10.0f,
+                      cl_open.dropdown_items[1].y + 8.0f, false, true, 4U, false);
+    assert(h.kind == FARI_HIT_ROUTE_ITEM && h.item_index == 1);
+
+    /* Playback pill hit routing */
+    fari_playback_layout pl = fari_layout_playback(360.0f, 64.0f);
+    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.waveform.x + 10.0f, pl.waveform.y + 8.0f, true, false, 1U,
+                      false);
+    assert(h.kind == FARI_HIT_WAVEFORM);
+    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_compose.x + 5.0f, pl.btn_compose.y + 5.0f, true, false,
+                      1U, false);
+    assert(h.kind == FARI_HIT_BTN_COMPOSE);
+    /* Playback pill corner drags rather than resizes */
+    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, 358.0f, 62.0f, true, false, 1U, false);
+    assert(h.kind == FARI_HIT_DRAG);
+
+    /* Customize hit routing */
+    fari_customize_layout cu = fari_layout_customize(400.0f, 300.0f, true);
+    h = fari_hit_test(FARI_MODE_CUSTOMIZE, 400.0f, 300.0f, cu.presets[2].x + 8.0f, cu.presets[2].y + 8.0f, false, false,
+                      1U, true);
+    assert(h.kind == FARI_HIT_PRESET && h.item_index == 2);
+    h = fari_hit_test(FARI_MODE_CUSTOMIZE, 400.0f, 300.0f, cu.accents[3].x + 5.0f, cu.accents[3].y + 5.0f, false, false,
+                      1U, true);
+    assert(h.kind == FARI_HIT_ACCENT && h.item_index == 3);
+    h = fari_hit_test(FARI_MODE_CUSTOMIZE, 400.0f, 300.0f, cu.slider_opacity.x + 20.0f, cu.slider_opacity.y + 8.0f,
+                      false, false, 1U, true);
+    assert(h.kind == FARI_HIT_SLIDER_OPACITY);
+}
+
+static void test_mode_state_catalog_and_persistence(void) {
+    /* Keyboard interactivity contract per mode */
+    assert(fari_mode_wants_keyboard(FARI_MODE_COMPOSE) == true);
+    assert(fari_mode_wants_keyboard(FARI_MODE_CUSTOMIZE) == true);
+    assert(fari_mode_wants_keyboard(FARI_MODE_PLAYBACK) == false);
+    assert(fari_mode_wants_keyboard(FARI_MODE_CAPTURE_HANDOFF) == false);
+
+    /* Catalog snapshot JSON parsing (setups + routes + badges + prices) */
+    const char *snap_json =
+        "{"
+        "\"default_route\": \"openrouter:kokoro-82m\","
+        "\"default_setup\": \"fast\","
+        "\"default_prep\": \"none\","
+        "\"prep_on_backend\": \"gemini\","
+        "\"items\": ["
+        "  {\"kind\": \"setup\", \"id\": \"fast\", \"label\": \"fast\", \"route\": \"local:kokoro\", \"badge\": \"local\", \"price_per_1k\": 0.0},"
+        "  {\"kind\": \"route\", \"id\": \"local:kokoro\", \"label\": \"local:kokoro\", \"route\": \"local:kokoro\", \"badge\": \"local\", \"price_per_1k\": 0.0},"
+        "  {\"kind\": \"route\", \"id\": \"openrouter:kokoro-82m\", \"label\": \"openrouter:kokoro-82m\", \"route\": \"openrouter:kokoro-82m\", \"badge\": \"ZDR\", \"price_per_1k\": 0.00099}"
+        "]"
+        "}";
+    fari_route_catalog cat = {0};
+    assert(fari_catalog_parse_json(snap_json, &cat));
+    assert(cat.count == 3U);
+    assert(cat.items[0].is_setup && strcmp(cat.items[0].id, "fast") == 0);
+    assert(!cat.items[2].is_setup && strcmp(cat.items[2].badge, "ZDR") == 0);
+    assert(fabs(cat.items[2].price_per_1k - 0.00099) < 1e-6);
+    assert(fari_catalog_find_selection(&cat, "", "") == 0U); /* default_setup "fast" */
+    assert(fari_catalog_find_selection(&cat, "openrouter:kokoro-82m", "") == 2U);
+
+    char price_str[32];
+    fari_catalog_format_price(&cat.items[0], price_str, sizeof price_str);
+    assert(strcmp(price_str, "free") == 0);
+    fari_catalog_format_price(&cat.items[2], price_str, sizeof price_str);
+    assert(strcmp(price_str, "$0.0010/1k") == 0);
+
+    /* Fallback compatibility with `fari models --json` array output */
+    const char *models_json =
+        "[{\"route\": \"local:kokoro\", \"provider\": \"local\", \"standard_usd_per_1k_chars\": 0.0, \"privacy\": {\"training\": \"none\", \"retention\": \"zero\"}}]";
+    fari_route_catalog cat2 = {0};
+    assert(fari_catalog_parse_json(models_json, &cat2));
+    assert(cat2.count == 1U && strcmp(cat2.items[0].badge, "local") == 0);
+
+    /* Speed, Appearance preset, and per-output ui-state persistence + re-clamping */
     char tmpdir[] = "/tmp/fari-gui-test-XXXXXX";
     assert(mkdtemp(tmpdir) != NULL);
     setenv("XDG_STATE_HOME", tmpdir, 1);
@@ -87,16 +292,49 @@ static void test_speed_and_appearance_persistence(void) {
     assert(fabs(player_load_saved_speed(1.0) - 1.35) < 0.001);
 
     player_appearance cfg = player_appearance_default();
-    cfg.width = 520U;
-    cfg.bottom_margin = 44;
-    cfg.accent_rgba = 0xFFD8CF9CU;
+    assert(player_appearance_apply_preset_name(&cfg, "paper"));
+    assert(!cfg.dark_theme);
+    assert(player_appearance_apply_accent(&cfg, 4U));
+    cfg.opacity = 0.84f;
+    cfg.scale = 1.10f;
+    cfg.corner_radius = 20.0f;
     assert(player_appearance_save(&cfg));
 
     player_appearance loaded = {0};
     assert(player_appearance_load(&loaded));
-    assert(loaded.width == 520U);
-    assert(loaded.bottom_margin == 44);
-    assert(loaded.accent_rgba == 0xFFD8CF9CU);
+    assert(strcmp(loaded.preset, "paper") == 0);
+    assert(loaded.accent_index == 4U);
+    assert(fabsf(loaded.opacity - 0.84f) < 0.01f);
+    assert(fabsf(loaded.scale - 1.10f) < 0.01f);
+    assert(fabsf(loaded.corner_radius - 20.0f) < 0.1f);
+    assert(!loaded.dark_theme);
+
+    fari_ui_state_store store = {0};
+    fari_output_state out_dp1 = {
+        .output_name = "DP-1",
+        .margin_left = 3200,
+        .margin_top = 2400,
+        .compose_w = 900U,
+        .compose_h = 700U,
+        .has_position = true,
+    };
+    fari_ui_state_upsert(&store, &out_dp1);
+    assert(fari_ui_state_save(&store));
+
+    fari_ui_state_store reloaded = {0};
+    fari_ui_state_load(&reloaded);
+    const fari_output_state *found = fari_ui_state_find(&reloaded, "DP-1");
+    assert(found != NULL);
+    assert(found->margin_left == 3200 && found->compose_w == 900U);
+
+    /* Re-clamp loaded off-screen state onto a 1280x720 monitor */
+    fari_geom restored = fari_clamp_geometry(
+        FARI_MODE_COMPOSE,
+        (fari_geom){.margin_left = found->margin_left, .margin_top = found->margin_top, .width = found->compose_w, .height = found->compose_h},
+        1280U, 720U);
+    assert(restored.width <= 720U && restored.height <= 432U);
+    assert((uint32_t)restored.margin_left + restored.width <= 1280U - FARI_VIEWPORT_MARGIN);
+    assert((uint32_t)restored.margin_top + restored.height <= 720U - FARI_VIEWPORT_MARGIN);
 }
 
 static bool send_ipc(const char *sock_path, const char *req, char *resp, size_t cap) {
@@ -138,8 +376,8 @@ static void test_live_libmpv_fari_ui_ipc_roundtrip(void) {
         dup2(pipefd[0], STDIN_FILENO);
         close(pipefd[0]);
         close(pipefd[1]);
-        execl(bin, bin, "--no-window", "--audio-device", "null", "--linger", "10", "--control-socket", sock_path,
-              "--route", "fixture:tone", (char *)NULL);
+        execl(bin, bin, "--mode", "playback", "--no-window", "--audio-device", "null", "--linger", "10",
+              "--control-socket", sock_path, "--route", "fixture:tone", (char *)NULL);
         _exit(127);
     }
     close(pipefd[0]);
@@ -165,8 +403,8 @@ static void test_live_libmpv_fari_ui_ipc_roundtrip(void) {
     assert(write(pipefd[1], flen, 4U) == 4);
     close(pipefd[1]);
 
-    /* Wait up to 2s for IPC socket to appear and verify pause/speed/replay/stop verbs. */
-    char resp[512] = "";
+    /* Wait up to 2s for IPC socket to appear and verify 8 playback verbs + open/customize morph verbs. */
+    char resp[640] = "";
     bool ready = false;
     for (int i = 0; i < 100; ++i) {
         if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp)) {
@@ -177,13 +415,27 @@ static void test_live_libmpv_fari_ui_ipc_roundtrip(void) {
     }
     assert(ready);
     assert(strstr(resp, "\"ok\": true") != NULL);
+    assert(strstr(resp, "\"mode\": \"playback\"") != NULL);
 
     assert(send_ipc(sock_path, "{\"verb\": \"pause\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"paused\": true") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"resume\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"paused\": false") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"toggle\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"paused\": true") != NULL);
     assert(send_ipc(sock_path, "{\"verb\": \"speed\", \"arg\": \"1.5\"}\n", resp, sizeof resp));
     assert(strstr(resp, "1.500") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"seek\", \"arg\": \"0.25\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"ok\": true") != NULL);
     assert(send_ipc(sock_path, "{\"verb\": \"replay\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"paused\": false") != NULL);
+
+    /* Mode-morph IPC verbs: open -> compose, customize -> customize */
+    assert(send_ipc(sock_path, "{\"verb\": \"open\", \"prep\": \"none\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"mode\": \"compose\"") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"customize\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"mode\": \"customize\"") != NULL);
+
     assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
 
     int wstatus = 0;
@@ -192,10 +444,76 @@ static void test_live_libmpv_fari_ui_ipc_roundtrip(void) {
     unlink(sock_path);
 }
 
+static void test_live_compose_mode_lazy_mpv_and_ipc_morph(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char sock_path[128];
+    char cat_path[128];
+    snprintf(sock_path, sizeof sock_path, "/tmp/fari-ui-open-%d.sock", (int)getpid());
+    snprintf(cat_path, sizeof cat_path, "/tmp/fari-ui-cat-%d.json", (int)getpid());
+    unlink(sock_path);
+
+    FILE *cf = fopen(cat_path, "w");
+    assert(cf != NULL);
+    fputs("{\"default_route\": \"openrouter:kokoro-82m\", \"default_prep\": \"none\", \"prep_on_backend\": \"gemini\", "
+          "\"items\": ["
+          "{\"kind\": \"route\", \"id\": \"openrouter:kokoro-82m\", \"label\": \"openrouter:kokoro-82m\", "
+          "\"route\": \"openrouter:kokoro-82m\", \"badge\": \"ZDR\", \"price_per_1k\": 0.00099}"
+          "]}\n",
+          cf);
+    fclose(cf);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--mode", "open", "--no-window", "--control-socket", sock_path, "--catalog-json", cat_path,
+              (char *)NULL);
+        _exit(127);
+    }
+
+    char resp[640] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+    assert(strstr(resp, "\"ok\": true") != NULL);
+    assert(strstr(resp, "\"mode\": \"compose\"") != NULL);
+    assert(strstr(resp, "\"has_audio\": false") != NULL);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"customize\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"mode\": \"customize\"") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"open\", \"route\": \"openrouter:kokoro-82m\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"mode\": \"compose\"") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
+
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    unlink(sock_path);
+    unlink(cat_path);
+}
+
 int main(void) {
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
-    test_speed_and_appearance_persistence();
+    test_viewport_clamping_and_taste_bounds();
+    test_hit_testing_and_cursor_routing();
+    test_mode_state_catalog_and_persistence();
     test_live_libmpv_fari_ui_ipc_roundtrip();
+    test_live_compose_mode_lazy_mpv_and_ipc_morph();
     puts("test_gui: OK");
     return 0;
 }
