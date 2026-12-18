@@ -134,7 +134,7 @@ NESTED_SECTIONS: dict[str, dict[str, Any]] = {
     },
 }
 
-ENVIRONMENT_PREFIX = "TTS_"
+ENVIRONMENT_PREFIX = "FARI_"
 
 TRUE = {"1", "true", "yes", "on"}
 FALSE = {"0", "false", "no", "off"}
@@ -142,7 +142,7 @@ FALSE = {"0", "false", "no", "off"}
 
 def default_path() -> Path:
     root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    return root / "tts" / "config.toml"
+    return root / "fari" / "config.toml"
 
 
 def variable(section: str, key: str) -> str:
@@ -222,7 +222,7 @@ def from_file(config: dict[str, Any], path: Path) -> None:
 
 
 def from_environment(config: dict[str, Any], environ: dict[str, str]) -> None:
-    """Apply ``TTS_<SECTION>_<KEY>`` variables, one setting each."""
+    """Apply ``FARI_<SECTION>_<KEY>`` variables, one setting each."""
     for section, defaults in DEFAULTS.items():
         for key in defaults:
             value = environ.get(variable(section, key))
@@ -269,7 +269,7 @@ def load(
 ) -> tuple[dict[str, Any], Path]:
     """Resolve defaults, then the configuration file, then the environment."""
     environ = os.environ if environ is None else environ
-    selected = path or Path(environ.get("TTS_CONFIG", default_path()))
+    selected = path or Path(environ.get("FARI_CONFIG", default_path()))
     config: dict[str, Any] = deepcopy(DEFAULTS)
     for nested in NESTED_SECTIONS:
         config[nested] = {}

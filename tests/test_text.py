@@ -1,4 +1,4 @@
-from tts import text
+from fari import text
 
 
 def test_clean_trims_edges_and_normalizes_endings():

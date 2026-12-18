@@ -25,7 +25,7 @@ SOCKET_NAME = "synth.sock"
 def runtime_root() -> Path:
     configured = os.environ.get("XDG_RUNTIME_DIR")
     path = (
-        Path(configured) / "tts" if configured else Path(f"/tmp/tts-{os.getuid()}")
+        Path(configured) / "fari" if configured else Path(f"/tmp/fari-{os.getuid()}")
     )
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.chmod(0o700)
@@ -44,7 +44,7 @@ def package_root() -> Path:
 def environment() -> Path:
     """Where `make synth` keeps the synthesis environment."""
     base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
-    return base / "tts" / "synth"
+    return base / "fari" / "synth"
 
 
 def interpreter(configured: str = "") -> Path | None:
@@ -56,7 +56,7 @@ def interpreter(configured: str = "") -> Path | None:
     setting, then the environment `make synth` builds, then the current
     interpreter for installations that do carry the engine.
     """
-    explicit = os.environ.get("TTS_SYNTH_PYTHON") or configured
+    explicit = os.environ.get("FARI_SYNTH_PYTHON") or configured
     if explicit:
         candidate = Path(explicit).expanduser()
         return candidate if os.access(candidate, os.X_OK) else None
@@ -131,7 +131,7 @@ def spawn(python: Path, path: Path, voice: Voice, idle_timeout: float) -> subpro
             [
                 str(python),
                 "-m",
-                "tts.synthd",
+                "fari.synthd",
                 "--socket",
                 str(path),
                 "--idle-timeout",
@@ -194,7 +194,7 @@ def ensure_daemon(
         if connection is not None:
             # A long-lived embedding client must also reap a daemon that
             # exits after the client has already consumed its audio.
-            threading.Thread(target=process.wait, name="tts-reap", daemon=True).start()
+            threading.Thread(target=process.wait, name="fari-reap", daemon=True).start()
             return connection
         if process.poll():
             return None
@@ -207,7 +207,7 @@ def _oneshot(
     on_closer: Callable[[Callable[[], None]], None] | None = None,
 ) -> Iterator[Iterator[bytes]]:
     process = subprocess.Popen(
-        [str(python), "-m", "tts.synthd", "--once"],
+        [str(python), "-m", "fari.synthd", "--once"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         env={**os.environ, "PYTHONPATH": str(package_root()), "ORT_DISABLE_TELEMETRY": "1"},
@@ -304,7 +304,7 @@ def build(speech: dict, daemon: dict) -> Synthesizer:
     if python is None:
         raise FileNotFoundError(
             "no synthesis environment was found; `make synth` builds one, or set "
-            "daemon.python or TTS_SYNTH_PYTHON to an interpreter with onnxruntime and misaki"
+            "daemon.python or FARI_SYNTH_PYTHON to an interpreter with onnxruntime and misaki"
         )
     return Synthesizer(
         voice=Voice(

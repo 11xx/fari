@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-JOB_SCHEMA = "tts/job-1"
+JOB_SCHEMA = "fari/job-1"
 SEGMENT_STATES = frozenset(
     {"pending", "submitted", "complete", "failed", "expired", "cancelled", "verified"}
 )
@@ -23,7 +23,7 @@ JOB_STATES = frozenset(
 def state_home() -> Path:
     configured = os.environ.get("XDG_STATE_HOME", "").strip()
     base = Path(configured) if configured else (Path.home() / ".local" / "state")
-    return base / "tts"
+    return base / "fari"
 
 
 def jobs_index_dir() -> Path:

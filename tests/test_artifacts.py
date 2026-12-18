@@ -7,7 +7,7 @@ import wave
 
 import pytest
 
-from tts import artifacts
+from fari import artifacts
 
 
 @pytest.fixture
@@ -31,7 +31,7 @@ def test_a_title_is_the_opening_words_on_one_line():
 def test_a_run_records_its_title_and_owner(data):
     run = make_run()
     manifest = json.loads((run.path / "manifest.json").read_text())
-    assert manifest["schema"] == "tts/run-2"
+    assert manifest["schema"] == "fari/run-2"
     assert manifest["title"] == "The harbour was still."
     assert isinstance(manifest["pid"], int)
 

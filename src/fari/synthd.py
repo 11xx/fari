@@ -49,7 +49,7 @@ def serve(path: Path, idle_timeout: float, preload: dict | None) -> int:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print("tts-synthd: another server holds the socket", file=sys.stderr)
+            print("fari-synthd: another server holds the socket", file=sys.stderr)
             return 0
 
         path.unlink(missing_ok=True)
@@ -103,7 +103,7 @@ def _serve(server: socket.socket, preload: dict | None) -> int:
                 engine.preload(request["lang"], request["voice"], request["device"])()
             except Exception as failure:
                 print(
-                    f"tts-synthd: exiting after a failed load: {describe(failure)}",
+                    f"fari-synthd: exiting after a failed load: {describe(failure)}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -133,9 +133,9 @@ def describe(failure: BaseException) -> str:
 
 def report_ready(wait) -> None:
     try:
-        print(f"tts-synthd: ready in {wait():.2f}s", file=sys.stderr, flush=True)
+        print(f"fari-synthd: ready in {wait():.2f}s", file=sys.stderr, flush=True)
     except Exception as failure:  # the request that needs it reports it too
-        print(f"tts-synthd: loading failed: {failure}", file=sys.stderr, flush=True)
+        print(f"fari-synthd: loading failed: {failure}", file=sys.stderr, flush=True)
 
 
 def oneshot() -> int:
@@ -164,7 +164,7 @@ def oneshot() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="tts-synthd")
+    parser = argparse.ArgumentParser(prog="fari-synthd")
     parser.add_argument("--socket", type=Path)
     parser.add_argument(
         "--once",
@@ -187,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
         engine.fetch_model()
         for voice in args.voice.split(","):
             engine.fetch_voice(voice)
-        print(f"tts-synthd: model in {engine.model_root()}")
+        print(f"fari-synthd: model in {engine.model_root()}")
         return 0
     if args.once:
         return oneshot()

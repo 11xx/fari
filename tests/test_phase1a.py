@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from tts import adapters, api, artifacts, cli, config, pipeline, script, synth, usage
+from fari import adapters, api, artifacts, cli, config, pipeline, script, synth, usage
 
 
 def test_fixture_route_never_touches_kokoro_or_synth_env(tmp_path, monkeypatch):

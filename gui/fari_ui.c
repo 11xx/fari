@@ -25,7 +25,7 @@
 #include <unistd.h>
 
 #if !defined(MPV_CLIENT_API_VERSION) || MPV_CLIENT_API_VERSION < MPV_MAKE_VERSION(2, 0)
-#error "libmpv >= 2.0 (stream_cb.h) is required to build tts-player"
+#error "libmpv >= 2.0 (stream_cb.h) is required to build fari-ui"
 #endif
 
 enum {
@@ -378,7 +378,7 @@ static bool open_overlay_ui(player_app *app) {
     }
     ush_layer_set_pointer_callback(app->layer, on_overlay_pointer, app);
     ush_layer_surface_config scfg = ush_layer_surface_config_default();
-    scfg.namespace_name = "tts-player";
+    scfg.namespace_name = "fari-ui";
     scfg.plane = USH_LAYER_OVERLAY;
     scfg.anchor = USH_LAYER_ANCHOR_BOTTOM;
     scfg.margins.bottom = app->theme.bottom_margin;
@@ -546,7 +546,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--overlay") == 0 || strcmp(argv[i], "--window") == 0) {
             app.overlay_mode = true;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("usage: tts-player [--control-socket PATH] [--route R] [--setup S] [--speed RATE] [--linger "
+            puts("usage: fari-ui [--control-socket PATH] [--route R] [--setup S] [--speed RATE] [--linger "
                  "SEC|never] [--overlay|--window|--no-window]");
             return 0;
         }
@@ -560,10 +560,10 @@ int main(int argc, char **argv) {
     uint16_t ch = 1U;
     uint16_t width = 2U;
     if (!pcm_stream_read_header_fd(STDIN_FILENO, &rate, &ch, &width, NULL)) {
-        fprintf(stderr, "tts-player: missing or invalid TTSPCM01 header on stdin\n");
+        fprintf(stderr, "fari-ui: missing or invalid FARIPCM1 header on stdin\n");
         return 2;
     }
-    if (!pcm_stream_init(&app.stream, rate, ch, width, (size_t)TTS_PCM_DEFAULT_CAP_BYTES)) {
+    if (!pcm_stream_init(&app.stream, rate, ch, width, (size_t)FARI_PCM_DEFAULT_CAP_BYTES)) {
         return 2;
     }
 
@@ -599,7 +599,7 @@ int main(int argc, char **argv) {
         mpv_set_option_string(app.mpv, "ao", audio_device);
     }
 
-    if (mpv_initialize(app.mpv) < 0 || mpv_stream_cb_add_ro(app.mpv, "ttspcm", &app.stream, cb_open) < 0) {
+    if (mpv_initialize(app.mpv) < 0 || mpv_stream_cb_add_ro(app.mpv, "faripcm", &app.stream, cb_open) < 0) {
         mpv_terminate_destroy(app.mpv);
         pcm_stream_cancel(&app.stream);
         pthread_join(pump_thread, NULL);
@@ -616,7 +616,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    const char *load_cmd[] = {"loadfile", "ttspcm://live", NULL};
+    const char *load_cmd[] = {"loadfile", "faripcm://live", NULL};
     mpv_command(app.mpv, load_cmd);
 
     while (!app.quit && !g_stop_signal) {

@@ -12,7 +12,7 @@ from typing import Any
 
 from . import audio
 
-SCHEMA = "tts/run-2"
+SCHEMA = "fari/run-2"
 
 # Phases a run passes through while its process is alive. A run left in one by
 # a process that no longer exists was cut off without a chance to say so.
@@ -21,7 +21,7 @@ LIVE_PHASES = {"created", "speaking"}
 
 def data_root() -> Path:
     base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
-    return base / "tts"
+    return base / "fari"
 
 
 def runs_root() -> Path:

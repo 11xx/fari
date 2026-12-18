@@ -119,7 +119,7 @@ def decode(path: Path, block: int = 1 << 16, sample_rate: int = SAMPLE_RATE) -> 
         process.wait()
 
 
-def tts_player_command(
+def fari_ui_command(
     *,
     window: bool,
     speed: float,
@@ -129,9 +129,9 @@ def tts_player_command(
     setup: str,
     linger: float | None,
 ) -> list[str]:
-    exe = shutil.which("tts-player")
+    exe = playback_mod.fari_ui_binary()
     if not exe:
-        raise FileNotFoundError("tts-player executable not found on PATH")
+        raise FileNotFoundError("fari-ui executable not found on PATH")
     cmd = [
         exe,
         "--control-socket",
@@ -186,13 +186,13 @@ class Player:
         kind, _ = playback_mod.resolve_player_kind(command, window=window)
         self.player_kind = kind
 
-        if preempt and kind in {"mpv", "tts-player"}:
+        if preempt and kind in {"mpv", "fari-ui"}:
             playback_mod.preempt_active_player()
 
         should_linger = bool(window and (linger is None or linger > 0.0))
         self.should_linger = should_linger
 
-        if kind in {"mpv", "tts-player"}:
+        if kind in {"mpv", "fari-ui"}:
             self.control_socket = (
                 playback_mod.runtime_dir() / f"player-{os.getpid()}-{secrets.token_hex(3)}.sock"
             )
@@ -200,10 +200,10 @@ class Player:
 
         if kind == "custom":
             self.command = shlex_split(command)
-        elif kind == "tts-player":
+        elif kind == "fari-ui":
             assert self.control_socket is not None
             self.framed_pcm = True
-            self.command = tts_player_command(
+            self.command = fari_ui_command(
                 window=window,
                 speed=speed,
                 explicit_speed=explicit_speed,
@@ -369,8 +369,8 @@ def window_options(cover: Path, *, keep_open: bool = True) -> list[str]:
         "--keepaspect",
         "--target-colorspace-hint=no",
         "--autofit=480x480",
-        "--title=tts",
-        "--force-media-title=tts",
+        "--title=fari",
+        "--force-media-title=fari",
         "--osd-level=2",
         "--osd-duration=1500",
         "--osd-bar",

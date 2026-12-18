@@ -516,7 +516,7 @@ def speak(
 
     # Start before chunking and file setup. Only routes backed by a resident
     # local daemon incur pre-warming; cloud and fixture routes never touch it.
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts-prewarm") as pool:
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="fari-prewarm") as pool:
         warming = None
         if adapter.use_daemon and daemon["enabled"] and float(daemon["idle_timeout"]) > 0:
             warming = pool.submit(adapter.ping)
@@ -754,7 +754,7 @@ def _speak(
             prepared_iter = iter(prepared_stream)
             use_lookahead = not spec.is_local and not is_streaming
             lookahead_pool = (
-                ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts-synth-ahead")
+                ThreadPoolExecutor(max_workers=1, thread_name_prefix="fari-synth-ahead")
                 if use_lookahead
                 else None
             )
@@ -1043,7 +1043,7 @@ def _speak(
     if warming is not None and adapter.source == "oneshot":
         notices.append(
             "the synthesis daemon was unavailable. Using a fresh process can delay speech. "
-            "Check `tts daemon status` for the log location."
+            "Check `fari daemon status` for the log location."
         )
     speech = "\n\n".join(part for part in spoken if part) + "\n"
     stopped = outcome == "stopped"

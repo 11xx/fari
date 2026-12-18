@@ -3,7 +3,7 @@ import socket
 
 import pytest
 
-from tts import protocol
+from fari import protocol
 
 
 def framed(*payloads: bytes, error: str | None = None) -> io.BytesIO:

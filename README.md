@@ -1,31 +1,31 @@
-# tts
+# fari
 
-`tts` speaks arbitrary text. It prepares the text, synthesizes it with Kokoro,
+`fari` speaks arbitrary text. It prepares the text, synthesizes it with Kokoro,
 plays it, and retains the whole run — and it is built so the first words are
 audible in under a second rather than after the document has finished
 processing.
 
 ```sh
 # Speak an argument, a file, or a pipe.
-tts speak "The harbour was still."
-tts speak -e "Nothing worth keeping."
-tts speak -i chapter.txt
-pandoc -t plain paper.md | tts speak
+fari speak "The harbour was still."
+fari speak -e "Nothing worth keeping."
+fari speak -i chapter.txt
+pandoc -t plain paper.md | fari speak
 
 # Repair transcription damage first, with a model.
-tts speak --prep groq -i scan.txt
+fari speak --prep groq -i scan.txt
 
 # Report where the time went, or audition only the first 30 seconds.
-tts speak --json -i chapter.txt
-tts speak --clip 30s -i chapter.txt
+fari speak --json -i chapter.txt
+fari speak --clip 30s -i chapter.txt
 
 # Hear the last run again, instantly.
-tts replay
+fari replay
 
 # Check the configuration, usage receipts, and the resident synthesizer.
-tts doctor
-tts usage
-tts daemon status
+fari doctor
+fari usage
+fari daemon status
 ```
 
 ## Why it is fast
@@ -81,14 +81,14 @@ option but its on-demand tier caps tokens per minute, so a long document can
 exhaust it partway; when a chunk fails, that chunk alone goes to the fallback
 and the run continues. Failures are recorded per chunk in the manifest.
 
-`tts speak --prep pi -i scan.txt` asks Pi for the same conservative text-preparation
+`fari speak --prep pi -i scan.txt` asks Pi for the same conservative text-preparation
 capability. Pi chooses the model from its own configuration unless `prep.model`
 or `--prep-model` overrides it. The CLI receives each chunk on stdin and returns
 plain text on stdout. It uses a small replacement system prompt, thinking off,
 and no tools, context files, skills, extensions, MCP, prompt templates, or saved
 session.
 
-`tts speak --prep antigravity -i scan.txt` (or `--prep agy`) invokes the
+`fari speak --prep antigravity -i scan.txt` (or `--prep agy`) invokes the
 official `agy` CLI
 directly in headless `stream-json` mode, defaulting to `gemini-4-neon-low`
 unless `prep.model` or `--prep-model` overrides it. Each chunk runs in an empty
@@ -98,7 +98,7 @@ cleanup of its ephemeral conversation afterwards.
 
 The per-chunk timeout terminates any harness CLI and its child processes.
 The edit-ratio guard, fallback, chunk ordering, and manifest reporting apply to
-every provider. `tts doctor` checks each harness CLI's presence without calling
+every provider. `fari doctor` checks each harness CLI's presence without calling
 a model.
 
 Empty `prep.model` and `prep.fallback_model` use each provider's defaults:
@@ -117,7 +117,7 @@ machine generativelanguage.googleapis.com login apikey password ...
 ## Runs
 
 Unless the run is ephemeral, every run keeps a directory under
-`${XDG_DATA_HOME:-~/.local/share}/tts/runs/` holding the exact `source.txt`, the
+`${XDG_DATA_HOME:-~/.local/share}/fari/runs/` holding the exact `source.txt`, the
 `speech.txt` that was actually spoken, `script.json`, `timeline.jsonl`, the
 audio, and a `manifest.json`. The audio is Opus at `artifacts.opus_bitrate`
 (24 kbps), encoded from the stream as it is spoken: about 10 MB an hour, where
@@ -126,8 +126,8 @@ appends one entry per completed segment, so a run cut off midway still records
 what was spoken. `latest` points at the most recent run.
 
 Every run — including ephemeral and embedded runs — appends one content-free
-usage receipt to `${XDG_DATA_HOME:-~/.local/share}/tts/usage.jsonl` (summarized
-with `tts usage`). External embedders import from `tts.api`.
+usage receipt to `${XDG_DATA_HOME:-~/.local/share}/fari/usage.jsonl` (summarized
+with `fari usage`). External embedders import from `fari.api`.
 
 The manifest names the run by its opening words and records what produced the
 audio (engine, pinned model revision, voice, language and rate), the audio
@@ -138,10 +138,10 @@ with the error. A run whose process vanished without saying any of these lists
 as `abandoned`.
 
 ```sh
-tts runs                     # id, state, length and opening words, oldest first
-tts replay                   # play the latest run again; no synthesis involved
-tts replay 69fbca --speed 2  # any run, by either end of its id
-tts runs compact             # re-encode runs kept as WAV into Opus
+fari runs                     # id, state, length and opening words, oldest first
+fari replay                   # play the latest run again; no synthesis involved
+fari replay 69fbca --speed 2  # any run, by either end of its id
+fari runs compact             # re-encode runs kept as WAV into Opus
 ```
 
 `--ephemeral` (`-e`) keeps none of it — no directory, no source, no speech, no
@@ -166,9 +166,9 @@ external track — without it the window would be a black rectangle.
 package. A caller that speaks in the background passes `--no-window`.
 
 ```sh
-tts speak --player-speed 2 -i chapter.txt
-tts speak --no-window "Speak without taking the screen."
-tts speak --cover ~/pictures/sleeve.png -i chapter.txt
+fari speak --player-speed 2 -i chapter.txt
+fari speak --no-window "Speak without taking the screen."
+fari speak --cover ~/pictures/sleeve.png -i chapter.txt
 ```
 
 `speech.player` replaces the whole command when mpv is not wanted, and then owns
@@ -177,7 +177,7 @@ standard input.
 
 ## Commands
 
-`tts --help` is the reference. Every command and every option is listed there
+`fari --help` is the reference. Every command and every option is listed there
 beside the value the layers below the command line currently resolve it to, so
 the listing describes the command as it is about to behave rather than as it was
 first written. This document explains why the options are there; the listing
@@ -188,10 +188,10 @@ says what they are.
 Settings resolve in one order, each layer overriding the one before it:
 
 1. the built-in defaults
-2. the configuration file — `${XDG_CONFIG_HOME:-~/.config}/tts/config.toml`, or
-   whatever `$TTS_CONFIG` or `--config` names
-3. the environment, one variable per setting, named `TTS_<SECTION>_<KEY>`:
-   `TTS_SPEECH_SPEED=1.4`, `TTS_SPEECH_WINDOW=1`, `TTS_DAEMON_ENABLED=0`
+2. the configuration file — `${XDG_CONFIG_HOME:-~/.config}/fari/config.toml`, or
+   whatever `$FARI_CONFIG` or `--config` names
+3. the environment, one variable per setting, named `FARI_<SECTION>_<KEY>`:
+   `FARI_SPEECH_SPEED=1.4`, `FARI_SPEECH_WINDOW=1`, `FARI_DAEMON_ENABLED=0`
 4. command-line options
 
 The file holds how you usually listen, the environment bends a shell session,
@@ -241,13 +241,13 @@ key_fingerprint = "sha256:..."
 
 The built-in default route is `local:kokoro` and never sends text off the
 machine. Optional cloud routes live in the bundled `catalog.toml` (with
-optional user overrides in `${XDG_CONFIG_HOME:-~/.config}/tts/catalog.toml`
-and saved favorites in `${XDG_CONFIG_HOME:-~/.config}/tts/favorites.toml`).
+optional user overrides in `${XDG_CONFIG_HOME:-~/.config}/fari/catalog.toml`
+and saved favorites in `${XDG_CONFIG_HOME:-~/.config}/fari/favorites.toml`).
 
-- `tts models` lists available routes ranked by standard rate (promotional
+- `fari models` lists available routes ranked by standard rate (promotional
   rates apply only to estimates and ceilings through their listed cutoff date;
   expired promotions warn once without swapping route or voice).
-- `tts voices --route ROUTE` prints known voices, provider voice-library links,
+- `fari voices --route ROUTE` prints known voices, provider voice-library links,
   and model pages (`--live` queries OpenRouter metadata).
 - Cloud synthesis and off-machine preparation default to `routing.zdr = true`,
   requiring verified no-training and zero-retention claims. Stale pricing or
@@ -255,21 +255,21 @@ and saved favorites in `${XDG_CONFIG_HOME:-~/.config}/tts/favorites.toml`).
   routes require `--allow-training`. Subscription CLI preparation backends
   require `--allow-subscription-prep` under ZDR.
 - Paid-tier key declarations in `[keys.<provider>]` bind to the active key's
-  SHA-256 fingerprint (`tts doctor` reports mismatches and catalog staleness).
+  SHA-256 fingerprint (`fari doctor` reports mismatches and catalog staleness).
 - Metered routes enforce a retry-inclusive pre-flight and between-chunk
   `--max-cost` ceiling, record every run in the standalone usage ledger
-  (`tts usage`), stop immediately on HTTP 402 without retrying, and check
+  (`fari usage`), stop immediately on HTTP 402 without retrying, and check
   synthesized audio duration plausibility.
 
 ## Dependencies
 
-`tts` itself has no Python dependencies. It needs, from the system:
+`fari` itself has no Python dependencies. It needs, from the system:
 
 - the synthesis environment, which `make synth` builds: a pinned Python 3.12
   environment with ONNX Runtime, misaki and Kokoro assets under
-  `${XDG_DATA_HOME:-~/.local/share}/tts/synth`. Setup uses Python 3.12 or
+  `${XDG_DATA_HOME:-~/.local/share}/fari/synth`. Setup uses Python 3.12 or
   newer, uv with pylock output and relocatable environments, and a Linux
-  filesystem supporting atomic directory exchange. `TTS_SYNTH_PYTHON` or
+  filesystem supporting atomic directory exchange. `FARI_SYNTH_PYTHON` or
   `daemon.python` selects another interpreter.
 - `mpv` for playback
 - `ffmpeg` with `libopus` for Opus audio; without it the audio is kept as WAV
@@ -278,7 +278,7 @@ and saved favorites in `${XDG_CONFIG_HOME:-~/.config}/tts/favorites.toml`).
 - `agy`, only for the `antigravity` preparation backend
 
 ```sh
-make install     # install the tts command from this checkout
+make install     # install the fari command from this checkout
 make reinstall   # replace its environment without upgrading dependencies
 make update      # replace its environment and upgrade dependencies
 make synth       # stage, verify and activate the pinned synthesis environment
@@ -293,7 +293,7 @@ effect without reinstalling, including after a source pull. `make reinstall`
 replaces an existing editable installation without requesting dependency upgrades.
 `make update` refreshes the editable tool environment with `uv tool install
 --editable --force --upgrade .`, retaining this checkout as its source. Run
-`tts doctor` and `tts daemon status` afterward to inspect the installed command.
+`fari doctor` and `fari daemon status` afterward to inspect the installed command.
 Each of the three install routes builds the synthesis environment first.
 Uninstall removes both synthesis environments and retains configuration, runs,
 the setup archive and any legacy model cache.
@@ -301,7 +301,7 @@ the setup archive and any legacy model cache.
 ### Private synthesis and recovery
 
 Synthesis is local. Daemon and one-shot processes, including those started by
-`tts-region` through `tts`, force `ORT_DISABLE_TELEMETRY=1` before ONNX Runtime
+`fari region`, force `ORT_DISABLE_TELEMETRY=1` before ONNX Runtime
 initializes. Runtime probes and setup enforce the same policy. Speech checks the
 model, tokenizer and each requested voice against pinned SHA-256 digests before
 loading them. A missing or corrupt asset fails locally. Text preparation is a
@@ -315,10 +315,10 @@ The source-only docopt build uses the pinned setuptools and packaging wheels.
 Kokoro's model and all voice hashes come from the pinned revision's LFS metadata.
 The tokenizer digest covers the regular Git blob's file contents. Setup verifies
 cached copies and reuses matching files from
-`${XDG_CACHE_HOME:-~/.cache}/tts/kokoro-82m-v1.0`. Legacy and external runtimes
+`${XDG_CACHE_HOME:-~/.cache}/fari/kokoro-82m-v1.0`. Legacy and external runtimes
 use that cache. An existing interpreter override keeps precedence after setup.
 
-The default archive is `${XDG_DATA_HOME:-~/.local/share}/tts/synth-archive`.
+The default archive is `${XDG_DATA_HOME:-~/.local/share}/fari/synth-archive`.
 Set `SYNTH_ARCHIVE=/path/to/archive` on both make commands to keep it elsewhere.
 Keep this directory, a compatible local Python interpreter, uv and the matching
 checkout for offline recovery on the same platform. `make synth-repair` rebuilds
@@ -335,7 +335,7 @@ the previous runtime against the checkout before switching back. The rollback
 covers the synthesis environment, including managed assets. It leaves the
 editable command, source tree and configuration in place.
 
-`tts doctor` and `tts daemon status` probe the selected interpreter and report
+`fari doctor` and `fari daemon status` probe the selected interpreter and report
 Python and ONNX Runtime versions, available providers, device policy, telemetry
 policy and verification of the configured assets. Package provenance describes
 install-time verification. Legacy and external environments without an install

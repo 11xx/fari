@@ -44,7 +44,7 @@ bool pcm_stream_init(pcm_stream *s, uint32_t sample_rate, uint16_t channels, uin
         .sample_rate = sample_rate,
         .channels = channels,
         .sample_width = sample_width,
-        .max_bytes = (max_bytes > 0U) ? max_bytes : (size_t)TTS_PCM_DEFAULT_CAP_BYTES,
+        .max_bytes = (max_bytes > 0U) ? max_bytes : (size_t)FARI_PCM_DEFAULT_CAP_BYTES,
         .state = PCM_FILLING,
         .bin_samples = (sample_rate / 50U > 0U) ? (sample_rate / 50U) : 1U, /* 20 ms bins */
     };
@@ -74,7 +74,7 @@ bool pcm_stream_read_header_fd(int fd, uint32_t *out_rate, uint16_t *out_ch, uin
     if (!read_exact_fd(fd, hdr, sizeof hdr)) {
         return false;
     }
-    if (memcmp(hdr, TTS_PCM_MAGIC, 8U) != 0) {
+    if (memcmp(hdr, FARI_PCM_MAGIC, 8U) != 0) {
         return false;
     }
     uint32_t rate = read_u32_le(hdr + 8);
@@ -340,11 +340,11 @@ static void mkdir_parent(const char *path) {
 static void player_state_path(char *buf, size_t cap) {
     const char *xdg = getenv("XDG_STATE_HOME");
     if (xdg != NULL && xdg[0] != '\0') {
-        snprintf(buf, cap, "%s/tts/player.json", xdg);
+        snprintf(buf, cap, "%s/fari/player.json", xdg);
         return;
     }
     const char *home = getenv("HOME");
-    snprintf(buf, cap, "%s/.local/state/tts/player.json", home != NULL ? home : ".");
+    snprintf(buf, cap, "%s/.local/state/fari/player.json", home != NULL ? home : ".");
 }
 
 double player_load_saved_speed(double fallback) {
@@ -405,11 +405,11 @@ player_appearance player_appearance_default(void) {
 static void appearance_path(char *buf, size_t cap) {
     const char *xdg = getenv("XDG_CONFIG_HOME");
     if (xdg != NULL && xdg[0] != '\0') {
-        snprintf(buf, cap, "%s/tts/player-appearance.toml", xdg);
+        snprintf(buf, cap, "%s/fari/appearance.toml", xdg);
         return;
     }
     const char *home = getenv("HOME");
-    snprintf(buf, cap, "%s/.config/tts/player-appearance.toml", home != NULL ? home : ".");
+    snprintf(buf, cap, "%s/.config/fari/appearance.toml", home != NULL ? home : ".");
 }
 
 bool player_appearance_load(player_appearance *out) {

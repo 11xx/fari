@@ -11,7 +11,7 @@ from datetime import date
 
 import pytest
 
-from tts import (
+from fari import (
     adapters,
     api,
     catalog,
@@ -26,9 +26,9 @@ from tts import (
     text as textlib,
     usage,
 )
-from tts.adapters.gemini import GeminiTTSAdapter
-from tts.adapters.http_transport import PersistentHttpsClient, QuotaExhaustedError, RateLimitError, classify_error
-from tts.adapters.openai_speech import OpenAISpeechAdapter
+from fari.adapters.gemini import GeminiTTSAdapter
+from fari.adapters.http_transport import PersistentHttpsClient, QuotaExhaustedError, RateLimitError, classify_error
+from fari.adapters.openai_speech import OpenAISpeechAdapter
 
 
 def _start_mock_server(handler_cls):
@@ -371,7 +371,7 @@ def test_pipeline_cost_ceiling_expired_promo_notice_and_plausibility(monkeypatch
         )
         monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key")
         monkeypatch.setattr(
-            "tts.adapters.openai_speech.fetch_openrouter_zdr_models",
+            "fari.adapters.openai_speech.fetch_openrouter_zdr_models",
             lambda *a, **k: {orig.model},
         )
 

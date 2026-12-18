@@ -5,7 +5,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from tts import artifacts, config, pipeline, prep, synth
+from fari import artifacts, config, pipeline, prep, synth
 
 
 class FakeSynthesizer:
@@ -121,7 +121,7 @@ def test_retention_can_be_switched_off(setup):
 
 
 def test_a_fallback_is_recorded_against_the_chunk_that_caused_it(setup, monkeypatch):
-    from tts import credentials
+    from fari import credentials
 
     configured, _ = setup
     configured["prep"]["backend"] = "groq"
@@ -175,7 +175,7 @@ def test_a_run_records_what_produced_its_audio(setup):
     configured, _ = setup
     result = pipeline.speak("The harbour was still.", configured)
     manifest = json.loads((result.run_path / "manifest.json").read_text())
-    assert manifest["schema"] == "tts/run-2"
+    assert manifest["schema"] == "fari/run-2"
     assert manifest["title"] == "The harbour was still."
     assert manifest["synthesizer"]["engine"] == "kokoro-onnx"
     assert manifest["synthesizer"]["voice"] == "af_heart"
@@ -254,7 +254,7 @@ def test_a_caller_can_own_the_run_directory(setup, tmp_path):
     assert (destination / "source.txt").read_text() == "Some words."
     assert (destination / "speech.txt").read_text() == result.speech
     assert [path.name for path in destination.glob("audio.*")]
-    # The embedding program keeps the record, so tts writes no run of its own.
+    # The embedding program keeps the record, so fari writes no run of its own.
     assert not (artifacts.data_root() / "runs").exists()
 
 

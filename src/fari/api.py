@@ -1,7 +1,7 @@
-"""Public embedding API for ``tts``.
+"""Public embedding API for ``fari``.
 
-External callers such as ``tts-region``, Emacs integrations, and scripts import
-from ``tts.api`` rather than reaching into internal synthesis or preparation
+External callers such as Emacs integrations and scripts import from
+``fari.api`` rather than reaching into internal synthesis or preparation
 modules directly.
 """
 

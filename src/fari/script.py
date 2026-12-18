@@ -14,9 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-SCRIPT_SCHEMA = "tts/script-1"
-TIMELINE_SCHEMA = "tts/timeline-1"
-KEY_VERSION = "tts/render-key-1"
+SCRIPT_SCHEMA = "fari/script-1"
+TIMELINE_SCHEMA = "fari/timeline-1"
+KEY_VERSION = "fari/render-key-1"
 
 DEFAULT_KIND = "prose"
 KNOWN_KINDS = frozenset({"prose", "dialogue", "heading", "verse", "footnote", "code"})

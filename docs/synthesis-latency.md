@@ -11,7 +11,7 @@ The default idle period is ten minutes (600 seconds). A longer period keeps
 memory allocated between readings and avoids more cold starts. The client that
 starts the daemon sets its idle period. To change it for subsequent launches,
 set `daemon.idle_timeout` in the configuration file or export
-`TTS_DAEMON_IDLE_TIMEOUT`. For example, to release memory after two minutes
+`FARI_DAEMON_IDLE_TIMEOUT`. For example, to release memory after two minutes
 of inactivity, use the following setting.
 
 ```toml
@@ -19,14 +19,14 @@ of inactivity, use the following setting.
 idle_timeout = 120.0
 ```
 
-Use `tts daemon status` to find the socket and log. A listening socket accepts
+Use `fari daemon status` to find the socket and log. A listening socket accepts
 requests while the model is loading. The log reports readiness or load errors.
-Use `tts daemon stop` to release the resident model and let the next client
-start it with the desired settings. Use `tts daemon start` ahead of a reading
+Use `fari daemon stop` to release the resident model and let the next client
+start it with the desired settings. Use `fari daemon start` ahead of a reading
 to overlap loading with other work.
 
-For separate processes per chunk, use `tts speak --no-daemon`,
-`TTS_DAEMON_ENABLED=0`, `daemon.enabled = false` or a zero idle timeout.
+For separate processes per chunk, use `fari speak --no-daemon`,
+`FARI_DAEMON_ENABLED=0`, `daemon.enabled = false` or a zero idle timeout.
 Opting out leaves an existing shared daemon alone. If a launch fails, the
 pipeline uses one-shot synthesis for the run and reports the fallback. A model
 load error from a connected server reaches the caller directly.
@@ -40,7 +40,7 @@ passage, uses no preparation service or player, and keeps PCM in memory.
 It starts its own workers without contacting the resident daemon.
 
 ```sh
-python="${XDG_DATA_HOME:-$HOME/.local/share}/tts/synth/bin/python"
+python="${XDG_DATA_HOME:-$HOME/.local/share}/fari/synth/bin/python"
 ORT_DISABLE_TELEMETRY=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
   unshare --map-current-user --net "$python" benchmarks/synthesis.py --repeats 3 --warm 2
 ```
@@ -53,7 +53,7 @@ including startup for cold requests. A value above one exceeds real time.
 The JSON includes per-request results, medians, asset hashes, runtime
 providers and host load. Compare runs at similar host load. For the full
 pipeline including preparation and artifact costs, the corresponding
-`tts speak --json` field is `first_audio_seconds`.
+`fari speak --json` field is `first_audio_seconds`.
 
 CPU is the reference. Add `--cuda` only with an available GPU reserved for the
 test. The benchmark requires CUDA as the active provider and disables CPU

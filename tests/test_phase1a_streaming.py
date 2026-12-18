@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from tts import adapters, api, cli, config, pipeline, prep, script, synth, text as textlib, usage
+from fari import adapters, api, cli, config, pipeline, prep, script, synth, text as textlib, usage
 
 
 def test_streaming_source_speaks_before_upstream_finishes():
@@ -103,7 +103,7 @@ def test_streaming_source_with_prep_enabled_speaks_before_upstream_finishes(monk
     cfg["prep"]["backend"] = "groq"
     cfg["prep"]["fallback_backend"] = "none"
     cfg["routing"]["zdr"] = False
-    from tts import credentials
+    from fari import credentials
 
     monkeypatch.setenv("GROQ_API_KEY", "test-groq-stream")
     cfg["keys"] = {

@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "tts"
+name = "fari"
 version = "0.1.0"
 description = "Prepare arbitrary text and speak it with low latency"
 readme = "README.md"
@@ -11,7 +11,10 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.scripts]
-tts = "tts.cli:main"
+fari = "fari.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fari"]
 
 [dependency-groups]
 dev = ["pytest>=8.3"]

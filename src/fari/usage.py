@@ -1,7 +1,7 @@
 """Standalone content-free usage receipt ledger.
 
 Every synthesis, preparation, or OCR egress appends one compact JSONL line to
-``$XDG_DATA_HOME/tts/usage.jsonl``, independent of run retention. Ephemeral and
+``$XDG_DATA_HOME/fari/usage.jsonl``, independent of run retention. Ephemeral and
 embedded runs write no run manifest, so keeping receipts in their own ledger
 guarantees spend and privacy claims remain auditable without retaining user text.
 """
@@ -19,7 +19,7 @@ from typing import Any
 
 from . import artifacts
 
-SCHEMA = "tts/receipt-1"
+SCHEMA = "fari/receipt-1"
 
 
 def ledger_path() -> Path:

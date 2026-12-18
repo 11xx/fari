@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from tts import prep
+from fari import prep
 
 SAMPLE = "| went to the harbour.\n\nThe boats were still.\n"
 
@@ -156,21 +156,21 @@ def pi_cli(tmp_path, monkeypatch):
         f"#!{sys.executable}\n"
         "import json, os, pathlib, sys, time\n"
         "text = sys.stdin.read()\n"
-        "pathlib.Path(os.environ['TTS_TEST_PI_ARGS']).write_text(json.dumps(sys.argv[1:]))\n"
-        "pathlib.Path(os.environ['TTS_TEST_PI_INPUT']).write_text(text)\n"
-        "if os.environ.get('TTS_TEST_PI_FAIL'):\n"
+        "pathlib.Path(os.environ['FARI_TEST_PI_ARGS']).write_text(json.dumps(sys.argv[1:]))\n"
+        "pathlib.Path(os.environ['FARI_TEST_PI_INPUT']).write_text(text)\n"
+        "if os.environ.get('FARI_TEST_PI_FAIL'):\n"
         "    print('private provider diagnostic', file=sys.stderr)\n"
         "    sys.exit(7)\n"
         "if text.startswith('chunk 0'):\n"
         "    time.sleep(0.1)\n"
-        "print(os.environ.get('TTS_TEST_PI_OUTPUT', text), end='')\n"
+        "print(os.environ.get('FARI_TEST_PI_OUTPUT', text), end='')\n"
     )
     executable.chmod(0o700)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     arguments = tmp_path / "arguments.json"
     source = tmp_path / "input.txt"
-    monkeypatch.setenv("TTS_TEST_PI_ARGS", str(arguments))
-    monkeypatch.setenv("TTS_TEST_PI_INPUT", str(source))
+    monkeypatch.setenv("FARI_TEST_PI_ARGS", str(arguments))
+    monkeypatch.setenv("FARI_TEST_PI_INPUT", str(source))
     return arguments, source
 
 
@@ -201,7 +201,7 @@ def test_pi_accepts_an_explicit_model_override(pi_cli):
 
 @pytest.mark.parametrize("candidate", ["", "a rewritten document"])
 def test_pi_rejected_output_preserves_the_deterministic_text(pi_cli, monkeypatch, candidate):
-    monkeypatch.setenv("TTS_TEST_PI_OUTPUT", candidate)
+    monkeypatch.setenv("FARI_TEST_PI_OUTPUT", candidate)
     result = prep.prepare(SAMPLE, "pi", "")
     assert result.text == prep.unwrap(SAMPLE)
     assert not result.accepted
@@ -209,7 +209,7 @@ def test_pi_rejected_output_preserves_the_deterministic_text(pi_cli, monkeypatch
 
 
 def test_pi_failure_and_failed_fallback_preserve_text_without_stderr(pi_cli, monkeypatch):
-    monkeypatch.setenv("TTS_TEST_PI_FAIL", "1")
+    monkeypatch.setenv("FARI_TEST_PI_FAIL", "1")
 
     def refuse(*args):
         raise OSError("fallback unavailable")
@@ -253,28 +253,28 @@ def agy_cli(tmp_path, monkeypatch):
         f"#!{sys.executable}\n"
         "import json, os, pathlib, sys, time\n"
         "if len(sys.argv) >= 4 and sys.argv[1:3] == ['conversations', 'clean']:\n"
-        "    with open(os.environ['TTS_TEST_AGY_CLEANED'], 'a', encoding='utf-8') as f:\n"
+        "    with open(os.environ['FARI_TEST_AGY_CLEANED'], 'a', encoding='utf-8') as f:\n"
         "        f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
         "    sys.exit(0)\n"
         "raw = sys.stdin.read()\n"
         "event = json.loads(raw.strip())\n"
         "content = event['message']['content']\n"
         "chunk = content.split('\\n\\n', 2)[-1]\n"
-        "pathlib.Path(os.environ['TTS_TEST_AGY_ARGS']).write_text(json.dumps(sys.argv[1:]))\n"
-        "pathlib.Path(os.environ['TTS_TEST_AGY_INPUT']).write_text(raw)\n"
-        "pathlib.Path(os.environ['TTS_TEST_AGY_CWD']).write_text(os.getcwd())\n"
-        "pathlib.Path(os.environ['TTS_TEST_AGY_ENV']).write_text(json.dumps(dict(os.environ)))\n"
-        "cid = os.environ.get('TTS_TEST_AGY_CID', 'conv-test-1234')\n"
+        "pathlib.Path(os.environ['FARI_TEST_AGY_ARGS']).write_text(json.dumps(sys.argv[1:]))\n"
+        "pathlib.Path(os.environ['FARI_TEST_AGY_INPUT']).write_text(raw)\n"
+        "pathlib.Path(os.environ['FARI_TEST_AGY_CWD']).write_text(os.getcwd())\n"
+        "pathlib.Path(os.environ['FARI_TEST_AGY_ENV']).write_text(json.dumps(dict(os.environ)))\n"
+        "cid = os.environ.get('FARI_TEST_AGY_CID', 'conv-test-1234')\n"
         "print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'cwd': os.getcwd()}}), flush=True)\n"
-        "if os.environ.get('TTS_TEST_AGY_SLEEP'):\n"
-        "    time.sleep(float(os.environ['TTS_TEST_AGY_SLEEP']))\n"
-        "if os.environ.get('TTS_TEST_AGY_FAIL'):\n"
+        "if os.environ.get('FARI_TEST_AGY_SLEEP'):\n"
+        "    time.sleep(float(os.environ['FARI_TEST_AGY_SLEEP']))\n"
+        "if os.environ.get('FARI_TEST_AGY_FAIL'):\n"
         "    print('private agy diagnostic', file=sys.stderr)\n"
         "    sys.exit(7)\n"
         "if chunk.startswith('chunk 0'):\n"
         "    time.sleep(0.1)\n"
-        "status = os.environ.get('TTS_TEST_AGY_STATUS', 'SUCCESS')\n"
-        "response = os.environ.get('TTS_TEST_AGY_OUTPUT', chunk)\n"
+        "status = os.environ.get('FARI_TEST_AGY_STATUS', 'SUCCESS')\n"
+        "response = os.environ.get('FARI_TEST_AGY_OUTPUT', chunk)\n"
         "print(json.dumps({'event': 'result', 'result': {'conversation_id': cid, 'status': status, 'response': response}}), flush=True)\n"
     )
     executable.chmod(0o700)
@@ -284,11 +284,11 @@ def agy_cli(tmp_path, monkeypatch):
     cwd_file = tmp_path / "agy-cwd.txt"
     env_file = tmp_path / "agy-env.json"
     cleaned = tmp_path / "agy-cleaned.jsonl"
-    monkeypatch.setenv("TTS_TEST_AGY_ARGS", str(arguments))
-    monkeypatch.setenv("TTS_TEST_AGY_INPUT", str(source))
-    monkeypatch.setenv("TTS_TEST_AGY_CWD", str(cwd_file))
-    monkeypatch.setenv("TTS_TEST_AGY_ENV", str(env_file))
-    monkeypatch.setenv("TTS_TEST_AGY_CLEANED", str(cleaned))
+    monkeypatch.setenv("FARI_TEST_AGY_ARGS", str(arguments))
+    monkeypatch.setenv("FARI_TEST_AGY_INPUT", str(source))
+    monkeypatch.setenv("FARI_TEST_AGY_CWD", str(cwd_file))
+    monkeypatch.setenv("FARI_TEST_AGY_ENV", str(env_file))
+    monkeypatch.setenv("FARI_TEST_AGY_CLEANED", str(cleaned))
     return arguments, source, cwd_file, env_file, cleaned
 
 
@@ -315,7 +315,7 @@ def test_antigravity_defaults_to_neon_low_and_cleans_up_conversation(agy_cli):
     assert prep.unwrap(SAMPLE) in payload["message"]["content"]
     # Runs in a fresh temporary working directory that is removed afterwards.
     workdir = Path(cwd_file.read_text())
-    assert workdir.name.startswith("tts-agy-")
+    assert workdir.name.startswith("fari-agy-")
     assert not workdir.exists()
     child_env = json.loads(env_file.read_text())
     assert child_env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
@@ -394,7 +394,7 @@ def test_antigravity_env_scrubs_outer_acp_profile_but_keeps_standalone_home():
 def test_antigravity_rejected_output_preserves_the_deterministic_text(
     agy_cli, monkeypatch, candidate
 ):
-    monkeypatch.setenv("TTS_TEST_AGY_OUTPUT", candidate)
+    monkeypatch.setenv("FARI_TEST_AGY_OUTPUT", candidate)
     result = prep.prepare(SAMPLE, "antigravity", "")
     assert result.text == prep.unwrap(SAMPLE)
     assert not result.accepted
@@ -403,7 +403,7 @@ def test_antigravity_rejected_output_preserves_the_deterministic_text(
 
 def test_antigravity_failure_cleans_up_without_leaking_stderr(agy_cli, monkeypatch):
     *_, cleaned = agy_cli
-    monkeypatch.setenv("TTS_TEST_AGY_FAIL", "1")
+    monkeypatch.setenv("FARI_TEST_AGY_FAIL", "1")
     result = prep.prepare(SAMPLE, "antigravity", "", fallback_backend="none")
     assert result.text == prep.unwrap(SAMPLE)
     assert result.applied_backend == "deterministic"
@@ -414,7 +414,7 @@ def test_antigravity_failure_cleans_up_without_leaking_stderr(agy_cli, monkeypat
 
 
 def test_antigravity_non_success_status_is_rejected(agy_cli, monkeypatch):
-    monkeypatch.setenv("TTS_TEST_AGY_STATUS", "ERROR")
+    monkeypatch.setenv("FARI_TEST_AGY_STATUS", "ERROR")
     result = prep.prepare(SAMPLE, "antigravity", "", fallback_backend="none")
     assert result.text == prep.unwrap(SAMPLE)
     assert not result.accepted
@@ -423,7 +423,7 @@ def test_antigravity_non_success_status_is_rejected(agy_cli, monkeypatch):
 
 def test_antigravity_timeout_cleans_up_conversation(agy_cli, monkeypatch):
     *_, cleaned = agy_cli
-    monkeypatch.setenv("TTS_TEST_AGY_SLEEP", "5")
+    monkeypatch.setenv("FARI_TEST_AGY_SLEEP", "5")
     result = prep.prepare(SAMPLE, "antigravity", "", timeout=0.3, fallback_backend="none")
     assert result.text == prep.unwrap(SAMPLE)
     assert not result.accepted
@@ -446,8 +446,8 @@ def test_luna_defaults_to_gpt_6_luna_and_reads_output_schema(tmp_path, monkeypat
         "import json, os, pathlib, sys\n"
         "text = sys.stdin.read()\n"
         "args = sys.argv[1:]\n"
-        "pathlib.Path(os.environ['TTS_TEST_CODEX_ARGS']).write_text(json.dumps(args))\n"
-        "if os.environ.get('TTS_TEST_CODEX_FAIL'):\n"
+        "pathlib.Path(os.environ['FARI_TEST_CODEX_ARGS']).write_text(json.dumps(args))\n"
+        "if os.environ.get('FARI_TEST_CODEX_FAIL'):\n"
         "    print('private codex diagnostic', file=sys.stderr)\n"
         "    sys.exit(9)\n"
         "out = pathlib.Path(args[args.index('--output-last-message') + 1])\n"
@@ -455,7 +455,7 @@ def test_luna_defaults_to_gpt_6_luna_and_reads_output_schema(tmp_path, monkeypat
     )
     executable.chmod(0o700)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv("TTS_TEST_CODEX_ARGS", str(recorded))
+    monkeypatch.setenv("FARI_TEST_CODEX_ARGS", str(recorded))
 
     result = prep.prepare(SAMPLE, "luna", "", fallback_backend="none")
     assert result.accepted
@@ -465,7 +465,7 @@ def test_luna_defaults_to_gpt_6_luna_and_reads_output_schema(tmp_path, monkeypat
     assert args[args.index("-m") + 1] == "gpt-6-luna"
     assert 'model_reasoning_effort="low"' in args
 
-    monkeypatch.setenv("TTS_TEST_CODEX_FAIL", "1")
+    monkeypatch.setenv("FARI_TEST_CODEX_FAIL", "1")
     failed = prep.prepare(SAMPLE, "luna", "", fallback_backend="none")
     assert not failed.accepted
     assert "status 9" in failed.error

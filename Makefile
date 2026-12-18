@@ -1,13 +1,13 @@
-# Install and remove the tts command, and answer for what is installed. uv owns
+# Install and remove the fari command, and answer for what is installed. uv owns
 # the environment; these targets exist so neither the command nor the order has
 # to be remembered.
 
 UV ?= uv
-TOOL := tts
+TOOL := fari
 SYNTH_PYTHON ?= 3.12
-SYNTH_ENV := $${XDG_DATA_HOME:-$$HOME/.local/share}/tts/synth
+SYNTH_ENV := $${XDG_DATA_HOME:-$$HOME/.local/share}/fari/synth
 SYNTH_ARCHIVE ?= $(SYNTH_ENV)-archive
-SETUP := ORT_DISABLE_TELEMETRY=1 PYTHONPATH=src UV="$(UV)" python3 -m tts.setup
+SETUP := ORT_DISABLE_TELEMETRY=1 PYTHONPATH=src UV="$(UV)" python3 -m fari.setup
 
 .DEFAULT_GOAL := help
 .PHONY: help install reinstall update synth synth-repair synth-rollback uninstall test doctor status gui test-gui install-gui clean-gui
@@ -17,18 +17,18 @@ help: ## List the targets
 	if [ -t 1 ] && command -v tput >/dev/null 2>&1; then \
 		bold=$$(tput bold); dim=$$(tput dim); reset=$$(tput sgr0); \
 	fi; \
-	printf '\n  %stts%s — prepare arbitrary text and speak it with low latency\n\n' "$$bold" "$$reset"; \
+	printf '\n  %sfari%s — prepare arbitrary text and speak it with low latency\n\n' "$$bold" "$$reset"; \
 	printf '  %susage:%s make <target>\n\n' "$$dim" "$$reset"; \
 	grep -hE '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*## /|/' \
 		| while IFS='|' read -r target description; do \
 			printf '  %s%-11s%s %s\n' "$$bold" "$$target" "$$reset" "$$description"; \
 		done; \
-	printf '\n  %s%-9s%s%s\n' "$$dim" "config" "$$reset" "$${XDG_CONFIG_HOME:-$$HOME/.config}/tts/config.toml"; \
-	printf '  %s%-9s%s%s\n' "$$dim" "runs" "$$reset" "$${XDG_DATA_HOME:-$$HOME/.local/share}/tts/runs"; \
-	printf '  %s%-9s%s%s\n' "$$dim" "settings" "$$reset" "defaults, then that file, then TTS_<SECTION>_<KEY>, then flags"; \
-	printf '  %s%-9s%s%s\n\n' "$$dim" "commands" "$$reset" "tts --help lists every command and flag beside its effective value"
+	printf '\n  %s%-9s%s%s\n' "$$dim" "config" "$$reset" "$${XDG_CONFIG_HOME:-$$HOME/.config}/fari/config.toml"; \
+	printf '  %s%-9s%s%s\n' "$$dim" "runs" "$$reset" "$${XDG_DATA_HOME:-$$HOME/.local/share}/fari/runs"; \
+	printf '  %s%-9s%s%s\n' "$$dim" "settings" "$$reset" "defaults, then that file, then FARI_<SECTION>_<KEY>, then flags"; \
+	printf '  %s%-9s%s%s\n\n' "$$dim" "commands" "$$reset" "fari --help lists every command and flag beside its effective value"
 
-install: synth ## Install the tts command, tracking this checkout as its source
+install: synth ## Install the fari command, tracking this checkout as its source
 	$(UV) tool install --editable .
 
 reinstall: synth ## Replace the editable installation without upgrading dependencies
@@ -60,13 +60,13 @@ doctor: ## Check the interpreter, the player, and the preparation backends
 status: ## Report the resident synthesis daemon
 	@$(TOOL) daemon status || true  # no daemon listening is an ordinary answer
 
-gui: ## Build optional C11 desktop UI binaries (tts-player, tts-picker)
+gui: ## Build optional C11 desktop UI binary (fari-ui)
 	$(MAKE) -C gui all
 
-test-gui: ## Build and verify optional C11 desktop UI binaries
+test-gui: ## Build and verify optional C11 desktop UI binary
 	$(MAKE) -C gui test
 
-install-gui: ## Install optional C11 desktop UI binaries into ~/.local/bin
+install-gui: ## Install optional C11 desktop UI binary into ~/.local/bin
 	$(MAKE) -C gui install
 
 clean-gui: ## Remove optional desktop UI build artifacts

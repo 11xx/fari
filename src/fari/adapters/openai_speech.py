@@ -184,7 +184,7 @@ class OpenAISpeechAdapter:
             "Accept": "application/octet-stream",
         }
         if self.spec.provider == "openrouter":
-            headers["X-Title"] = "tts"
+            headers["X-Title"] = "fari"
 
         self.last_usage = {}
         self.last_cost_usd = None

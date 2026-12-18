@@ -21,7 +21,7 @@ def runtime(monkeypatch):
     A socket path must fit in about a hundred bytes, which pytest's per-test
     directory under a nested TMPDIR can exceed on its own.
     """
-    directory = Path(tempfile.mkdtemp(prefix="tts-", dir="/tmp"))
+    directory = Path(tempfile.mkdtemp(prefix="fari-", dir="/tmp"))
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(directory))
     yield directory
     shutil.rmtree(directory, ignore_errors=True)

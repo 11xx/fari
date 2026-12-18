@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tts import download, engine
+from fari import download, engine
 
 
 @dataclass

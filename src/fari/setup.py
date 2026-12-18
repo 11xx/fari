@@ -236,7 +236,7 @@ def install(action: str, archive: Path, python: str) -> None:
             if synth.stop():
                 print("Stopped the resident synthesizer. The next request starts a fresh process.")
         except OSError as error:
-            print(f"tts setup: stop the resident daemon before use ({error})", file=sys.stderr)
+            print(f"fari setup: stop the resident daemon before use ({error})", file=sys.stderr)
 
 
 def main() -> int:
@@ -254,7 +254,7 @@ def main() -> int:
             action = "repair"
         install(action, args.archive.expanduser().resolve(), args.python)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"tts setup: {error}", file=sys.stderr)
+        print(f"fari setup: {error}", file=sys.stderr)
         return 1
     return 0
 

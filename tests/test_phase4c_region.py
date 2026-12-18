@@ -1,4 +1,4 @@
-"""Phase 4c tests: tts region merge, local-only defaults, TSV overlap dedup, luna OCR gating, and legacy compat."""
+"""Phase 4c tests: fari region merge, local-only defaults, TSV overlap dedup, luna OCR gating, and legacy compat."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from tts import api, cli, policy, region, usage
+from fari import api, cli, policy, region, usage
 
 
 def test_region_config_stays_strictly_local_even_when_user_sets_cloud_speech_route():
@@ -107,7 +107,7 @@ rjson.write_text(json.dumps({{
     assert (run_dir / "ocr.txt").read_text(encoding="utf-8") == "Captured region prose.\n"
     assert (run_dir / "speech.txt").exists()
 
-    # Legacy $XDG_DATA_HOME/tts-region/runs/ remains discoverable alongside new tts region runs.
+    # Legacy $XDG_DATA_HOME/tts-region/runs/ remains discoverable alongside new fari region runs.
     legacy_run = region.legacy_runs_root() / "20260101T000000Z-abc123-single"
     legacy_run.mkdir(parents=True)
     (legacy_run / "manifest.json").write_text('{"schema": "tts-region/run-2"}\n', encoding="utf-8")
@@ -125,7 +125,7 @@ rjson.write_text(json.dumps({{
             mode="scroll",
         )
 
-    # CLI parser accepts `tts region` subcommands cleanly.
+    # CLI parser accepts `fari region` subcommands cleanly.
     p = cli.build_parser(tmp_path / "config.toml", api.default_config())
     parsed = p.parse_args(["region", "single", "--geometry", "0,0 10x10", "--refuse-gaps"])
     assert parsed.region_action == "single"

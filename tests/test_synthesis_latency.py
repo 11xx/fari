@@ -10,12 +10,12 @@ from pathlib import Path
 
 import pytest
 
-from tts import config, engine, pipeline, synth, synthd
+from fari import config, engine, pipeline, synth, synthd
 
 
 @pytest.fixture
 def settings(monkeypatch):
-    monkeypatch.setenv("TTS_SYNTH_PYTHON", sys.executable)
+    monkeypatch.setenv("FARI_SYNTH_PYTHON", sys.executable)
     settings = copy.deepcopy(config.DEFAULTS)
     settings["speech"]["play"] = False
     settings["artifacts"]["retain"] = False
@@ -39,7 +39,7 @@ def test_residency_defaults_and_overrides(settings, tmp_path, monkeypatch):
     path = tmp_path / "config.toml"
     path.write_text("[daemon]\nidle_timeout = 120.0\n")
     assert config.load(path, {})[0]["daemon"]["idle_timeout"] == 120
-    assert config.load(path, {"TTS_DAEMON_IDLE_TIMEOUT": "15"})[0]["daemon"]["idle_timeout"] == 15
+    assert config.load(path, {"FARI_DAEMON_IDLE_TIMEOUT": "15"})[0]["daemon"]["idle_timeout"] == 15
 
 
 @pytest.mark.parametrize("opt_out", [{"enabled": False}, {"idle_timeout": 0}])
@@ -84,7 +84,7 @@ def test_startup_overlaps_chunking_and_failure_is_paid_once(settings, monkeypatc
     assert len(attempts) == 1
     assert result.audio_seconds == 0.02
     assert len(result.notices) == 1
-    assert "tts daemon status" in result.notices[0]
+    assert "fari daemon status" in result.notices[0]
     assert result.report()["notices"] == result.notices
 
 

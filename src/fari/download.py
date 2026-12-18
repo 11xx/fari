@@ -26,7 +26,7 @@ def acquire(target: Path, expected: str, url: str | None) -> Path:
     if url is None:
         raise ValueError(f"missing or corrupt archive entry {target}, run `make synth` online")
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    request = urllib.request.Request(url, headers={"User-Agent": "tts"})
+    request = urllib.request.Request(url, headers={"User-Agent": "fari"})
     for attempt in range(3):
         with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as output:
             partial = Path(output.name)

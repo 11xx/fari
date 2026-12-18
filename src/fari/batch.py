@@ -115,7 +115,7 @@ class GeminiBatchAdapter:
             )
         payload = {
             "batch": {
-                "displayName": f"tts-{job.job_id}",
+                "displayName": f"fari-{job.job_id}",
                 "inputConfig": {"requests": {"requests": requests_list}},
             }
         }

@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tts import engine, protocol
+from fari import engine, protocol
 
 TEXT = "A small blue boat sailed past the lighthouse.\n\nThe river curved around the quiet island."
 VOICE = "af_heart"

@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from tts import adapters, api, audio, catalog, cli, config, pipeline, playback
+from fari import adapters, api, audio, catalog, cli, config, pipeline, playback
 
 
 def test_framed_pcm_header_and_44100_opus_resampling():
@@ -35,7 +35,7 @@ def test_mpv_fallback_args_include_isolated_config_cache_keep_open_and_ipc(monke
     monkeypatch.setattr(audio.shutil, "which", lambda name: "/usr/bin/mpv" if name == "mpv" else None)
     sock = tmp_path / "mpv.sock"
     cmd_gui = audio.default_player(True, None, 1.25, sample_rate=24000, linger=600.0, ipc_socket=sock)
-    assert any(a.startswith("--config-dir=") and a.endswith("/tts/mpv") for a in cmd_gui)
+    assert any(a.startswith("--config-dir=") and a.endswith("/fari/mpv") for a in cmd_gui)
     assert "--cache=yes" in cmd_gui
     assert "--demuxer-max-bytes=256MiB" in cmd_gui
     assert "--demuxer-max-back-bytes=256MiB" in cmd_gui

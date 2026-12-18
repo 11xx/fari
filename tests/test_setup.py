@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from tts import config, download, engine, setup, synth
-from tts import runtime as diagnostics
+from fari import config, download, engine, setup, synth
+from fari import runtime as diagnostics
 
 
 def test_full_lock_and_pinned_assets():
@@ -159,10 +159,10 @@ def archive(tmp_path, monkeypatch, runtime):
     (archive / "packages").mkdir()
     (archive / "wheels").rename(archive / "packages" / download.digest(lock))
     root = tmp_path / "src"
-    package = root / "tts"
+    package = root / "fari"
     (package / "assets").mkdir(parents=True)
     for module in ("engine", "download", "__init__"):
-        shutil.copyfile(synth.package_root() / "tts" / f"{module}.py", package / f"{module}.py")
+        shutil.copyfile(synth.package_root() / "fari" / f"{module}.py", package / f"{module}.py")
     monkeypatch.setattr(synth, "package_root", lambda: root)
     hashes = {}
     for name in (engine.MODEL, engine.TOKENIZER, "voices/af_heart.bin"):
@@ -243,10 +243,10 @@ def test_damage_does_not_displace_a_working_fallback(archive):
 
 
 def test_doctor_and_status_report_private_synthesis(archive, tmp_path, monkeypatch, capsys):
-    from tts import cli
+    from fari import cli
 
     setup.install("repair", archive, sys.executable)
-    monkeypatch.delenv("TTS_SYNTH_PYTHON", raising=False)
+    monkeypatch.delenv("FARI_SYNTH_PYTHON", raising=False)
     capsys.readouterr()
     args = cli.argparse.Namespace(config_path=tmp_path / "config.toml", action="status")
     settings, _ = config.load(args.config_path, {})

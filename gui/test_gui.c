@@ -77,7 +77,7 @@ static void test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup(void) {
 }
 
 static void test_speed_and_appearance_persistence(void) {
-    char tmpdir[] = "/tmp/tts-gui-test-XXXXXX";
+    char tmpdir[] = "/tmp/fari-gui-test-XXXXXX";
     assert(mkdtemp(tmpdir) != NULL);
     setenv("XDG_STATE_HOME", tmpdir, 1);
     setenv("XDG_CONFIG_HOME", tmpdir, 1);
@@ -121,13 +121,13 @@ static bool send_ipc(const char *sock_path, const char *req, char *resp, size_t 
     return true;
 }
 
-static void test_live_libmpv_tts_player_ipc_roundtrip(void) {
-    const char *bin = getenv("TTS_PLAYER_BIN");
+static void test_live_libmpv_fari_ui_ipc_roundtrip(void) {
+    const char *bin = getenv("FARI_UI_BIN");
     if (bin == NULL || access(bin, X_OK) != 0) {
         return;
     }
     char sock_path[128];
-    snprintf(sock_path, sizeof sock_path, "/tmp/tts-player-test-%d.sock", (int)getpid());
+    snprintf(sock_path, sizeof sock_path, "/tmp/fari-ui-test-%d.sock", (int)getpid());
     unlink(sock_path);
 
     int pipefd[2];
@@ -144,9 +144,9 @@ static void test_live_libmpv_tts_player_ipc_roundtrip(void) {
     }
     close(pipefd[0]);
 
-    /* Write TTSPCM01 header + 1.0s of 24 kHz PCM + clean EOF frame. */
+    /* Write FARIPCM1 header + 1.0s of 24 kHz PCM + clean EOF frame. */
     uint8_t hdr[20] = {0};
-    memcpy(hdr, TTS_PCM_MAGIC, 8U);
+    memcpy(hdr, FARI_PCM_MAGIC, 8U);
     write_u32_le(hdr + 8, 24000U);
     write_u16_le(hdr + 12, 1U);
     write_u16_le(hdr + 14, 2U);
@@ -195,7 +195,7 @@ static void test_live_libmpv_tts_player_ipc_roundtrip(void) {
 int main(void) {
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
     test_speed_and_appearance_persistence();
-    test_live_libmpv_tts_player_ipc_roundtrip();
+    test_live_libmpv_fari_ui_ipc_roundtrip();
     puts("test_gui: OK");
     return 0;
 }

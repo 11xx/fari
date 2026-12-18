@@ -280,12 +280,12 @@ def _parse_route(route_id: str, raw: dict[str, Any]) -> RouteSpec:
 
 def user_catalog_path() -> Path:
     root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    return root / "tts" / "catalog.toml"
+    return root / "fari" / "catalog.toml"
 
 
 def load_catalog(overlay_path: Path | None = None) -> dict[str, RouteSpec]:
     """Load the bundled catalog plus any optional user catalog overlay."""
-    bundled_text = resources.files("tts.assets").joinpath("catalog.toml").read_text(encoding="utf-8")
+    bundled_text = resources.files("fari.assets").joinpath("catalog.toml").read_text(encoding="utf-8")
     raw_routes: dict[str, dict[str, Any]] = dict(tomllib.loads(bundled_text).get("routes", {}))
     extra = user_catalog_path() if overlay_path is None else overlay_path
     if extra.exists():

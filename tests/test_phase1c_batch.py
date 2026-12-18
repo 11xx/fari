@@ -13,9 +13,9 @@ from typing import Any
 
 import pytest
 
-from tts import api, batch, catalog, cli, credentials, jobs, policy, usage
-from tts.adapters.http_transport import PersistentHttpsClient
-from tts.batch import BatchPollResult, BatchSegmentResult, GeminiBatchAdapter
+from fari import api, batch, catalog, cli, credentials, jobs, policy, usage
+from fari.adapters.http_transport import PersistentHttpsClient
+from fari.batch import BatchPollResult, BatchSegmentResult, GeminiBatchAdapter
 
 TEST_DATE = date(2026, 12, 18)
 

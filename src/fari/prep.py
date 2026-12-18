@@ -53,7 +53,7 @@ GROQ_HOST = "api.groq.com"
 GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
 
 # Groq sits behind a filter that rejects the default urllib agent outright.
-USER_AGENT = "tts/0.1"
+USER_AGENT = "fari/0.1"
 
 BACKENDS = ("none", "groq", "gemini", "luna", "pi", "antigravity")
 
@@ -335,7 +335,7 @@ def antigravity(text: str, model: str, timeout: float) -> str:
     env = _antigravity_env()
     conversation_id: str | None = None
     try:
-        with tempfile.TemporaryDirectory(prefix="tts-agy-") as directory:
+        with tempfile.TemporaryDirectory(prefix="fari-agy-") as directory:
             try:
                 returncode, output = _run_process(
                     arguments,
@@ -492,7 +492,7 @@ def luna(text: str, model: str, timeout: float) -> str:
     codex = shutil.which("codex")
     if not codex:
         raise FileNotFoundError("codex is required for Luna preparation")
-    with tempfile.TemporaryDirectory(prefix="tts-prep-") as directory:
+    with tempfile.TemporaryDirectory(prefix="fari-prep-") as directory:
         root = Path(directory)
         schema_path = root / "schema.json"
         output_path = root / "output.json"
@@ -701,7 +701,7 @@ def prepare_stream(
             yield prepare(chunk, backend, model, **options)  # type: ignore[arg-type]
         return
     window = max(1, concurrency if max_in_flight is None else min(concurrency, max_in_flight))
-    pool = concurrent.futures.ThreadPoolExecutor(window, "tts-prep")
+    pool = concurrent.futures.ThreadPoolExecutor(window, "fari-prep")
     slots = threading.Semaphore(window)
     stop = threading.Event()
     ready: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -724,7 +724,7 @@ def prepare_stream(
         except BaseException as exc:  # noqa: BLE001
             ready.put(("error", exc))
 
-    producer = threading.Thread(target=produce, name="tts-prep-feed", daemon=True)
+    producer = threading.Thread(target=produce, name="fari-prep-feed", daemon=True)
     producer.start()
     try:
         while True:

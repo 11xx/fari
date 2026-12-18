@@ -7,25 +7,25 @@ import pytest
 
 from pathlib import Path
 
-from tts import audio, config, synth, synthd
+from fari import audio, config, synth, synthd
 
 
 def test_an_explicit_interpreter_wins(tmp_path, monkeypatch):
     python = tmp_path / "python"
     python.write_text("#!/bin/sh\n")
     python.chmod(python.stat().st_mode | stat.S_IEXEC)
-    monkeypatch.setenv("TTS_SYNTH_PYTHON", str(python))
+    monkeypatch.setenv("FARI_SYNTH_PYTHON", str(python))
     assert synth.interpreter("") == python
 
 
 def test_an_unusable_explicit_interpreter_is_not_silently_replaced(tmp_path, monkeypatch):
-    monkeypatch.setenv("TTS_SYNTH_PYTHON", str(tmp_path / "absent"))
+    monkeypatch.setenv("FARI_SYNTH_PYTHON", str(tmp_path / "absent"))
     assert synth.interpreter("") is None
 
 
 def test_the_environment_make_synth_builds_is_found(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
-    monkeypatch.delenv("TTS_SYNTH_PYTHON", raising=False)
+    monkeypatch.delenv("FARI_SYNTH_PYTHON", raising=False)
     python = synth.environment() / "bin" / "python"
     python.parent.mkdir(parents=True)
     python.write_text("#!/bin/sh\n")
@@ -35,14 +35,14 @@ def test_the_environment_make_synth_builds_is_found(tmp_path, monkeypatch):
 
 def test_without_any_engine_no_interpreter_is_offered(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
-    monkeypatch.delenv("TTS_SYNTH_PYTHON", raising=False)
+    monkeypatch.delenv("FARI_SYNTH_PYTHON", raising=False)
     monkeypatch.setattr(synth.importlib.util, "find_spec", lambda name: None)
     assert synth.interpreter("") is None
 
 
 def test_the_package_root_is_importable_by_another_interpreter():
     root = synth.package_root()
-    assert (root / "tts" / "synthd.py").exists()
+    assert (root / "fari" / "synthd.py").exists()
 
 
 def test_the_runtime_directory_is_private(monkeypatch, tmp_path):

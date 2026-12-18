@@ -1,4 +1,4 @@
-# Declarative synthesis route catalog for tts.
+# Declarative synthesis route catalog for fari.
 # Standard rates govern ranking and default selection; promotions apply only
 # to estimates and cost ceilings through `promotion.last_day`.
 

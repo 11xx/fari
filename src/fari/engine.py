@@ -46,14 +46,18 @@ ENGLISH = {"a": False, "b": True}  # code: british
 
 def model_root(prefix: Path | None = None) -> Path:
     runtime = prefix or Path(sys.prefix)
-    if (runtime / "tts-runtime.json").exists() or (runtime / "kokoro").is_dir():
+    if (
+        (runtime / "fari-runtime.json").exists()
+        or (runtime / "tts-runtime.json").exists()
+        or (runtime / "kokoro").is_dir()
+    ):
         return runtime / "kokoro"
     return legacy_cache()
 
 
 def legacy_cache() -> Path:
     base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    return base / "tts" / "kokoro-82m-v1.0"
+    return base / "fari" / "kokoro-82m-v1.0"
 
 
 def model_path() -> Path:

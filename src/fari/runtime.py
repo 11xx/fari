@@ -10,7 +10,8 @@ from pathlib import Path
 from . import __version__, engine, synth
 from .download import digest
 
-RECEIPT = "tts-runtime.json"
+RECEIPT = "fari-runtime.json"
+LEGACY_RECEIPT = "tts-runtime.json"
 REQUIREMENTS = Path(__file__).resolve().parents[2] / "synth/requirements.txt"
 
 # Isolated mode ignores environment-based import paths, including the caller's
@@ -18,7 +19,7 @@ REQUIREMENTS = Path(__file__).resolve().parents[2] / "synth/requirements.txt"
 PROBE = """
 import importlib.util, json, sys
 sys.path.insert(0, sys.argv[1])
-from tts import engine
+from fari import engine
 ort = engine.runtime()
 for name in ("numpy", "misaki", "spacy", "en_core_web_sm"):
     if importlib.util.find_spec(name) is None:
@@ -69,7 +70,7 @@ def probe(python: Path, device: str, *, load: bool = False) -> dict:
 def inspect(python: Path | None, speech: dict) -> dict:
     device = str(speech["gen_device"])
     report = {
-        "tts": __version__,
+        "fari": __version__,
         "device": device,
         "ORT_DISABLE_TELEMETRY": "1",
         "downloads": "setup only",
@@ -85,6 +86,8 @@ def inspect(python: Path | None, speech: dict) -> dict:
         root = engine.model_root(prefix)
         report["assets"] = str(root)
         receipt = prefix / RECEIPT
+        if not receipt.is_file():
+            receipt = prefix / LEGACY_RECEIPT
         if receipt.is_file():
             recorded = json.loads(receipt.read_text())
             if recorded["revision"] != engine.REVISION:

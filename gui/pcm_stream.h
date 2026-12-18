@@ -1,13 +1,13 @@
-#ifndef TTS_GUI_PCM_STREAM_H
-#define TTS_GUI_PCM_STREAM_H
+#ifndef FARI_GUI_PCM_STREAM_H
+#define FARI_GUI_PCM_STREAM_H
 
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#define TTS_PCM_MAGIC "TTSPCM01"
-#define TTS_PCM_DEFAULT_CAP_BYTES (UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024))
+#define FARI_PCM_MAGIC "FARIPCM1"
+#define FARI_PCM_DEFAULT_CAP_BYTES (UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024))
 
 typedef enum pcm_state {
     PCM_FILLING = 0,
@@ -51,7 +51,7 @@ typedef struct player_appearance {
 bool pcm_stream_init(pcm_stream *s, uint32_t sample_rate, uint16_t channels, uint16_t sample_width, size_t max_bytes);
 void pcm_stream_deinit(pcm_stream *s);
 
-/* Reads the 20-byte TTSPCM01 header from fd and initializes stream parameters. */
+/* Reads the 20-byte FARIPCM1 header from fd and initializes stream parameters. */
 bool pcm_stream_read_header_fd(int fd, uint32_t *out_rate, uint16_t *out_ch, uint16_t *out_width, uint32_t *out_flags);
 /* Pumps framed PCM chunks from fd until EOF (0-length frame) or error; updates state and wakes readers. */
 void pcm_stream_pump_fd(pcm_stream *s, int fd);
@@ -67,7 +67,7 @@ int64_t pcm_stream_seek(pcm_stream *s, int64_t offset);
 double pcm_stream_buffered_seconds(pcm_stream *s);
 size_t pcm_stream_copy_peaks(pcm_stream *s, float *dst, size_t max_bins);
 
-/* Speed persistence ($XDG_STATE_HOME/tts/player.json) and appearance ($XDG_CONFIG_HOME/tts/player-appearance.toml). */
+/* Speed persistence ($XDG_STATE_HOME/fari/player.json) and appearance ($XDG_CONFIG_HOME/fari/appearance.toml). */
 double player_load_saved_speed(double fallback);
 bool player_save_speed(double speed);
 player_appearance player_appearance_default(void);

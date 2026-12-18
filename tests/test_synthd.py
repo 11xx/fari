@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from tts import engine, protocol, synth, synthd
+from fari import engine, protocol, synth, synthd
 
 
 def start(preload: dict | None = None) -> tuple[Path, threading.Thread]:

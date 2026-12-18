@@ -1,4 +1,4 @@
-"""Screen-region capture and OCR pipeline (`tts region`) over rotulus/capture-1."""
+"""Screen-region capture and OCR pipeline (`fari region`) over rotulus/capture-1."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ class CaptureCancelled(RuntimeError):
 
 def capture_binary() -> str:
     """Resolve capture executable: env override -> rotulus -> scrollshot."""
-    override = os.environ.get("TTS_REGION_CAPTURE_BIN", "").strip()
+    override = os.environ.get("FARI_REGION_CAPTURE_BIN", "").strip()
     if override:
         return override
     for candidate in ("rotulus", "scrollshot"):
@@ -45,7 +45,7 @@ def capture_binary() -> str:
 
 def runtime_root() -> Path:
     configured = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-    root = Path(configured) / "tts" / "region" if configured else Path(f"/tmp/tts-region-{os.getuid()}")
+    root = Path(configured) / "fari" / "region" if configured else Path(f"/tmp/fari-region-{os.getuid()}")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     return root
 
@@ -56,11 +56,11 @@ def legacy_runs_root() -> Path:
 
 
 def list_region_runs() -> list[Path]:
-    """List region runs across both current tts runs and legacy tts-region runs."""
+    """List region runs across both current fari runs and legacy tts-region runs."""
     found: list[Path] = []
-    tts_runs = artifacts.data_root() / "runs"
-    if tts_runs.is_dir():
-        for entry in tts_runs.iterdir():
+    fari_runs = artifacts.data_root() / "runs"
+    if fari_runs.is_dir():
+        for entry in fari_runs.iterdir():
             if entry.is_dir() and "-region" in entry.name:
                 found.append(entry)
     legacy = legacy_runs_root()
@@ -72,10 +72,10 @@ def list_region_runs() -> list[Path]:
     return found
 
 
-def notify(summary: str, body: str = "", urgency: str = "normal", tag: str | None = "tts-region-run") -> None:
+def notify(summary: str, body: str = "", urgency: str = "normal", tag: str | None = "fari-region-run") -> None:
     if not shutil.which("notify-send"):
         return
-    cmd = ["notify-send", "-u", urgency, "-a", "tts"]
+    cmd = ["notify-send", "-u", urgency, "-a", "fari"]
     if tag:
         cmd += [
             "-h", f"string:x-canonical-private-synchronous:{tag}",
@@ -288,7 +288,7 @@ def recognize_strips(
                 "capitalization. Deduplicate any text repeated across strip boundaries. "
                 "Return only the schema result."
             )
-            with tempfile.TemporaryDirectory(prefix="tts-region-luna-") as tmpdir:
+            with tempfile.TemporaryDirectory(prefix="fari-region-luna-") as tmpdir:
                 root = Path(tmpdir)
                 image_args: list[str] = []
                 for item in strips:
@@ -339,7 +339,7 @@ def recognize_strips(
 
 
 def build_region_speech_config(configured: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Build an isolated speech configuration for ``tts region``.
+    """Build an isolated speech configuration for ``fari region``.
 
     Built-in region defaults stay strictly local: a user's top-level cloud
     ``[speech].route`` is never inherited unless explicitly configured under
@@ -551,7 +551,7 @@ def cmd_scroll_toggle(
     log_path = run_dir / "worker.log"
     with log_path.open("ab", buffering=0) as log_stream:
         proc = subprocess.Popen(
-            [sys.executable, "-m", "tts.region", "_worker", str(run_dir)],
+            [sys.executable, "-m", "fari.region", "_worker", str(run_dir)],
             stdin=subprocess.DEVNULL,
             stdout=log_stream,
             stderr=subprocess.STDOUT,

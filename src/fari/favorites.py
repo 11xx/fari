@@ -20,7 +20,7 @@ class Favorite:
 
 def favorites_path() -> Path:
     root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    return root / "tts" / "favorites.toml"
+    return root / "fari" / "favorites.toml"
 
 
 def load_favorites(path: Path | None = None) -> dict[str, Favorite]:

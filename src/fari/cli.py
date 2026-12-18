@@ -123,9 +123,9 @@ def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> in
     source_text = " ".join(args.words) if args.words else stream_input(args.input)
     result = pipeline.speak(source_text, configured, source=args.source)
     for message in result.fallbacks:
-        print(f"tts: preparation fell back: {message}", file=sys.stderr)
+        print(f"fari: preparation fell back: {message}", file=sys.stderr)
     for message in result.notices:
-        print(f"tts: {message}", file=sys.stderr)
+        print(f"fari: {message}", file=sys.stderr)
     if args.json:
         print(
             json.dumps(
@@ -234,7 +234,7 @@ def daemon(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
         if synthesizer.ping():
             print(f"listening on {path}")
             return 0
-        print("tts: the synthesis daemon did not start", file=sys.stderr)
+        print("fari: the synthesis daemon did not start", file=sys.stderr)
         return 1
     if not synth.stop():
         print("no synthesis daemon is listening")
@@ -659,7 +659,7 @@ def add_playback_options(
     playback.add_argument(
         "--player",
         metavar="PLAYER",
-        help=about("speech", "player", "playback backend: auto, tts-player, mpv, or a custom command"),
+        help=about("speech", "player", "playback backend: auto, fari-ui, mpv, or a custom command"),
     )
     playback.add_argument(
         "--linger",
@@ -889,22 +889,22 @@ def _epilog(config_path: Path) -> str:
     return f"""settings resolve in one order, each layer overriding the one before it:
   1. the built-in defaults
   2. the configuration file: {config_path}
-  3. the environment, one variable per setting, named TTS_<SECTION>_<KEY>:
-     TTS_SPEECH_SPEED=1.4  TTS_SPEECH_WINDOW=1  TTS_DAEMON_ENABLED=0
+  3. the environment, one variable per setting, named FARI_<SECTION>_<KEY>:
+     FARI_SPEECH_SPEED=1.4  FARI_SPEECH_WINDOW=1  FARI_DAEMON_ENABLED=0
   4. the options above
 
 a value in [brackets] is what the first three layers resolve that setting to
 now, so this listing describes the command as it is about to behave.
 
 runs are kept under {artifacts.runs_root()}, with `latest` pointing at the
-most recent one; `tts runs` lists them and `tts replay` plays one again.
-`tts doctor` checks what a run needs before it starts."""
+most recent one; `fari runs` lists them and `fari replay` plays one again.
+`fari doctor` checks what a run needs before it starts."""
 
 
 def build_parser(config_path: Path, configured: Settings | None = None) -> argparse.ArgumentParser:
     settings = config.DEFAULTS if configured is None else configured
     root = Parser(
-        prog="tts",
+        prog="fari",
         description="Prepare arbitrary text and speak it with low latency.",
         epilog=_epilog(config_path),
         formatter_class=Help,
@@ -1181,10 +1181,10 @@ def main() -> None:
     except subprocess.CalledProcessError as error:
         raise SystemExit(error.returncode or 1) from None
     except (protocol.SynthesisError, policy.PrepayExhaustedError, policy.PlausibilityError) as error:
-        print(f"tts: synthesis failed: {error}", file=sys.stderr)
+        print(f"fari: synthesis failed: {error}", file=sys.stderr)
         raise SystemExit(1) from None
     except (OSError, ValueError, policy.PolicyError, policy.CostLimitError) as error:
-        print(f"tts: {error}", file=sys.stderr)
+        print(f"fari: {error}", file=sys.stderr)
         raise SystemExit(2) from None
 
 

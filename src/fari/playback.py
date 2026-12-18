@@ -19,18 +19,18 @@ from typing import Any
 
 from .protocol import CHANNELS, SAMPLE_RATE, SAMPLE_WIDTH
 
-PCM_STREAM_MAGIC = b"TTSPCM01"
+PCM_STREAM_MAGIC = b"FARIPCM1"
 PCM_HEADER_STRUCT = struct.Struct("<8sIHHI")  # magic, sample_rate, channels, sample_width, flags
 PCM_FRAME_STRUCT = struct.Struct("<I")
 
-SESSION_SCHEMA = "tts/session-1"
+SESSION_SCHEMA = "fari/session-1"
 CONTROL_VERBS = frozenset({"pause", "resume", "toggle", "seek", "speed", "replay", "stop", "status"})
 OPUS_VALID_RATES = frozenset({8000, 12000, 16000, 24000, 48000})
 
 
 def runtime_dir() -> Path:
     configured = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-    root = Path(configured) / "tts" if configured else Path(f"/tmp/tts-{os.getuid()}")
+    root = Path(configured) / "fari" if configured else Path(f"/tmp/fari-{os.getuid()}")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     return root
 
@@ -42,7 +42,7 @@ def session_path() -> Path:
 def mpv_config_dir() -> Path:
     configured = os.environ.get("XDG_CONFIG_HOME", "").strip()
     base = Path(configured) if configured else (Path.home() / ".config")
-    path = base / "tts" / "mpv"
+    path = base / "fari" / "mpv"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -132,33 +132,42 @@ def encode_pcm_eof() -> bytes:
     return PCM_FRAME_STRUCT.pack(0)
 
 
+def fari_ui_binary() -> str | None:
+    """Resolve the ``fari-ui`` executable via ``FARI_UI_BIN`` or ``PATH``."""
+    override = os.environ.get("FARI_UI_BIN", "").strip()
+    if override:
+        return override if os.access(override, os.X_OK) else None
+    return shutil.which("fari-ui")
+
+
 def resolve_player_kind(configured: str, *, window: bool) -> tuple[str, list[str] | None]:
-    """Resolve ``speech.player`` into ``('tts-player'|'mpv'|'custom', custom_argv)``."""
+    """Resolve ``speech.player`` into ``('fari-ui'|'mpv'|'custom', custom_argv)``."""
     raw = configured.strip()
     if not raw or raw == "auto":
-        if window and shutil.which("tts-player"):
-            return "tts-player", None
+        if window and fari_ui_binary():
+            return "fari-ui", None
         return "mpv", None
-    if raw == "tts-player":
-        if not shutil.which("tts-player"):
-            raise FileNotFoundError("tts-player not found on PATH; build it with `make gui` or set speech.player=auto")
-        return "tts-player", None
+    if raw == "fari-ui":
+        if not fari_ui_binary():
+            raise FileNotFoundError("fari-ui not found on PATH; build it with `make gui` or set speech.player=auto")
+        return "fari-ui", None
     if raw == "mpv":
         return "mpv", None
     return "custom", None
 
 
 def active_player_status(configured: str) -> tuple[str, bool, str]:
-    """Report ``(resolved_name, available, detail)`` for ``tts doctor``."""
+    """Report ``(resolved_name, available, detail)`` for ``fari doctor``."""
     raw = configured.strip() or "auto"
     if raw == "auto":
-        if shutil.which("tts-player"):
-            return "tts-player (auto)", True, shutil.which("tts-player") or ""
+        exe = fari_ui_binary()
+        if exe:
+            return "fari-ui (auto)", True, exe
         mpv = shutil.which("mpv")
         return "mpv (auto fallback)", mpv is not None, mpv or "missing"
-    if raw == "tts-player":
-        exe = shutil.which("tts-player")
-        return "tts-player", exe is not None, exe or "missing"
+    if raw == "fari-ui":
+        exe = fari_ui_binary()
+        return "fari-ui", exe is not None, exe or "missing"
     if raw == "mpv":
         exe = shutil.which("mpv")
         return "mpv", exe is not None, exe or "missing"
@@ -323,7 +332,7 @@ def control_active_session(verb: str, arg: str | None = None) -> dict[str, Any]:
         raise ValueError(f"unknown control verb: {verb!r}")
     sess = read_session()
     if sess is None:
-        raise RuntimeError("no active tts playback session")
+        raise RuntimeError("no active fari playback session")
     sock_raw = str(sess.get("control_socket", "")).strip()
     if not sock_raw:
         raise RuntimeError("active session has no control socket")

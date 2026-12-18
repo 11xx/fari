@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from tts import cli, config, prep, protocol
+from fari import cli, config, prep, protocol
 
 
 def parse(*argv):
@@ -98,7 +98,7 @@ def test_prep_models_are_optional_provider_overrides():
 
 
 def test_pi_can_be_selected_without_a_model_override(tmp_path):
-    configured, _ = config.load(tmp_path / "absent.toml", {"TTS_PREP_BACKEND": "pi"})
+    configured, _ = config.load(tmp_path / "absent.toml", {"FARI_PREP_BACKEND": "pi"})
     assert configured["prep"]["model"] == ""
     cli.apply_overrides(configured, parse("speak", "--prep", "pi", "hello"))
     assert configured["prep"]["backend"] == "pi"
@@ -120,7 +120,7 @@ def test_doctor_reports_pi_without_running_the_provider(tmp_path, monkeypatch, c
 
 
 def test_antigravity_can_be_selected_without_a_model_override(tmp_path):
-    configured, _ = config.load(tmp_path / "absent.toml", {"TTS_PREP_BACKEND": "antigravity"})
+    configured, _ = config.load(tmp_path / "absent.toml", {"FARI_PREP_BACKEND": "antigravity"})
     assert configured["prep"]["model"] == ""
     cli.apply_overrides(configured, parse("speak", "--prep", "antigravity", "hello"))
     assert configured["prep"]["backend"] == "antigravity"
@@ -128,7 +128,7 @@ def test_antigravity_can_be_selected_without_a_model_override(tmp_path):
 
 
 def test_agy_aliases_antigravity_on_the_command_line_and_in_doctor(tmp_path, monkeypatch, capsys):
-    configured, _ = config.load(tmp_path / "absent.toml", {"TTS_PREP_BACKEND": "agy"})
+    configured, _ = config.load(tmp_path / "absent.toml", {"FARI_PREP_BACKEND": "agy"})
     assert configured["prep"]["backend"] == "agy"
     cli.apply_overrides(configured, parse("speak", "--prep", "agy", "hello"))
     assert configured["prep"]["backend"] == "antigravity"
@@ -177,13 +177,13 @@ def test_the_cover_option_names_the_image_the_window_shows():
 def test_the_environment_overrides_the_configuration_file(tmp_path):
     path = tmp_path / "config.toml"
     path.write_text("[speech]\nspeed = 1.5\ngen_voice = 'am_adam'\n")
-    configured, _ = config.load(path, {"TTS_SPEECH_SPEED": "2"})
+    configured, _ = config.load(path, {"FARI_SPEECH_SPEED": "2"})
     assert configured["speech"]["speed"] == 2.0
     assert configured["speech"]["gen_voice"] == "am_adam"
 
 
 def test_command_line_options_override_the_environment(tmp_path):
-    configured, _ = config.load(tmp_path / "absent.toml", {"TTS_SPEECH_SPEED": "2"})
+    configured, _ = config.load(tmp_path / "absent.toml", {"FARI_SPEECH_SPEED": "2"})
     cli.apply_overrides(configured, parse("speak", "--speed", "1.25", "hi"))
     assert configured["speech"]["speed"] == 1.25
 
@@ -191,7 +191,7 @@ def test_command_line_options_override_the_environment(tmp_path):
 def test_the_environment_selects_the_configuration_file(tmp_path):
     path = tmp_path / "elsewhere.toml"
     path.write_text("[speech]\nspeed = 3.0\n")
-    configured, selected = config.load(None, {"TTS_CONFIG": str(path)})
+    configured, selected = config.load(None, {"FARI_CONFIG": str(path)})
     assert selected == path
     assert configured["speech"]["speed"] == 3.0
 
@@ -200,11 +200,11 @@ def test_environment_values_take_the_type_of_the_setting():
     configured, _ = config.load(
         None,
         {
-            "TTS_CONFIG": "/absent.toml",
-            "TTS_SPEECH_WINDOW": "yes",
-            "TTS_DAEMON_ENABLED": "0",
-            "TTS_PREP_CHUNK_CHARS": "900",
-            "TTS_ARTIFACTS_OPUS_BITRATE": "64",
+            "FARI_CONFIG": "/absent.toml",
+            "FARI_SPEECH_WINDOW": "yes",
+            "FARI_DAEMON_ENABLED": "0",
+            "FARI_PREP_CHUNK_CHARS": "900",
+            "FARI_ARTIFACTS_OPUS_BITRATE": "64",
         },
     )
     assert configured["speech"]["window"] is True
@@ -215,9 +215,9 @@ def test_environment_values_take_the_type_of_the_setting():
 
 def test_a_setting_that_cannot_take_the_value_is_reported():
     with pytest.raises(ValueError, match="speech.window must be true or false"):
-        config.load(None, {"TTS_CONFIG": "/absent.toml", "TTS_SPEECH_WINDOW": "sometimes"})
+        config.load(None, {"FARI_CONFIG": "/absent.toml", "FARI_SPEECH_WINDOW": "sometimes"})
     with pytest.raises(ValueError, match="speech.speed must be a number"):
-        config.load(None, {"TTS_CONFIG": "/absent.toml", "TTS_SPEECH_SPEED": "fast"})
+        config.load(None, {"FARI_CONFIG": "/absent.toml", "FARI_SPEECH_SPEED": "fast"})
 
 
 def test_a_mistyped_configuration_file_value_is_reported(tmp_path):
@@ -228,7 +228,7 @@ def test_a_mistyped_configuration_file_value_is_reported(tmp_path):
 
 
 def speak_options(configured):
-    parser = argparse.ArgumentParser(prog="tts speak", formatter_class=cli.Help)
+    parser = argparse.ArgumentParser(prog="fari speak", formatter_class=cli.Help)
     cli.add_speech_options(parser, configured)
     return parser
 
@@ -267,7 +267,7 @@ def test_an_unset_text_setting_is_named_rather_than_shown_blank():
 def test_the_listing_says_where_settings_come_from(tmp_path):
     epilog = cli._epilog(tmp_path / "config.toml")
     assert str(tmp_path / "config.toml") in epilog
-    assert "TTS_<SECTION>_<KEY>" in epilog
+    assert "FARI_<SECTION>_<KEY>" in epilog
 
 
 def test_the_parser_falls_back_to_the_defaults_when_given_no_configuration():
@@ -315,7 +315,7 @@ class RecordingPlayer:
 def test_replay_plays_the_retained_audio_without_synthesis(tmp_path, monkeypatch):
     import wave
 
-    from tts import artifacts
+    from fari import artifacts
 
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     run = artifacts.Run.create("text", {}, title="Kept.")
@@ -350,16 +350,16 @@ def test_a_synthesis_failure_is_one_line_naming_it(tmp_path, monkeypatch, capsys
 
     monkeypatch.setattr(cli.pipeline, "speak", speak)
     monkeypatch.setattr(cli.signal, "signal", lambda *args: None)
-    monkeypatch.setenv("TTS_CONFIG", str(tmp_path / "absent.toml"))
-    monkeypatch.setattr(sys, "argv", ["tts", "speak", "hi"])
+    monkeypatch.setenv("FARI_CONFIG", str(tmp_path / "absent.toml"))
+    monkeypatch.setattr(sys, "argv", ["fari", "speak", "hi"])
     with pytest.raises(SystemExit) as ended:
         cli.main()
     assert ended.value.code == 1
-    assert capsys.readouterr().err == "tts: synthesis failed: ImportError: import numpy failed\n"
+    assert capsys.readouterr().err == "fari: synthesis failed: ImportError: import numpy failed\n"
 
 
 def test_runs_lists_one_line_per_run(tmp_path, monkeypatch, capsys):
-    from tts import artifacts
+    from fari import artifacts
 
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     run = artifacts.Run.create("text", {}, title="The harbour was still.")
