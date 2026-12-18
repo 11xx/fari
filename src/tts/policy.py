@@ -18,7 +18,7 @@ BUILTIN_PREVIEW_SENTENCES: tuple[str, ...] = (
     "Pack my box with five dozen liquor jugs while the clock strikes twelve.",
 )
 
-SUBSCRIPTION_CLI_BACKENDS = frozenset({"claude", "codex", "gemini-cli", "pi", "antigravity", "agy"})
+SUBSCRIPTION_CLI_BACKENDS = frozenset({"claude", "codex", "gemini-cli", "luna", "pi", "antigravity", "agy"})
 
 DEFAULT_RETRY_HEADROOM = 1.5
 
@@ -97,12 +97,12 @@ def check_privacy(
 
     eff = claims.effective(now)
     if is_subscription_cli:
-        if policy.zdr and not policy.allow_subscription_cli:
+        if not policy.allow_subscription_cli:
             raise PolicyError(
-                f"{stage} backend {route_name!r} is a subscription CLI whose retention cannot be "
-                "verified under ZDR; pass --allow-subscription-prep or switch to --prep none"
+                f"{stage} backend {route_name!r} is a subscription CLI whose training and retention "
+                "terms cannot be verified; pass --allow-subscription-prep or switch to --prep none"
             )
-        return "subscription-cli-opted-in" if policy.allow_subscription_cli else "no-zdr"
+        return "subscription-cli-opted-in"
 
     if tier_warning and eff.training_claim == "unknown":
         raise PolicyError(f"{stage} route {route_name!r}: {tier_warning}")
@@ -173,15 +173,21 @@ class CostGuard:
         self.estimated_usd = 0.0
 
     def check_preflight(self, total_chars: int, *, extra_usd: float = 0.0) -> float:
-        if not self.route.is_metered:
+        extra = max(0.0, extra_usd)
+        if not self.route.is_metered and extra <= 0.0:
             self.estimated_usd = 0.0
             return 0.0
-        if self.route.is_price_stale(self.today):
+        if self.route.is_metered and self.route.is_price_stale(self.today):
             raise CostLimitError(
                 f"route {self.route.route!r} has stale pricing "
                 f"(price_observed_on={self.route.price_observed_on}); refusing metered run"
             )
-        base = self.route.estimate_usd(total_chars, today=self.today, batch=self.batch) + max(0.0, extra_usd)
+        synth_base = (
+            self.route.estimate_usd(total_chars, today=self.today, batch=self.batch)
+            if self.route.is_metered
+            else 0.0
+        )
+        base = synth_base + extra
         self.estimated_usd = base
         ceiling_need = base * self.retry_headroom
         if ceiling_need > self.max_cost_usd:

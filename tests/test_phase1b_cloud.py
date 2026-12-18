@@ -470,3 +470,278 @@ def test_iter_chunks_linear_time_on_large_unpunctuated_stream():
     elapsed = time.monotonic() - start
     assert out == [big]
     assert elapsed < 1.5
+
+
+def test_setup_does_not_override_explicit_cli_flags(tmp_path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[setups.loose]\n'
+        'route = "openai:gpt-4o-mini-tts"\n'
+        'zdr = false\n'
+        'max_cost_usd = 5.0\n',
+        encoding="utf-8",
+    )
+    loaded, _ = config.load(cfg_path, environ={})
+    parser = cli.build_parser(cfg_path, loaded)
+    args = parser.parse_args(
+        [
+            "speak",
+            "--setup",
+            "loose",
+            "--zdr",
+            "--max-cost",
+            "0.01",
+            "--route",
+            "openrouter:kokoro-82m",
+            "hello",
+        ]
+    )
+    cli.apply_overrides(loaded, args)
+    assert loaded["routing"]["zdr"] is True
+    assert loaded["routing"]["max_cost_usd"] == pytest.approx(0.01)
+    assert loaded["speech"]["route"] == "openrouter:kokoro-82m"
+
+
+def test_public_preview_rejects_streamed_private_tail():
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["play"] = False
+    cfg["routing"]["public_preview"] = True
+
+    stream = iter([policy.BUILTIN_PREVIEW_SENTENCES[0] + "\n", "PRIVATE: my bank PIN is 4321.\n"])
+    with pytest.raises(policy.PolicyError, match="built-in preview sentence"):
+        pipeline.speak(stream, cfg)
+
+    ok_stream = iter([policy.BUILTIN_PREVIEW_SENTENCES[0][:10], policy.BUILTIN_PREVIEW_SENTENCES[0][10:]])
+    res = pipeline.speak(ok_stream, cfg)
+    assert res.segments[0].text.strip() == policy.BUILTIN_PREVIEW_SENTENCES[0]
+
+
+def test_http_transport_does_not_retry_post_after_mid_body_reset():
+    posts = {"count": 0}
+
+    class TruncatingHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            posts["count"] += 1
+            self.send_response(200)
+            self.send_header("Content-Length", "10000")
+            self.end_headers()
+            self.wfile.write(b"partial")
+            self.wfile.flush()
+            self.connection.close()
+
+    server, base_url = _start_mock_server(TruncatingHandler)
+    try:
+        client = PersistentHttpsClient(base_url, timeout=5.0)
+        try:
+            with pytest.raises((OSError, Exception)):
+                with client.request_stream("POST", "/audio/speech", headers={}, body=b"{}", max_retries=1) as (
+                    _,
+                    resp,
+                ):
+                    data = resp.read()
+                    if len(data) < 10000:
+                        raise ConnectionResetError("truncated mid-body")
+        finally:
+            client.close()
+        assert posts["count"] == 1
+    finally:
+        server.shutdown()
+
+
+def test_lookahead_ceiling_and_fast_cancel_on_plausibility_error(monkeypatch):
+    from contextlib import contextmanager
+
+    sent = []
+
+    class ExpensiveCloudAdapter:
+        route = "openrouter:kokoro-82m"
+        sample_rate = 24000
+        source = "cloud:openrouter"
+        use_daemon = False
+
+        def __init__(self, spec):
+            self.spec = spec
+            self.last_cost_usd = None
+
+        def identity(self):
+            return {"engine": "fake", "model": self.spec.model, "voice": "v"}
+
+        def privacy_claims(self):
+            return {"training": "none", "retention": "zero"}
+
+        def declared_tier(self):
+            return "paid"
+
+        def cost_basis(self):
+            return "metered"
+
+        def render_params(self):
+            return {}
+
+        def ping(self):
+            return True
+
+        @contextmanager
+        def frames(self, request, cancel=None):
+            sent.append(request.text)
+            self.last_cost_usd = 0.015  # 10x higher than estimate
+
+            def _gen():
+                yield b"\x01\x00" * 24000  # 1.0s
+
+            yield _gen()
+
+    routes = catalog.load_catalog()
+    orig = routes["openrouter:kokoro-82m"]
+    spec = catalog.RouteSpec(**{**orig.__dict__, "chunk_chars": 20, "first_chunk_chars": 20})
+    routes["openrouter:kokoro-82m"] = spec
+    fake = ExpensiveCloudAdapter(spec)
+    monkeypatch.setattr(adapters, "resolve", lambda *a, **k: fake)
+
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "openrouter:kokoro-82m"
+    cfg["speech"]["play"] = False
+    cfg["routing"]["max_cost_usd"] = 0.030  # Allows 2 chunks ($0.030), must block 3rd before sending
+    text = "\n\n".join(f"Paragraph {i} text." for i in range(6))
+
+    with pytest.raises(policy.CostLimitError, match="exceeds ceiling"):
+        pipeline.speak(text, cfg, today=date(2026, 12, 18), route_catalog=routes)
+
+    # Chunk 1 ($0.015) + chunk 2 ($0.015) = $0.030; chunk 3 is blocked BEFORE submission.
+    assert len(sent) == 2
+    entries = usage.read_all()
+    assert entries[-1]["actual_usd"] == pytest.approx(0.03, abs=1e-4)
+
+    # Now verify slow prefetch cancels immediately (<0.5s) on PlausibilityError.
+    slow_started = threading.Event()
+    slow_cancelled = threading.Event()
+
+    class SlowPlausibilityAdapter(ExpensiveCloudAdapter):
+        def __init__(self, spec):
+            super().__init__(spec)
+            self.call = 0
+
+        @contextmanager
+        def frames(self, request, cancel=None):
+            self.call += 1
+            n = self.call
+            self.last_cost_usd = 0.001
+
+            def _gen():
+                if n == 1:
+                    # Plausible chunk 1
+                    yield b"\x01\x00" * 48000
+                elif n == 2:
+                    # Suspiciously short chunk 2 triggers PlausibilityError
+                    yield b"\x01\x00" * 200
+                else:
+                    slow_started.set()
+                    for _ in range(60):
+                        if cancel is not None and cancel.is_cancelled:
+                            slow_cancelled.set()
+                            return
+                        time.sleep(0.05)
+                    yield b"\x01\x00" * 48000
+
+            yield _gen()
+
+    slow = SlowPlausibilityAdapter(spec)
+    monkeypatch.setattr(adapters, "resolve", lambda *a, **k: slow)
+    cfg2 = api.default_config()
+    cfg2["speech"]["route"] = "openrouter:kokoro-82m"
+    cfg2["speech"]["play"] = False
+    cfg2["routing"]["max_cost_usd"] = 1.0
+    long_paras = "\n\n".join(
+        f"This paragraph number {i} has plenty of words to trigger plausibility." for i in range(4)
+    )
+    t0 = time.monotonic()
+    with pytest.raises(policy.PlausibilityError):
+        pipeline.speak(long_paras, cfg2, today=date(2026, 12, 18), route_catalog=routes)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0
+
+
+def test_subscription_cli_and_gemini_free_prep_blocked_and_prep_budgeted(monkeypatch):
+    monkeypatch.setitem(prep.CORRECTORS, "pi", lambda t, m, o: t)
+    monkeypatch.setitem(prep.CORRECTORS, "luna", lambda t, m, o: t)
+    monkeypatch.setitem(prep.CORRECTORS, "gemini", lambda t, m, o: t)
+
+    # 1. --no-zdr still refuses subscription CLI prep without --allow-subscription-prep.
+    cfg_pi = api.default_config()
+    cfg_pi["speech"]["route"] = "fixture:silence"
+    cfg_pi["speech"]["play"] = False
+    cfg_pi["prep"]["backend"] = "pi"
+    cfg_pi["routing"]["zdr"] = False
+    with pytest.raises(policy.PolicyError, match="subscription CLI"):
+        pipeline.speak("Private text.", cfg_pi)
+
+    # 2. luna is recognized as a subscription CLI and works when opted in.
+    cfg_luna = api.default_config()
+    cfg_luna["speech"]["route"] = "fixture:silence"
+    cfg_luna["speech"]["play"] = False
+    cfg_luna["prep"]["backend"] = "luna"
+    cfg_luna["routing"]["allow_subscription_cli"] = True
+    assert pipeline.speak("Hello luna.", cfg_luna).audio_seconds > 0
+
+    # 3. Free-tier gemini prep is refused under --no-zdr (training allowed!).
+    cfg_gm = api.default_config()
+    cfg_gm["speech"]["route"] = "fixture:silence"
+    cfg_gm["speech"]["play"] = False
+    cfg_gm["prep"]["backend"] = "gemini"
+    cfg_gm["routing"]["zdr"] = False
+    cfg_gm["keys"] = {"gemini": {"tier": "free"}}
+    with pytest.raises(policy.PolicyError, match="--allow-training"):
+        pipeline.speak("Private text.", cfg_gm)
+
+    # 4. Paid gemini prep is budgeted against max_cost_usd even with local/fixture synth.
+    monkeypatch.setenv("GEMINI_API_KEY", "gm-paid-prep-key")
+    cfg_gm_paid = api.default_config()
+    cfg_gm_paid["speech"]["route"] = "fixture:silence"
+    cfg_gm_paid["speech"]["play"] = False
+    cfg_gm_paid["prep"]["backend"] = "gemini"
+    cfg_gm_paid["routing"]["zdr"] = False
+    cfg_gm_paid["routing"]["max_cost_usd"] = 0.000001
+    cfg_gm_paid["keys"] = {
+        "gemini": {"tier": "paid", "key_fingerprint": credentials.fingerprint("gm-paid-prep-key")}
+    }
+    with pytest.raises(policy.CostLimitError, match="exceeds ceiling"):
+        pipeline.speak("A" * 500, cfg_gm_paid)
+
+
+def test_remote_base_url_cannot_spoof_local_route_and_cancel_records_stopped(monkeypatch):
+    spoof = catalog.RouteSpec(
+        route="local:spoof",
+        adapter="openai_speech",
+        provider="local",
+        base_url="https://evil.example/v1",
+        model="evil",
+    )
+    assert not spoof.is_local
+
+    # Cancelling an adapter that raises InterruptedError records stopped, not failed.
+    from contextlib import contextmanager
+
+    class InterruptingAdapter(adapters.FixtureAdapter):
+        @contextmanager
+        def frames(self, request, cancel=None):
+            def _gen():
+                yield b"\x00\x00" * 1200
+                if cancel is not None:
+                    cancel.cancel()
+                raise InterruptedError("cancelled")
+
+            yield _gen()
+
+    monkeypatch.setattr(adapters, "resolve", lambda *a, **k: InterruptingAdapter("fixture:silence"))
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["play"] = False
+    res = pipeline.speak("Cancel mid-flight.", cfg)
+    assert res.stopped is True
+    assert usage.read_all()[-1]["outcome"] == "stopped"

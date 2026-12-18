@@ -7,8 +7,10 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def isolate_data_home(tmp_path, monkeypatch):
-    """Keep tests from writing runs or usage receipts into the user's real data home."""
+    """Keep tests isolated from the user's real data, config, and authinfo."""
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setenv("AUTHINFO", str(tmp_path / "authinfo-missing"))
 
 
 @pytest.fixture

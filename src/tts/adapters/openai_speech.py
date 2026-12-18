@@ -107,7 +107,11 @@ class OpenAISpeechAdapter:
         }
 
     def privacy_claims(self) -> dict[str, Any]:
-        return self.spec.privacy_for_tier(self.credential.declared_tier).as_dict()
+        base = self.spec.privacy_for_tier(self.credential.declared_tier).as_dict()
+        if self.spec.provider == "openrouter" and not self.zdr:
+            # Without provider.zdr=true, OpenRouter may route to non-ZDR endpoints.
+            base["retention"] = "limited"
+        return base
 
     def declared_tier(self) -> str:
         return self.credential.declared_tier

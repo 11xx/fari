@@ -132,15 +132,36 @@ def backend_cost_basis(backend: str) -> str:
     return "metered"
 
 
-def backend_privacy_claims(backend: str) -> dict[str, str]:
+PREP_USD_PER_CHAR: dict[str, float] = {
+    "gemini": 0.0000005,
+    "groq": 0.0000003,
+}
+
+
+def estimate_prep_usd(backend: str, chars: int) -> float:
+    """Conservative USD estimate for metered API preparation backends."""
+    canonical = resolve_backend(backend)
+    rate = PREP_USD_PER_CHAR.get(canonical, 0.0)
+    return max(0, chars) * rate
+
+
+def backend_privacy_claims(backend: str, *, declared_tier: str = "unknown") -> dict[str, str]:
     """Return baseline privacy claims for a preparation backend."""
     canonical = resolve_backend(backend)
     if canonical in {"none", "deterministic"}:
         return {"training": "none", "retention": "zero"}
     if canonical in HARNESS_COMMANDS:
         return {"training": "unknown", "retention": "unknown"}
-    if canonical in {"groq", "gemini"}:
-        return {"training": "none", "retention": "limited"}
+    if canonical == "gemini":
+        if declared_tier in {"paid", "zdr_enterprise"}:
+            return {"training": "none", "retention": "limited"}
+        if declared_tier == "free":
+            return {"training": "allowed", "retention": "retained"}
+        return {"training": "unknown", "retention": "unknown"}
+    if canonical == "groq":
+        if declared_tier in {"paid", "zdr_enterprise"}:
+            return {"training": "none", "retention": "limited"}
+        return {"training": "unknown", "retention": "unknown"}
     return {"training": "unknown", "retention": "unknown"}
 
 

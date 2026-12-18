@@ -186,15 +186,23 @@ class PersistentHttpsClient:
     ) -> Iterator[tuple[HttpResponseHead, http.client.HTTPResponse]]:
         full_path = f"{self.base_path}{path}" if path.startswith("/") else f"{self.base_path}/{path}"
         attempt = 0
+        conn: http.client.HTTPConnection | None = None
+        response: http.client.HTTPResponse | None = None
+        resp_headers: dict[str, str] = {}
+        closer = None
+
         while True:
             if cancel is not None and cancel.is_cancelled:
                 raise InterruptedError("cancelled before HTTP request")
             attempt += 1
             conn = self._borrow()
-            reusable = False
             closer = lambda c=conn: self._shutdown_conn(c)
             if cancel is not None:
                 cancel.register_closer(closer)
+                if cancel.is_cancelled:
+                    cancel.unregister_closer(closer)
+                    self._release(conn, reusable=False)
+                    raise InterruptedError("cancelled before HTTP request")
             try:
                 conn.request(method, full_path, body=body, headers=headers)
                 response = conn.getresponse()
@@ -202,36 +210,67 @@ class PersistentHttpsClient:
                 if response.status >= 400:
                     err_body = response.read()
                     err = classify_error(response.status, err_body, resp_headers)
+                    if cancel is not None:
+                        cancel.unregister_closer(closer)
+                    self._release(conn, reusable=False)
+                    conn = None
                     if isinstance(err, (PrepayExhaustedError, QuotaExhaustedError)):
                         raise err
                     if attempt <= max_retries and (
                         isinstance(err, RateLimitError)
                         or (isinstance(err, HttpRequestError) and err.retriable)
                     ):
-                        delay = err.retry_after if isinstance(err, RateLimitError) and err.retry_after else 0.5 * attempt
-                        self._release(conn, reusable=False)
-                        conn = None  # type: ignore[assignment]
+                        delay = (
+                            err.retry_after
+                            if isinstance(err, RateLimitError) and err.retry_after
+                            else 0.5 * attempt
+                        )
                         _sleep_cancellable(delay, cancel)
                         continue
                     raise err
-                yield HttpResponseHead(status=response.status, headers=resp_headers), response
-                reusable = resp_headers.get("connection", "").lower() != "close"
-                return
-            except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError):
+                break
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                ConnectionResetError,
+                BrokenPipeError,
+            ):
+                if cancel is not None and closer is not None:
+                    cancel.unregister_closer(closer)
+                if conn is not None:
+                    self._release(conn, reusable=False)
+                    conn = None
                 if cancel is not None and cancel.is_cancelled:
                     raise InterruptedError("HTTP request cancelled") from None
                 if attempt <= max_retries:
                     continue
                 raise
             except OSError:
+                if cancel is not None and closer is not None:
+                    cancel.unregister_closer(closer)
+                if conn is not None:
+                    self._release(conn, reusable=False)
+                    conn = None
                 if cancel is not None and cancel.is_cancelled:
                     raise InterruptedError("HTTP request cancelled") from None
                 raise
-            finally:
-                if cancel is not None:
-                    cancel.unregister_closer(closer)
-                if conn is not None:
-                    self._release(conn, reusable=reusable)
+
+        assert conn is not None and response is not None
+        reusable = False
+        try:
+            yield HttpResponseHead(status=response.status, headers=resp_headers), response
+            reusable = (
+                resp_headers.get("connection", "").lower() != "close"
+                and (cancel is None or not cancel.is_cancelled)
+            )
+        except OSError:
+            if cancel is not None and cancel.is_cancelled:
+                raise InterruptedError("HTTP stream cancelled") from None
+            raise
+        finally:
+            if cancel is not None and closer is not None:
+                cancel.unregister_closer(closer)
+            self._release(conn, reusable=reusable)
 
 
 def _sleep_cancellable(seconds: float, cancel: CancelToken | None) -> None:

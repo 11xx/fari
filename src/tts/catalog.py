@@ -21,8 +21,11 @@ class Promotion:
     observed_on: date
     input_price: float = 0.0
 
+    def is_stale(self, today: date, max_age_days: int = MAX_PRICE_AGE_DAYS) -> bool:
+        return (today - self.observed_on).days > max_age_days
+
     def is_active(self, today: date) -> bool:
-        return today <= self.last_day
+        return today <= self.last_day and not self.is_stale(today)
 
 
 @dataclass(frozen=True)
@@ -109,7 +112,7 @@ class RouteSpec:
 
     @property
     def is_local(self) -> bool:
-        return self.provider in {"local", "fixture"}
+        return self.adapter in {"local_kokoro", "fixture"} and not self.base_url
 
     def is_price_stale(self, today: date, max_age_days: int = MAX_PRICE_AGE_DAYS) -> bool:
         if not self.is_metered:

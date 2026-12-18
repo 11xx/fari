@@ -103,6 +103,12 @@ def test_streaming_source_with_prep_enabled_speaks_before_upstream_finishes(monk
     cfg["prep"]["backend"] = "groq"
     cfg["prep"]["fallback_backend"] = "none"
     cfg["routing"]["zdr"] = False
+    from tts import credentials
+
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-stream")
+    cfg["keys"] = {
+        "groq": {"tier": "paid", "key_fingerprint": credentials.fingerprint("test-groq-stream")}
+    }
     cfg["prep"]["max_in_flight"] = 2
     cfg["prep"]["first_chunk_chars"] = 10
     cfg["prep"]["chunk_chars"] = 40

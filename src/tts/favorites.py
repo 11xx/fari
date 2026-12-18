@@ -53,7 +53,7 @@ def save_favorite(favorite: Favorite, path: Path | None = None) -> Path:
     lines: list[str] = []
     for name in sorted(existing):
         item = existing[name]
-        lines.append(f'[favorites."{name}"]')
+        lines.append(f'[favorites."{_escape(name)}"]')
         lines.append(f'route = "{_escape(item.route)}"')
         lines.append(f'voice = "{_escape(item.voice)}"')
         if item.style:
@@ -61,7 +61,9 @@ def save_favorite(favorite: Favorite, path: Path | None = None) -> Path:
         if item.note:
             lines.append(f'note = "{_escape(item.note)}"')
         lines.append("")
-    target.write_text("\n".join(lines), encoding="utf-8")
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_text("\n".join(lines), encoding="utf-8")
+    os.replace(tmp, target)
     return target
 
 

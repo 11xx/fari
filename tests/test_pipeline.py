@@ -121,10 +121,16 @@ def test_retention_can_be_switched_off(setup):
 
 
 def test_a_fallback_is_recorded_against_the_chunk_that_caused_it(setup, monkeypatch):
+    from tts import credentials
+
     configured, _ = setup
     configured["prep"]["backend"] = "groq"
     configured["prep"]["fallback_backend"] = "none"
     configured["routing"]["zdr"] = False
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    configured["keys"] = {
+        "groq": {"tier": "paid", "key_fingerprint": credentials.fingerprint("test-groq-key")}
+    }
 
     def refuse(text, model, timeout):
         raise OSError("rate limited")

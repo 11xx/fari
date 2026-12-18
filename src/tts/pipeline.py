@@ -19,7 +19,20 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import adapters, artifacts, audio, catalog, config as configlib, policy, prep, script, synth, text as textlib, usage
+from . import (
+    adapters,
+    artifacts,
+    audio,
+    catalog,
+    config as configlib,
+    credentials,
+    policy,
+    prep,
+    script,
+    synth,
+    text as textlib,
+    usage,
+)
 from .adapters.contract import Adapter, CancelToken, SynthesisRequest
 from .protocol import SAMPLE_RATE, SAMPLE_WIDTH
 
@@ -175,6 +188,8 @@ def _record_prep_receipts(
     outcome: str,
     notices: list[str],
     policy_label: str = "local",
+    declared_tier: str = "unknown",
+    key_fingerprint: str | None = None,
 ) -> None:
     grouped: dict[tuple[str, str], dict[str, int]] = {}
     for item in results:
@@ -191,18 +206,21 @@ def _record_prep_receipts(
         acc["output_chars"] += int(item.usage_units.get("output_chars", 0))
     for (backend, model), units in grouped.items():
         cost_basis = prep.backend_cost_basis(backend)
+        est_usd = round(prep.estimate_prep_usd(backend, units["input_chars"]), 6)
+        tier = "subscription" if cost_basis == "subscription" else declared_tier
         receipt = usage.Receipt(
             stage="prep",
             route=f"prep:{backend}",
             model=model or backend,
-            declared_tier="subscription" if cost_basis == "subscription" else "unknown",
-            privacy_claims=prep.backend_privacy_claims(backend),
+            key_fingerprint=key_fingerprint if cost_basis == "metered" else None,
+            declared_tier=tier,
+            privacy_claims=prep.backend_privacy_claims(backend, declared_tier=tier),
             policy_satisfied="local" if cost_basis == "local" else policy_label,
             cost_basis=cost_basis,
             estimated_units={"chunks": units["chunks"], "chars": units["input_chars"]},
             actual_units=units,
-            estimated_usd=0.0,
-            actual_usd=0.0,
+            estimated_usd=est_usd,
+            actual_usd=est_usd,
             run_id=run_id,
             ephemeral=ephemeral,
             outcome=outcome,
@@ -224,23 +242,51 @@ def _privacy_policy(configuration: dict[str, Any]) -> policy.PrivacyPolicy:
     )
 
 
+_PREP_KEY_INFO: dict[str, tuple[str, tuple[str, ...]]] = {
+    "gemini": ("generativelanguage.googleapis.com", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+    "groq": ("api.groq.com", ("GROQ_API_KEY",)),
+}
+
+
 def _check_prep_policy(
     configuration: dict[str, Any],
     priv_policy: policy.PrivacyPolicy,
     text_sample: str,
     today: date,
-) -> str:
+) -> tuple[str, str, str | None]:
+    """Validate prep privacy policy and return ``(policy_label, declared_tier, key_fp)``."""
     backend = prep.resolve_backend(str(configuration["prep"]["backend"]))
     if backend == "none":
-        return "local"
-    raw_claims = prep.backend_privacy_claims(backend)
+        return "local", "local", None
+    declared_tier = "unknown"
+    key_fp: str | None = None
+    tier_warning: str | None = None
+    if backend in _PREP_KEY_INFO:
+        host, env_vars = _PREP_KEY_INFO[backend]
+        try:
+            cred = credentials.resolve_credential(
+                backend,
+                auth_host=host,
+                env_vars=env_vars,
+                keys_config=configuration.get("keys", {}),
+            )
+            declared_tier = cred.declared_tier
+            key_fp = cred.fingerprint
+            tier_warning = cred.tier_warning
+        except ValueError:
+            entry = (configuration.get("keys") or {}).get(backend)
+            if isinstance(entry, dict) and str(entry.get("tier", "")).strip().lower() == "free":
+                declared_tier = "free"
+            else:
+                declared_tier = "unknown"
+    raw_claims = prep.backend_privacy_claims(backend, declared_tier=declared_tier)
     claims = catalog.PrivacyClaims(
         training_claim=str(raw_claims.get("training", "unknown")),
         retention_claim=str(raw_claims.get("retention", "unknown")),
         observed_on=today,
     )
     is_sub = backend in policy.SUBSCRIPTION_CLI_BACKENDS
-    return policy.check_privacy(
+    label = policy.check_privacy(
         stage="prep",
         route_name=f"prep:{backend}",
         claims=claims,
@@ -249,7 +295,35 @@ def _check_prep_policy(
         is_subscription_cli=is_sub,
         text_sample=text_sample,
         today=today,
+        tier_warning=tier_warning,
     )
+    return label, declared_tier, key_fp
+
+
+def _collect_bounded_preview(source: Iterable[str]) -> str:
+    """Read a streaming source bounded to the longest built-in preview sentence."""
+    max_len = max(len(s) for s in policy.BUILTIN_PREVIEW_SENTENCES) + 32
+    chunks: list[str] = []
+    total = 0
+    for piece in source:
+        if not piece:
+            continue
+        chunks.append(piece)
+        total += len(piece)
+        if total > max_len:
+            raise policy.PolicyError(
+                "--public-preview may only be used with a fixed built-in preview sentence; "
+                "user-supplied text is always treated as private"
+            )
+    full = "".join(chunks)
+    if not full.strip():
+        raise ValueError("no text to speak")
+    if not policy.is_builtin_preview_text(full):
+        raise policy.PolicyError(
+            "--public-preview may only be used with a fixed built-in preview sentence; "
+            "user-supplied text is always treated as private"
+        )
+    return full
 
 
 def _route_spec_for(adapter: Adapter, route_catalog: dict[str, catalog.RouteSpec]) -> catalog.RouteSpec:
@@ -298,17 +372,24 @@ def speak(
         configlib.apply_setup(resolved_cfg, setup_name)
 
     clip = textlib.parse_clip(str(resolved_cfg["speech"].get("clip", "")))
+    now_date = date.today() if today is None else today
+    priv_policy = _privacy_policy(resolved_cfg)
     if isinstance(source_text, str):
         if not source_text.strip():
             raise ValueError("no text to speak")
         opening = source_text
         stream_source: str | Iterator[str] = source_text
+    elif priv_policy.public_preview:
+        # Verify the entire streamed input against the built-in preview set so
+        # private text following a preview opening line cannot bypass policy.
+        opening = _collect_bounded_preview(source_text)
+        stream_source = opening
     else:
         opening, stream_source = _peek_stream(source_text)
 
-    now_date = date.today() if today is None else today
-    priv_policy = _privacy_policy(resolved_cfg)
-    prep_policy_label = _check_prep_policy(resolved_cfg, priv_policy, opening, now_date)
+    prep_policy_label, prep_declared_tier, prep_key_fp = _check_prep_policy(
+        resolved_cfg, priv_policy, opening, now_date
+    )
 
     timings = Timings(started=time.monotonic())
     daemon = resolved_cfg["daemon"]
@@ -350,7 +431,9 @@ def speak(
         est_chars = min(est_chars, int(clip[1]))
     elif clip is not None and clip[0] == "seconds":
         est_chars = min(est_chars, max(1, int(round(clip[1] * spec.chars_per_second))))
-    cost_guard.check_preflight(est_chars)
+    prep_backend = prep.resolve_backend(str(resolved_cfg["prep"]["backend"]))
+    prep_est_usd = prep.estimate_prep_usd(prep_backend, est_chars)
+    cost_guard.check_preflight(est_chars, extra_usd=prep_est_usd)
 
     preflight_notices: list[str] = []
     if spec.promo_expired(now_date) and spec.promotion is not None:
@@ -380,6 +463,8 @@ def speak(
             cost_guard,
             synth_policy_label,
             prep_policy_label,
+            prep_declared_tier,
+            prep_key_fp,
             preflight_notices,
             warming,
             timings,
@@ -417,6 +502,8 @@ def _speak(
     cost_guard: policy.CostGuard,
     synth_policy_label: str,
     prep_policy_label: str,
+    prep_declared_tier: str,
+    prep_key_fp: str | None,
     preflight_notices: list[str],
     warming: Future[bool] | None,
     timings: Timings,
@@ -552,12 +639,17 @@ def _speak(
             prepared_iter = iter(prepared_stream)
             use_lookahead = not spec.is_local and not is_streaming
             lookahead_pool = (
-                stack.enter_context(
-                    ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts-synth-ahead")
-                )
+                ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts-synth-ahead")
                 if use_lookahead
                 else None
             )
+            completed_loop = False
+            if lookahead_pool is not None:
+                # Register non-blocking pool shutdown first and conditional cancel
+                # second so LIFO exit on errors cancels any in-flight HTTP socket
+                # BEFORE releasing the pool without blocking on slow reads.
+                stack.callback(lookahead_pool.shutdown, wait=False, cancel_futures=True)
+                stack.callback(lambda: None if completed_loop else run_cancel.cancel())
 
             def _make_segment(idx: int, prep_item: prep.Preparation) -> tuple[script.Segment, SynthesisRequest]:
                 span = spans[idx - 1] if idx - 1 < len(spans) else None
@@ -595,136 +687,172 @@ def _speak(
 
             pending_next: tuple[int, prep.Preparation, script.Segment, Future[tuple[list[bytes], float | None]]] | None = None
             index = 0
-            while True:
-                if run_cancel.is_cancelled:
-                    break
-                if pending_next is not None:
-                    index, prepared, segment, future = pending_next
-                    pending_next = None
-                else:
-                    try:
-                        prepared = next(prepared_iter)
-                    except StopIteration:
+            try:
+                while True:
+                    if run_cancel.is_cancelled:
                         break
-                    index += 1
-                    future = None
-                    segment, request = _make_segment(index, prepared)
+                    if pending_next is not None:
+                        index, prepared, segment, future = pending_next
+                        pending_next = None
+                    else:
+                        try:
+                            prepared = next(prepared_iter)
+                        except StopIteration:
+                            break
+                        index += 1
+                        future = None
+                        segment, request = _make_segment(index, prepared)
 
-                if timings.first_prepared is None:
-                    timings.first_prepared = timings.mark()
-                    if warming is not None and not warming.result():
-                        adapter.use_daemon = False
-                results.append(prepared)
-                text = prepared.text.strip()
-                if text and speech_file is not None:
-                    speech_file.write(("\n\n" if any(spoken) else "") + text)
-                    speech_file.flush()
-                spoken.append(text)
+                    if timings.first_prepared is None:
+                        timings.first_prepared = timings.mark()
+                        if warming is not None and not warming.result():
+                            adapter.use_daemon = False
+                    results.append(prepared)
+                    text = prepared.text.strip()
+                    if text and speech_file is not None:
+                        speech_file.write(("\n\n" if any(spoken) else "") + text)
+                        speech_file.flush()
+                    spoken.append(text)
 
-                segments.append(segment)
-                if script_path is not None:
-                    script.write_script(script_path, segments)
+                    segments.append(segment)
+                    if script_path is not None:
+                        script.write_script(script_path, segments)
 
-                start_sample = frames_written // SAMPLE_WIDTH
-                chunk_cost: float | None = None
-                if future is not None:
-                    prefetched_frames, chunk_cost = future.result()
-                    frame_iter: Iterable[bytes] = prefetched_frames
-                    frame_ctx = None
-                else:
-                    cost_guard.check_before_chunk(len(segment.text))
-                    frame_ctx = adapter.frames(request, run_cancel)
-                    frame_iter = ()
+                    start_sample = frames_written // SAMPLE_WIDTH
+                    chunk_cost: float | None = None
+                    chunk_cost_recorded = False
+                    if future is not None:
+                        try:
+                            prefetched_frames, chunk_cost = future.result()
+                        except InterruptedError:
+                            if run_cancel.is_cancelled:
+                                break
+                            raise
+                        prefetched_seconds = (
+                            sum(len(f) for f in prefetched_frames) // SAMPLE_WIDTH
+                        ) / sample_rate
+                        if chunk_cost is not None:
+                            cost_guard.record_actual(float(chunk_cost))
+                        elif spec.is_metered:
+                            cost_guard.record_actual(
+                                spec.actual_usd(
+                                    chars=len(segment.text), audio_seconds=prefetched_seconds
+                                )
+                            )
+                        chunk_cost_recorded = True
+                        frame_iter: Iterable[bytes] = prefetched_frames
+                        frame_ctx = None
+                    else:
+                        cost_guard.check_before_chunk(len(segment.text))
+                        frame_ctx = adapter.frames(request, run_cancel)
+                        frame_iter = ()
 
-                def _emit_frames(stream_frames: Iterable[bytes]) -> None:
-                    nonlocal frames_written, clip_hit
-                    for frame in stream_frames:
-                        if max_audio_bytes is not None:
-                            remaining_bytes = max_audio_bytes - frames_written
-                            if remaining_bytes <= 0:
-                                clip_hit = True
+                    def _emit_frames(stream_frames: Iterable[bytes]) -> None:
+                        nonlocal frames_written, clip_hit
+                        for frame in stream_frames:
+                            if max_audio_bytes is not None:
+                                remaining_bytes = max_audio_bytes - frames_written
+                                if remaining_bytes <= 0:
+                                    clip_hit = True
+                                    run_cancel.cancel()
+                                    break
+                                if len(frame) >= remaining_bytes:
+                                    frame = frame[: remaining_bytes - (remaining_bytes % SAMPLE_WIDTH)]
+                                    clip_hit = True
+                            if frame:
+                                if timings.first_audio is None:
+                                    timings.first_audio = timings.mark()
+                                frames_written += len(frame)
+                                if player is not None:
+                                    player.write(frame)
+                                if sink is not None:
+                                    sink.write(frame)
+                            if clip_hit:
                                 run_cancel.cancel()
                                 break
-                            if len(frame) >= remaining_bytes:
-                                frame = frame[: remaining_bytes - (remaining_bytes % SAMPLE_WIDTH)]
-                                clip_hit = True
-                        if frame:
-                            if timings.first_audio is None:
-                                timings.first_audio = timings.mark()
-                            frames_written += len(frame)
-                            if player is not None:
-                                player.write(frame)
-                            if sink is not None:
-                                sink.write(frame)
-                        if clip_hit:
-                            run_cancel.cancel()
-                            break
-                        if player is not None and player.stopped:
-                            run_cancel.cancel()
-                            break
-                        if run_cancel.is_cancelled:
-                            break
+                            if player is not None and player.stopped:
+                                run_cancel.cancel()
+                                break
+                            if run_cancel.is_cancelled:
+                                break
 
-                # Submit depth-1 cloud lookahead while the current chunk is playing/writing.
-                def _maybe_prefetch_next() -> None:
-                    nonlocal pending_next
-                    if (
-                        lookahead_pool is None
-                        or pending_next is not None
-                        or clip_hit
-                        or run_cancel.is_cancelled
-                        or (player is not None and player.stopped)
-                    ):
-                        return
-                    try:
-                        nxt_prep = next(prepared_iter)
-                    except StopIteration:
-                        return
-                    nxt_index = index + 1
-                    nxt_seg, nxt_req = _make_segment(nxt_index, nxt_prep)
-                    cost_guard.check_before_chunk(len(nxt_seg.text))
-                    nxt_future = lookahead_pool.submit(_fetch_cloud_chunk, adapter, nxt_req, run_cancel)
-                    pending_next = (nxt_index, nxt_prep, nxt_seg, nxt_future)
+                    def _maybe_prefetch_next() -> None:
+                        nonlocal pending_next
+                        if (
+                            lookahead_pool is None
+                            or pending_next is not None
+                            or clip_hit
+                            or run_cancel.is_cancelled
+                            or (player is not None and player.stopped)
+                        ):
+                            return
+                        try:
+                            nxt_prep = next(prepared_iter)
+                        except StopIteration:
+                            return
+                        nxt_index = index + 1
+                        nxt_seg, nxt_req = _make_segment(nxt_index, nxt_prep)
+                        cost_guard.check_before_chunk(len(nxt_seg.text))
+                        nxt_future = lookahead_pool.submit(_fetch_cloud_chunk, adapter, nxt_req, run_cancel)
+                        pending_next = (nxt_index, nxt_prep, nxt_seg, nxt_future)
 
-                if frame_ctx is not None:
-                    with frame_ctx as stream:
-                        _emit_frames(stream)
-                    chunk_cost = getattr(adapter, "last_cost_usd", None)
-                else:
-                    _maybe_prefetch_next()
-                    _emit_frames(frame_iter)
+                    if frame_ctx is not None:
+                        try:
+                            with frame_ctx as stream:
+                                _emit_frames(stream)
+                        except InterruptedError:
+                            if not run_cancel.is_cancelled:
+                                raise
+                        chunk_cost = getattr(adapter, "last_cost_usd", None)
+                    else:
+                        _maybe_prefetch_next()
+                        _emit_frames(frame_iter)
 
-                end_sample = frames_written // SAMPLE_WIDTH
-                seg_seconds = (end_sample - start_sample) / sample_rate
-                if chunk_cost is not None:
-                    cost_guard.record_actual(float(chunk_cost))
-                elif spec.is_metered:
-                    cost_guard.record_actual(
-                        spec.actual_usd(chars=len(segment.text), audio_seconds=seg_seconds)
-                    )
-                if not spec.is_local and not clip_hit and not run_cancel.is_cancelled:
-                    policy.check_audio_plausibility(
-                        segment.text,
-                        seg_seconds,
-                        spec.chars_per_second,
-                    )
-                if end_sample > start_sample:
-                    timeline_writer.append(
-                        script.TimelineEntry(
-                            segment_id=segment.id,
-                            render_key=segment.render_key,
-                            sample_rate=sample_rate,
-                            start_sample=start_sample,
-                            end_sample=end_sample,
-                            speaker=segment.speaker,
-                            kind=segment.kind,
-                            source_span=segment.source_span,
+                    end_sample = frames_written // SAMPLE_WIDTH
+                    seg_seconds = (end_sample - start_sample) / sample_rate
+                    if not chunk_cost_recorded:
+                        if chunk_cost is not None:
+                            cost_guard.record_actual(float(chunk_cost))
+                        elif spec.is_metered:
+                            cost_guard.record_actual(
+                                spec.actual_usd(chars=len(segment.text), audio_seconds=seg_seconds)
+                            )
+                    if not spec.is_local and not clip_hit and not run_cancel.is_cancelled:
+                        policy.check_audio_plausibility(
+                            segment.text,
+                            seg_seconds,
+                            spec.chars_per_second,
                         )
-                    )
-                if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
-                    break
-                if frame_ctx is not None:
-                    _maybe_prefetch_next()
+                    if end_sample > start_sample:
+                        timeline_writer.append(
+                            script.TimelineEntry(
+                                segment_id=segment.id,
+                                render_key=segment.render_key,
+                                sample_rate=sample_rate,
+                                start_sample=start_sample,
+                                end_sample=end_sample,
+                                speaker=segment.speaker,
+                                kind=segment.kind,
+                                source_span=segment.source_span,
+                            )
+                        )
+                    if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
+                        break
+                    if frame_ctx is not None:
+                        _maybe_prefetch_next()
+                completed_loop = True
+            finally:
+                if pending_next is not None:
+                    _, _, p_seg, p_fut = pending_next
+                    if p_fut.done() and not p_fut.cancelled() and p_fut.exception() is None:
+                        p_frames, p_cost = p_fut.result()
+                        if p_cost is not None:
+                            cost_guard.record_actual(float(p_cost))
+                        elif spec.is_metered:
+                            p_sec = (sum(len(f) for f in p_frames) // SAMPLE_WIDTH) / sample_rate
+                            cost_guard.record_actual(
+                                spec.actual_usd(chars=len(p_seg.text), audio_seconds=p_sec)
+                            )
         if not clip_hit and ((player is not None and player.stopped) or run_cancel.is_cancelled):
             outcome = "stopped"
     except KeyboardInterrupt:
@@ -782,6 +910,8 @@ def _speak(
             outcome=outcome,
             notices=notices,
             policy_label=prep_policy_label,
+            declared_tier=prep_declared_tier,
+            key_fingerprint=prep_key_fp,
         )
     if warming is not None and adapter.source == "oneshot":
         notices.append(

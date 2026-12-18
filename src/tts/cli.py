@@ -56,7 +56,16 @@ def stream_input(source: str) -> str | Iterator[str]:
 
 
 def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namespace) -> None:
-    """Fold command-line options into the loaded configuration."""
+    """Fold command-line options into the loaded configuration.
+
+    Named ``[setups.<name>]`` bundles are expanded first so explicit CLI flags
+    always take precedence over setup defaults.
+    """
+    setup_name = str(args.setup or configured.get("routing", {}).get("setup", "")).strip()
+    if setup_name:
+        config.apply_setup(configured, setup_name)
+        configured.setdefault("routing", dict(config.DEFAULTS["routing"]))["setup"] = ""
+
     overrides = {
         "prep": {
             "backend": args.prep,
@@ -82,7 +91,6 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
             "wait": None if args.detach is False else False,
         },
         "routing": {
-            "setup": args.setup,
             "zdr": args.zdr,
             "training": "allow" if args.allow_training else None,
             "allow_subscription_cli": True if args.allow_subscription_prep else None,
