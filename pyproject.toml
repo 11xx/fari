@@ -12,7 +12,6 @@ dependencies = []
 
 [project.scripts]
 tts = "tts.cli:main"
-tts-region = "tts.region:shim_main"
 
 [dependency-groups]
 dev = ["pytest>=8.3"]

@@ -635,16 +635,6 @@ def cmd_status() -> int:
     return 0
 
 
-def shim_main() -> None:
-    """One-release `tts-region` wrapper shim preserving existing Hyprland keybindings."""
-    from . import cli
-
-    argv = ["region", *sys.argv[1:]]
-    sys.argv = ["tts", *argv]
-    cli.main()
-
-
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "_worker":
         raise SystemExit(_run_scroll_worker(Path(sys.argv[2])))
-    shim_main()
