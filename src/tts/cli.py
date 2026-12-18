@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,20 @@ def read_input(source: str) -> str:
     if source == "-":
         return sys.stdin.read()
     return Path(source).expanduser().read_text(encoding="utf-8")
+
+
+def _iter_stdin() -> Iterator[str]:
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        yield line
+
+
+def stream_input(source: str) -> str | Iterator[str]:
+    if source == "-" and not sys.stdin.isatty():
+        return _iter_stdin()
+    return read_input(source)
 
 
 def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namespace) -> None:
@@ -64,7 +79,7 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
 
 
 def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
-    source_text = " ".join(args.words) if args.words else read_input(args.input)
+    source_text = " ".join(args.words) if args.words else stream_input(args.input)
     result = pipeline.speak(source_text, configured, source=args.source)
     for message in result.fallbacks:
         print(f"tts: preparation fell back: {message}", file=sys.stderr)

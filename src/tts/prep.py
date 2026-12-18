@@ -15,6 +15,7 @@ import concurrent.futures
 import difflib
 import json
 import os
+import queue
 import re
 import shutil
 import signal
@@ -23,7 +24,6 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
-from collections import deque
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -624,29 +624,45 @@ def prepare_stream(
         return
     window = max(1, concurrency if max_in_flight is None else min(concurrency, max_in_flight))
     pool = concurrent.futures.ThreadPoolExecutor(window, "tts-prep")
-    pending: deque[concurrent.futures.Future[Preparation]] = deque()
-    exhausted = False
+    slots = threading.Semaphore(window)
+    stop = threading.Event()
+    ready: queue.Queue[tuple[str, object]] = queue.Queue()
 
-    def fill() -> None:
-        nonlocal exhausted
-        while not exhausted and len(pending) < window:
-            try:
-                chunk = next(source)
-            except StopIteration:
-                exhausted = True
-                break
-            pending.append(
-                pool.submit(prepare, chunk, backend, model, **options)  # type: ignore[arg-type]
-            )
+    def produce() -> None:
+        try:
+            while True:
+                slots.acquire()
+                if stop.is_set():
+                    break
+                try:
+                    chunk = next(source)
+                except StopIteration:
+                    ready.put(("done", None))
+                    return
+                if stop.is_set():
+                    return
+                future = pool.submit(prepare, chunk, backend, model, **options)  # type: ignore[arg-type]
+                ready.put(("future", future))
+        except BaseException as exc:  # noqa: BLE001
+            ready.put(("error", exc))
 
+    producer = threading.Thread(target=produce, name="tts-prep-feed", daemon=True)
+    producer.start()
     try:
-        fill()
-        while pending:
-            future = pending.popleft()
-            result = future.result()
-            fill()
+        while True:
+            kind, payload = ready.get()
+            if kind == "done":
+                break
+            if kind == "error":
+                assert isinstance(payload, BaseException)
+                raise payload
+            assert isinstance(payload, concurrent.futures.Future)
+            result = payload.result()
             yield result
+            slots.release()
     finally:
         # A listener who stops the speech wants nothing more prepared, so
         # chunks not yet sent to a model are dropped rather than waited for.
+        stop.set()
+        slots.release()
         pool.shutdown(wait=False, cancel_futures=True)

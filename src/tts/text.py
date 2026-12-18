@@ -8,6 +8,7 @@ from collections.abc import Iterable, Iterator
 # Sentence-shaped runs: everything up to terminal punctuation with its trailing
 # quotes or brackets, or the remaining tail when a paragraph ends unpunctuated.
 SENTENCE = re.compile(r".+?(?:[.!?]+[\"')\]]*(?=\s|$)|$)", re.DOTALL)
+SENTENCE_BOUNDARY = re.compile(r"[.!?]+[\"')\]]*(?=[ \t\r\n])")
 CLIP_SPEC = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smc])\s*$", re.IGNORECASE)
 
 
@@ -67,27 +68,71 @@ def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
         for paragraph in unwrap(source).strip().split("\n\n"):
             yield from _split_paragraph(paragraph, limit)
         return
-    pending = ""
+    current_chunk = ""
+    tail = ""
+    scan_pos = 0
+
+    def push_sentence(sentence: str) -> Iterator[str]:
+        nonlocal current_chunk
+        if not sentence:
+            return
+        if current_chunk and len(current_chunk) + 1 + len(sentence) > limit:
+            yield current_chunk
+            current_chunk = sentence
+        else:
+            current_chunk = f"{current_chunk} {sentence}" if current_chunk else sentence
+        if len(current_chunk) >= limit:
+            yield current_chunk
+            current_chunk = ""
+
+    def flush_paragraph(raw: str) -> Iterator[str]:
+        nonlocal current_chunk
+        cleaned = unwrap(raw).strip()
+        if cleaned:
+            for sentence in sentences(cleaned):
+                yield from push_sentence(sentence)
+        if current_chunk:
+            yield current_chunk
+            current_chunk = ""
+
     for piece in source:
         if not piece:
             continue
-        pending += piece.replace("\r\n", "\n")
-        if "\n\n" in pending:
-            parts = pending.split("\n\n")
-            pending = parts.pop()
-            for raw in parts:
-                cleaned = unwrap(raw).strip()
-                yield from _split_paragraph(cleaned, limit)
-        elif len(pending) >= limit:
-            cleaned = unwrap(pending).strip()
-            emitted = list(_split_paragraph(cleaned, limit))
-            if len(emitted) > 1:
-                for unit in emitted[:-1]:
-                    yield unit
-                pending = emitted[-1]
-    if pending.strip():
-        for paragraph in unwrap(pending).strip().split("\n\n"):
-            yield from _split_paragraph(paragraph, limit)
+        normalized = piece.replace("\r\n", "\n")
+        if tail.endswith("\r") and normalized.startswith("\n"):
+            tail = tail[:-1] + "\n" + normalized[1:]
+            scan_pos = min(scan_pos, max(0, len(tail) - len(normalized)))
+        else:
+            tail += normalized
+
+        while "\n\n" in tail:
+            before, tail = tail.split("\n\n", 1)
+            yield from flush_paragraph(before)
+            scan_pos = 0
+
+        if len(current_chunk) + len(tail) >= limit:
+            consumed = 0
+            search_from = scan_pos
+            for match in SENTENCE_BOUNDARY.finditer(tail, search_from):
+                end = match.end()
+                raw_sentence = tail[consumed:end]
+                cleaned = unwrap(raw_sentence).strip()
+                if cleaned:
+                    for sentence in sentences(cleaned):
+                        yield from push_sentence(sentence)
+                consumed = end
+            if consumed:
+                tail = tail[consumed:]
+                scan_pos = 0
+            # Keep trailing punctuation/quotes in the next scan window in case
+            # whitespace arrives on the next piece.
+            scan_pos = len(tail)
+            while scan_pos > 0 and tail[scan_pos - 1] in ".!?\"')]":
+                scan_pos -= 1
+
+    if tail.strip() or current_chunk:
+        for raw in tail.replace("\r", "").split("\n\n"):
+            yield from flush_paragraph(raw)
 
 
 def chunks(text: str, limit: int) -> list[str]:
@@ -150,6 +195,8 @@ def parse_clip(spec: str) -> tuple[str, float] | None:
         return ("seconds", amount)
     if unit == "m":
         return ("seconds", amount * 60.0)
+    if amount != int(amount) or int(amount) < 1:
+        raise ValueError(f"character clip must be a positive integer, not {spec!r}")
     return ("chars", float(int(amount)))
 
 

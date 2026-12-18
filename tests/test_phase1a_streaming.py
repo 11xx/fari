@@ -1,11 +1,14 @@
 import copy
 import io
 import json
+import os
+import sys
 import threading
+import time
 
 import pytest
 
-from tts import adapters, api, config, pipeline, prep, script, synth, text as textlib, usage
+from tts import adapters, api, cli, config, pipeline, prep, script, synth, text as textlib, usage
 
 
 def test_streaming_source_speaks_before_upstream_finishes():
@@ -70,9 +73,171 @@ def test_bounded_prep_window_never_submits_unconsumed_chunks(monkeypatch):
     finally:
         stream.close()
 
-    # With max_in_flight=2: chunks 0, 1 submitted initially, then chunk 2 filled when 0 finished.
-    assert len(submitted) <= 3
+    # With max_in_flight=2: only chunks 0 and 1 are submitted before the consumer asks for chunk 2.
+    assert len(submitted) <= 2
     assert len(submitted) < len(chunks)
+
+
+def test_streaming_source_with_prep_enabled_speaks_before_upstream_finishes(monkeypatch):
+    events = []
+    release_second = threading.Event()
+    monkeypatch.setitem(prep.CORRECTORS, "groq", lambda text, model, timeout: text)
+
+    def source_gen():
+        events.append("yield-1")
+        yield "First paragraph arrives early.\n\n"
+        assert release_second.wait(3), "prep blocked first chunk waiting for upstream"
+        events.append("yield-2")
+        yield "Second paragraph arrives later.\n"
+
+    orig_frames = adapters.FixtureAdapter.frames
+
+    def spy_frames(self, request, cancel=None):
+        events.append(f"synth:{request.text.strip()[:5]}")
+        release_second.set()
+        return orig_frames(self, request, cancel)
+
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["play"] = False
+    cfg["prep"]["backend"] = "groq"
+    cfg["prep"]["fallback_backend"] = "none"
+    cfg["prep"]["max_in_flight"] = 2
+    cfg["prep"]["first_chunk_chars"] = 10
+    cfg["prep"]["chunk_chars"] = 40
+
+    monkeypatch.setattr(adapters.FixtureAdapter, "frames", spy_frames)
+    result = pipeline.speak(source_gen(), cfg)
+    assert events.index("synth:First") < events.index("yield-2")
+    assert len(result.segments) == 2
+
+
+def test_iter_chunks_preserves_word_and_paragraph_boundaries_across_splits():
+    sample = (
+        "Alpha one starts here.\n"
+        "Alpha two continues on line two.\n"
+        "Alpha three ends the line.\n"
+        "Alpha four wraps.\n\n"
+        "Beta paragraph stays separate.\n"
+    )
+    expected = textlib.chunks(sample, 45)
+    # Feed line by line.
+    assert list(textlib.iter_chunks(sample.splitlines(keepends=True), 45)) == expected
+    # Feed mid-word fragments (every 7 chars) and split CRLF across boundaries.
+    crlf = sample.replace("\n", "\r\n")
+    pieces = [crlf[i : i + 7] for i in range(0, len(crlf), 7)]
+    assert list(textlib.iter_chunks(pieces, 45)) == expected
+    # Explicit blank-line boundary right after an overflowing sentence.
+    overflow_para = "One two three four five six.\nSeven eight nine.\n\nNext para."
+    assert list(
+        textlib.iter_chunks(["One two three four five six.\nSeven eight nine.\n", "\nNext para."], 25)
+    ) == textlib.chunks(overflow_para, 25)
+
+
+def test_cli_piped_stdin_streams_before_eof(monkeypatch):
+    r_fd, w_fd = os.pipe()
+    events = []
+    release_second = threading.Event()
+
+    def writer():
+        with os.fdopen(w_fd, "w", encoding="utf-8", buffering=1) as out:
+            out.write("First piped paragraph.\n\n")
+            out.flush()
+            if release_second.wait(3):
+                events.append("wrote-2")
+                out.write("Second piped paragraph.\n")
+                out.flush()
+
+    orig_frames = adapters.FixtureAdapter.frames
+
+    def spy_frames(self, request, cancel=None):
+        events.append(f"synth:{request.text.strip()[:5]}")
+        release_second.set()
+        return orig_frames(self, request, cancel)
+
+    monkeypatch.setattr(adapters.FixtureAdapter, "frames", spy_frames)
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["play"] = False
+    cfg["prep"]["first_chunk_chars"] = 10
+    cfg["prep"]["chunk_chars"] = 40
+
+    t = threading.Thread(target=writer, daemon=True)
+    t.start()
+    try:
+        with os.fdopen(r_fd, "r", encoding="utf-8") as fake_stdin:
+            monkeypatch.setattr(sys, "stdin", fake_stdin)
+            parser = cli.build_parser(None, cfg)
+            args = parser.parse_args(
+                ["speak", "--route", "fixture:silence", "--no-play", "--first-chunk-chars", "10"]
+            )
+            cli.apply_overrides(cfg, args)
+            code = cli.speak(args, cfg)
+    finally:
+        t.join(timeout=3)
+    assert code == 0
+    assert "wrote-2" in events
+    assert events.index("synth:First") < events.index("wrote-2")
+
+
+def test_clip_rejects_tiny_values_and_preserves_caller_cancel_token():
+    with pytest.raises(ValueError, match="positive integer"):
+        textlib.parse_clip("0.5c")
+    with pytest.raises(ValueError, match="positive"):
+        textlib.parse_clip("0c")
+
+    cfg_tiny = api.default_config()
+    cfg_tiny["speech"]["route"] = "fixture:silence"
+    cfg_tiny["speech"]["play"] = False
+    cfg_tiny["speech"]["clip"] = "0.00001s"
+    with pytest.raises(ValueError, match="shorter than one audio sample"):
+        pipeline.speak("Some text here.", cfg_tiny)
+
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["play"] = False
+    cfg["speech"]["clip"] = "0.1s"
+    caller_token = adapters.CancelToken()
+    res = pipeline.speak(" ".join(f"word{i}" for i in range(40)), cfg, cancel=caller_token)
+    assert res.audio_seconds == pytest.approx(0.1, abs=0.01)
+    assert res.stopped is False
+    assert not caller_token.is_cancelled
+    assert len(caller_token._closers) == 0
+
+
+def test_kokoro_oneshot_cancel_closer_terminates_child_and_unregisters(tmp_path):
+    fake_py = tmp_path / "fake_python.sh"
+    fake_py.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"-m\" ]; then\n"
+        "  exec sleep 30\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+    synthesizer = synth.Synthesizer(
+        voice=synth.Voice("af_heart", 1.0, "a", "cpu"),
+        python=fake_py,
+        use_daemon=False,
+    )
+    adapter = adapters.LocalKokoroAdapter(synthesizer)
+    token = adapters.CancelToken()
+    seg = script.Segment(id="seg-0001", render_key="sha256:0", text="hi")
+    req = adapters.SynthesisRequest(segments=(seg,), voice="af_heart", lang="a")
+
+    def fire_cancel():
+        time.sleep(0.15)
+        token.cancel()
+
+    t = threading.Thread(target=fire_cancel, daemon=True)
+    t.start()
+    start = time.monotonic()
+    with adapter.frames(req, cancel=token) as stream:
+        list(stream)
+    elapsed = time.monotonic() - start
+    t.join(timeout=2)
+    assert elapsed < 3.0
+    assert len(token._closers) == 0
 
 
 def test_prep_records_stage_prep_receipts(monkeypatch):

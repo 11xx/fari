@@ -298,6 +298,17 @@ def _speak(
     else:
         initial_chunk_count = None
 
+    sample_rate = adapter.sample_rate
+    max_audio_bytes: int | None = None
+    if clip is not None and clip[0] == "seconds":
+        max_samples = int(round(clip[1] * sample_rate))
+        if max_samples < 1:
+            raise ValueError(f"clip duration {clip[1]}s is shorter than one audio sample at {sample_rate} Hz")
+        max_audio_bytes = max_samples * SAMPLE_WIDTH
+
+    run_cancel = CancelToken()
+    caller_cancel = cancel
+
     audio_format, downgrade = audio.retained_format(str(artifact_config["audio_format"]))
     run: artifacts.Run | artifacts.NullRun
     identity = adapter.identity()
@@ -349,12 +360,6 @@ def _speak(
     segments: list[script.Segment] = []
     timeline_writer = script.TimelineWriter(timeline_path)
     frames_written = 0
-    sample_rate = adapter.sample_rate
-    max_audio_bytes = (
-        int(round(clip[1] * sample_rate)) * SAMPLE_WIDTH
-        if clip is not None and clip[0] == "seconds"
-        else None
-    )
     clip_hit = False
     model_id = str(identity.get("model", adapter.route))
     model_revision = model_id.partition("@")[2]
@@ -365,7 +370,9 @@ def _speak(
     render_params = adapter.render_params()
     outcome = "complete"
     try:
+        caller_cancel.register_closer(run_cancel.cancel)
         with ExitStack() as stack:
+            stack.callback(caller_cancel.unregister_closer, run_cancel.cancel)
             stack.callback(timeline_writer.close)
             run.phase("speaking")
             speech_file = None
@@ -385,7 +392,7 @@ def _speak(
                 stack.callback(sink.close)
 
             for index, prepared in enumerate(prepared_stream, start=1):
-                if cancel.is_cancelled:
+                if run_cancel.is_cancelled:
                     break
                 if timings.first_prepared is None:
                     timings.first_prepared = timings.mark()
@@ -433,13 +440,13 @@ def _speak(
                     speed=gen_speed,
                     device=gen_device,
                 )
-                with adapter.frames(request, cancel) as stream:
+                with adapter.frames(request, run_cancel) as stream:
                     for frame in stream:
                         if max_audio_bytes is not None:
                             remaining_bytes = max_audio_bytes - frames_written
                             if remaining_bytes <= 0:
                                 clip_hit = True
-                                cancel.cancel()
+                                run_cancel.cancel()
                                 break
                             if len(frame) >= remaining_bytes:
                                 frame = frame[: remaining_bytes - (remaining_bytes % SAMPLE_WIDTH)]
@@ -453,12 +460,12 @@ def _speak(
                             if sink is not None:
                                 sink.write(frame)
                         if clip_hit:
-                            cancel.cancel()
+                            run_cancel.cancel()
                             break
                         if player is not None and player.stopped:
-                            cancel.cancel()
+                            run_cancel.cancel()
                             break
-                        if cancel.is_cancelled:
+                        if run_cancel.is_cancelled:
                             break
                 end_sample = frames_written // SAMPLE_WIDTH
                 if end_sample > start_sample:
@@ -474,18 +481,18 @@ def _speak(
                             source_span=segment.source_span,
                         )
                     )
-                if clip_hit or (player is not None and player.stopped) or cancel.is_cancelled:
+                if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
                     break
-        if not clip_hit and ((player is not None and player.stopped) or cancel.is_cancelled):
+        if not clip_hit and ((player is not None and player.stopped) or run_cancel.is_cancelled):
             outcome = "stopped"
     except KeyboardInterrupt:
         outcome = "interrupted"
-        cancel.cancel()
+        run_cancel.cancel()
         run.phase("interrupted", audio_seconds=_seconds(frames_written, sample_rate))
         raise
     except BaseException as error:
         outcome = "failed"
-        cancel.cancel()
+        run_cancel.cancel()
         run.fail(error)
         raise
     finally:
