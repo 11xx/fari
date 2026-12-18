@@ -231,3 +231,71 @@ def test_region_single_and_scroll_accept_prep_override_and_playback_uses_playbac
     assert cmd[cmd.index("--mode") + 1] == "playback"
     assert "--overlay" in cmd
     assert "--catalog-json" in cmd
+
+
+def test_catalog_cache_written_to_xdg_cache_without_cli_override_leak(tmp_path, monkeypatch, capsys):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[speech]\nroute = "local:kokoro"\n[prep]\nenabled = false\nbackend = "antigravity"\n',
+        encoding="utf-8",
+    )
+    cache_home = tmp_path / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+
+    # fari open --snapshot writes the cache file under $XDG_CACHE_HOME/fari/ui-catalog.json.
+    monkeypatch.setattr(cli.sys, "argv", ["fari", "--config", str(cfg_path), "open", "--snapshot"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 0
+    _ = capsys.readouterr()
+
+    cache_file = playback.catalog_cache_path()
+    assert cache_file == cache_home / "fari" / "ui-catalog.json"
+    assert cache_file.is_file()
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert cached["schema"] == "fari/ui-catalog-1"
+    assert cached["default_route"] == "local:kokoro"
+    assert cached["default_prep"] == "none"
+    assert cached["prep_on_backend"] == "antigravity"
+
+    # A one-shot CLI override on `fari speak` refreshes cache from config.toml without leaking flags.
+    cache_file.unlink()
+    monkeypatch.setattr(cli, "speak", lambda args, configured: 0)
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        ["fari", "--config", str(cfg_path), "speak", "--route", "openrouter:kokoro-82m", "--prep", "groq", "hi"],
+    )
+    with pytest.raises(SystemExit) as exc2:
+        cli.main()
+    assert exc2.value.code == 0
+    assert cache_file.is_file()
+    cached2 = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert cached2["default_route"] == "local:kokoro"
+    assert cached2["default_prep"] == "none"
+    assert cached2["prep_on_backend"] == "antigravity"
+
+
+def test_resident_ui_socket_discovery_and_non_killing_preempt(runtime):
+    playback.clear_session()
+    sock = playback.ui_socket_path()
+    received, stop_ev, srv, t = _start_mock_fari_ui_ipc(sock)
+    try:
+        resp_open = playback.send_ui_verb("open", route="openrouter:kokoro-82m")
+        assert resp_open is not None
+        assert resp_open["ok"] is True
+        assert resp_open["mode"] == "compose"
+
+        resp_status = playback.control_active_session("status")
+        assert resp_status["ok"] is True
+
+        assert playback.preempt_active_player() is True
+
+        assert received[0] == {"verb": "open", "route": "openrouter:kokoro-82m"}
+        assert received[1] == {"verb": "status"}
+        assert received[2] == {"verb": "stop_playback"}
+    finally:
+        stop_ev.set()
+        srv.close()
+        t.join(timeout=1.0)
+        sock.unlink(missing_ok=True)

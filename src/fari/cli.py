@@ -530,7 +530,9 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
 def open_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     """Open the unified floating helper in Compose / Launcher mode, or morph an active session."""
     if getattr(args, "snapshot", False):
-        print(json.dumps(playback_mod.build_ui_snapshot(configured), indent=2, ensure_ascii=False))
+        snap = playback_mod.build_ui_snapshot(configured)
+        playback_mod.refresh_ui_snapshot(configured)
+        print(json.dumps(snap, indent=2, ensure_ascii=False))
         return 0
     result = playback_mod.launch_ui(
         "open",
@@ -1466,6 +1468,8 @@ def main() -> None:
         configured, config_path = config.load(known.config)
         arguments = build_parser(config_path, configured).parse_args()
         debug = debug or bool(getattr(arguments, "debug", False))
+        if getattr(arguments, "command", None) not in {"control"}:
+            playback_mod.refresh_ui_snapshot(configured)
         status_fd = getattr(arguments, "status_fd", None)
         if status_fd is not None:
             emitter = status_mod.StatusEmitter.from_fd(status_fd)

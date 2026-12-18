@@ -805,6 +805,172 @@ static void test_live_supervised_job_failure_and_back_restore(void) {
     unlink(fake_fari);
 }
 
+typedef struct mock_wake_server {
+    int srv_fd;
+    char received[1024];
+    bool accepted;
+} mock_wake_server;
+
+static void *mock_wake_server_thread(void *arg) {
+    mock_wake_server *s = arg;
+    int cfd = accept(s->srv_fd, NULL, NULL);
+    if (cfd >= 0) {
+        ssize_t n = read(cfd, s->received, sizeof s->received - 1U);
+        if (n > 0) {
+            s->received[n] = '\0';
+            s->accepted = true;
+            const char *ok = "{\"ok\": true, \"mode\": \"compose\", \"mapped\": true}\n";
+            (void)write(cfd, ok, strlen(ok));
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_catalog_cache_load_without_python(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+
+    char cache_root[] = "/tmp/fari-s3-cache-XXXXXX";
+    char rt_root[] = "/tmp/fari-s3-rt-XXXXXX";
+    assert(mkdtemp(cache_root) != NULL);
+    assert(mkdtemp(rt_root) != NULL);
+
+    char cache_fari[64];
+    char cache_file[96];
+    snprintf(cache_fari, sizeof cache_fari, "%s/fari", cache_root);
+    assert(mkdir(cache_fari, 0755) == 0);
+    snprintf(cache_file, sizeof cache_file, "%s/ui-catalog.json", cache_fari);
+    FILE *cf = fopen(cache_file, "w");
+    assert(cf != NULL);
+    fputs("{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"openrouter:kokoro-82m\","
+          "\"default_prep\":\"none\",\"prep_on_backend\":\"groq\","
+          "\"items\":[{\"kind\":\"route\",\"id\":\"openrouter:kokoro-82m\","
+          "\"label\":\"openrouter:kokoro-82m\",\"route\":\"openrouter:kokoro-82m\","
+          "\"badge\":\"ZDR\",\"price_per_1k\":0.00099}]}\n",
+          cf);
+    fclose(cf);
+
+    char sock_path[96];
+    snprintf(sock_path, sizeof sock_path, "%s/cache-test.sock", rt_root);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        setenv("XDG_CACHE_HOME", cache_root, 1);
+        setenv("XDG_RUNTIME_DIR", rt_root, 1);
+        setenv("FARI_BIN", "/nonexistent/fari-must-not-run", 1);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--mode", "open", "--no-window", "--control-socket", sock_path, (char *)NULL);
+        _exit(127);
+    }
+
+    char resp[2048] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(15);
+    }
+    assert(ready);
+    assert(strstr(resp, "\"route\": \"openrouter:kokoro-82m\"") != NULL);
+    assert(strstr(resp, "\"prep_backend\": \"groq\"") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"stop_playback\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"ok\": true") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    unlink(sock_path);
+    unlink(cache_file);
+    rmdir(cache_fari);
+    rmdir(cache_root);
+    rmdir(rt_root);
+}
+
+static void test_resident_wake_and_stale_socket_recovery(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+
+    char rt_root[] = "/tmp/fari-s3-wake-XXXXXX";
+    assert(mkdtemp(rt_root) != NULL);
+
+    char rt_fari[64];
+    char ui_sock[96];
+    snprintf(rt_fari, sizeof rt_fari, "%s/fari", rt_root);
+    assert(mkdir(rt_fari, 0700) == 0);
+    snprintf(ui_sock, sizeof ui_sock, "%s/ui.sock", rt_fari);
+
+    int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(srv >= 0);
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", ui_sock);
+    assert(bind(srv, (struct sockaddr *)&addr, sizeof addr) == 0);
+    assert(listen(srv, 4) == 0);
+
+    mock_wake_server ms = {.srv_fd = srv};
+    pthread_t th;
+    assert(pthread_create(&th, NULL, mock_wake_server_thread, &ms) == 0);
+
+    pid_t wake_pid = fork();
+    assert(wake_pid >= 0);
+    if (wake_pid == 0) {
+        setenv("XDG_RUNTIME_DIR", rt_root, 1);
+        setenv("WAYLAND_DISPLAY", "", 1);
+        execl(bin, bin, "--mode", "open", "--route", "openrouter:kokoro-82m", "--prep", "none", (char *)NULL);
+        _exit(127);
+    }
+    int wstatus = 0;
+    assert(waitpid(wake_pid, &wstatus, 0) == wake_pid);
+    pthread_join(th, NULL);
+    close(srv);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    assert(ms.accepted);
+    assert(strstr(ms.received, "\"verb\":\"open\"") != NULL);
+    assert(strstr(ms.received, "\"route\":\"openrouter:kokoro-82m\"") != NULL);
+    assert(strstr(ms.received, "\"prep\":\"none\"") != NULL);
+
+    /* Stale socket recovery: dead ui.sock left on disk is unlinked and replaced, not treated as alive. */
+    assert(access(ui_sock, F_OK) == 0);
+    pid_t stale_pid = fork();
+    assert(stale_pid >= 0);
+    if (stale_pid == 0) {
+        setenv("XDG_RUNTIME_DIR", rt_root, 1);
+        setenv("WAYLAND_DISPLAY", "", 1);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--mode", "open", (char *)NULL);
+        _exit(127);
+    }
+    assert(waitpid(stale_pid, &wstatus, 0) == stale_pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 1);
+    assert(access(ui_sock, F_OK) != 0);
+
+    char lock_file[112];
+    snprintf(lock_file, sizeof lock_file, "%s.lock", ui_sock);
+    unlink(lock_file);
+    rmdir(rt_fari);
+    rmdir(rt_root);
+}
+
 int main(void) {
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
     test_viewport_clamping_and_taste_bounds();
@@ -814,6 +980,8 @@ int main(void) {
     test_live_libmpv_fari_ui_ipc_roundtrip();
     test_live_compose_mode_lazy_mpv_and_ipc_morph();
     test_live_supervised_job_failure_and_back_restore();
+    test_catalog_cache_load_without_python();
+    test_resident_wake_and_stale_socket_recovery();
     puts("test_gui: OK");
     return 0;
 }

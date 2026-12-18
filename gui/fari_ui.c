@@ -5,6 +5,7 @@
 #include "ui_layout.h"
 
 #include <ctype.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -18,8 +19,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -150,17 +153,53 @@ typedef struct supervised_job {
     bool audio_started;
 } supervised_job;
 
+typedef struct mpv_api {
+    void *handle;
+    mpv_handle *(*create)(void);
+    int (*initialize)(mpv_handle *);
+    void (*terminate_destroy)(mpv_handle *);
+    int (*set_option_string)(mpv_handle *, const char *, const char *);
+    int (*set_property)(mpv_handle *, const char *, mpv_format, void *);
+    int (*get_property)(mpv_handle *, const char *, mpv_format, void *);
+    int (*command)(mpv_handle *, const char **);
+    mpv_event *(*wait_event)(mpv_handle *, double);
+    int (*stream_cb_add_ro)(mpv_handle *, const char *, void *, mpv_stream_cb_open_ro_fn);
+} mpv_api;
+
+typedef struct catalog_refresh {
+    pid_t pid;
+    int fd;
+    char *buf;
+    size_t len;
+    size_t cap;
+    bool started_once;
+} catalog_refresh;
+
+typedef struct open_trace {
+    const char *log_path;
+    bool pending;
+    bool is_wake;
+    uint64_t start_ns;
+    uint64_t catalog_ns;
+    uint64_t vulkan_ns;
+    uint64_t fonts_ns;
+    uint64_t portal_ns;
+    uint64_t surface_ns;
+} open_trace;
+
 typedef struct player_app {
     /* Audio / playback state (lazy: only active when PCM stream is loaded) */
     pcm_stream stream;
     bool has_audio;
     bool pump_running;
     pthread_t pump_thread;
+    mpv_api mpv_lib;
     mpv_handle *mpv;
     const char *audio_device;
 
     /* Supervised `fari speak` child job */
     supervised_job job;
+    catalog_refresh refresh;
 
     /* IPC server */
     int ipc_fd;
@@ -180,6 +219,8 @@ typedef struct player_app {
 
     /* Lifecycle & playback controls */
     bool overlay_mode;
+    bool resident_mode;
+    bool mapped;
     bool explicit_speed;
     bool explicit_theme;
     bool explicit_route;
@@ -187,6 +228,7 @@ typedef struct player_app {
     bool linger_forever;
     double linger_seconds;
     double eof_since;
+    uint64_t last_catalog_refresh_ms;
     bool quit;
     bool paused;
     bool eof_reached;
@@ -251,6 +293,7 @@ typedef struct player_app {
     uint32_t drawn_scale;
     uint32_t drawn_w;
     uint32_t drawn_h;
+    open_trace trace;
 } player_app;
 
 static volatile sig_atomic_t g_stop_signal = 0;
@@ -260,10 +303,39 @@ static void on_stop_sig(int sig) {
     g_stop_signal = 1;
 }
 
-static uint64_t mono_ms(void) {
+static uint64_t mono_ns(void) {
     struct timespec ts = {0};
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000U + (uint64_t)(ts.tv_nsec / 1000000L);
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t mono_ms(void) {
+    return mono_ns() / UINT64_C(1000000);
+}
+
+static void log_first_frame(const open_trace *tr, fari_ui_mode mode) {
+    if (tr == NULL || tr->log_path == NULL || tr->log_path[0] == '\0') {
+        return;
+    }
+    uint64_t now = mono_ns();
+    int fd = open(tr->log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return;
+    }
+    char line[512];
+    int n = snprintf(line, sizeof line,
+                     "{\"event\":\"first_frame\",\"pid\":%d,\"mode\":\"%s\",\"wake\":%s,"
+                     "\"first_frame_ns\":%llu,\"start_ns\":%llu,\"catalog_ns\":%llu,"
+                     "\"vulkan_ns\":%llu,\"fonts_ns\":%llu,\"portal_ns\":%llu,\"surface_ns\":%llu}\n",
+                     (int)getpid(), fari_mode_name(mode), tr->is_wake ? "true" : "false",
+                     (unsigned long long)now, (unsigned long long)tr->start_ns, (unsigned long long)tr->catalog_ns,
+                     (unsigned long long)tr->vulkan_ns, (unsigned long long)tr->fonts_ns,
+                     (unsigned long long)tr->portal_ns, (unsigned long long)tr->surface_ns);
+    if (n > 0) {
+        size_t len = ((size_t)n < sizeof line) ? (size_t)n : (sizeof line - 1U);
+        (void)write(fd, line, len);
+    }
+    close(fd);
 }
 
 static double mono_now(void) {
@@ -364,75 +436,122 @@ static void maybe_warm_kokoro_daemon(player_app *app) {
     }
 }
 
-static bool run_catalog_cli_cmd(const char *cmd, fari_route_catalog *out) {
-    FILE *fp = popen(cmd, "r");
-    if (fp == NULL) {
+static bool load_mpv_symbol(void *handle, const char *name, void *dst, size_t size) {
+    void *sym = dlsym(handle, name);
+    if (sym == NULL) {
         return false;
     }
-    size_t cap = 16384U;
-    size_t len = 0U;
-    char *buf = malloc(cap);
-    if (buf == NULL) {
-        (void)pclose(fp);
-        return false;
-    }
-    for (;;) {
-        if (len + 4096U >= cap) {
-            if (cap >= 256U * 1024U) {
-                break;
-            }
-            size_t ncap = cap * 2U;
-            char *grown = realloc(buf, ncap);
-            if (grown == NULL) {
-                break;
-            }
-            buf = grown;
-            cap = ncap;
-        }
-        size_t got = fread(buf + len, 1U, cap - len - 1U, fp);
-        len += got;
-        if (got == 0U) {
-            break;
-        }
-    }
-    buf[len] = '\0';
-    int rc = pclose(fp);
-    bool ok = (rc == 0 && len > 0U && fari_catalog_parse_json(buf, out));
-    free(buf);
-    return ok;
+    memcpy(dst, &sym, size);
+    return true;
 }
 
-static bool load_catalog_from_cli(fari_route_catalog *out) {
-    char cmd[384];
-    snprintf(cmd, sizeof cmd, "%s open --snapshot 2>/dev/null", fari_cli_bin());
-    if (run_catalog_cli_cmd(cmd, out)) {
+static bool ensure_mpv_loaded(mpv_api *api) {
+    if (api->handle != NULL) {
         return true;
     }
-    snprintf(cmd, sizeof cmd, "%s models --json 2>/dev/null", fari_cli_bin());
-    return run_catalog_cli_cmd(cmd, out);
+    void *h = dlopen("libmpv.so.2", RTLD_LAZY | RTLD_LOCAL);
+    if (h == NULL) {
+        h = dlopen("libmpv.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (h == NULL) {
+        return false;
+    }
+    mpv_api loaded = {.handle = h};
+    bool ok = load_mpv_symbol(h, "mpv_create", &loaded.create, sizeof loaded.create) &&
+              load_mpv_symbol(h, "mpv_initialize", &loaded.initialize, sizeof loaded.initialize) &&
+              load_mpv_symbol(h, "mpv_terminate_destroy", &loaded.terminate_destroy, sizeof loaded.terminate_destroy) &&
+              load_mpv_symbol(h, "mpv_set_option_string", &loaded.set_option_string, sizeof loaded.set_option_string) &&
+              load_mpv_symbol(h, "mpv_set_property", &loaded.set_property, sizeof loaded.set_property) &&
+              load_mpv_symbol(h, "mpv_get_property", &loaded.get_property, sizeof loaded.get_property) &&
+              load_mpv_symbol(h, "mpv_command", &loaded.command, sizeof loaded.command) &&
+              load_mpv_symbol(h, "mpv_wait_event", &loaded.wait_event, sizeof loaded.wait_event) &&
+              load_mpv_symbol(h, "mpv_stream_cb_add_ro", &loaded.stream_cb_add_ro, sizeof loaded.stream_cb_add_ro);
+    if (!ok) {
+        dlclose(h);
+        return false;
+    }
+    *api = loaded;
+    return true;
 }
 
-static void load_app_catalog(player_app *app) {
-    fari_catalog_init_fallback(&app->catalog);
-    const char *env_path = getenv("FARI_UI_CATALOG_JSON");
-    const char *path = (app->catalog_json_path[0] != '\0') ? app->catalog_json_path : env_path;
-    bool loaded = false;
-    if (path != NULL && path[0] != '\0') {
-        loaded = fari_catalog_load_file(path, &app->catalog);
+static void unload_mpv(mpv_api *api) {
+    if (api->handle != NULL) {
+        dlclose(api->handle);
+        *api = (mpv_api){0};
     }
-    if (!loaded) {
-        const char *rt = getenv("XDG_RUNTIME_DIR");
-        if (rt != NULL && rt[0] != '\0') {
-            char runtime_snap[512];
-            snprintf(runtime_snap, sizeof runtime_snap, "%s/fari/ui-catalog.json", rt);
-            loaded = fari_catalog_load_file(runtime_snap, &app->catalog);
+}
+
+static bool make_dir_single(const char *path, mode_t mode) {
+    struct stat st = {0};
+    return mkdir(path, mode) == 0 || (errno == EEXIST && stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+}
+
+static bool mkdir_p_mode(const char *dir, mode_t mode) {
+    if (dir == NULL || dir[0] == '\0') {
+        return false;
+    }
+    char copy[512];
+    int n = snprintf(copy, sizeof copy, "%s", dir);
+    if (n <= 0 || (size_t)n >= sizeof copy) {
+        return false;
+    }
+    for (char *p = copy + 1; *p != '\0'; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            if (!make_dir_single(copy, mode)) {
+                return false;
+            }
+            *p = '/';
         }
     }
-    if (!loaded) {
-        loaded = load_catalog_from_cli(&app->catalog);
+    return make_dir_single(copy, mode);
+}
+
+static bool resolve_runtime_path(char *out, size_t cap, const char *filename) {
+    char dir[200];
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    int n = 0;
+    if (rt != NULL && rt[0] != '\0') {
+        n = snprintf(dir, sizeof dir, "%s/fari", rt);
+    } else {
+        n = snprintf(dir, sizeof dir, "/tmp/fari-%u", (unsigned int)getuid());
     }
+    if (n <= 0 || (size_t)n >= sizeof dir || !mkdir_p_mode(dir, 0700)) {
+        return false;
+    }
+    size_t dlen = (size_t)n;
+    size_t flen = strlen(filename);
+    if (dlen + 1U + flen + 1U > cap) {
+        return false;
+    }
+    memcpy(out, dir, dlen);
+    out[dlen] = '/';
+    memcpy(out + dlen + 1U, filename, flen + 1U);
+    return true;
+}
+
+static bool resolve_cache_path(char *out, size_t cap, const char *suffix) {
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    int n = 0;
+    if (xdg != NULL && xdg[0] != '\0') {
+        n = snprintf(out, cap, "%s/fari%s", xdg, suffix != NULL ? suffix : "");
+    } else {
+        const char *home = getenv("HOME");
+        if (home == NULL || home[0] == '\0') {
+            return false;
+        }
+        n = snprintf(out, cap, "%s/.cache/fari%s", home, suffix != NULL ? suffix : "");
+    }
+    return n > 0 && (size_t)n < cap;
+}
+
+static void apply_catalog_selection(player_app *app, const char *preserve_route, const char *preserve_setup) {
     if (app->explicit_route) {
         app->selected_idx = fari_catalog_find_selection(&app->catalog, app->initial_route, app->initial_setup);
+    } else if (preserve_setup != NULL && preserve_setup[0] != '\0') {
+        app->selected_idx = fari_catalog_find_selection(&app->catalog, "", preserve_setup);
+    } else if (preserve_route != NULL && preserve_route[0] != '\0') {
+        app->selected_idx = fari_catalog_find_selection(&app->catalog, preserve_route, "");
     } else if (app->state_store.has_choice_route) {
         app->selected_idx = fari_catalog_find_selection(&app->catalog,
                                                         app->state_store.choice_is_setup ? "" : app->state_store.choice_route,
@@ -451,6 +570,171 @@ static void load_app_catalog(player_app *app) {
     } else {
         app->prep_enabled = (app->catalog.default_prep[0] != '\0' && strcmp(app->catalog.default_prep, "none") != 0 &&
                              active_prep_backend(app) != NULL);
+    }
+}
+
+static void load_app_catalog(player_app *app) {
+    fari_catalog_init_fallback(&app->catalog);
+    const char *env_path = getenv("FARI_UI_CATALOG_JSON");
+    const char *path = (app->catalog_json_path[0] != '\0') ? app->catalog_json_path : env_path;
+    bool loaded = false;
+    if (path != NULL && path[0] != '\0') {
+        loaded = fari_catalog_load_file(path, &app->catalog);
+    }
+    if (!loaded) {
+        char cache_snap[512];
+        if (resolve_cache_path(cache_snap, sizeof cache_snap, "/ui-catalog.json")) {
+            loaded = fari_catalog_load_file(cache_snap, &app->catalog);
+        }
+    }
+    if (!loaded) {
+        const char *rt = getenv("XDG_RUNTIME_DIR");
+        if (rt != NULL && rt[0] != '\0') {
+            char runtime_snap[512];
+            snprintf(runtime_snap, sizeof runtime_snap, "%s/fari/ui-catalog.json", rt);
+            loaded = fari_catalog_load_file(runtime_snap, &app->catalog);
+        }
+    }
+    apply_catalog_selection(app, NULL, NULL);
+}
+
+static void stop_catalog_refresh(player_app *app) {
+    if (app->refresh.fd >= 0) {
+        close(app->refresh.fd);
+        app->refresh.fd = -1;
+    }
+    if (app->refresh.pid > 0) {
+        (void)kill(app->refresh.pid, SIGTERM);
+        int st = 0;
+        while (waitpid(app->refresh.pid, &st, 0) < 0 && errno == EINTR) {
+        }
+        app->refresh.pid = -1;
+    }
+    free(app->refresh.buf);
+    app->refresh.buf = NULL;
+    app->refresh.len = 0U;
+    app->refresh.cap = 0U;
+}
+
+static void start_catalog_refresh(player_app *app) {
+    if (app->refresh.pid > 0 || app->catalog_json_path[0] != '\0') {
+        return;
+    }
+    const char *env_path = getenv("FARI_UI_CATALOG_JSON");
+    if (env_path != NULL && env_path[0] != '\0') {
+        return;
+    }
+    int pfd[2] = {-1, -1};
+    if (pipe2(pfd, O_CLOEXEC) != 0) {
+        return;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) {
+                close(devnull);
+            }
+        }
+        (void)dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        char bin_buf[256];
+        snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
+        char arg1[] = "open";
+        char arg2[] = "--snapshot";
+        char *argv[] = {bin_buf, arg1, arg2, NULL};
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    (void)fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+    app->refresh.pid = pid;
+    app->refresh.fd = pfd[0];
+    app->refresh.len = 0U;
+    app->refresh.started_once = true;
+}
+
+static void poll_catalog_refresh(player_app *app) {
+    if (app->refresh.fd >= 0) {
+        for (;;) {
+            if (app->refresh.len + 4096U >= app->refresh.cap) {
+                if (app->refresh.cap >= 256U * 1024U) {
+                    close(app->refresh.fd);
+                    app->refresh.fd = -1;
+                    break;
+                }
+                size_t ncap = (app->refresh.cap == 0U) ? 16384U : (app->refresh.cap * 2U);
+                char *grown = realloc(app->refresh.buf, ncap);
+                if (grown == NULL) {
+                    close(app->refresh.fd);
+                    app->refresh.fd = -1;
+                    break;
+                }
+                app->refresh.buf = grown;
+                app->refresh.cap = ncap;
+            }
+            ssize_t r = read(app->refresh.fd, app->refresh.buf + app->refresh.len,
+                             app->refresh.cap - app->refresh.len - 1U);
+            if (r < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                }
+                close(app->refresh.fd);
+                app->refresh.fd = -1;
+                break;
+            }
+            if (r == 0) {
+                close(app->refresh.fd);
+                app->refresh.fd = -1;
+                break;
+            }
+            app->refresh.len += (size_t)r;
+            app->refresh.buf[app->refresh.len] = '\0';
+        }
+    }
+    if (app->refresh.pid > 0 && app->refresh.fd < 0) {
+        int st = 0;
+        pid_t r = waitpid(app->refresh.pid, &st, WNOHANG);
+        if (r == app->refresh.pid || (r < 0 && errno != EINTR)) {
+            app->refresh.pid = -1;
+            if (r > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0 && app->refresh.buf != NULL && app->refresh.len > 0U) {
+                fari_route_catalog next = {0};
+                if (fari_catalog_parse_json(app->refresh.buf, &next)) {
+                    char prev_route[96] = "";
+                    char prev_setup[96] = "";
+                    const fari_route_item *cur = current_route_item(app);
+                    if (cur != NULL && cur->id[0] != '\0') {
+                        if (cur->is_setup) {
+                            snprintf(prev_setup, sizeof prev_setup, "%s", cur->id);
+                        } else {
+                            snprintf(prev_route, sizeof prev_route, "%s", cur->route);
+                        }
+                    }
+                    bool prev_prep = app->prep_enabled;
+                    app->catalog = next;
+                    apply_catalog_selection(app, prev_route, prev_setup);
+                    if (prev_prep && active_prep_backend(app) != NULL) {
+                        app->prep_enabled = true;
+                    }
+                    app->needs_redraw = true;
+                }
+            }
+            free(app->refresh.buf);
+            app->refresh.buf = NULL;
+            app->refresh.len = 0U;
+            app->refresh.cap = 0U;
+        }
     }
 }
 
@@ -641,31 +925,31 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
 }
 
 static void refresh_mpv_state(player_app *app) {
-    if (app->mpv == NULL) {
+    if (app->mpv == NULL || app->mpv_lib.get_property == NULL) {
         return;
     }
     int p = 0;
-    if (mpv_get_property(app->mpv, "pause", MPV_FORMAT_FLAG, &p) == 0) {
+    if (app->mpv_lib.get_property(app->mpv, "pause", MPV_FORMAT_FLAG, &p) == 0) {
         app->paused = p != 0;
     }
     int eof = 0;
-    if (mpv_get_property(app->mpv, "eof-reached", MPV_FORMAT_FLAG, &eof) == 0) {
+    if (app->mpv_lib.get_property(app->mpv, "eof-reached", MPV_FORMAT_FLAG, &eof) == 0) {
         app->eof_reached = eof != 0;
     }
     double pos = 0.0;
-    if (mpv_get_property(app->mpv, "time-pos", MPV_FORMAT_DOUBLE, &pos) == 0) {
+    if (app->mpv_lib.get_property(app->mpv, "time-pos", MPV_FORMAT_DOUBLE, &pos) == 0) {
         app->time_pos = pos;
     }
     double sp = 1.0;
-    if (mpv_get_property(app->mpv, "speed", MPV_FORMAT_DOUBLE, &sp) == 0) {
+    if (app->mpv_lib.get_property(app->mpv, "speed", MPV_FORMAT_DOUBLE, &sp) == 0) {
         app->speed = sp;
     }
 }
 
 static void apply_speed(player_app *app, double new_speed, bool persist) {
     new_speed = fari_speed_clamp(new_speed);
-    if (app->mpv != NULL) {
-        mpv_set_property(app->mpv, "speed", MPV_FORMAT_DOUBLE, &new_speed);
+    if (app->mpv != NULL && app->mpv_lib.set_property != NULL) {
+        app->mpv_lib.set_property(app->mpv, "speed", MPV_FORMAT_DOUBLE, &new_speed);
     }
     app->speed = new_speed;
     if (persist && !app->explicit_speed) {
@@ -675,7 +959,7 @@ static void apply_speed(player_app *app, double new_speed, bool persist) {
 }
 
 static void apply_seek_abs(player_app *app, double target_secs) {
-    if (app->mpv == NULL || !app->has_audio) {
+    if (app->mpv == NULL || app->mpv_lib.command == NULL || !app->has_audio) {
         return;
     }
     double buffered = pcm_stream_buffered_seconds(&app->stream);
@@ -687,7 +971,7 @@ static void apply_seek_abs(player_app *app, double target_secs) {
     char pos_str[64];
     snprintf(pos_str, sizeof pos_str, "%.3f", target_secs);
     const char *cmd[] = {"seek", pos_str, "absolute", NULL};
-    mpv_command(app->mpv, cmd);
+    app->mpv_lib.command(app->mpv, cmd);
     refresh_mpv_state(app);
     app->needs_redraw = true;
 }
@@ -742,12 +1026,12 @@ static void reset_overlay_defaults(player_app *app) {
 }
 
 static void apply_replay(player_app *app) {
-    if (app->mpv == NULL || !app->has_audio) {
+    if (app->mpv == NULL || app->mpv_lib.set_property == NULL || !app->has_audio) {
         return;
     }
     apply_seek_abs(app, 0.0);
     int flag = 0;
-    mpv_set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &flag);
+    app->mpv_lib.set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &flag);
     app->paused = false;
     app->eof_reached = false;
     app->eof_since = 0.0;
@@ -755,16 +1039,19 @@ static void apply_replay(player_app *app) {
 }
 
 static void apply_toggle_pause(player_app *app) {
-    if (app->mpv == NULL || !app->has_audio) {
+    if (app->mpv == NULL || app->mpv_lib.set_property == NULL || !app->has_audio) {
         return;
     }
     int flag = app->paused ? 0 : 1;
-    mpv_set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &flag);
+    app->mpv_lib.set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &flag);
     app->paused = flag != 0;
     app->needs_redraw = true;
 }
 
 static void close_overlay_ui(player_app *app);
+static bool show_overlay_surface(player_app *app, bool reload_state);
+static void hide_overlay_surface(player_app *app);
+static void dismiss_overlay(player_app *app);
 static bool init_playback_from_fd(player_app *app, int fd, bool close_fd);
 static void teardown_playback_pipeline(player_app *app);
 
@@ -1070,7 +1357,7 @@ static int stage_compose_text_fd(ush_text_view tv) {
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (rt != NULL && rt[0] != '\0') {
         snprintf(tmp_path, sizeof tmp_path, "%s/fari", rt);
-        mkdir(tmp_path, 0700);
+        (void)mkdir_p_mode(tmp_path, 0700);
         snprintf(tmp_path, sizeof tmp_path, "%s/fari/compose-XXXXXX", rt);
     } else {
         snprintf(tmp_path, sizeof tmp_path, "/tmp/fari-compose-XXXXXX");
@@ -1254,8 +1541,13 @@ static void submit_compose_speak(player_app *app) {
 static void trigger_capture_handoff(player_app *app, bool scroll_mode) {
     persist_ui_state(app);
     app->mode = FARI_MODE_CAPTURE_HANDOFF;
-    /* Hide/unmap the Wayland layer-shell surface BEFORE slurp/rotulus starts capturing. */
-    close_overlay_ui(app);
+    /* Unmap the Wayland layer-shell surface BEFORE slurp/rotulus starts capturing. */
+    if (app->resident_mode && app->layer != NULL) {
+        hide_overlay_surface(app);
+        (void)ush_layer_roundtrip(app->layer);
+    } else {
+        close_overlay_ui(app);
+    }
 
     const fari_route_item *item = current_route_item(app);
     const char *backend = active_prep_backend(app);
@@ -1291,7 +1583,9 @@ static void trigger_capture_handoff(player_app *app, bool scroll_mode) {
     argv[argc] = NULL;
 
     (void)spawn_detached(argv, -1);
-    app->quit = true;
+    if (!app->resident_mode) {
+        app->quit = true;
+    }
 }
 
 /* --- IPC server (8 playback verbs + open/customize mode morph) --- */
@@ -1355,6 +1649,83 @@ static void handle_job_back_to_compose(player_app *app) {
     morph_to_mode(app, FARI_MODE_COMPOSE);
 }
 
+static void begin_wake_trace(player_app *app) {
+    if (app->trace.log_path == NULL) {
+        return;
+    }
+    app->trace.pending = true;
+    app->trace.is_wake = true;
+    app->trace.start_ns = mono_ns();
+    app->trace.catalog_ns = 0U;
+    app->trace.vulkan_ns = 0U;
+    app->trace.fonts_ns = 0U;
+    app->trace.portal_ns = 0U;
+    app->trace.surface_ns = 0U;
+}
+
+static void handle_open_or_customize_ipc(player_app *app, const char *req, fari_ui_mode target_mode) {
+    char opt_route[96] = "";
+    char opt_setup[96] = "";
+    char opt_prep[32] = "";
+    char opt_theme[32] = "";
+    char opt_output[64] = "";
+    char opt_cat[512] = "";
+    bool has_route = extract_json_string(req, "route", opt_route, sizeof opt_route) && opt_route[0] != '\0';
+    bool has_setup = extract_json_string(req, "setup", opt_setup, sizeof opt_setup) && opt_setup[0] != '\0';
+    bool has_prep = extract_json_string(req, "prep", opt_prep, sizeof opt_prep) && opt_prep[0] != '\0';
+    bool has_theme = extract_json_string(req, "theme", opt_theme, sizeof opt_theme) && opt_theme[0] != '\0';
+    bool has_output = extract_json_string(req, "output", opt_output, sizeof opt_output) && opt_output[0] != '\0';
+    bool has_cat = extract_json_string(req, "catalog_json", opt_cat, sizeof opt_cat) && opt_cat[0] != '\0';
+
+    begin_wake_trace(app);
+    if (has_cat) {
+        snprintf(app->catalog_json_path, sizeof app->catalog_json_path, "%s", opt_cat);
+    }
+    if (has_output) {
+        snprintf(app->requested_output, sizeof app->requested_output, "%s", opt_output);
+    }
+
+    bool was_mapped = app->mapped;
+    if (!was_mapped && app->layer != NULL) {
+        app->mode = target_mode;
+        app->has_prev_mode = false;
+        if (!show_overlay_surface(app, true)) {
+            app->quit = true;
+            return;
+        }
+    } else if (has_cat) {
+        load_app_catalog(app);
+    }
+
+    if (has_route || has_setup) {
+        app->selected_idx = fari_catalog_find_selection(&app->catalog, has_route ? opt_route : "",
+                                                        has_setup ? opt_setup : "");
+    }
+    if (has_prep) {
+        app->prep_enabled = (strcmp(opt_prep, "none") != 0);
+        if (app->prep_enabled) {
+            snprintf(app->catalog.prep_on_backend, sizeof app->catalog.prep_on_backend, "%s", opt_prep);
+        }
+    }
+    if (has_theme) {
+        fari_theme_mode tm = FARI_THEME_SYSTEM;
+        if (player_theme_mode_from_name(opt_theme, &tm)) {
+            (void)player_appearance_set_theme_mode(&app->theme, tm);
+        }
+    }
+    if (target_mode == FARI_MODE_COMPOSE &&
+        (app->job.state == FARI_JOB_REFUSED || app->job.state == FARI_JOB_FAILED)) {
+        app->job.state = app->has_audio ? FARI_JOB_PLAYING : FARI_JOB_IDLE;
+    }
+
+    if (was_mapped || app->layer == NULL) {
+        morph_to_mode(app, target_mode);
+    } else if (target_mode == FARI_MODE_COMPOSE) {
+        maybe_warm_kokoro_daemon(app);
+    }
+    app->needs_redraw = true;
+}
+
 static void handle_ipc_client(player_app *app, int fd) {
     char req[1024] = "";
     ssize_t n = read(fd, req, sizeof req - 1U);
@@ -1373,16 +1744,16 @@ static void handle_ipc_client(player_app *app, int fd) {
 
     refresh_mpv_state(app);
     if (strcmp(verb, "pause") == 0) {
-        if (app->mpv != NULL) {
+        if (app->mpv != NULL && app->mpv_lib.set_property != NULL) {
             int f = 1;
-            mpv_set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &f);
+            app->mpv_lib.set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &f);
         }
         app->paused = true;
         app->needs_redraw = true;
     } else if (strcmp(verb, "resume") == 0) {
-        if (app->mpv != NULL) {
+        if (app->mpv != NULL && app->mpv_lib.set_property != NULL) {
             int f = 0;
-            mpv_set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &f);
+            app->mpv_lib.set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &f);
         }
         app->paused = false;
         app->needs_redraw = true;
@@ -1399,6 +1770,17 @@ static void handle_ipc_client(player_app *app, int fd) {
         }
     } else if (strcmp(verb, "replay") == 0) {
         apply_replay(app);
+    } else if (strcmp(verb, "stop_playback") == 0) {
+        stop_supervised_job(app);
+        teardown_playback_pipeline(app);
+        app->job.state = FARI_JOB_IDLE;
+        if (app->resident_mode && app->mapped && app->mode == FARI_MODE_PLAYBACK) {
+            hide_overlay_surface(app);
+        } else {
+            app->needs_redraw = true;
+        }
+    } else if (strcmp(verb, "hide") == 0) {
+        dismiss_overlay(app);
     } else if (strcmp(verb, "stop") == 0) {
         stop_supervised_job(app);
         app->quit = true;
@@ -1414,28 +1796,9 @@ static void handle_ipc_client(player_app *app, int fd) {
     } else if (strcmp(verb, "back") == 0) {
         handle_job_back_to_compose(app);
     } else if (strcmp(verb, "open") == 0) {
-        char opt_route[96] = "";
-        char opt_setup[96] = "";
-        char opt_prep[32] = "";
-        bool has_route = extract_json_string(req, "route", opt_route, sizeof opt_route) && opt_route[0] != '\0';
-        bool has_setup = extract_json_string(req, "setup", opt_setup, sizeof opt_setup) && opt_setup[0] != '\0';
-        bool has_prep = extract_json_string(req, "prep", opt_prep, sizeof opt_prep) && opt_prep[0] != '\0';
-        if (has_route || has_setup) {
-            app->selected_idx = fari_catalog_find_selection(&app->catalog, has_route ? opt_route : "",
-                                                            has_setup ? opt_setup : "");
-        }
-        if (has_prep) {
-            app->prep_enabled = (strcmp(opt_prep, "none") != 0);
-            if (app->prep_enabled) {
-                snprintf(app->catalog.prep_on_backend, sizeof app->catalog.prep_on_backend, "%s", opt_prep);
-            }
-        }
-        if (app->job.state == FARI_JOB_REFUSED || app->job.state == FARI_JOB_FAILED) {
-            app->job.state = app->has_audio ? FARI_JOB_PLAYING : FARI_JOB_IDLE;
-        }
-        morph_to_mode(app, FARI_MODE_COMPOSE);
+        handle_open_or_customize_ipc(app, req, FARI_MODE_COMPOSE);
     } else if (strcmp(verb, "customize") == 0) {
-        morph_to_mode(app, FARI_MODE_CUSTOMIZE);
+        handle_open_or_customize_ipc(app, req, FARI_MODE_CUSTOMIZE);
     } else if (strcmp(verb, "theme") == 0 && has_arg) {
         fari_theme_mode tm = FARI_THEME_SYSTEM;
         if (player_theme_mode_from_name(arg, &tm) && player_appearance_set_theme_mode(&app->theme, tm)) {
@@ -1472,15 +1835,17 @@ static void handle_ipc_client(player_app *app, int fd) {
     escape_json_str((prep_be != NULL) ? prep_be : "", esc_prep, sizeof esc_prep);
     char resp[2048];
     int m = snprintf(resp, sizeof resp,
-                     "{\"ok\": true, \"mode\": \"%s\", \"has_audio\": %s, \"job_state\": \"%s\", "
-                     "\"job_running\": %s, \"job_stage\": \"%s\", \"job_error_class\": \"%s\", \"job_error\": \"%s\", "
+                     "{\"ok\": true, \"mode\": \"%s\", \"mapped\": %s, \"resident\": %s, \"has_audio\": %s, "
+                     "\"job_state\": \"%s\", \"job_running\": %s, \"job_stage\": \"%s\", "
+                     "\"job_error_class\": \"%s\", \"job_error\": \"%s\", "
                      "\"route\": \"%s\", \"prep_enabled\": %s, \"prep_backend\": \"%s\", "
                      "\"theme_mode\": \"%s\", \"dark_theme\": %s, \"scale_num\": %u, "
                      "\"pixel_w\": %d, \"pixel_h\": %d, \"margin_left\": %d, \"margin_top\": %d, "
                      "\"compose_len\": %zu, \"time_pos\": %.3f, \"duration\": %.3f, "
                      "\"buffered_seconds\": %.3f, \"paused\": %s, \"speed\": %.3f, \"eof_reached\": %s, "
                      "\"seekable_ranges\": [{\"start\": 0.0, \"end\": %.3f}]}\n",
-                     fari_mode_name(app->mode), app->has_audio ? "true" : "false", fari_job_state_name(app->job.state),
+                     fari_mode_name(app->mode), app->mapped ? "true" : "false", app->resident_mode ? "true" : "false",
+                     app->has_audio ? "true" : "false", fari_job_state_name(app->job.state),
                      app->job.pid > 0 ? "true" : "false", esc_stage, esc_err_cls, esc_err_msg, esc_route,
                      app->prep_enabled ? "true" : "false", esc_prep, player_theme_mode_name(app->theme.theme_mode),
                      app->theme.dark_theme ? "true" : "false", scale_num, tpw, tph, app->geom.margin_left,
@@ -1489,6 +1854,73 @@ static void handle_ipc_client(player_app *app, int fd) {
     if (m > 0) {
         (void)write(fd, resp, (size_t)m);
     }
+}
+
+static bool write_all_fd(int fd, const char *buf, size_t len) {
+    size_t sent = 0U;
+    while (sent < len) {
+        ssize_t w = write(fd, buf + sent, len - sent);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (w == 0) {
+            return false;
+        }
+        sent += (size_t)w;
+    }
+    return true;
+}
+
+static bool try_wake_existing_ui(const char *sock_path, const char *req_json) {
+    if (sock_path == NULL || sock_path[0] == '\0' || req_json == NULL) {
+        return false;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return false;
+    }
+    struct timeval tv = {.tv_sec = 2, .tv_usec = 0};
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    if (strlen(sock_path) >= sizeof addr.sun_path) {
+        close(fd);
+        return false;
+    }
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", sock_path);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        close(fd);
+        return false;
+    }
+    if (!write_all_fd(fd, req_json, strlen(req_json))) {
+        close(fd);
+        return false;
+    }
+    char resp[2048] = "";
+    size_t total = 0U;
+    while (total + 1U < sizeof resp) {
+        ssize_t r = read(fd, resp + total, sizeof resp - 1U - total);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (r == 0) {
+            break;
+        }
+        total += (size_t)r;
+        resp[total] = '\0';
+        if (strchr(resp, '\n') != NULL) {
+            break;
+        }
+    }
+    close(fd);
+    return total > 0U && strstr(resp, "\"ok\": true") != NULL;
 }
 
 static int open_ipc_server(const char *path) {
@@ -1512,6 +1944,89 @@ static int open_ipc_server(const char *path) {
         return -1;
     }
     return fd;
+}
+
+static int bind_resident_ipc_server(const char *sock_path, const char *req_json, bool *woke_existing) {
+    *woke_existing = false;
+    char lock_path[300];
+    int ln = snprintf(lock_path, sizeof lock_path, "%s.lock", sock_path);
+    int lfd = -1;
+    if (ln > 0 && (size_t)ln < sizeof lock_path) {
+        lfd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (lfd >= 0) {
+            while (flock(lfd, LOCK_EX) < 0 && errno == EINTR) {
+            }
+        }
+    }
+    if (try_wake_existing_ui(sock_path, req_json)) {
+        *woke_existing = true;
+        if (lfd >= 0) {
+            (void)flock(lfd, LOCK_UN);
+            close(lfd);
+        }
+        return -1;
+    }
+    int srv = open_ipc_server(sock_path);
+    if (lfd >= 0) {
+        (void)flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+    return srv;
+}
+
+static void build_wake_request(const player_app *app, bool has_cli_theme, fari_theme_mode cli_theme, char *out,
+                               size_t cap) {
+    const char *verb = (app->mode == FARI_MODE_CUSTOMIZE) ? "customize" : "open";
+    size_t pos = 0U;
+    int n = snprintf(out, cap, "{\"verb\":\"%s\"", verb);
+    if (n <= 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return;
+    }
+    pos = (size_t)n;
+    char esc[512];
+    if (app->explicit_route && app->initial_route[0] != '\0') {
+        escape_json_str(app->initial_route, esc, sizeof esc);
+        n = snprintf(out + pos, cap - pos, ",\"route\":\"%s\"", esc);
+        if (n > 0 && pos + (size_t)n < cap) {
+            pos += (size_t)n;
+        }
+    }
+    if (app->explicit_route && app->initial_setup[0] != '\0') {
+        escape_json_str(app->initial_setup, esc, sizeof esc);
+        n = snprintf(out + pos, cap - pos, ",\"setup\":\"%s\"", esc);
+        if (n > 0 && pos + (size_t)n < cap) {
+            pos += (size_t)n;
+        }
+    }
+    if (app->explicit_prep && app->initial_prep[0] != '\0') {
+        escape_json_str(app->initial_prep, esc, sizeof esc);
+        n = snprintf(out + pos, cap - pos, ",\"prep\":\"%s\"", esc);
+        if (n > 0 && pos + (size_t)n < cap) {
+            pos += (size_t)n;
+        }
+    }
+    if (has_cli_theme) {
+        n = snprintf(out + pos, cap - pos, ",\"theme\":\"%s\"", player_theme_mode_name(cli_theme));
+        if (n > 0 && pos + (size_t)n < cap) {
+            pos += (size_t)n;
+        }
+    }
+    if (app->requested_output[0] != '\0') {
+        escape_json_str(app->requested_output, esc, sizeof esc);
+        n = snprintf(out + pos, cap - pos, ",\"output\":\"%s\"", esc);
+        if (n > 0 && pos + (size_t)n < cap) {
+            pos += (size_t)n;
+        }
+    }
+    if (app->catalog_json_path[0] != '\0') {
+        escape_json_str(app->catalog_json_path, esc, sizeof esc);
+        n = snprintf(out + pos, cap - pos, ",\"catalog_json\":\"%s\"", esc);
+        if (n > 0 && pos + (size_t)n < cap) {
+            pos += (size_t)n;
+        }
+    }
+    (void)snprintf(out + pos, cap - pos, "}\n");
 }
 
 /* --- Editor measure ops helper --- */
@@ -1931,9 +2446,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             }
             break;
         case FARI_HIT_BTN_CLOSE:
-            stop_supervised_job(app);
-            persist_ui_state(app);
-            app->quit = true;
+            dismiss_overlay(app);
             break;
         case FARI_HIT_NONE:
         default:
@@ -1972,15 +2485,13 @@ static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
             } else if (app->has_audio) {
                 morph_to_mode(app, FARI_MODE_PLAYBACK);
             } else {
-                persist_ui_state(app);
-                app->quit = true;
+                dismiss_overlay(app);
             }
         } else if (app->mode == FARI_MODE_CUSTOMIZE) {
             if (app->has_prev_mode) {
                 morph_to_mode(app, app->prev_mode);
             } else {
-                persist_ui_state(app);
-                app->quit = true;
+                dismiss_overlay(app);
             }
         }
         return;
@@ -2748,7 +3259,7 @@ static void draw_customize_ui(player_app *app, draw_ctx *d, float w, float h) {
                      th->text_rgba, th->border_rgba, app->hover_hit.kind == FARI_HIT_BTN_RESET_DEFAULTS);
 }
 
-static bool open_overlay_ui(player_app *app) {
+static bool init_overlay_backend(player_app *app) {
     char why[256] = "";
     if (!umber_vulkan_load(why, sizeof why)) {
         return false;
@@ -2759,17 +3270,24 @@ static bool open_overlay_ui(player_app *app) {
     if (!ush_layer_has_shell(app->layer)) {
         return false;
     }
+    char cache_dir[512] = "";
+    const char *pipeline_cache = NULL;
+    if (resolve_cache_path(cache_dir, sizeof cache_dir, "/umber") && mkdir_p_mode(cache_dir, 0700)) {
+        pipeline_cache = cache_dir;
+    }
     const char *const exts[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
     const umber_vulkan_options vk_opts = {
         .frames_in_flight = 2,
         .cpu_retry = true,
         .instance_extensions = exts,
         .instance_extension_count = 2,
+        .pipeline_cache_dir = pipeline_cache,
     };
     app->backend = umber_vulkan_open(&vk_opts, why, sizeof why);
     if (app->backend == NULL) {
         return false;
     }
+    app->trace.vulkan_ns = mono_ns();
 
     ush_font_discover_config fcfg = {
         .sans_family = "sans-serif",
@@ -2787,21 +3305,49 @@ static bool open_overlay_ui(player_app *app) {
         return false;
     }
     umber_set_text_quarter(app->graphics, true);
+    app->trace.fonts_ns = mono_ns();
 
     if (ush_portal_open(&app->portal) == USH_OK && app->portal != NULL) {
-        for (int i = 0; i < 8 && !ush_portal_initial_read_done(app->portal); ++i) {
-            struct timespec ts = {.tv_sec = 0, .tv_nsec = 5000000L};
-            nanosleep(&ts, NULL);
-        }
         ush_portal_appearance pa = {0};
-        if (ush_portal_appearance_get(app->portal, &pa)) {
+        if (ush_portal_initial_read_done(app->portal) && ush_portal_appearance_get(app->portal, &pa)) {
             apply_portal_appearance(app, &pa);
         }
     }
+    app->trace.portal_ns = mono_ns();
 
     app->clip_ops = ush_layer_clipboard_ops();
     ush_layer_set_pointer_callback(app->layer, on_overlay_pointer, app);
     ush_layer_set_keyboard_callback(app->layer, on_overlay_key, app);
+    return true;
+}
+
+static bool show_overlay_surface(player_app *app, bool reload_state) {
+    if (app->layer == NULL) {
+        return false;
+    }
+    if (app->surface != NULL) {
+        app->mapped = true;
+        app->needs_redraw = true;
+        return true;
+    }
+    if (reload_state) {
+        fari_theme_mode saved_explicit_tm = app->theme.theme_mode;
+        (void)player_appearance_load(&app->theme);
+        if (app->explicit_theme) {
+            (void)player_appearance_set_theme_mode(&app->theme, saved_explicit_tm);
+        }
+        if (!app->explicit_speed) {
+            app->speed = player_load_saved_speed(1.0);
+        }
+        if (app->portal != NULL) {
+            ush_portal_appearance pa = {0};
+            if (ush_portal_appearance_get(app->portal, &pa)) {
+                apply_portal_appearance(app, &pa);
+            }
+        }
+        fari_ui_state_load(&app->state_store);
+        load_app_catalog(app);
+    }
 
     restore_ui_state_for_output(app);
 
@@ -2821,7 +3367,12 @@ static bool open_overlay_ui(player_app *app) {
     if (ush_layer_surface_open(app->layer, &scfg, &app->surface) != USH_OK) {
         return false;
     }
-    (void)ush_layer_roundtrip(app->layer);
+    if (ush_layer_roundtrip(app->layer) != USH_OK) {
+        ush_layer_surface_close(app->surface);
+        app->surface = NULL;
+        return false;
+    }
+    app->trace.surface_ns = mono_ns();
 
     /* Re-clamp once the compositor reports actual wl_output name and geometry. */
     uint32_t prev_ow = app->output_w;
@@ -2832,8 +3383,62 @@ static bool open_overlay_ui(player_app *app) {
         restore_ui_state_for_output(app);
         apply_surface_geometry(app, true);
     }
+    if (app->editor != NULL) {
+        ush_text_area_set_focused(app->editor, app->mode == FARI_MODE_COMPOSE, mono_ms());
+    }
+    app->mapped = true;
     app->needs_redraw = true;
     return true;
+}
+
+static void hide_overlay_surface(player_app *app) {
+    persist_ui_state(app);
+    stop_supervised_job(app);
+    teardown_playback_pipeline(app);
+    app->job.state = FARI_JOB_IDLE;
+    app->job.error_class[0] = '\0';
+    app->job.error_msg[0] = '\0';
+    if (app->surface != NULL) {
+        ush_layer_surface_cancel_frame(app->surface);
+    }
+    umber_target_close(app->target);
+    app->target = NULL;
+    ush_layer_surface_close(app->surface);
+    app->surface = NULL;
+    if (app->layer != NULL) {
+        (void)ush_layer_flush(app->layer);
+    }
+    app->mapped = false;
+    app->drawn_scale = 0U;
+    app->drawn_w = 0U;
+    app->drawn_h = 0U;
+    app->morph.active = false;
+    app->dropdown_open = false;
+    app->active_action = ACTION_NONE;
+    app->drag_dirty = false;
+    app->hover_hit = (fari_hit_result){.kind = FARI_HIT_NONE, .item_index = -1};
+    app->has_last_cursor = false;
+    app->pointer_enter_serial = 0U;
+    app->active_mods = 0U;
+    app->eof_since = 0.0;
+    app->needs_redraw = false;
+}
+
+static void dismiss_overlay(player_app *app) {
+    if (app->resident_mode && app->layer != NULL) {
+        hide_overlay_surface(app);
+        return;
+    }
+    stop_supervised_job(app);
+    persist_ui_state(app);
+    app->quit = true;
+}
+
+static bool open_overlay_ui(player_app *app) {
+    if (!init_overlay_backend(app)) {
+        return false;
+    }
+    return show_overlay_surface(app, false);
 }
 
 static void apply_drag_move(player_app *app) {
@@ -3015,8 +3620,28 @@ static void draw_overlay_frame(player_app *app) {
         .clear = 0x00000000U,
     };
     (void)umber_draw(app->graphics, app->target, &frame, NULL);
+    bool presented = (umber_vulkan_window_presented(app->target) != 0);
+    if (umber_vulkan_surface_lost(app->target)) {
+        umber_target_close(app->target);
+        app->target = NULL;
+        if (umber_backend_lost(app->backend)) {
+            app->quit = true;
+            return;
+        }
+        app->needs_redraw = true;
+        return;
+    }
+    if (presented && app->trace.pending && app->trace.log_path != NULL) {
+        log_first_frame(&app->trace, app->mode);
+        app->trace.pending = false;
+    }
+    uint64_t now_ms = mono_ms();
+    if (presented && (!app->refresh.started_once || (now_ms - app->last_catalog_refresh_ms) >= 30000U)) {
+        app->last_catalog_refresh_ms = now_ms;
+        start_catalog_refresh(app);
+    }
     ush_layer_surface_clear_dirty(app->surface);
-    app->needs_redraw = false;
+    app->needs_redraw = !presented;
     app->last_drawn_time_pos = app->time_pos;
     app->last_drawn_paused = app->paused;
     app->last_drawn_peaks = app->has_audio ? pcm_stream_peak_count(&app->stream) : 0U;
@@ -3097,8 +3722,8 @@ static void teardown_playback_pipeline(player_app *app) {
         return;
     }
     pcm_stream_cancel(&app->stream);
-    if (app->mpv != NULL) {
-        mpv_terminate_destroy(app->mpv);
+    if (app->mpv != NULL && app->mpv_lib.terminate_destroy != NULL) {
+        app->mpv_lib.terminate_destroy(app->mpv);
         app->mpv = NULL;
     }
     if (app->pump_running) {
@@ -3114,6 +3739,12 @@ static void teardown_playback_pipeline(player_app *app) {
 }
 
 static bool init_playback_from_fd(player_app *app, int fd, bool close_fd) {
+    if (!ensure_mpv_loaded(&app->mpv_lib)) {
+        if (close_fd && fd >= 0) {
+            close(fd);
+        }
+        return false;
+    }
     uint32_t rate = 24000U;
     uint16_t ch = 1U;
     uint16_t width = 2U;
@@ -3152,7 +3783,7 @@ static bool init_playback_from_fd(player_app *app, int fd, bool close_fd) {
     }
     app->pump_running = true;
 
-    app->mpv = mpv_create();
+    app->mpv = app->mpv_lib.create();
     if (app->mpv == NULL) {
         teardown_playback_pipeline(app);
         return false;
@@ -3163,26 +3794,28 @@ static bool init_playback_from_fd(player_app *app, int fd, bool close_fd) {
     snprintf(rate_str, sizeof rate_str, "%u", rate);
     snprintf(speed_str, sizeof speed_str, "%.3f", app->speed);
 
-    mpv_set_option_string(app->mpv, "terminal", "no");
-    mpv_set_option_string(app->mpv, "video", "no");
-    mpv_set_option_string(app->mpv, "demuxer", "rawaudio");
-    mpv_set_option_string(app->mpv, "demuxer-rawaudio-format", "s16le");
-    mpv_set_option_string(app->mpv, "demuxer-rawaudio-channels", "1");
-    mpv_set_option_string(app->mpv, "demuxer-rawaudio-rate", rate_str);
-    mpv_set_option_string(app->mpv, "audio-pitch-correction", "yes");
-    mpv_set_option_string(app->mpv, "speed", speed_str);
-    mpv_set_option_string(app->mpv, "keep-open", (app->linger_forever || app->linger_seconds > 0.0) ? "yes" : "no");
+    app->mpv_lib.set_option_string(app->mpv, "terminal", "no");
+    app->mpv_lib.set_option_string(app->mpv, "video", "no");
+    app->mpv_lib.set_option_string(app->mpv, "demuxer", "rawaudio");
+    app->mpv_lib.set_option_string(app->mpv, "demuxer-rawaudio-format", "s16le");
+    app->mpv_lib.set_option_string(app->mpv, "demuxer-rawaudio-channels", "1");
+    app->mpv_lib.set_option_string(app->mpv, "demuxer-rawaudio-rate", rate_str);
+    app->mpv_lib.set_option_string(app->mpv, "audio-pitch-correction", "yes");
+    app->mpv_lib.set_option_string(app->mpv, "speed", speed_str);
+    app->mpv_lib.set_option_string(app->mpv, "keep-open",
+                                   (app->linger_forever || app->linger_seconds > 0.0) ? "yes" : "no");
     if (app->audio_device != NULL) {
-        mpv_set_option_string(app->mpv, "ao", app->audio_device);
+        app->mpv_lib.set_option_string(app->mpv, "ao", app->audio_device);
     }
 
-    if (mpv_initialize(app->mpv) < 0 || mpv_stream_cb_add_ro(app->mpv, "faripcm", &app->stream, cb_open) < 0) {
+    if (app->mpv_lib.initialize(app->mpv) < 0 ||
+        app->mpv_lib.stream_cb_add_ro(app->mpv, "faripcm", &app->stream, cb_open) < 0) {
         teardown_playback_pipeline(app);
         return false;
     }
 
     const char *load_cmd[] = {"loadfile", "faripcm://live", NULL};
-    mpv_command(app->mpv, load_cmd);
+    app->mpv_lib.command(app->mpv, load_cmd);
     return true;
 }
 
@@ -3198,6 +3831,7 @@ int main(int argc, char **argv) {
     player_app app = {
         .ipc_fd = -1,
         .job = {.pid = -1, .status_fd = -1, .pcm_fd = -1, .stderr_fd = -1},
+        .refresh = {.pid = -1, .fd = -1},
         .overlay_mode = true,
         .linger_seconds = 600.0,
         .speed = 1.0,
@@ -3207,7 +3841,14 @@ int main(int argc, char **argv) {
         .output_h = FARI_DEFAULT_OUTPUT_H,
         .needs_redraw = true,
     };
+    const char *trace_env = getenv("FARI_UI_FIRST_FRAME_LOG");
+    if (trace_env != NULL && trace_env[0] != '\0') {
+        app.trace.log_path = trace_env;
+        app.trace.pending = true;
+        app.trace.start_ns = mono_ns();
+    }
     bool check_headless = false;
+    bool no_resident = false;
     bool explicit_mode = false;
     bool has_cli_theme = false;
     fari_theme_mode cli_theme = FARI_THEME_SYSTEM;
@@ -3264,12 +3905,14 @@ int main(int argc, char **argv) {
             app.overlay_mode = false;
         } else if (strcmp(argv[i], "--overlay") == 0 || strcmp(argv[i], "--window") == 0) {
             app.overlay_mode = true;
+        } else if (strcmp(argv[i], "--no-resident") == 0) {
+            no_resident = true;
         } else if (strcmp(argv[i], "--check-headless") == 0) {
             check_headless = true;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             puts("usage: fari-ui [--mode open|playback|customize] [--control-socket PATH] [--catalog-json PATH] "
                  "[--route R] [--setup S] [--prep P] [--speed RATE] [--theme system|dark|light] [--output NAME] "
-                 "[--linger SEC|never] [--overlay|--no-window] [--check-headless]");
+                 "[--linger SEC|never] [--overlay|--no-window] [--no-resident] [--check-headless]");
             return 0;
         }
     }
@@ -3284,6 +3927,33 @@ int main(int argc, char **argv) {
         return run_headless_self_check(&app);
     }
 
+    /* Default to Compose when launched directly on a TTY without --mode. */
+    if (!explicit_mode && isatty(STDIN_FILENO)) {
+        app.mode = FARI_MODE_COMPOSE;
+    }
+
+    app.resident_mode = app.overlay_mode && !no_resident &&
+                        (app.mode == FARI_MODE_COMPOSE || app.mode == FARI_MODE_CUSTOMIZE);
+    if (app.resident_mode && app.ipc_path[0] == '\0') {
+        (void)resolve_runtime_path(app.ipc_path, sizeof app.ipc_path, "ui.sock");
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+
+    /* Fast path: wake the already-running resident fari-ui before loading Vulkan, Wayland, or fonts. */
+    if (app.resident_mode && app.ipc_path[0] != '\0') {
+        char wake_req[1024];
+        build_wake_request(&app, has_cli_theme, cli_theme, wake_req, sizeof wake_req);
+        if (try_wake_existing_ui(app.ipc_path, wake_req)) {
+            return 0;
+        }
+        bool woke = false;
+        app.ipc_fd = bind_resident_ipc_server(app.ipc_path, wake_req, &woke);
+        if (woke) {
+            return 0;
+        }
+    }
+
     (void)player_appearance_load(&app.theme);
     app.speed = player_load_saved_speed(1.0);
     if (has_cli_theme) {
@@ -3293,17 +3963,12 @@ int main(int argc, char **argv) {
         app.speed = cli_speed;
     }
 
-    /* Default to Compose when launched directly on a TTY without --mode. */
-    if (!explicit_mode && isatty(STDIN_FILENO)) {
-        app.mode = FARI_MODE_COMPOSE;
-    }
-
     signal(SIGTERM, on_stop_sig);
     signal(SIGINT, on_stop_sig);
-    signal(SIGPIPE, SIG_IGN);
 
     fari_ui_state_load(&app.state_store);
     load_app_catalog(&app);
+    app.trace.catalog_ns = mono_ns();
 
     if (ush_text_area_open(&app.editor) == USH_OK && app.editor != NULL) {
         ush_text_area_set_focused(app.editor, app.mode == FARI_MODE_COMPOSE, mono_ms());
@@ -3322,30 +3987,34 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (app.ipc_path[0] != '\0') {
+    if (app.ipc_fd < 0 && app.ipc_path[0] != '\0') {
         app.ipc_fd = open_ipc_server(app.ipc_path);
     }
     if (app.overlay_mode) {
         if (!open_overlay_ui(&app)) {
             close_overlay_ui(&app);
-            if (!app.has_audio && app.ipc_fd < 0) {
+            if (!app.has_audio) {
                 fprintf(stderr, "fari-ui: Wayland layer-shell overlay unavailable\n");
                 ush_text_area_close(app.editor);
+                if (app.ipc_fd >= 0) {
+                    close(app.ipc_fd);
+                    unlink(app.ipc_path);
+                }
                 return 1;
             }
         }
     }
 
     while (!app.quit && !g_stop_signal) {
-        if (app.mpv != NULL) {
-            mpv_event *ev = mpv_wait_event(app.mpv, app.morph.active ? 0.008 : 0.025);
+        if (app.mpv != NULL && app.mpv_lib.wait_event != NULL) {
+            mpv_event *ev = app.mpv_lib.wait_event(app.mpv, app.morph.active ? 0.008 : 0.025);
             if (ev != NULL && ev->event_id == MPV_EVENT_SHUTDOWN) {
                 app.quit = true;
                 break;
             }
             refresh_mpv_state(&app);
         } else {
-            struct pollfd pfds[6];
+            struct pollfd pfds[7];
             nfds_t nfds = 0;
             int wl_idx = -1;
             bool prepared = false;
@@ -3371,32 +4040,58 @@ int main(int argc, char **argv) {
             if (app.job.stderr_fd >= 0) {
                 pfds[nfds++] = (struct pollfd){.fd = app.job.stderr_fd, .events = POLLIN};
             }
-
-            int timeout_ms = (app.morph.active || app.job.state == FARI_JOB_LOADING) ? 16 : 30;
-            if (app.morph.active) {
-                timeout_ms = 8;
+            if (app.refresh.fd >= 0) {
+                pfds[nfds++] = (struct pollfd){.fd = app.refresh.fd, .events = POLLIN};
             }
-            if (app.layer != NULL) {
-                int rep_ms = ush_layer_repeat_timeout_ms(app.layer, mono_ms());
-                if (rep_ms >= 0 && rep_ms < timeout_ms) {
-                    timeout_ms = rep_ms;
+
+            int timeout_ms = -1;
+            if (app.mapped) {
+                if (app.needs_redraw || app.drag_dirty) {
+                    timeout_ms = 0;
+                } else {
+                    timeout_ms = (app.morph.active || app.job.state == FARI_JOB_LOADING) ? 16 : 250;
+                    if (app.morph.active) {
+                        timeout_ms = 8;
+                    }
+                    if (app.layer != NULL) {
+                        int rep_ms = ush_layer_repeat_timeout_ms(app.layer, mono_ms());
+                        if (rep_ms >= 0 && rep_ms < timeout_ms) {
+                            timeout_ms = rep_ms;
+                        }
+                    }
                 }
+            } else if (app.job.pid > 0 || app.refresh.pid > 0) {
+                timeout_ms = 50;
             }
             int pr = (nfds > 0U) ? poll(pfds, nfds, timeout_ms) : 0;
             if (prepared) {
+                if (pr > 0 && wl_idx >= 0 && (pfds[wl_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                    ush_layer_cancel_read(app.layer);
+                    app.quit = true;
+                    break;
+                }
                 if (pr > 0 && wl_idx >= 0 && (pfds[wl_idx].revents & POLLIN) != 0) {
-                    (void)ush_layer_read_events(app.layer);
+                    if (ush_layer_read_events(app.layer) != USH_OK) {
+                        app.quit = true;
+                        break;
+                    }
                 } else {
                     ush_layer_cancel_read(app.layer);
                 }
             }
             if (app.layer != NULL) {
-                (void)ush_layer_dispatch(app.layer);
-                ush_layer_dispatch_repeat(app.layer, mono_ms());
+                if (ush_layer_dispatch(app.layer) != USH_OK) {
+                    app.quit = true;
+                    break;
+                }
+                if (app.mapped) {
+                    ush_layer_dispatch_repeat(app.layer, mono_ms());
+                }
             }
         }
 
         poll_supervised_job(&app);
+        poll_catalog_refresh(&app);
 
         if (app.ipc_fd >= 0) {
             for (;;) {
@@ -3410,7 +4105,10 @@ int main(int argc, char **argv) {
         }
 
         if (app.layer != NULL && app.mpv != NULL) {
-            (void)ush_layer_dispatch(app.layer);
+            if (ush_layer_dispatch(app.layer) != USH_OK) {
+                app.quit = true;
+                break;
+            }
             (void)ush_layer_flush(app.layer);
             if (ush_layer_prepare_read(app.layer) == USH_OK) {
                 struct pollfd pfd = {.fd = ush_layer_display_fd(app.layer), .events = POLLIN};
@@ -3420,8 +4118,13 @@ int main(int argc, char **argv) {
                     ush_layer_cancel_read(app.layer);
                 }
             }
-            (void)ush_layer_dispatch(app.layer);
-            ush_layer_dispatch_repeat(app.layer, mono_ms());
+            if (ush_layer_dispatch(app.layer) != USH_OK) {
+                app.quit = true;
+                break;
+            }
+            if (app.mapped) {
+                ush_layer_dispatch_repeat(app.layer, mono_ms());
+            }
         }
 
         if (app.portal != NULL) {
@@ -3432,16 +4135,17 @@ int main(int argc, char **argv) {
         }
 
         if (app.surface != NULL && ush_layer_surface_is_closed(app.surface)) {
-            persist_ui_state(&app);
-            app.quit = true;
-            break;
+            dismiss_overlay(&app);
+            if (app.quit) {
+                break;
+            }
         }
 
-        if (app.layer != NULL && app.drag_dirty) {
+        if (app.layer != NULL && app.mapped && app.drag_dirty) {
             apply_drag_move(&app);
         }
 
-        if (app.layer != NULL &&
+        if (app.layer != NULL && app.mapped &&
             (app.needs_redraw || app.morph.active || surface_needs_geometry_sync(&app) ||
              playback_visual_changed(&app) || app.job.state == FARI_JOB_LOADING)) {
             draw_overlay_frame(&app);
@@ -3449,14 +4153,17 @@ int main(int argc, char **argv) {
 
         if (app.has_audio && app.eof_reached) {
             if (!app.linger_forever && app.linger_seconds <= 0.0) {
-                app.quit = true;
-                break;
-            }
-            if (app.eof_since <= 0.0) {
+                dismiss_overlay(&app);
+                if (app.quit) {
+                    break;
+                }
+            } else if (app.eof_since <= 0.0) {
                 app.eof_since = mono_now();
             } else if (!app.linger_forever && (mono_now() - app.eof_since) >= app.linger_seconds) {
-                app.quit = true;
-                break;
+                dismiss_overlay(&app);
+                if (app.quit) {
+                    break;
+                }
             }
         } else {
             app.eof_since = 0.0;
@@ -3464,6 +4171,7 @@ int main(int argc, char **argv) {
     }
 
     stop_supervised_job(&app);
+    stop_catalog_refresh(&app);
     close_overlay_ui(&app);
     ush_text_area_close(app.editor);
     app.editor = NULL;
@@ -3472,5 +4180,6 @@ int main(int argc, char **argv) {
         unlink(app.ipc_path);
     }
     teardown_playback_pipeline(&app);
+    unload_mpv(&app.mpv_lib);
     return 0;
 }

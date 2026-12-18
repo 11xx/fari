@@ -8,7 +8,6 @@ CFLAGS_BASE = -std=c11 -O2 -g -I. -isystem $(PREFIX)/include \
 CFLAGS_STRICT = $(CFLAGS_BASE) -Werror
 
 PKG_MPV_CFLAGS := $(shell pkg-config --cflags mpv)
-PKG_MPV_LIBS := $(shell pkg-config --libs mpv)
 PKG_USH_CFLAGS := $(shell PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig pkg-config --cflags umber-shell-host umber)
 PKG_USH_LIBS := $(shell PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig pkg-config --static --libs umber-shell-host umber)
 
@@ -21,7 +20,7 @@ build:
 
 build/fari-ui: pcm_stream.c pcm_stream.h ui_layout.c ui_layout.h fari_ui.c | build
 	$(CC) $(CFLAGS_STRICT) $(PKG_MPV_CFLAGS) $(PKG_USH_CFLAGS) pcm_stream.c ui_layout.c fari_ui.c \
-		-o $@ $(PKG_MPV_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+		-o $@ -Wl,--as-needed $(PKG_USH_LIBS) -lm -ldl -lpthread
 
 build/test_gui: pcm_stream.c pcm_stream.h ui_layout.c ui_layout.h test_gui.c | build
 	$(CC) $(CFLAGS_STRICT) pcm_stream.c ui_layout.c test_gui.c -o $@ -lm -lpthread
@@ -33,9 +32,10 @@ build/test_gui_asan: pcm_stream.c pcm_stream.h ui_layout.c ui_layout.h test_gui.
 test: all build/test_gui build/test_gui_asan
 	@tmp=$$(mktemp -d /tmp/fari-test-gui-XXXXXX); \
 	trap 'rm -rf "$$tmp"' EXIT; \
-	XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" FARI_UI_BIN=./build/fari-ui ./build/test_gui && \
-	XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" ASAN_OPTIONS=detect_leaks=1 ./build/test_gui_asan && \
-	XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" ./build/fari-ui --check-headless
+	mkdir -p "$$tmp/runtime" && chmod 700 "$$tmp/runtime"; \
+	XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" XDG_CACHE_HOME="$$tmp/cache" XDG_RUNTIME_DIR="$$tmp/runtime" FARI_UI_BIN=./build/fari-ui ./build/test_gui && \
+	XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" XDG_CACHE_HOME="$$tmp/cache" XDG_RUNTIME_DIR="$$tmp/runtime" ASAN_OPTIONS=detect_leaks=1 ./build/test_gui_asan && \
+	XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" XDG_CACHE_HOME="$$tmp/cache" XDG_RUNTIME_DIR="$$tmp/runtime" ./build/fari-ui --check-headless
 
 install: all
 	mkdir -p $(PREFIX)/bin

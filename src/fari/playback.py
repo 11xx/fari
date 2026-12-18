@@ -38,6 +38,22 @@ def runtime_dir() -> Path:
     return root
 
 
+def cache_dir() -> Path:
+    configured = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(configured) if configured else (Path.home() / ".cache")
+    root = base / "fari"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def catalog_cache_path() -> Path:
+    return cache_dir() / "ui-catalog.json"
+
+
+def ui_socket_path() -> Path:
+    return runtime_dir() / "ui.sock"
+
+
 def session_path() -> Path:
     return runtime_dir() / "session.json"
 
@@ -330,50 +346,77 @@ class MpvIpcClient:
 
 
 def control_active_session(verb: str, arg: str | None = None) -> dict[str, Any]:
-    """Send one of the 8 published verbs to the active player in ``session.json``."""
+    """Send one of the 8 published verbs to the active player in ``session.json`` or resident ``fari-ui``."""
     if verb not in CONTROL_VERBS:
         raise ValueError(f"unknown control verb: {verb!r}")
     sess = read_session()
-    if sess is None:
-        raise RuntimeError("no active fari playback session")
-    sock_raw = str(sess.get("control_socket", "")).strip()
-    if not sock_raw:
-        raise RuntimeError("active session has no control socket")
-    sock = Path(sock_raw)
-    kind = str(sess.get("player_kind", "mpv"))
-    if kind == "mpv":
-        result = MpvIpcClient(sock).dispatch_verb(verb, arg)
-    else:
-        req: dict[str, Any] = {"verb": verb}
+    if sess is not None:
+        sock_raw = str(sess.get("control_socket", "")).strip()
+        if not sock_raw:
+            raise RuntimeError("active session has no control socket")
+        sock = Path(sock_raw)
+        kind = str(sess.get("player_kind", "mpv"))
+        if kind == "mpv":
+            result = MpvIpcClient(sock).dispatch_verb(verb, arg)
+        else:
+            req: dict[str, Any] = {"verb": verb}
+            if arg is not None:
+                req["arg"] = arg
+            result = _ipc_exchange(sock, req)
+        result["session"] = sess
+        return result
+
+    resident_sock = ui_socket_path()
+    if resident_sock.exists():
+        req = {"verb": verb}
         if arg is not None:
             req["arg"] = arg
-        result = _ipc_exchange(sock, req)
-    result["session"] = sess
-    return result
+        try:
+            result = _ipc_exchange(resident_sock, req)
+        except OSError as err:
+            raise RuntimeError("no active fari playback session") from err
+        result["session"] = {
+            "player_kind": "fari-ui",
+            "control_socket": str(resident_sock),
+        }
+        return result
+    raise RuntimeError("no active fari playback session")
 
 
 def preempt_active_player(grace_seconds: float = 0.5) -> bool:
     """Stop any currently active player so two voices never overlap."""
+    stopped_any = False
+    stopped_sock: Path | None = None
     sess = read_session()
-    if sess is None:
-        return False
-    pid = int(sess.get("pid", 0))
-    sock_raw = str(sess.get("control_socket", "")).strip()
-    if sock_raw and Path(sock_raw).exists():
+    if sess is not None:
+        pid = int(sess.get("pid", 0))
+        sock_raw = str(sess.get("control_socket", "")).strip()
+        if sock_raw and Path(sock_raw).exists():
+            stopped_sock = Path(sock_raw)
+            try:
+                control_active_session("stop")
+            except Exception:
+                pass
+        deadline = time.monotonic() + grace_seconds
+        while pid > 0 and pid_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if pid > 0 and pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        clear_session(pid)
+        stopped_any = True
+
+    resident_sock = ui_socket_path()
+    if resident_sock.exists() and resident_sock != stopped_sock:
         try:
-            control_active_session("stop")
-        except Exception:
-            pass
-    deadline = time.monotonic() + grace_seconds
-    while pid > 0 and pid_alive(pid) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    if pid > 0 and pid_alive(pid):
-        try:
-            os.kill(pid, signal.SIGTERM)
+            resp = _ipc_exchange(resident_sock, {"verb": "stop_playback"}, timeout=0.4)
+            if resp.get("ok") is True:
+                stopped_any = True
         except OSError:
             pass
-    clear_session(pid)
-    return True
+    return stopped_any
 
 
 def spawn_linger_watchdog(pid: int, linger_seconds: float, sock_path: Path | None) -> None:
@@ -490,13 +533,21 @@ def write_ui_snapshot(
     today: date | None = None,
     route_catalog: dict[str, catalog.RouteSpec] | None = None,
 ) -> Path:
-    """Atomically write the live route/setup snapshot for ``fari-ui`` under ``XDG_RUNTIME_DIR/fari``."""
+    """Atomically write the route/setup catalog cache for ``fari-ui`` under ``XDG_CACHE_HOME/fari``."""
     snapshot = build_ui_snapshot(configured, today=today, route_catalog=route_catalog)
-    path = runtime_dir() / "ui-catalog.json"
+    path = catalog_cache_path()
     tmp = path.with_name(f".ui-catalog.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, path)
     return path
+
+
+def refresh_ui_snapshot(configured: dict[str, Any]) -> Path | None:
+    """Best-effort refresh of the cached ``fari-ui`` catalog snapshot."""
+    try:
+        return write_ui_snapshot(configured)
+    except Exception:
+        return None
 
 
 def send_ui_verb(
@@ -507,18 +558,9 @@ def send_ui_verb(
     prep_backend: str = "",
     timeout: float = 1.0,
 ) -> dict[str, Any] | None:
-    """Send a mode-morph verb (``open`` or ``customize``) to an active ``fari-ui`` session if listening."""
+    """Send a mode-morph verb (``open`` or ``customize``) to an active or resident ``fari-ui``."""
     if verb not in UI_MODE_VERBS:
         raise ValueError(f"unknown UI mode verb: {verb!r}")
-    sess = read_session()
-    if sess is None or str(sess.get("player_kind", "")) != "fari-ui":
-        return None
-    sock_raw = str(sess.get("control_socket", "")).strip()
-    if not sock_raw:
-        return None
-    sock = Path(sock_raw)
-    if not sock.exists():
-        return None
     req: dict[str, Any] = {"verb": verb}
     if route:
         req["route"] = route
@@ -526,13 +568,28 @@ def send_ui_verb(
         req["setup"] = setup
     if prep_backend:
         req["prep"] = prep_backend
-    try:
-        resp = _ipc_exchange(sock, req, timeout=timeout)
-    except OSError:
-        return None
-    if resp.get("ok") is True:
-        resp["session"] = sess
-        return resp
+
+    candidates: list[tuple[Path, dict[str, Any]]] = []
+    sess = read_session()
+    if sess is not None and str(sess.get("player_kind", "")) == "fari-ui":
+        sock_raw = str(sess.get("control_socket", "")).strip()
+        if sock_raw:
+            candidates.append((Path(sock_raw), sess))
+
+    resident_sock = ui_socket_path()
+    if not any(sock == resident_sock for sock, _ in candidates):
+        candidates.append((resident_sock, {"player_kind": "fari-ui", "control_socket": str(resident_sock)}))
+
+    for sock, meta in candidates:
+        if not sock.exists():
+            continue
+        try:
+            resp = _ipc_exchange(sock, req, timeout=timeout)
+        except OSError:
+            continue
+        if resp.get("ok") is True:
+            resp["session"] = meta
+            return resp
     return None
 
 
@@ -549,7 +606,7 @@ def launch_ui(
     if mode not in UI_MODE_VERBS:
         raise ValueError(f"unknown UI mode: {mode!r}")
 
-    # Refresh the catalog snapshot before IPC or launch so an existing overlay also sees fresh routes.
+    # Refresh the catalog cache before IPC or launch so an existing overlay also sees fresh routes.
     snap_path: Path | None = None
     try:
         snap_path = write_ui_snapshot(configured)
@@ -564,8 +621,7 @@ def launch_ui(
     if not exe:
         raise FileNotFoundError("fari-ui not found on PATH; build it with `make gui`")
 
-    sock_path = runtime_dir() / f"ui-{os.getpid()}-{secrets.token_hex(3)}.sock"
-    sock_path.unlink(missing_ok=True)
+    sock_path = ui_socket_path()
     linger = parse_linger(configured.get("speech", {}).get("linger", "600"))
     cmd = [
         exe,
