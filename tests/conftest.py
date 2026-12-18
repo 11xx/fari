@@ -5,6 +5,12 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def isolate_data_home(tmp_path, monkeypatch):
+    """Keep tests from writing runs or usage receipts into the user's real data home."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+
+
 @pytest.fixture
 def runtime(monkeypatch):
     """A private runtime directory with room for a socket path.

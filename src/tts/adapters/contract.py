@@ -37,7 +37,7 @@ class CancelToken:
         if run_now:
             try:
                 closer()
-            except OSError:
+            except Exception:
                 pass
 
     def unregister_closer(self, closer: Callable[[], None]) -> None:
@@ -57,7 +57,7 @@ class CancelToken:
         for closer in closers:
             try:
                 closer()
-            except OSError:
+            except Exception:
                 pass
 
 

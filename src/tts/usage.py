@@ -51,6 +51,7 @@ class Receipt:
     key_fingerprint: str | None = None
     run_id: str | None = None
     ephemeral: bool = False
+    outcome: str = "complete"
     timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
     def to_dict(self) -> dict[str, Any]:
@@ -69,6 +70,7 @@ class Receipt:
             "estimated_usd": round(float(self.estimated_usd), 8),
             "actual_usd": round(float(self.actual_usd), 8),
             "ephemeral": bool(self.ephemeral),
+            "outcome": self.outcome,
         }
         if self.provider is not None:
             record["provider"] = self.provider

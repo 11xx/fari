@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import adapters, artifacts, audio, engine, prep, script, synth, text as textlib, usage
+from . import adapters, artifacts, audio, prep, script, synth, text as textlib, usage
 from .adapters.contract import Adapter, CancelToken, SynthesisRequest
 from .protocol import SAMPLE_RATE, SAMPLE_WIDTH
 
@@ -241,6 +241,7 @@ def _speak(
     gen_speed = float(identity.get("gen_speed", speech_config["gen_speed"]))
     gen_device = str(speech_config["gen_device"])
     render_params = adapter.render_params()
+    outcome = "complete"
     try:
         with ExitStack() as stack:
             stack.callback(timeline_writer.close)
@@ -342,21 +343,54 @@ def _speak(
                 # rest would only spend time on audio nobody asked to hear.
                 if (player is not None and player.stopped) or cancel.is_cancelled:
                     break
+        if (player is not None and player.stopped) or cancel.is_cancelled:
+            outcome = "stopped"
     except KeyboardInterrupt:
+        outcome = "interrupted"
         cancel.cancel()
         run.phase("interrupted", audio_seconds=_seconds(frames_written, sample_rate))
         raise
     except BaseException as error:
+        outcome = "failed"
         cancel.cancel()
         run.fail(error)
         raise
+    finally:
+        seconds_so_far = _seconds(frames_written, sample_rate)
+        receipt = usage.Receipt(
+            stage="synth",
+            route=adapter.route,
+            model=model_id,
+            declared_tier=adapter.declared_tier(),
+            privacy_claims=adapter.privacy_claims(),
+            policy_satisfied="local" if adapter.declared_tier() == "local" else "zdr",
+            cost_basis=adapter.cost_basis(),
+            estimated_units={"chars": len(source_text)},
+            actual_units={
+                "chars": sum(len(s.text) for s in segments),
+                "audio_seconds": round(seconds_so_far, 3),
+            },
+            estimated_usd=0.0,
+            actual_usd=0.0,
+            run_id=run.manifest.get("id") if isinstance(run, artifacts.Run) else None,
+            ephemeral=directory is None,
+            outcome=outcome,
+        )
+        try:
+            usage.record(receipt)
+        except OSError as ledger_error:
+            if adapter.cost_basis() == "metered":
+                if outcome in {"complete", "stopped"}:
+                    raise
+            else:
+                notices.append(f"could not record usage receipt: {ledger_error}")
     if warming is not None and adapter.source == "oneshot":
         notices.append(
             "the synthesis daemon was unavailable. Using a fresh process can delay speech. "
             "Check `tts daemon status` for the log location."
         )
     speech = "\n\n".join(part for part in spoken if part) + "\n"
-    stopped = (player is not None and player.stopped) or cancel.is_cancelled
+    stopped = outcome == "stopped"
     timings.completed = timings.mark()
     seconds = _seconds(frames_written, sample_rate)
     run.phase(
@@ -366,23 +400,6 @@ def _speak(
         audio_seconds=round(seconds, 3),
         synthesis=adapter.source,
         preparation=preparation_report(results),
-    )
-    usage.record(
-        usage.Receipt(
-            stage="synth",
-            route=adapter.route,
-            model=model_id,
-            declared_tier=adapter.declared_tier(),
-            privacy_claims=adapter.privacy_claims(),
-            policy_satisfied="local" if adapter.declared_tier() == "local" else "zdr",
-            cost_basis=adapter.cost_basis(),
-            estimated_units={"chars": len(source_text)},
-            actual_units={"chars": sum(len(s.text) for s in segments), "audio_seconds": round(seconds, 3)},
-            estimated_usd=0.0,
-            actual_usd=0.0,
-            run_id=run.manifest.get("id") if isinstance(run, artifacts.Run) else None,
-            ephemeral=directory is None,
-        )
     )
     result = Result(
         speech=speech,
@@ -406,18 +423,6 @@ def _speak(
 
 def _seconds(frames_written: int, sample_rate: int = SAMPLE_RATE) -> float:
     return frames_written / (sample_rate * SAMPLE_WIDTH)
-
-
-def _identity(voice: synth.Voice) -> dict[str, Any]:
-    """What produced the audio, enough to tell whether it could again."""
-    return {
-        "engine": "kokoro-onnx",
-        "route": adapters.LOCAL_ROUTE,
-        "model": f"{engine.REPOSITORY}@{engine.REVISION}",
-        "voice": voice.voice,
-        "lang": voice.lang,
-        "gen_speed": voice.speed,
-    }
 
 
 def _audio(audio_format: str, bitrate: int) -> dict[str, Any]:

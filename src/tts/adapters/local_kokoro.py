@@ -68,11 +68,33 @@ class LocalKokoroAdapter:
         if cancel is not None and cancel.is_cancelled:
             yield iter(())
             return
-        with self._synthesizer.frames(text) as stream:
-            def _iter() -> Iterator[bytes]:
-                for frame in stream:
-                    if cancel is not None and cancel.is_cancelled:
-                        break
-                    yield frame
+        registered: list[Any] = []
 
-            yield _iter()
+        def _attach(closer: Any) -> None:
+            if cancel is not None:
+                registered.append(closer)
+                cancel.register_closer(closer)
+
+        ctx = (
+            self._synthesizer.frames(text, on_closer=_attach)
+            if isinstance(self._synthesizer, synth.Synthesizer)
+            else self._synthesizer.frames(text)
+        )
+        try:
+            with ctx as stream:
+                def _iter() -> Iterator[bytes]:
+                    try:
+                        for frame in stream:
+                            if cancel is not None and cancel.is_cancelled:
+                                break
+                            yield frame
+                    except OSError:
+                        if cancel is not None and cancel.is_cancelled:
+                            return
+                        raise
+
+                yield _iter()
+        finally:
+            if cancel is not None:
+                for closer in registered:
+                    cancel.unregister_closer(closer)

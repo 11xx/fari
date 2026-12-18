@@ -164,12 +164,14 @@ class TimelineEntry:
 
 
 class TimelineWriter:
-    """Append-only segment timeline, backed by ``timeline.jsonl`` or memory."""
+    """Append-only segment timeline per run, backed by ``timeline.jsonl`` or memory."""
 
     def __init__(self, path: Path | None) -> None:
         self.path = path
         self.entries: list[TimelineEntry] = []
-        self._handle = path.open("a", encoding="utf-8") if path is not None else None
+        # Truncate when a run opens so reusing a destination directory cannot
+        # mix stale timeline entries with a freshly written script.json.
+        self._handle = path.open("w", encoding="utf-8") if path is not None else None
 
     def append(self, entry: TimelineEntry) -> None:
         self.entries.append(entry)

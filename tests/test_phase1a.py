@@ -194,3 +194,146 @@ def test_unknown_route_is_refused():
     configured["speech"]["route"] = "cloud:nonexistent"
     with pytest.raises(ValueError, match="unknown synthesis route"):
         adapters.resolve(configured)
+
+
+def test_reusing_destination_truncates_timeline(tmp_path):
+    dest = tmp_path / "dest"
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["play"] = False
+
+    api.speak("First utterance.", cfg, destination=dest)
+    api.speak("Second utterance.", cfg, destination=dest)
+
+    script_data = json.loads((dest / "script.json").read_text())
+    timeline_lines = [
+        json.loads(line)
+        for line in (dest / "timeline.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    assert len(script_data["segments"]) == 1
+    assert len(timeline_lines) == 1
+    assert timeline_lines[0]["render_key"] == script_data["segments"][0]["render_key"]
+
+
+def test_failed_and_interrupted_runs_record_receipts(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    class FailingAdapter(adapters.FixtureAdapter):
+        def __init__(self, exc):
+            super().__init__("fixture:silence")
+            self._exc = exc
+
+        @contextmanager
+        def frames(self, request, cancel=None):
+            def _iter():
+                yield b"\x00\x00" * 2400  # 0.1s
+                raise self._exc
+
+            yield _iter()
+
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["play"] = False
+
+    monkeypatch.setattr(adapters, "resolve", lambda c, kokoro_builder=None: FailingAdapter(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        pipeline.speak("Failing mid-stream.", cfg)
+
+    monkeypatch.setattr(adapters, "resolve", lambda c, kokoro_builder=None: FailingAdapter(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        pipeline.speak("Interrupted mid-stream.", cfg)
+
+    entries = usage.read_all()
+    assert [e["outcome"] for e in entries] == ["failed", "interrupted"]
+    assert all(e["actual_units"]["audio_seconds"] == pytest.approx(0.1, abs=0.01) for e in entries)
+
+
+def test_ephemeral_local_run_tolerates_unwritable_data_dir(tmp_path, monkeypatch):
+    readonly = tmp_path / "readonly"
+    readonly.mkdir()
+    readonly.chmod(0o500)
+    monkeypatch.setenv("XDG_DATA_HOME", str(readonly))
+    try:
+        cfg = api.default_config()
+        cfg["speech"]["route"] = "fixture:silence"
+        cfg["speech"]["play"] = False
+        cfg["artifacts"]["retain"] = False
+        result = pipeline.speak("Readonly ephemeral check.", cfg)
+        assert result.audio_seconds > 0
+        assert any("could not record usage receipt" in n for n in result.notices)
+    finally:
+        readonly.chmod(0o700)
+
+
+def test_cancel_closer_non_oserror_does_not_skip_remaining_or_mask_failure(tmp_path, monkeypatch):
+    ran = []
+    token = adapters.CancelToken()
+    token.register_closer(lambda: (_ for _ in ()).throw(RuntimeError("closer broke")))
+    token.register_closer(lambda: ran.append("second"))
+    token.cancel()
+    assert ran == ["second"]
+
+    from contextlib import contextmanager
+
+    class FailingAdapter(adapters.FixtureAdapter):
+        @contextmanager
+        def frames(self, request, cancel=None):
+            def _iter():
+                if cancel is not None:
+                    cancel.register_closer(lambda: (_ for _ in ()).throw(ValueError("bad closer")))
+                raise RuntimeError("original failure")
+                yield b""  # pragma: no cover
+
+            yield _iter()
+
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["play"] = False
+    monkeypatch.setattr(adapters, "resolve", lambda c, kokoro_builder=None: FailingAdapter())
+    with pytest.raises(RuntimeError, match="original failure"):
+        pipeline.speak("Failure with bad closer.", cfg)
+    latest = artifacts.find("latest")
+    assert latest.manifest["phase"] == "failed"
+    assert "original failure" in latest.manifest["error"]
+
+
+def test_kokoro_adapter_registers_and_unregisters_closer(tmp_path, monkeypatch):
+    class FakeConn:
+        def __init__(self):
+            self.shutdowns = 0
+
+        def shutdown(self, how):
+            self.shutdowns += 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def makefile(self, mode):
+            import io
+            return io.BytesIO()
+
+    fake_conn = FakeConn()
+    monkeypatch.setattr(synth, "ensure_daemon", lambda *a, **k: fake_conn)
+    monkeypatch.setattr(synth, "send_request", lambda *a, **k: None)
+    monkeypatch.setattr(synth, "read_frames", lambda *a, **k: iter([b"\x00\x00" * 10]))
+
+    synthesizer = synth.Synthesizer(
+        voice=synth.Voice("af_heart", 1.0, "a", "cpu"),
+        python=tmp_path / "python",
+        use_daemon=True,
+    )
+    adapter = adapters.LocalKokoroAdapter(synthesizer)
+    token = adapters.CancelToken()
+    seg = script.Segment(id="seg-0001", render_key="sha256:0", text="hi")
+    req = adapters.SynthesisRequest(segments=(seg,), voice="af_heart", lang="a")
+    with adapter.frames(req, cancel=token) as stream:
+        assert len(token._closers) == 1
+        token.cancel()
+        assert fake_conn.shutdowns == 1
+        list(stream)
+    assert len(token._closers) == 0
+

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -201,7 +201,11 @@ def ensure_daemon(
 
 
 @contextmanager
-def _oneshot(python: Path, request: dict[str, object]) -> Iterator[Iterator[bytes]]:
+def _oneshot(
+    python: Path,
+    request: dict[str, object],
+    on_closer: Callable[[Callable[[], None]], None] | None = None,
+) -> Iterator[Iterator[bytes]]:
     process = subprocess.Popen(
         [str(python), "-m", "tts.synthd", "--once"],
         stdin=subprocess.PIPE,
@@ -209,6 +213,8 @@ def _oneshot(python: Path, request: dict[str, object]) -> Iterator[Iterator[byte
         env={**os.environ, "PYTHONPATH": str(package_root()), "ORT_DISABLE_TELEMETRY": "1"},
     )
     assert process.stdin is not None and process.stdout is not None
+    if on_closer is not None:
+        on_closer(lambda: _terminate(process))
     try:
         with process.stdin:
             process.stdin.write(json.dumps(request).encode("utf-8") + b"\n")
@@ -219,6 +225,9 @@ def _oneshot(python: Path, request: dict[str, object]) -> Iterator[Iterator[byte
             process.wait(timeout=0.25)
         except subprocess.TimeoutExpired:
             _terminate(process)
+
+
+_default_oneshot = _oneshot
 
 
 @dataclass
@@ -266,7 +275,11 @@ class Synthesizer:
         return True
 
     @contextmanager
-    def frames(self, text: str) -> Iterator[Iterator[bytes]]:
+    def frames(
+        self,
+        text: str,
+        on_closer: Callable[[Callable[[], None]], None] | None = None,
+    ) -> Iterator[Iterator[bytes]]:
         request = self.voice.request(text)
         if self.use_daemon:
             try:
@@ -277,13 +290,20 @@ class Synthesizer:
                 connection = None
             if connection is not None:
                 self.source = "daemon"
+                if on_closer is not None:
+                    on_closer(lambda: connection.shutdown(socket.SHUT_RDWR))
                 with connection, connection.makefile("rb") as stream:
                     send_request(connection, request)
                     yield read_frames(stream)
                 return
         self.use_daemon = False
         self.source = "oneshot"
-        with _oneshot(self.python, request) as stream:
+        oneshot_ctx = (
+            _oneshot(self.python, request, on_closer=on_closer)
+            if _oneshot is _default_oneshot
+            else _oneshot(self.python, request)
+        )
+        with oneshot_ctx as stream:
             yield stream
 
 

@@ -11,7 +11,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from . import config, pipeline, prep, synth, usage
+from . import config, prep, synth, usage
 from .adapters.contract import CancelToken
 from .pipeline import Result, speak
 from .script import Segment
