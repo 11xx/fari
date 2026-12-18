@@ -13,7 +13,13 @@ from ..credentials import ResolvedCredential
 from ..policy import PolicyError
 from ..protocol import SAMPLE_WIDTH
 from .contract import CancelToken, SynthesisRequest
-from .http_transport import PersistentHttpsClient, fetch_json
+from .http_transport import (
+    HttpRequestError,
+    PersistentHttpsClient,
+    QuotaExhaustedError,
+    RateLimitError,
+    fetch_json,
+)
 
 _ZDR_CACHE: dict[str, tuple[float, set[str]]] = {}
 _ZDR_CACHE_TTL = 300.0
@@ -192,36 +198,41 @@ class OpenAISpeechAdapter:
         def _stream() -> Iterator[bytes]:
             total_bytes = 0
             carry = b""
-            with self._client.request_stream(
-                "POST",
-                "/audio/speech",
-                headers=headers,
-                body=body,
-                cancel=cancel,
-                max_retries=1,
-            ) as (head, resp):
-                cost_hdr = head.headers.get("x-openrouter-cost") or head.headers.get("x-usage-cost")
-                if cost_hdr:
-                    try:
-                        self.last_cost_usd = float(cost_hdr)
-                    except ValueError:
-                        pass
-                while True:
-                    if cancel is not None and cancel.is_cancelled:
-                        break
-                    chunk = resp.read(4096)
-                    if not chunk:
-                        break
-                    data = carry + chunk
-                    rem = len(data) % SAMPLE_WIDTH
-                    if rem:
-                        carry = data[-rem:]
-                        data = data[:-rem]
-                    else:
-                        carry = b""
-                    if data:
-                        total_bytes += len(data)
-                        yield data
+            try:
+                with self._client.request_stream(
+                    "POST",
+                    "/audio/speech",
+                    headers=headers,
+                    body=body,
+                    cancel=cancel,
+                    max_retries=1,
+                ) as (head, resp):
+                    cost_hdr = head.headers.get("x-openrouter-cost") or head.headers.get("x-usage-cost")
+                    if cost_hdr:
+                        try:
+                            self.last_cost_usd = float(cost_hdr)
+                        except ValueError:
+                            pass
+                    while True:
+                        if cancel is not None and cancel.is_cancelled:
+                            break
+                        chunk = resp.read(4096)
+                        if not chunk:
+                            break
+                        data = carry + chunk
+                        rem = len(data) % SAMPLE_WIDTH
+                        if rem:
+                            carry = data[-rem:]
+                            data = data[:-rem]
+                        else:
+                            carry = b""
+                        if data:
+                            total_bytes += len(data)
+                            yield data
+            except (HttpRequestError, RateLimitError, QuotaExhaustedError) as err:
+                if not err.route:
+                    err.route = self.route
+                raise
             audio_seconds = total_bytes / (self.sample_rate * SAMPLE_WIDTH)
             self.last_usage = {
                 "chars": len(request.text),

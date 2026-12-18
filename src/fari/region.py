@@ -22,7 +22,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import artifacts, catalog, config as configlib, pipeline, policy, usage
+from . import artifacts, catalog, config as configlib, pipeline, policy, telemetry, usage
 
 CONTRACT_SCHEMA = "rotulus/capture-1"
 
@@ -235,7 +235,25 @@ def recognize_strips(
 ) -> str:
     """Run privacy-gated ordered OCR over ``rotulus/capture-1`` strips and record a usage receipt."""
     pol = priv_policy or policy.PrivacyPolicy()
-    pol_label, tier, claims_dict = check_ocr_policy(backend, pol, today=today)
+    try:
+        pol_label, tier, claims_dict = check_ocr_policy(backend, pol, today=today)
+    except policy.PolicyError as err:
+        try:
+            telemetry.record(
+                telemetry.TelemetryEvent(
+                    surface="region",
+                    route=f"ocr:{backend}",
+                    prep_backend="none",
+                    outcome="refused",
+                    exit_code=2,
+                    run_id=run_id,
+                    error_class=type(err).__name__,
+                    error_message=str(err),
+                )
+            )
+        except OSError:
+            pass
+        raise
     if not strips:
         return ""
 
@@ -485,6 +503,7 @@ def speak_captured_record(
         text,
         speech_cfg,
         source=f"region-{mode}",
+        surface="region",
         destination=run_dir,
         retain_source=False,
     )

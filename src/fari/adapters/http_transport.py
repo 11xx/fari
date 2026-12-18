@@ -21,22 +21,52 @@ from .contract import CancelToken
 class RateLimitError(RuntimeError):
     """HTTP 429 that may succeed after a short backoff."""
 
-    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after: float | None = None,
+        route: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+        self.route = route
 
 
 class QuotaExhaustedError(RuntimeError):
     """HTTP 429 indicating hard quota exhaustion; do not retry."""
 
+    def __init__(self, message: str, *, route: str | None = None) -> None:
+        super().__init__(message)
+        self.route = route
+
 
 class HttpRequestError(RuntimeError):
     """Non-2xx HTTP response from a cloud synthesis provider."""
 
-    def __init__(self, status: int, message: str, *, retriable: bool = False) -> None:
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        *,
+        retriable: bool = False,
+        route: str | None = None,
+        reason: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
         self.retriable = retriable
+        self.route = route
+        self.reason = reason or message
+
+
+def format_http_error(error: BaseException, route: str | None = None) -> str:
+    """Format a cloud HTTP error as one line naming the route and provider reason."""
+    effective_route = route or getattr(error, "route", None)
+    reason = " ".join(str(error).split())
+    if effective_route and effective_route not in reason:
+        return f"{effective_route}: {reason}"
+    return reason
 
 
 @dataclass(frozen=True)
@@ -58,7 +88,32 @@ def classify_error(status: int, body_bytes: bytes, headers: dict[str, str]) -> E
             parsed = {}
 
     err_obj = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
-    message = str(err_obj.get("message") or text or f"HTTP {status}")
+    detail = parsed.get("detail")
+    raw_message = ""
+    if err_obj.get("message"):
+        raw_message = str(err_obj.get("message"))
+    elif isinstance(detail, dict) and detail.get("message"):
+        raw_message = str(detail.get("message"))
+    elif isinstance(detail, str) and detail.strip():
+        raw_message = detail
+    elif text:
+        raw_message = text
+    else:
+        raw_message = f"HTTP {status}"
+    meta = err_obj.get("metadata")
+    if isinstance(meta, dict) and meta.get("raw"):
+        upstream = str(meta["raw"]).strip()
+        if upstream.startswith("{"):
+            try:
+                up_parsed = json.loads(upstream)
+                if isinstance(up_parsed, dict):
+                    up_err = up_parsed.get("error") if isinstance(up_parsed.get("error"), dict) else up_parsed
+                    upstream = str(up_err.get("message") or upstream)
+            except json.JSONDecodeError:
+                pass
+        if upstream and upstream not in raw_message:
+            raw_message = f"{raw_message} ({upstream})"
+    message = " ".join(raw_message.split())
     err_status = str(err_obj.get("status") or "").upper()
     err_code = str(err_obj.get("code") or "").upper()
     details = err_obj.get("details") if isinstance(err_obj.get("details"), list) else []
@@ -98,7 +153,7 @@ def classify_error(status: int, body_bytes: bytes, headers: dict[str, str]) -> E
         return RateLimitError(f"HTTP 429 rate limited: {message}", retry_after=retry_after)
 
     retriable = status in {408, 500, 502, 503, 504}
-    return HttpRequestError(status, f"HTTP {status}: {message}", retriable=retriable)
+    return HttpRequestError(status, f"HTTP {status}: {message}", retriable=retriable, reason=message)
 
 
 def _parse_retry_after(value: str | None) -> float | None:

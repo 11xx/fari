@@ -29,12 +29,21 @@ from . import (
     playback as playback_mod,
     policy,
     prep,
+    protocol,
     script,
+    status as status_mod,
     synth,
+    telemetry,
     text as textlib,
     usage,
 )
 from .adapters.contract import Adapter, CancelToken, SynthesisRequest
+from .adapters.http_transport import (
+    HttpRequestError,
+    QuotaExhaustedError,
+    RateLimitError,
+    format_http_error,
+)
 from .protocol import SAMPLE_RATE, SAMPLE_WIDTH
 
 
@@ -409,6 +418,61 @@ def _route_spec_for(adapter: Adapter, route_catalog: dict[str, catalog.RouteSpec
     )
 
 
+def _classify_error(
+    error: BaseException,
+    route: str | None = None,
+) -> tuple[str, int, str, str]:
+    """Return ``(outcome, exit_code, error_class, one_line_message)`` for telemetry & status."""
+    err_class = type(error).__name__
+    if isinstance(error, KeyboardInterrupt):
+        return "interrupted", 130, err_class, "interrupted"
+    if isinstance(error, (policy.PolicyError, policy.CostLimitError)):
+        return "refused", 2, err_class, " ".join(str(error).split())
+    if isinstance(error, policy.PrepayExhaustedError):
+        return "refused", 1, err_class, " ".join(str(error).split())
+    if isinstance(error, (HttpRequestError, RateLimitError, QuotaExhaustedError)):
+        if route and not getattr(error, "route", None):
+            error.route = route
+        return "failed", 1, err_class, format_http_error(error, route)
+    if isinstance(error, (protocol.SynthesisError, policy.PlausibilityError)):
+        return "failed", 1, err_class, " ".join(str(error).split())
+    if isinstance(error, (OSError, ValueError)):
+        return "failed", 2, err_class, " ".join(str(error).split())
+    return "failed", 1, err_class, " ".join(str(error).split())
+
+
+def _safe_record_telemetry(
+    *,
+    surface: str,
+    route: str,
+    prep_backend: str,
+    outcome: str,
+    exit_code: int,
+    run_id: str | None = None,
+    stage_timings: dict[str, float | None] | None = None,
+    error_class: str | None = None,
+    error_message: str | None = None,
+    extra_secrets: tuple[str, ...] = (),
+) -> None:
+    try:
+        telemetry.record(
+            telemetry.TelemetryEvent(
+                surface=surface,
+                route=route,
+                prep_backend=prep_backend,
+                outcome=outcome,
+                exit_code=exit_code,
+                run_id=run_id,
+                stage_timings=stage_timings or {},
+                error_class=error_class,
+                error_message=error_message,
+            ),
+            extra_secrets=extra_secrets,
+        )
+    except OSError:
+        pass
+
+
 def speak(
     source_text: str | Iterable[str],
     configuration: dict[str, Any],
@@ -420,6 +484,9 @@ def speak(
     *,
     today: date | None = None,
     route_catalog: dict[str, catalog.RouteSpec] | None = None,
+    status: status_mod.StatusEmitter | None = None,
+    surface: str | None = None,
+    pcm_fd: int | None = None,
 ) -> Result:
     """Speak ``source_text`` (string or stream), returning once synthesis completes.
 
@@ -428,82 +495,133 @@ def speak(
     caller often already keeps the input under a name of its own, and clears
     ``retain_source`` rather than have the same text stored twice.
     """
-    resolved_cfg = deepcopy(configuration)
-    setup_name = str(resolved_cfg.get("routing", {}).get("setup", "")).strip()
-    if setup_name:
-        configlib.apply_setup(resolved_cfg, setup_name)
-
-    clip = textlib.parse_clip(str(resolved_cfg["speech"].get("clip", "")))
-    now_date = date.today() if today is None else today
-    priv_policy = _privacy_policy(resolved_cfg)
-    if isinstance(source_text, str):
-        if not source_text.strip():
-            raise ValueError("no text to speak")
-        opening = source_text
-        stream_source: str | Iterator[str] = source_text
-    elif priv_policy.public_preview:
-        # Verify the entire streamed input against the built-in preview set so
-        # private text following a preview opening line cannot bypass policy.
-        opening = _collect_bounded_preview(source_text)
-        stream_source = opening
-    else:
-        opening, stream_source = _peek_stream(source_text)
-
-    prep_policies = _check_prep_policies(resolved_cfg, priv_policy, opening, now_date)
-
     timings = Timings(started=time.monotonic())
-    daemon = resolved_cfg["daemon"]
-    loaded_catalog = catalog.load_catalog() if route_catalog is None else route_catalog
-    if route_catalog is None:
-        adapter = adapters.resolve(resolved_cfg, kokoro_builder=synth.build)
-    else:
-        adapter = adapters.resolve(
-            resolved_cfg, kokoro_builder=synth.build, route_catalog=loaded_catalog
+    resolved_surface = telemetry.infer_surface(source, surface)
+    resolved_cfg = deepcopy(configuration)
+    requested_route = str(resolved_cfg.get("speech", {}).get("route", "local:kokoro") or "local:kokoro")
+    requested_prep = prep.resolve_backend(str(resolved_cfg.get("prep", {}).get("backend", "none")))
+    pcm_fd_handed_off = False
+    try:
+        setup_name = str(resolved_cfg.get("routing", {}).get("setup", "")).strip()
+        if setup_name:
+            configlib.apply_setup(resolved_cfg, setup_name)
+        requested_route = str(resolved_cfg.get("speech", {}).get("route", "local:kokoro") or "local:kokoro")
+        requested_prep = prep.resolve_backend(str(resolved_cfg.get("prep", {}).get("backend", "none")))
+
+        clip = textlib.parse_clip(str(resolved_cfg["speech"].get("clip", "")))
+        now_date = date.today() if today is None else today
+        priv_policy = _privacy_policy(resolved_cfg)
+        if isinstance(source_text, str):
+            if not source_text.strip():
+                raise ValueError("no text to speak")
+            opening = source_text
+            stream_source: str | Iterator[str] = source_text
+        elif priv_policy.public_preview:
+            # Verify the entire streamed input against the built-in preview set so
+            # private text following a preview opening line cannot bypass policy.
+            opening = _collect_bounded_preview(source_text)
+            stream_source = opening
+        else:
+            opening, stream_source = _peek_stream(source_text)
+
+        prep_policies = _check_prep_policies(resolved_cfg, priv_policy, opening, now_date)
+
+        daemon = resolved_cfg["daemon"]
+        loaded_catalog = catalog.load_catalog() if route_catalog is None else route_catalog
+        if route_catalog is None:
+            adapter = adapters.resolve(resolved_cfg, kokoro_builder=synth.build)
+        else:
+            adapter = adapters.resolve(
+                resolved_cfg, kokoro_builder=synth.build, route_catalog=loaded_catalog
+            )
+        requested_route = adapter.route
+        spec = _route_spec_for(adapter, loaded_catalog)
+        cred = getattr(adapter, "credential", None)
+        tier_warning = getattr(cred, "tier_warning", None)
+        known_balance = getattr(cred, "known_balance_usd", None)
+        if known_balance is not None and known_balance < 0:
+            known_balance = None
+
+        tier_claims = spec.privacy_for_tier(adapter.declared_tier(), today=now_date)
+        effective_raw = adapter.privacy_claims()
+        synth_claims = catalog.PrivacyClaims(
+            training_claim=str(effective_raw.get("training", tier_claims.training_claim)),
+            retention_claim=str(effective_raw.get("retention", tier_claims.retention_claim)),
+            retention_days=effective_raw.get("retention_days", tier_claims.retention_days),
+            observed_on=tier_claims.observed_on,
+            sources=tier_claims.sources,
         )
-    spec = _route_spec_for(adapter, loaded_catalog)
-    cred = getattr(adapter, "credential", None)
-    tier_warning = getattr(cred, "tier_warning", None)
-    known_balance = getattr(cred, "known_balance_usd", None)
-    if known_balance is not None and known_balance < 0:
-        known_balance = None
+        synth_policy_label = policy.check_privacy(
+            stage="synth",
+            route_name=adapter.route,
+            claims=synth_claims,
+            policy=priv_policy,
+            is_local=spec.is_local,
+            text_sample=opening,
+            today=now_date,
+            tier_warning=tier_warning,
+        )
 
-    tier_claims = spec.privacy_for_tier(adapter.declared_tier(), today=now_date)
-    effective_raw = adapter.privacy_claims()
-    synth_claims = catalog.PrivacyClaims(
-        training_claim=str(effective_raw.get("training", tier_claims.training_claim)),
-        retention_claim=str(effective_raw.get("retention", tier_claims.retention_claim)),
-        retention_days=effective_raw.get("retention_days", tier_claims.retention_days),
-        observed_on=tier_claims.observed_on,
-        sources=tier_claims.sources,
-    )
-    synth_policy_label = policy.check_privacy(
-        stage="synth",
-        route_name=adapter.route,
-        claims=synth_claims,
-        policy=priv_policy,
-        is_local=spec.is_local,
-        text_sample=opening,
-        today=now_date,
-        tier_warning=tier_warning,
-    )
+        max_cost_usd = float(resolved_cfg.get("routing", {}).get("max_cost_usd", 0.25))
+        cost_guard = policy.CostGuard(
+            route=spec,
+            max_cost_usd=max_cost_usd,
+            known_balance_usd=known_balance,
+            today=now_date,
+        )
+        est_chars = len(stream_source) if isinstance(stream_source, str) else len(opening)
+        if clip is not None and clip[0] == "chars":
+            est_chars = min(est_chars, int(clip[1]))
+        elif clip is not None and clip[0] == "seconds":
+            est_chars = min(est_chars, max(1, int(round(clip[1] * spec.chars_per_second))))
+        prep_est_usd = max(
+            (prep.estimate_prep_usd(name, est_chars) for name in prep_policies),
+            default=0.0,
+        )
+        cost_guard.check_preflight(est_chars, extra_usd=prep_est_usd)
+    except BaseException as error:
+        timings.completed = timings.mark()
+        outcome, exit_code, err_cls, err_msg = _classify_error(error, requested_route)
+        if status is not None:
+            event_name = "refused" if outcome == "refused" else "failed"
+            status.emit(
+                event_name,
+                route=requested_route,
+                prep_backend=requested_prep,
+                error_class=err_cls,
+                reason=err_msg,
+                message=err_msg,
+            )
+        _safe_record_telemetry(
+            surface=resolved_surface,
+            route=requested_route,
+            prep_backend=requested_prep,
+            outcome=outcome,
+            exit_code=exit_code,
+            stage_timings=timings.report(),
+            error_class=err_cls,
+            error_message=err_msg,
+        )
+        try:
+            setattr(error, "_fari_telemetry_recorded", True)
+        except Exception:
+            pass
+        if pcm_fd is not None and not pcm_fd_handed_off:
+            try:
+                import os as _os
 
-    max_cost_usd = float(resolved_cfg.get("routing", {}).get("max_cost_usd", 0.25))
-    cost_guard = policy.CostGuard(
-        route=spec,
-        max_cost_usd=max_cost_usd,
-        known_balance_usd=known_balance,
-        today=now_date,
-    )
-    est_chars = len(stream_source) if isinstance(stream_source, str) else len(opening)
-    if clip is not None and clip[0] == "chars":
-        est_chars = min(est_chars, int(clip[1]))
-    elif clip is not None and clip[0] == "seconds":
-        est_chars = min(est_chars, max(1, int(round(clip[1] * spec.chars_per_second))))
-    prep_est_usd = max(
-        (prep.estimate_prep_usd(name, est_chars) for name in prep_policies),
-        default=0.0,
-    )
-    cost_guard.check_preflight(est_chars, extra_usd=prep_est_usd)
+                _os.close(pcm_fd)
+            except OSError:
+                pass
+        raise
+
+    if status is not None:
+        status.emit(
+            "accepted",
+            route=adapter.route,
+            prep_backend=requested_prep,
+            surface=resolved_surface,
+        )
 
     preflight_notices: list[str] = []
     if spec.promo_expired(now_date) and spec.promotion is not None:
@@ -516,6 +634,7 @@ def speak(
 
     # Start before chunking and file setup. Only routes backed by a resident
     # local daemon incur pre-warming; cloud and fixture routes never touch it.
+    pcm_fd_handed_off = True
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="fari-prewarm") as pool:
         warming = None
         if adapter.use_daemon and daemon["enabled"] and float(daemon["idle_timeout"]) > 0:
@@ -538,6 +657,10 @@ def speak(
             timings,
             cancel or CancelToken(),
             clip,
+            status=status,
+            surface=resolved_surface,
+            prep_backend=requested_prep,
+            pcm_fd=pcm_fd,
         )
 
 
@@ -575,6 +698,11 @@ def _speak(
     timings: Timings,
     cancel: CancelToken,
     clip: tuple[str, float] | None,
+    *,
+    status: status_mod.StatusEmitter | None = None,
+    surface: str = "cli",
+    prep_backend: str = "none",
+    pcm_fd: int | None = None,
 ) -> Result:
     prep_config = configuration["prep"]
     speech_config = configuration["speech"]
@@ -680,6 +808,18 @@ def _speak(
     style_text = str(speech_config.get("style", ""))
     render_params = adapter.render_params()
     outcome = "complete"
+    telemetry_error: BaseException | None = None
+    prep_emitted = False
+    synth_emitted = False
+    first_audio_emitted = False
+    playing_emitted = False
+    extra_secrets: list[str] = []
+    cred_obj = getattr(adapter, "credential", None)
+    if cred_obj is not None and getattr(cred_obj, "secret", None):
+        extra_secrets.append(str(cred_obj.secret))
+    for decision in prep_policies.values():
+        if decision.api_key:
+            extra_secrets.append(str(decision.api_key))
     try:
         caller_cancel.register_closer(run_cancel.cancel)
         with ExitStack() as stack:
@@ -711,22 +851,25 @@ def _speak(
                 stack.callback(lambda: speech_file.write("\n") if any(spoken) else None)
             # Started before the first chunk exists so its own startup overlaps
             # preparation rather than delaying the first audible sample.
-            player_opts = playback(speech_config)
-            catalog_json: Path | None = None
-            if should_play:
-                try:
-                    catalog_json = playback_mod.write_ui_snapshot(configuration)
-                except OSError:
-                    catalog_json = None
-            player_opts.update(
-                sample_rate=sample_rate,
-                route=adapter.route,
-                setup=str(configuration.get("routing", {}).get("setup", "")),
-                run_path=directory,
-                timeline_path=timeline_path,
-                catalog_json=catalog_json,
-            )
-            player = audio.Player(**player_opts) if should_play else None
+            if pcm_fd is not None and should_play:
+                player = audio.FdPlayer(pcm_fd, sample_rate=sample_rate)
+            else:
+                player_opts = playback(speech_config)
+                catalog_json: Path | None = None
+                if should_play:
+                    try:
+                        catalog_json = playback_mod.write_ui_snapshot(configuration)
+                    except OSError:
+                        catalog_json = None
+                player_opts.update(
+                    sample_rate=sample_rate,
+                    route=adapter.route,
+                    setup=str(configuration.get("routing", {}).get("setup", "")),
+                    run_path=directory,
+                    timeline_path=timeline_path,
+                    catalog_json=catalog_json,
+                )
+                player = audio.Player(**player_opts) if should_play else None
             if player is not None:
                 stack.callback(player.close)
             sink = audio.open_sink(
@@ -817,6 +960,9 @@ def _speak(
                         index, prepared, segment, future = pending_next
                         pending_next = None
                     else:
+                        if status is not None and not prep_emitted and prep_backend != "none":
+                            prep_emitted = True
+                            status.emit("prepping", route=adapter.route, prep_backend=prep_backend)
                         try:
                             prepared = next(prepared_iter)
                         except StopIteration:
@@ -869,11 +1015,14 @@ def _speak(
                         if run_cancel.is_cancelled or (player is not None and player.stopped):
                             break
                         cost_guard.check_before_chunk(len(segment.text))
+                        if status is not None and not synth_emitted:
+                            synth_emitted = True
+                            status.emit("synthesizing", route=adapter.route, prep_backend=prep_backend)
                         frame_ctx = adapter.frames(request, run_cancel)
                         frame_iter = ()
 
                     def _emit_frames(stream_frames: Iterable[bytes]) -> None:
-                        nonlocal frames_written, clip_hit
+                        nonlocal frames_written, clip_hit, first_audio_emitted, playing_emitted
                         for frame in stream_frames:
                             if max_audio_bytes is not None:
                                 remaining_bytes = max_audio_bytes - frames_written
@@ -887,9 +1036,23 @@ def _speak(
                             if frame:
                                 if timings.first_audio is None:
                                     timings.first_audio = timings.mark()
+                                    if status is not None and not first_audio_emitted:
+                                        first_audio_emitted = True
+                                        status.emit(
+                                            "first_audio",
+                                            route=adapter.route,
+                                            first_audio_seconds=round(timings.first_audio, 3),
+                                        )
                                 frames_written += len(frame)
                                 if player is not None:
                                     player.write(frame)
+                                    if status is not None and not playing_emitted and not player.stopped:
+                                        playing_emitted = True
+                                        status.emit(
+                                            "playing",
+                                            route=adapter.route,
+                                            sample_rate=sample_rate,
+                                        )
                                 if sink is not None:
                                     sink.write(frame)
                             if clip_hit:
@@ -991,13 +1154,15 @@ def _speak(
                             )
         if not clip_hit and ((player is not None and player.stopped) or run_cancel.is_cancelled):
             outcome = "stopped"
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as error:
         outcome = "interrupted"
+        telemetry_error = error
         run_cancel.cancel()
         run.phase("interrupted", audio_seconds=_seconds(frames_written, sample_rate))
         raise
     except BaseException as error:
         outcome = "failed"
+        telemetry_error = error
         run_cancel.cancel()
         run.fail(error)
         raise
@@ -1047,6 +1212,36 @@ def _speak(
             notices=notices,
             prep_policies=prep_policies,
         )
+        if telemetry_error is not None:
+            timings.completed = timings.mark()
+            t_outcome, t_exit, t_cls, t_msg = _classify_error(telemetry_error, adapter.route)
+            if status is not None:
+                event_name = "refused" if t_outcome == "refused" else "failed"
+                status.emit(
+                    event_name,
+                    route=adapter.route,
+                    prep_backend=prep_backend,
+                    run_id=run_id,
+                    error_class=t_cls,
+                    reason=t_msg,
+                    message=t_msg,
+                )
+            _safe_record_telemetry(
+                surface=surface,
+                route=adapter.route,
+                prep_backend=prep_backend,
+                outcome=t_outcome,
+                exit_code=t_exit,
+                run_id=run_id,
+                stage_timings=timings.report(),
+                error_class=t_cls,
+                error_message=t_msg,
+                extra_secrets=tuple(extra_secrets),
+            )
+            try:
+                setattr(telemetry_error, "_fari_telemetry_recorded", True)
+            except Exception:
+                pass
     if warming is not None and adapter.source == "oneshot":
         notices.append(
             "the synthesis daemon was unavailable. Using a fresh process can delay speech. "
@@ -1056,6 +1251,7 @@ def _speak(
     stopped = outcome == "stopped"
     timings.completed = timings.mark()
     seconds = _seconds(frames_written, sample_rate)
+    run_id = run.manifest.get("id") if isinstance(run, artifacts.Run) else None
     if isinstance(run, artifacts.Run) and run.manifest["settings"].get("chunks") is None:
         run.manifest["settings"]["chunks"] = len(segments)
     run.phase(
@@ -1083,6 +1279,25 @@ def _speak(
     # honest about when the speech is over; detaching returns to the caller.
     if player is not None and not stopped and speech_config["wait"]:
         player.wait()
+    if status is not None:
+        status.emit(
+            "complete",
+            route=adapter.route,
+            prep_backend=prep_backend,
+            run_id=run_id,
+            audio_seconds=round(seconds, 3),
+            stopped=stopped,
+        )
+    _safe_record_telemetry(
+        surface=surface,
+        route=adapter.route,
+        prep_backend=prep_backend,
+        outcome="stopped" if stopped else "complete",
+        exit_code=0,
+        run_id=run_id,
+        stage_timings=timings.report(),
+        extra_secrets=tuple(extra_secrets),
+    )
     return result
 
 

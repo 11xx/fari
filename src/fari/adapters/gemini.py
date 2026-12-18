@@ -12,7 +12,7 @@ from ..catalog import RouteSpec
 from ..credentials import ResolvedCredential
 from ..protocol import SAMPLE_WIDTH
 from .contract import CancelToken, SynthesisRequest
-from .http_transport import PersistentHttpsClient
+from .http_transport import HttpRequestError, PersistentHttpsClient, QuotaExhaustedError, RateLimitError
 
 
 class GeminiTTSAdapter:
@@ -146,15 +146,20 @@ class GeminiTTSAdapter:
         self.last_cost_usd = None
 
         def _stream() -> Iterator[bytes]:
-            with self._client.request_stream(
-                "POST",
-                path,
-                headers=headers,
-                body=body,
-                cancel=cancel,
-                max_retries=1,
-            ) as (_, resp):
-                raw = resp.read()
+            try:
+                with self._client.request_stream(
+                    "POST",
+                    path,
+                    headers=headers,
+                    body=body,
+                    cancel=cancel,
+                    max_retries=1,
+                ) as (_, resp):
+                    raw = resp.read()
+            except (HttpRequestError, RateLimitError, QuotaExhaustedError) as err:
+                if not err.route:
+                    err.route = self.route
+                raise
 
             parsed = json.loads(raw.decode("utf-8"))
             usage_meta = parsed.get("usageMetadata", {}) if isinstance(parsed, dict) else {}

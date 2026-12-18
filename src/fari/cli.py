@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import traceback
 from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
@@ -31,9 +32,12 @@ from . import (
     protocol,
     region,
     runtime,
+    status as status_mod,
     synth,
+    telemetry,
     usage,
 )
+from .adapters import http_transport
 from .adapters.openai_speech import list_openrouter_speech_models
 
 Settings = dict[str, dict[str, Any]]
@@ -121,7 +125,24 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
 
 def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
     source_text = " ".join(args.words) if args.words else stream_input(args.input)
-    result = pipeline.speak(source_text, configured, source=args.source)
+    emitter = getattr(args, "_status_emitter", None)
+    status_fd = getattr(args, "status_fd", None)
+    owned_emitter = False
+    if emitter is None and status_fd is not None:
+        emitter = status_mod.StatusEmitter.from_fd(status_fd)
+        owned_emitter = True
+    try:
+        result = pipeline.speak(
+            source_text,
+            configured,
+            source=args.source,
+            status=emitter,
+            surface=getattr(args, "surface", None),
+            pcm_fd=getattr(args, "pcm_fd", None),
+        )
+    finally:
+        if owned_emitter and emitter is not None:
+            emitter.close()
     for message in result.fallbacks:
         print(f"fari: preparation fell back: {message}", file=sys.stderr)
     for message in result.notices:
@@ -240,6 +261,23 @@ def daemon(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
         print("no synthesis daemon is listening")
         return 1
     print("stopped the synthesis daemon")
+    return 0
+
+
+def logs_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Print recent content-free telemetry records."""
+    entries = telemetry.read_events(
+        since=args.since,
+        failures_only=args.failures,
+    )
+    if args.json:
+        print(json.dumps(entries, indent=2, ensure_ascii=False))
+        return 0
+    if not entries:
+        print("no matching telemetry events" if (args.since or args.failures) else "no telemetry events recorded")
+        return 0
+    for entry in entries:
+        print(telemetry.format_event(entry))
     return 0
 
 
@@ -946,6 +984,12 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         metavar="FILE",
         help=f"configuration file to read [{config_path}]",
     )
+    root.add_argument(
+        "--debug",
+        action="store_true",
+        default=False,
+        help="show full Python tracebacks on errors",
+    )
     subcommands = root.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     say = subcommands.add_parser(
@@ -961,6 +1005,10 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     )
     say.add_argument("--source", default="text", help="label recorded in the manifest [text]")
     say.add_argument("--json", action="store_true", help="report timings and the run as JSON")
+    say.add_argument("--debug", action="store_true", default=argparse.SUPPRESS, help="show full Python tracebacks on errors")
+    say.add_argument("--status-fd", type=int, default=None, help=argparse.SUPPRESS)
+    say.add_argument("--pcm-fd", type=int, default=None, help=argparse.SUPPRESS)
+    say.add_argument("--surface", choices=("cli", "overlay", "region"), default=None, help=argparse.SUPPRESS)
     add_speech_options(say, settings)
     say.set_defaults(handler=speak)
 
@@ -1070,6 +1118,28 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     )
     receipts.add_argument("--json", action="store_true", help="emit usage summary as JSON")
     receipts.set_defaults(handler=usage_cmd, **_speech_defaults())
+
+    logs_parser = subcommands.add_parser(
+        "logs",
+        help="inspect recent content-free run telemetry",
+        description=(
+            "Print recent run telemetry from $XDG_STATE_HOME/fari/telemetry.jsonl, "
+            "including preflight refusals and cloud errors."
+        ),
+        formatter_class=Help,
+    )
+    logs_parser.add_argument(
+        "--since",
+        metavar="DURATION",
+        help="only show events within DURATION (e.g. 30m, 2h, 7d)",
+    )
+    logs_parser.add_argument(
+        "--failures",
+        action="store_true",
+        help="only show refused, failed, or interrupted runs",
+    )
+    logs_parser.add_argument("--json", action="store_true", help="emit matching events as JSON")
+    logs_parser.set_defaults(handler=logs_cmd, **_speech_defaults())
 
     models_parser = subcommands.add_parser(
         "models",
@@ -1241,27 +1311,111 @@ def interrupt(signum: int, frame: object) -> None:
     raise KeyboardInterrupt
 
 
+def _emit_cli_failure(
+    error: BaseException,
+    arguments: argparse.Namespace | None,
+    configured: dict[str, Any] | None,
+    emitter: status_mod.StatusEmitter | None,
+) -> None:
+    """Ensure pre-pipeline speak errors still report over --status-fd and telemetry."""
+    if arguments is None or getattr(arguments, "command", None) != "speak":
+        return
+    route = (
+        str(getattr(arguments, "route", None) or (configured or {}).get("speech", {}).get("route", "local:kokoro"))
+        or "local:kokoro"
+    )
+    prep_backend = prep.resolve_backend(
+        str(getattr(arguments, "prep", None) or (configured or {}).get("prep", {}).get("backend", "none"))
+    )
+    outcome, exit_code, err_cls, err_msg = pipeline._classify_error(error, route)
+    if emitter is not None and not emitter.terminal_emitted:
+        event_name = "refused" if outcome == "refused" else "failed"
+        emitter.emit(
+            event_name,
+            route=route,
+            prep_backend=prep_backend,
+            error_class=err_cls,
+            reason=err_msg,
+            message=err_msg,
+        )
+    if not getattr(error, "_fari_telemetry_recorded", False):
+        surface = telemetry.infer_surface(
+            str(getattr(arguments, "source", "text")),
+            getattr(arguments, "surface", None),
+        )
+        pipeline._safe_record_telemetry(
+            surface=surface,
+            route=route,
+            prep_backend=prep_backend,
+            outcome=outcome,
+            exit_code=exit_code,
+            error_class=err_cls,
+            error_message=err_msg,
+        )
+
+
 def main() -> None:
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGHUP, interrupt)
     preliminary = argparse.ArgumentParser(add_help=False)
     preliminary.add_argument("--config", type=Path)
+    preliminary.add_argument("--debug", action="store_true", default=False)
     known, _ = preliminary.parse_known_args()
+    debug = bool(known.debug)
+    arguments: argparse.Namespace | None = None
+    configured: dict[str, Any] | None = None
+    emitter: status_mod.StatusEmitter | None = None
     try:
         configured, config_path = config.load(known.config)
         arguments = build_parser(config_path, configured).parse_args()
+        debug = debug or bool(getattr(arguments, "debug", False))
+        status_fd = getattr(arguments, "status_fd", None)
+        if status_fd is not None:
+            emitter = status_mod.StatusEmitter.from_fd(status_fd)
+            arguments._status_emitter = emitter
         apply_overrides(configured, arguments)
         raise SystemExit(arguments.handler(arguments, configured))
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as error:
+        _emit_cli_failure(error, arguments, configured, emitter)
         raise SystemExit(130) from None
     except subprocess.CalledProcessError as error:
+        _emit_cli_failure(error, arguments, configured, emitter)
         raise SystemExit(error.returncode or 1) from None
+    except (
+        http_transport.HttpRequestError,
+        http_transport.RateLimitError,
+        http_transport.QuotaExhaustedError,
+    ) as error:
+        _emit_cli_failure(error, arguments, configured, emitter)
+        if debug:
+            traceback.print_exc(file=sys.stderr)
+        else:
+            print(f"fari: {http_transport.format_http_error(error)}", file=sys.stderr)
+        raise SystemExit(1) from None
     except (protocol.SynthesisError, policy.PrepayExhaustedError, policy.PlausibilityError) as error:
-        print(f"fari: synthesis failed: {error}", file=sys.stderr)
+        _emit_cli_failure(error, arguments, configured, emitter)
+        if debug:
+            traceback.print_exc(file=sys.stderr)
+        else:
+            print(f"fari: synthesis failed: {error}", file=sys.stderr)
         raise SystemExit(1) from None
     except (OSError, ValueError, policy.PolicyError, policy.CostLimitError) as error:
-        print(f"fari: {error}", file=sys.stderr)
+        _emit_cli_failure(error, arguments, configured, emitter)
+        if debug:
+            traceback.print_exc(file=sys.stderr)
+        else:
+            print(f"fari: {error}", file=sys.stderr)
         raise SystemExit(2) from None
+    except Exception as error:
+        _emit_cli_failure(error, arguments, configured, emitter)
+        if debug:
+            traceback.print_exc(file=sys.stderr)
+        else:
+            print(f"fari: {type(error).__name__}: {' '.join(str(error).split())}", file=sys.stderr)
+        raise SystemExit(1) from None
+    finally:
+        if emitter is not None:
+            emitter.close()
 
 
 if __name__ == "__main__":

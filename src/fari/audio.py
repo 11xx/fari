@@ -159,6 +159,72 @@ def fari_ui_command(
     return cmd
 
 
+class FdPlayer:
+    """Write framed FARIPCM1 audio directly to an inherited pipe fd owned by `fari-ui`.
+
+    The 20-byte header is emitted lazily on the first non-empty PCM chunk so a
+    refused or failed run closes the pipe cleanly with zero bytes instead of
+    waking the overlay's audio player prematurely.
+    """
+
+    def __init__(self, fd: int, *, sample_rate: int = SAMPLE_RATE) -> None:
+        if fd < 0:
+            raise ValueError(f"invalid pcm file descriptor: {fd}")
+        self._fd: int | None = fd
+        self.sample_rate = sample_rate
+        self.stopped = False
+        self._header_sent = False
+        self._eof_sent = False
+
+    def _write_all(self, data: bytes) -> None:
+        if self._fd is None or self.stopped:
+            return
+        view = memoryview(data)
+        written = 0
+        try:
+            while written < len(data):
+                n = os.write(self._fd, view[written:])
+                if n <= 0:
+                    self.stopped = True
+                    break
+                written += n
+        except OSError:
+            self.stopped = True
+            self._close_fd()
+
+    def _close_fd(self) -> None:
+        fd = self._fd
+        self._fd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def write(self, chunk: bytes) -> None:
+        if not chunk or self.stopped or self._fd is None:
+            return
+        if not self._header_sent:
+            self._header_sent = True
+            header = playback_mod.encode_pcm_header(sample_rate=self.sample_rate)
+            self._write_all(header + playback_mod.encode_pcm_frame(chunk))
+            return
+        self._write_all(playback_mod.encode_pcm_frame(chunk))
+
+    def close(self) -> None:
+        if self._fd is not None:
+            if self._header_sent and not self._eof_sent and not self.stopped:
+                self._eof_sent = True
+                self._write_all(playback_mod.encode_pcm_eof())
+            self._close_fd()
+
+    def playhead_seconds(self) -> float | None:
+        return None
+
+    def wait(self) -> int:
+        return 0
+
+
 class Player:
     """Feed PCM to a player implementing the published Phase 1d contracts."""
 
