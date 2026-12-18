@@ -19,9 +19,11 @@ from typing import Any
 from . import (
     artifacts,
     audio,
+    batch,
     catalog,
     config,
     credentials,
+    jobs,
     pipeline,
     policy,
     prep,
@@ -93,6 +95,7 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
         "routing": {
             "zdr": args.zdr,
             "training": "allow" if args.allow_training else None,
+            "batch_retention": "allow" if getattr(args, "allow_batch_retention", False) else None,
             "allow_subscription_cli": True if args.allow_subscription_prep else None,
             "public_preview": True if args.public_preview else None,
             "max_cost_usd": args.max_cost,
@@ -346,6 +349,60 @@ def voices_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         print("voices: " + ", ".join(voices))
     else:
         print("voices: (see voices page)")
+    return 0
+
+
+def _print_job_summary(job: jobs.JobRecord, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(job.to_dict(), indent=2))
+        return
+    counts = ", ".join(f"{k}={v}" for k, v in sorted(job.segment_counts().items()))
+    print(f"{job.job_id}  {job.status:10}  {job.route}  [{counts}]  reserved=${job.reserved_ceiling_usd:.4f} settled=${job.settled_usd:.4f}")
+    print(f"  run: {job.run_path}")
+    if job.provider_batch_id:
+        print(f"  provider_batch: {job.provider_batch_id}")
+
+
+def batch_submit_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    source_text = " ".join(args.words) if args.words else read_input(args.input)
+    job = batch.submit_job(source_text, configured, source=args.source, verify_hook=args.verify_hook)
+    _print_job_summary(job, as_json=args.json)
+    return 0
+
+
+def batch_status_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    if args.job:
+        job = jobs.resolve_job(args.job)
+        _print_job_summary(job, as_json=args.json)
+        return 0
+    entries = jobs.list_indexed_jobs()
+    if args.json:
+        print(json.dumps(entries, indent=2))
+        return 0
+    if not entries:
+        print("no batch jobs recorded")
+        return 0
+    for item in entries:
+        counts = ", ".join(f"{k}={v}" for k, v in sorted((item.get("segment_counts") or {}).items()))
+        print(f"{item['job_id']}  {item['status']:10}  {item['route']}  [{counts}]  settled=${item.get('settled_usd', 0.0):.4f}")
+    return 0
+
+
+def batch_fetch_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    job = batch.fetch_job(args.job, configured)
+    _print_job_summary(job, as_json=args.json)
+    return 0 if job.status in {"submitted", "complete", "verified"} else 1
+
+
+def batch_resume_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    job = batch.resume_job(args.job, configured, realtime_fallback=args.realtime_fallback)
+    _print_job_summary(job, as_json=args.json)
+    return 0 if job.status in {"submitted", "complete", "verified"} else 1
+
+
+def batch_cancel_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    job = batch.cancel_job(args.job, configured)
+    _print_job_summary(job, as_json=args.json)
     return 0
 
 
@@ -880,6 +937,62 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     voices_parser.add_argument("--json", action="store_true", help="emit voice metadata as JSON")
     voices_parser.set_defaults(handler=voices_cmd, **_speech_defaults())
 
+    batch_parser = subcommands.add_parser(
+        "batch",
+        help="submit, inspect, fetch, resume, or cancel durable batch synthesis jobs",
+        formatter_class=Help,
+    )
+    batch_sub = batch_parser.add_subparsers(dest="batch_action", required=True)
+
+    b_submit = batch_sub.add_parser("submit", help="submit a durable batch synthesis job", formatter_class=Help)
+    b_submit.add_argument("words", nargs="*", help="text to submit directly")
+    b_submit.add_argument("-i", "--input", default="-", help="input file or '-' for stdin")
+    b_submit.add_argument("--source", default="batch", help="label for manifest source")
+    b_submit.add_argument("--setup", help="named [setups.<name>] bundle")
+    b_submit.add_argument("--route", help="batch-capable catalog route")
+    b_submit.add_argument("--style", help="delivery style instruction")
+    b_submit.add_argument("--gen-voice", help="voice name")
+    b_submit.add_argument("--max-cost", type=float, help="maximum USD ceiling for this batch job")
+    b_submit.add_argument(
+        "--allow-batch-retention",
+        action="store_true",
+        help="acknowledge provider batch input retention (still requires training_claim == none)",
+    )
+    b_submit.add_argument("--ephemeral", action="store_true", help="explicitly rejected for batch jobs")
+    b_submit.add_argument("--audio-format", choices=("opus", "wav"), help="assembled output audio format")
+    b_submit.add_argument("--opus-bitrate", type=int, help="Opus bitrate in kbps")
+    b_submit.add_argument("--verify-hook", default="none", help="optional post-assembly verify stage hook")
+    b_submit.add_argument("--json", action="store_true", help="emit job record as JSON")
+    b_submit.set_defaults(handler=batch_submit_cmd, **_speech_defaults())
+
+    b_status = batch_sub.add_parser("status", help="list batch jobs or inspect one job", formatter_class=Help)
+    b_status.add_argument("job", nargs="?", help="job id, prefix, latest, or run directory")
+    b_status.add_argument("--json", action="store_true", help="emit JSON")
+    b_status.set_defaults(handler=batch_status_cmd, **_speech_defaults())
+
+    b_fetch = batch_sub.add_parser("fetch", help="poll provider and assemble verified segments", formatter_class=Help)
+    b_fetch.add_argument("job", nargs="?", default="latest", help="job id, prefix, latest, or run directory")
+    b_fetch.add_argument("--json", action="store_true", help="emit JSON")
+    b_fetch.set_defaults(handler=batch_fetch_cmd, **_speech_defaults())
+
+    b_resume = batch_sub.add_parser("resume", help="resubmit only failed or expired segments", formatter_class=Help)
+    b_resume.add_argument("job", nargs="?", default="latest", help="job id, prefix, latest, or run directory")
+    b_resume.add_argument("--allow-batch-retention", action="store_true", help="acknowledge batch retention")
+    b_resume.add_argument("--max-cost", type=float, help="override ceiling for remaining segments")
+    b_resume.add_argument(
+        "--realtime-fallback",
+        action="store_true",
+        help="explicitly reroute failed/expired segments to realtime synthesis",
+    )
+    b_resume.add_argument("--zdr", action=argparse.BooleanOptionalAction, default=None)
+    b_resume.add_argument("--json", action="store_true", help="emit JSON")
+    b_resume.set_defaults(handler=batch_resume_cmd, **_speech_defaults())
+
+    b_cancel = batch_sub.add_parser("cancel", help="cancel an active batch job", formatter_class=Help)
+    b_cancel.add_argument("job", nargs="?", default="latest", help="job id, prefix, latest, or run directory")
+    b_cancel.add_argument("--json", action="store_true", help="emit JSON")
+    b_cancel.set_defaults(handler=batch_cancel_cmd, **_speech_defaults())
+
     diagnostics = subcommands.add_parser(
         "doctor",
         help="check the active configuration",
@@ -903,6 +1016,7 @@ def _speech_defaults() -> dict[str, Any]:
         "gen_speed": None, "gen_lang": None, "gen_device": None,
         "speed": None, "window": None, "cover": None,
         "max_cost": None, "zdr": None, "allow_training": False,
+        "allow_batch_retention": False,
         "allow_subscription_prep": False, "public_preview": False,
         "audio_format": None, "opus_bitrate": None,
         "no_play": False, "detach": False, "ephemeral": False, "no_daemon": False,
@@ -932,7 +1046,7 @@ def main() -> None:
     except (protocol.SynthesisError, policy.PrepayExhaustedError, policy.PlausibilityError) as error:
         print(f"tts: synthesis failed: {error}", file=sys.stderr)
         raise SystemExit(1) from None
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, policy.PolicyError, policy.CostLimitError) as error:
         print(f"tts: {error}", file=sys.stderr)
         raise SystemExit(2) from None
 
