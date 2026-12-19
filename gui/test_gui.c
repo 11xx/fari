@@ -160,132 +160,168 @@ static void test_viewport_clamping_and_taste_bounds(void) {
 }
 
 static void test_hit_testing_and_cursor_routing(void) {
+    const fari_skin *studio = fari_skin_get(FARI_SKIN_STUDIO);
+    fari_hit_ctx ctx = {
+        .mode = FARI_MODE_COMPOSE,
+        .skin = studio,
+        .scale = 1.0f,
+        .width = 460.0f,
+        .height = 240.0f,
+        .has_audio = true,
+        .has_back = false,
+        .job_state = FARI_JOB_IDLE,
+    };
+
     /* Compose hit routing */
-    fari_compose_layout cl = fari_layout_compose(460.0f, 240.0f, true, false, 4U);
-    fari_hit_result h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f,
-                                      cl.text_area.x + cl.text_area.w * 0.5f, cl.text_area.y + cl.text_area.h * 0.5f,
-                                      true, false, 4U, false);
+    fari_compose_layout cl = fari_layout_compose(studio, 1.0f, 460.0f, 240.0f, true);
+    fari_hit_result h =
+        fari_hit_test(&ctx, cl.text_area.x + cl.text_area.w * 0.5f, cl.text_area.y + cl.text_area.h * 0.5f);
     assert(h.kind == FARI_HIT_TEXT_AREA);
     assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_TEXT);
 
     /* Non-interactive chrome routes to whole-surface drag */
-    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, 40.0f, 16.0f, true, false, 4U, false);
+    h = fari_hit_test(&ctx, 40.0f, 16.0f);
     assert(h.kind == FARI_HIT_DRAG);
     assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_GRAB);
     assert(fari_cursor_for_hit(h.kind, true) == FARI_CURSOR_GRABBING);
 
     /* Resize zones: right edge, bottom edge, bottom-right corner */
-    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, 458.0f, 100.0f, true, false, 4U, false);
+    h = fari_hit_test(&ctx, 458.0f, 100.0f);
     assert(h.kind == FARI_HIT_RESIZE_RIGHT);
     assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_EW_RESIZE);
 
-    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, 200.0f, 238.0f, true, false, 4U, false);
+    h = fari_hit_test(&ctx, 200.0f, 238.0f);
     assert(h.kind == FARI_HIT_RESIZE_BOTTOM);
     assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_NS_RESIZE);
 
-    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, 456.0f, 236.0f, true, false, 4U, false);
+    h = fari_hit_test(&ctx, 456.0f, 236.0f);
     assert(h.kind == FARI_HIT_RESIZE_CORNER);
     assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_NWSE_RESIZE);
 
     /* Buttons & two knobs in Compose */
-    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, cl.btn_speak.x + 10.0f, cl.btn_speak.y + 10.0f, true, false,
-                      4U, false);
+    h = fari_hit_test(&ctx, cl.btn_speak.x + 10.0f, cl.btn_speak.y + 10.0f);
     assert(h.kind == FARI_HIT_BTN_SPEAK);
     assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_POINTER);
 
-    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, cl.btn_region.x + 10.0f, cl.btn_region.y + 10.0f, true, false,
-                      4U, false);
+    h = fari_hit_test(&ctx, cl.btn_region.x + 10.0f, cl.btn_region.y + 10.0f);
     assert(h.kind == FARI_HIT_BTN_REGION);
 
-    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, cl.btn_scroll.x + 10.0f, cl.btn_scroll.y + 10.0f, true, false,
-                      4U, false);
+    h = fari_hit_test(&ctx, cl.btn_scroll.x + 10.0f, cl.btn_scroll.y + 10.0f);
     assert(h.kind == FARI_HIT_BTN_SCROLL);
 
-    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, cl.route_picker.x + 10.0f, cl.route_picker.y + 10.0f, true,
-                      false, 4U, false);
+    h = fari_hit_test(&ctx, cl.route_picker.x + 10.0f, cl.route_picker.y + 10.0f);
     assert(h.kind == FARI_HIT_ROUTE_PICKER);
 
-    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, cl.prep_toggle.x + 10.0f, cl.prep_toggle.y + 10.0f, true,
-                      false, 4U, false);
+    h = fari_hit_test(&ctx, cl.prep_toggle.x + 10.0f, cl.prep_toggle.y + 10.0f);
     assert(h.kind == FARI_HIT_PREP_TOGGLE);
 
-    /* Expanded inline route dropdown takes precedence over text area underneath */
-    fari_compose_layout cl_open = fari_layout_compose(460.0f, 240.0f, false, true, 4U);
-    assert(cl_open.dropdown_visible_count >= 2U);
-    h = fari_hit_test(FARI_MODE_COMPOSE, 460.0f, 240.0f, cl_open.dropdown_items[1].x + 10.0f,
-                      cl_open.dropdown_items[1].y + 8.0f, false, true, 4U, false);
-    assert(h.kind == FARI_HIT_ROUTE_ITEM && h.item_index == 1);
+    /* Tall searchable grouped model picker: opens upward when room_above > room_below, filters, and hits items */
+    fari_route_catalog pcat = {0};
+    const char *pjson =
+        "{\"items\":["
+        "{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\","
+        "\"subtitle\":\"54 voices\",\"group\":\"On this computer\",\"group_note\":\"private\","
+        "\"tier\":\"free\",\"first_audio_ms\":800},"
+        "{\"kind\":\"route\",\"id\":\"gemini:flash-lite\",\"route\":\"gemini:flash-lite\",\"name\":\"Gemini 3.8 Flash Lite\","
+        "\"subtitle\":\"30 voices, style prompts\",\"group\":\"Gemini\",\"group_note\":\"your key, free tier\","
+        "\"tier\":\"free tier\",\"first_audio_ms\":2500},"
+        "{\"kind\":\"route\",\"id\":\"openai:gpt-4o-mini-tts\",\"route\":\"openai:gpt-4o-mini-tts\",\"name\":\"GPT-4o mini TTS\","
+        "\"subtitle\":\"11 voices\",\"group\":\"OpenAI\",\"group_note\":\"paid\",\"tier\":\"paid\"}"
+        "]}";
+    assert(fari_catalog_parse_json(pjson, &pcat));
+    assert(pcat.count == 3U);
+    assert(pcat.items[0].first_audio_ms == 800);
+    assert(pcat.items[2].first_audio_ms == -1);
 
-    /* Playback pill hit routing: top-right Close with Expand to its left, segmented speed control */
-    fari_playback_layout pl = fari_layout_playback(360.0f, 64.0f);
-    assert(pl.btn_close.y < pl.btn_play_pause.y);
-    assert(pl.btn_compose.y == pl.btn_close.y);
-    assert(pl.btn_compose.x + pl.btn_compose.w <= pl.btn_close.x);
-    assert(pl.btn_close.x + pl.btn_close.w <= 360.0f);
+    fari_picker_model pmodel = {0};
+    fari_picker_build(&pcat, "", studio, 1.0f, &pmodel);
+    assert(pmodel.item_count == 3U);
+    assert(pmodel.count == 6U); /* 3 group headers + 3 items */
+    fari_picker_layout playout = fari_layout_picker(studio, 1.0f, 460.0f, 240.0f, pmodel.content_h, 600.0f, 60.0f);
+    assert(playout.above);
+    assert(playout.panel.y < 0.0f);
 
-    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.waveform.x + 10.0f, pl.waveform.y + 8.0f, true, false, 1U,
-                      false);
+    ctx.picker_open = true;
+    ctx.picker = &playout;
+    ctx.model = &pmodel;
+    ctx.picker_scroll = 0.0f;
+    h = fari_hit_test(&ctx, playout.search.x + 12.0f, playout.search.y + 8.0f);
+    assert(h.kind == FARI_HIT_PICKER_SEARCH);
+    /* First item sits at entries[1] */
+    h = fari_hit_test(&ctx, playout.list.x + 20.0f, playout.list.y + pmodel.entries[1].y + 10.0f);
+    assert(h.kind == FARI_HIT_ROUTE_ITEM && h.item_index == 0);
+
+    /* Type-to-filter narrows groups and items */
+    fari_picker_model pfilt = {0};
+    fari_picker_build(&pcat, "gemini", studio, 1.0f, &pfilt);
+    assert(pfilt.item_count == 1U);
+    assert(pfilt.count == 2U); /* 1 group + 1 item */
+    assert(pfilt.entries[1].index == 1U);
+
+    /* Playback pill hit routing across Studio and Liquid skins */
+    uint32_t pw = 0U, ph = 0U;
+    fari_playback_size(studio, 1.0f, &pw, &ph);
+    fari_playback_layout pl = fari_layout_playback(studio, 1.0f, (float)pw, (float)ph);
+    fari_hit_ctx pctx = {
+        .mode = FARI_MODE_PLAYBACK,
+        .skin = studio,
+        .scale = 1.0f,
+        .width = (float)pw,
+        .height = (float)ph,
+        .has_audio = true,
+        .job_state = FARI_JOB_PLAYING,
+    };
+
+    h = fari_hit_test(&pctx, pl.progress.x + 10.0f, pl.progress.y + 6.0f);
     assert(h.kind == FARI_HIT_WAVEFORM);
-    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_compose.x + 5.0f, pl.btn_compose.y + 5.0f, true, false,
-                      1U, false);
+    h = fari_hit_test(&pctx, pl.btn_compose.x + 5.0f, pl.btn_compose.y + 5.0f);
     assert(h.kind == FARI_HIT_BTN_COMPOSE);
-    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_close.x + 5.0f, pl.btn_close.y + 5.0f, true, false, 1U,
-                      false);
+    h = fari_hit_test(&pctx, pl.btn_close.x + 5.0f, pl.btn_close.y + 5.0f);
     assert(h.kind == FARI_HIT_BTN_CLOSE);
 
-    /* Segmented speed control: left 1/5 '-', middle 3/5 reset (1.0x), right 1/5 '+' */
     float sy = pl.btn_speed.y + pl.btn_speed.h * 0.5f;
-    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_speed.x + pl.btn_speed.w * 0.05f, sy, true, false, 1U,
-                      false);
+    h = fari_hit_test(&pctx, pl.btn_speed_dec.x + 4.0f, sy);
     assert(h.kind == FARI_HIT_BTN_SPEED_DEC);
-    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_speed.x + pl.btn_speed.w * 0.19f, sy, true, false, 1U,
-                      false);
-    assert(h.kind == FARI_HIT_BTN_SPEED_DEC);
-    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_speed.x + pl.btn_speed.w * 0.21f, sy, true, false, 1U,
-                      false);
+    h = fari_hit_test(&pctx, pl.btn_speed_mid.x + pl.btn_speed_mid.w * 0.5f, sy);
     assert(h.kind == FARI_HIT_BTN_SPEED_RESET);
-    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_speed.x + pl.btn_speed.w * 0.50f, sy, true, false, 1U,
-                      false);
-    assert(h.kind == FARI_HIT_BTN_SPEED_RESET);
-    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_speed.x + pl.btn_speed.w * 0.79f, sy, true, false, 1U,
-                      false);
-    assert(h.kind == FARI_HIT_BTN_SPEED_RESET);
-    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_speed.x + pl.btn_speed.w * 0.81f, sy, true, false, 1U,
-                      false);
-    assert(h.kind == FARI_HIT_BTN_SPEED_INC);
-    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.btn_speed.x + pl.btn_speed.w * 0.98f, sy, true, false, 1U,
-                      false);
+    h = fari_hit_test(&pctx, pl.btn_speed_inc.x + 4.0f, sy);
     assert(h.kind == FARI_HIT_BTN_SPEED_INC);
 
-    /* Speed step math: 0.1x increments, clamped [0.25, 4.0], no wrap-around */
+    /* Speed step & cycle math */
     assert(fabs(fari_speed_step(1.0, 1) - 1.1) < 1e-6);
     assert(fabs(fari_speed_step(1.0, -1) - 0.9) < 1e-6);
     assert(fabs(fari_speed_step(0.3, -1) - 0.25) < 1e-6);
     assert(fabs(fari_speed_step(0.25, -1) - 0.25) < 1e-6);
     assert(fabs(fari_speed_step(4.0, 1) - 4.0) < 1e-6);
     assert(fabs(fari_speed_step(3.95, 1) - 4.0) < 1e-6);
+    assert(fabs(fari_speed_cycle(1.0) - 1.25) < 1e-6);
+    assert(fabs(fari_speed_cycle(2.0) - 0.75) < 1e-6);
 
-    /* Playback pill corner and route badge drag rather than resize */
-    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, 358.0f, 62.0f, true, false, 1U, false);
-    assert(h.kind == FARI_HIT_DRAG);
-    assert(pl.route_badge.w > 20.0f);
-    h = fari_hit_test(FARI_MODE_PLAYBACK, 360.0f, 64.0f, pl.route_badge.x + 10.0f, pl.route_badge.y + 8.0f, true, false,
-                      1U, false);
+    /* Playback pill corner drags rather than resizes */
+    h = fari_hit_test(&pctx, (float)pw - 2.0f, (float)ph - 2.0f);
     assert(h.kind == FARI_HIT_DRAG);
 
-    /* Customize hit routing: System/Dark/Light theme modes + Accent + Sliders + Reset defaults */
-    fari_customize_layout cu = fari_layout_customize(400.0f, 300.0f, true);
-    h = fari_hit_test(FARI_MODE_CUSTOMIZE, 400.0f, 300.0f, cu.theme_modes[2].x + 8.0f, cu.theme_modes[2].y + 8.0f,
-                      false, false, 1U, true);
+    /* Customize hit routing: 5 skins + System/Dark/Light + Skin/Custom Accents + Sliders + Reset */
+    fari_customize_layout cu = fari_layout_customize(studio, 1.0f, 420.0f, 340.0f, true);
+    fari_hit_ctx cctx = {
+        .mode = FARI_MODE_CUSTOMIZE,
+        .skin = studio,
+        .scale = 1.0f,
+        .width = 420.0f,
+        .height = 340.0f,
+        .has_back = true,
+    };
+    h = fari_hit_test(&cctx, cu.skins[FARI_SKIN_LIQUID].x + 10.0f, cu.skins[FARI_SKIN_LIQUID].y + 10.0f);
+    assert(h.kind == FARI_HIT_SKIN && h.item_index == (int32_t)FARI_SKIN_LIQUID);
+    h = fari_hit_test(&cctx, cu.theme_modes[2].x + 8.0f, cu.theme_modes[2].y + 8.0f);
     assert(h.kind == FARI_HIT_THEME_MODE && h.item_index == (int32_t)FARI_THEME_LIGHT);
-    h = fari_hit_test(FARI_MODE_CUSTOMIZE, 400.0f, 300.0f, cu.accents[3].x + 5.0f, cu.accents[3].y + 5.0f, false, false,
-                      1U, true);
+    h = fari_hit_test(&cctx, cu.accents[0].x + 5.0f, cu.accents[0].y + 5.0f);
+    assert(h.kind == FARI_HIT_ACCENT && h.item_index == 0);
+    h = fari_hit_test(&cctx, cu.accents[3].x + 5.0f, cu.accents[3].y + 5.0f);
     assert(h.kind == FARI_HIT_ACCENT && h.item_index == 3);
-    h = fari_hit_test(FARI_MODE_CUSTOMIZE, 400.0f, 300.0f, cu.slider_opacity.x + 20.0f, cu.slider_opacity.y + 8.0f,
-                      false, false, 1U, true);
+    h = fari_hit_test(&cctx, cu.slider_opacity.x + 20.0f, cu.slider_opacity.y + 8.0f);
     assert(h.kind == FARI_HIT_SLIDER_OPACITY);
-    h = fari_hit_test(FARI_MODE_CUSTOMIZE, 400.0f, 300.0f, cu.btn_reset_defaults.x + 20.0f,
-                      cu.btn_reset_defaults.y + 8.0f, false, false, 1U, true);
+    h = fari_hit_test(&cctx, cu.btn_reset_defaults.x + 20.0f, cu.btn_reset_defaults.y + 8.0f);
     assert(h.kind == FARI_HIT_BTN_RESET_DEFAULTS);
 }
 
@@ -386,14 +422,33 @@ static void test_mode_state_catalog_and_persistence(void) {
     assert(!reloaded_app.dark_theme);
     assert(player_appearance_set_system_light(&reloaded_app, false));
     assert(reloaded_app.dark_theme);
+    assert(player_appearance_set_skin(&reloaded_app, FARI_SKIN_LIQUID));
     assert(player_appearance_save(&reloaded_app));
+
+    player_appearance skin_reloaded = {0};
+    assert(player_appearance_load(&skin_reloaded));
+    assert(skin_reloaded.skin == FARI_SKIN_LIQUID);
+
+    /* All 5 skins resolve cleanly in both light and dark modes */
+    for (uint32_t s = 0U; s < (uint32_t)FARI_SKIN_COUNT; ++s) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)s);
+        fari_skin_id parsed = FARI_SKIN_STUDIO;
+        assert(fari_skin_from_name(sk->id, &parsed) && parsed == (fari_skin_id)s);
+        fari_palette pl = {0}, pd = {0};
+        fari_skin_resolve_palette(sk, false, 1.0f, 0U, &pl);
+        fari_skin_resolve_palette(sk, true, 1.0f, 0U, &pd);
+        assert((pl.card_top >> 24U) > 0U && (pd.card_top >> 24U) > 0U);
+        assert(pl.card_top != pd.card_top);
+    }
 
     /* Reset writes clean defaults into state so legacy config copy is still ignored on next load. */
     assert(player_appearance_reset(&reloaded_app, false));
+    assert(reloaded_app.skin == FARI_SKIN_STUDIO);
     assert(reloaded_app.theme_mode == FARI_THEME_SYSTEM);
     assert(reloaded_app.accent_index == 0U);
     player_appearance after_reset = {0};
     assert(player_appearance_load(&after_reset));
+    assert(after_reset.skin == FARI_SKIN_STUDIO);
     assert(after_reset.theme_mode == FARI_THEME_SYSTEM);
     assert(after_reset.accent_index == 0U);
 
@@ -608,11 +663,21 @@ static void test_live_compose_mode_lazy_mpv_and_ipc_morph(void) {
     assert(strstr(resp, "\"prep_backend\": \"\"") != NULL);
     assert(strstr(resp, "\"prep_enabled\": false") != NULL);
 
+    assert(send_ipc(sock_path, "{\"verb\": \"set_text\", \"text\": \"keep across skins\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"compose_len\": 17") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"skin\", \"arg\": \"liquid\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"skin\": \"liquid\"") != NULL);
+    assert(strstr(resp, "\"compose_len\": 17") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"skin\", \"arg\": \"console\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"skin\": \"console\"") != NULL);
+    assert(strstr(resp, "\"compose_len\": 17") != NULL);
+
     assert(send_ipc(sock_path, "{\"verb\": \"theme\", \"arg\": \"light\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"theme_mode\": \"light\"") != NULL);
     assert(strstr(resp, "\"dark_theme\": false") != NULL);
     assert(send_ipc(sock_path, "{\"verb\": \"reset\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"theme_mode\": \"system\"") != NULL);
+    assert(strstr(resp, "\"skin\": \"studio\"") != NULL);
 
     assert(send_ipc(sock_path, "{\"verb\": \"customize\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"mode\": \"customize\"") != NULL);
@@ -670,22 +735,34 @@ static void test_status_parser_and_job_layout_hits(void) {
     assert(!fari_status_parse_line("{}", &ev));
 
     /* Loading state hit routing */
-    fari_job_layout jl_load = fari_layout_job_status(360.0f, 64.0f, false);
-    fari_hit_result h = fari_hit_test_job(FARI_JOB_LOADING, 360.0f, 64.0f, jl_load.btn_back.x + 8.0f,
-                                          jl_load.btn_back.y + 6.0f);
+    const fari_skin *studio = fari_skin_get(FARI_SKIN_STUDIO);
+    fari_job_layout jl_load = fari_layout_job_status(studio, 1.0f, 470.0f, 110.0f, false);
+    fari_hit_ctx jctx = {
+        .mode = FARI_MODE_PLAYBACK,
+        .skin = studio,
+        .scale = 1.0f,
+        .width = 470.0f,
+        .height = 110.0f,
+        .job_state = FARI_JOB_LOADING,
+    };
+    fari_hit_result h = fari_hit_test(&jctx, jl_load.btn_back.x + 8.0f, jl_load.btn_back.y + 6.0f);
     assert(h.kind == FARI_HIT_BTN_BACK_COMPOSE);
-    h = fari_hit_test_job(FARI_JOB_LOADING, 360.0f, 64.0f, jl_load.btn_close.x + 6.0f, jl_load.btn_close.y + 6.0f);
+    h = fari_hit_test(&jctx, jl_load.btn_close.x + 6.0f, jl_load.btn_close.y + 6.0f);
     assert(h.kind == FARI_HIT_BTN_CLOSE);
-    h = fari_hit_test_job(FARI_JOB_LOADING, 360.0f, 64.0f, jl_load.status_bar.x + 12.0f, jl_load.status_bar.y + 6.0f);
+    h = fari_hit_test(&jctx, jl_load.status_bar.x + 12.0f, jl_load.status_bar.y + 6.0f);
     assert(h.kind == FARI_HIT_DRAG);
 
     /* Refused / failed state hit routing (Retry, Back, Close) */
-    fari_job_layout jl_err = fari_layout_job_status(460.0f, 88.0f, true);
-    h = fari_hit_test_job(FARI_JOB_REFUSED, 460.0f, 88.0f, jl_err.btn_retry.x + 10.0f, jl_err.btn_retry.y + 8.0f);
+    fari_job_layout jl_err = fari_layout_job_status(studio, 1.0f, 460.0f, 88.0f, true);
+    jctx.width = 460.0f;
+    jctx.height = 88.0f;
+    jctx.job_state = FARI_JOB_REFUSED;
+    h = fari_hit_test(&jctx, jl_err.btn_retry.x + 10.0f, jl_err.btn_retry.y + 8.0f);
     assert(h.kind == FARI_HIT_BTN_RETRY);
-    h = fari_hit_test_job(FARI_JOB_FAILED, 460.0f, 88.0f, jl_err.btn_back.x + 10.0f, jl_err.btn_back.y + 8.0f);
+    jctx.job_state = FARI_JOB_FAILED;
+    h = fari_hit_test(&jctx, jl_err.btn_back.x + 10.0f, jl_err.btn_back.y + 8.0f);
     assert(h.kind == FARI_HIT_BTN_BACK_COMPOSE);
-    h = fari_hit_test_job(FARI_JOB_FAILED, 460.0f, 88.0f, jl_err.btn_close.x + 8.0f, jl_err.btn_close.y + 8.0f);
+    h = fari_hit_test(&jctx, jl_err.btn_close.x + 8.0f, jl_err.btn_close.y + 8.0f);
     assert(h.kind == FARI_HIT_BTN_CLOSE);
     assert(strcmp(fari_job_state_name(FARI_JOB_REFUSED), "refused") == 0);
 }

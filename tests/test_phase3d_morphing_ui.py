@@ -299,3 +299,60 @@ def test_resident_ui_socket_discovery_and_non_killing_preempt(runtime):
         srv.close()
         t.join(timeout=1.0)
         sock.unlink(missing_ok=True)
+
+
+def test_open_snapshot_groups_providers_with_names_subtitles_tiers_and_telemetry_medians(tmp_path, monkeypatch):
+    from fari import telemetry
+
+    state_home = tmp_path / "state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+
+    for secs in (0.6, 0.8, 1.2):
+        telemetry.record(
+            telemetry.TelemetryEvent(
+                surface="overlay",
+                route="local:kokoro",
+                prep_backend="none",
+                outcome="ok",
+                exit_code=0,
+                stage_timings={"first_audio_seconds": secs, "total_seconds": secs + 0.5},
+            )
+        )
+    telemetry.record(
+        telemetry.TelemetryEvent(
+            surface="overlay",
+            route="gemini:gemini-3.8-flash-lite-tts",
+            prep_backend="none",
+            outcome="ok",
+            exit_code=0,
+            stage_timings={"first_audio_seconds": 2.5},
+        )
+    )
+
+    cfg = api.default_config()
+    cfg.setdefault("keys", {})["gemini"] = {"tier": "free"}
+    snap = playback.build_ui_snapshot(cfg)
+    routes = [it for it in snap["items"] if it["kind"] == "route"]
+    groups_in_order: list[str] = []
+    for it in routes:
+        if not groups_in_order or groups_in_order[-1] != it["group"]:
+            groups_in_order.append(it["group"])
+    assert groups_in_order[:4] == ["On this computer", "Gemini", "OpenRouter", "OpenAI"]
+
+    kokoro = next(it for it in routes if it["id"] == "local:kokoro")
+    assert kokoro["name"] == "Kokoro"
+    assert "voices" in kokoro["subtitle"]
+    assert kokoro["tier"] == "free"
+    assert kokoro["group_note"] == "private"
+    assert kokoro["first_audio_ms"] == 800
+
+    gem = next(it for it in routes if it["id"] == "gemini:gemini-3.8-flash-lite-tts")
+    assert gem["group"] == "Gemini"
+    assert gem["group_note"] == "your key, free tier"
+    assert gem["tier"] == "free tier"
+    assert gem["first_audio_ms"] == 2500
+
+    unmeasured = next(it for it in routes if it["id"] == "openai:gpt-4o-mini-tts")
+    assert unmeasured["group"] == "OpenAI"
+    assert unmeasured["tier"] == "paid"
+    assert "first_audio_ms" not in unmeasured

@@ -8,8 +8,8 @@ CFLAGS_BASE = -std=c11 -O2 -g -I. -isystem $(PREFIX)/include \
 CFLAGS_STRICT = $(CFLAGS_BASE) -Werror
 
 PKG_MPV_CFLAGS := $(shell pkg-config --cflags mpv)
-PKG_USH_CFLAGS := $(shell PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig pkg-config --cflags umber-shell-host umber)
-PKG_USH_LIBS := $(shell PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig pkg-config --static --libs umber-shell-host umber)
+PKG_USH_CFLAGS := $(shell PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig:$(HOME)/.local/lib/pkgconfig pkg-config --cflags umber-shell-host umber)
+PKG_USH_LIBS := $(shell PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig:$(HOME)/.local/lib/pkgconfig pkg-config --static --libs umber-shell-host umber)
 
 .PHONY: all test install clean
 
@@ -18,16 +18,16 @@ all: build/fari-ui
 build:
 	mkdir -p build
 
-build/fari-ui: pcm_stream.c pcm_stream.h ui_layout.c ui_layout.h fari_ui.c | build
-	$(CC) $(CFLAGS_STRICT) $(PKG_MPV_CFLAGS) $(PKG_USH_CFLAGS) pcm_stream.c ui_layout.c fari_ui.c \
+build/fari-ui: pcm_stream.c pcm_stream.h skin.c skin.h ui_layout.c ui_layout.h fari_ui.c | build
+	$(CC) $(CFLAGS_STRICT) $(PKG_MPV_CFLAGS) $(PKG_USH_CFLAGS) pcm_stream.c skin.c ui_layout.c fari_ui.c \
 		-o $@ -Wl,--as-needed $(PKG_USH_LIBS) -lm -ldl -lpthread
 
-build/test_gui: pcm_stream.c pcm_stream.h ui_layout.c ui_layout.h test_gui.c | build
-	$(CC) $(CFLAGS_STRICT) pcm_stream.c ui_layout.c test_gui.c -o $@ -lm -lpthread
+build/test_gui: pcm_stream.c pcm_stream.h skin.c skin.h ui_layout.c ui_layout.h test_gui.c | build
+	$(CC) $(CFLAGS_STRICT) pcm_stream.c skin.c ui_layout.c test_gui.c -o $@ -lm -lpthread
 
-build/test_gui_asan: pcm_stream.c pcm_stream.h ui_layout.c ui_layout.h test_gui.c | build
+build/test_gui_asan: pcm_stream.c pcm_stream.h skin.c skin.h ui_layout.c ui_layout.h test_gui.c | build
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -fsanitize=address,undefined -fno-omit-frame-pointer \
-		pcm_stream.c ui_layout.c test_gui.c -o $@ -lm -lpthread
+		pcm_stream.c skin.c ui_layout.c test_gui.c -o $@ -lm -lpthread
 
 test: all build/test_gui build/test_gui_asan
 	@tmp=$$(mktemp -d /tmp/fari-test-gui-XXXXXX); \
@@ -38,8 +38,9 @@ test: all build/test_gui build/test_gui_asan
 	FARI_DAEMON_ENABLED=0 XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" XDG_CACHE_HOME="$$tmp/cache" XDG_RUNTIME_DIR="$$tmp/runtime" ./build/fari-ui --check-headless
 
 install: all
-	mkdir -p $(PREFIX)/bin
+	mkdir -p $(PREFIX)/bin $(PREFIX)/share/fari/fonts
 	install -m 0755 build/fari-ui $(PREFIX)/bin/fari-ui
+	install -m 0644 fonts/*.ttf fonts/*-OFL.txt $(PREFIX)/share/fari/fonts/
 
 clean:
 	rm -rf build

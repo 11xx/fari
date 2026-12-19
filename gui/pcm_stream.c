@@ -611,9 +611,25 @@ bool player_appearance_apply_accent(player_appearance *cfg, uint32_t accent_inde
     if (cfg == NULL || accent_index >= (uint32_t)FARI_ACCENT_COUNT) {
         return false;
     }
+    cfg->accent_follows_skin = false;
     cfg->accent_index = accent_index;
     cfg->accent_rgba = player_appearance_accent_swatch(accent_index);
     return true;
+}
+
+void player_appearance_follow_skin_accent(player_appearance *cfg) {
+    if (cfg != NULL) {
+        cfg->accent_follows_skin = true;
+    }
+}
+
+bool player_appearance_set_skin(player_appearance *cfg, fari_skin_id skin) {
+    if (cfg == NULL || (uint32_t)skin >= (uint32_t)FARI_SKIN_COUNT) {
+        return false;
+    }
+    bool changed = cfg->skin != skin;
+    cfg->skin = skin;
+    return changed;
 }
 
 uint32_t player_appearance_bg_with_opacity(const player_appearance *cfg) {
@@ -625,10 +641,13 @@ uint32_t player_appearance_bg_with_opacity(const player_appearance *cfg) {
 
 player_appearance player_appearance_default(void) {
     player_appearance cfg = {
+        .skin = FARI_SKIN_STUDIO,
+        .accent_follows_skin = true,
+        .radius_follows_skin = true,
         .theme_mode = FARI_THEME_SYSTEM,
         .system_prefers_light = false,
         .accent_index = 0U,
-        .opacity = 0.94f,
+        .opacity = 1.0f,
         .scale = 1.0f,
         .width = 360U,
         .height = 64U,
@@ -662,6 +681,9 @@ static void appearance_legacy_config_path(char *buf, size_t cap) {
 
 static bool parse_appearance_file(FILE *fp, player_appearance *out, bool legacy) {
     bool explicit_mode = false;
+    bool has_skin_key = false;
+    bool has_accent_key = false;
+    bool has_radius_key = false;
     char line[256];
     while (fgets(line, sizeof line, fp) != NULL) {
         unsigned int u = 0;
@@ -669,9 +691,21 @@ static bool parse_appearance_file(FILE *fp, player_appearance *out, bool legacy)
         float f = 0.0f;
         char str[32] = "";
         fari_theme_mode parsed_mode = FARI_THEME_SYSTEM;
+        fari_skin_id parsed_skin = FARI_SKIN_STUDIO;
         if (sscanf(line, "theme_mode = \"%31[^\"]\"", str) == 1 && player_theme_mode_from_name(str, &parsed_mode)) {
             out->theme_mode = parsed_mode;
             explicit_mode = true;
+        } else if (sscanf(line, "skin = \"%31[^\"]\"", str) == 1) {
+            has_skin_key = true;
+            if (fari_skin_from_name(str, &parsed_skin)) {
+                out->skin = parsed_skin;
+            }
+        } else if (sscanf(line, "accent = \"%31[^\"]\"", str) == 1) {
+            has_accent_key = true;
+            out->accent_follows_skin = strcmp(str, "skin") == 0;
+        } else if (sscanf(line, "radius = \"%31[^\"]\"", str) == 1) {
+            has_radius_key = true;
+            out->radius_follows_skin = strcmp(str, "skin") == 0;
         } else if (legacy && !explicit_mode && sscanf(line, "preset = \"%31[^\"]\"", str) == 1) {
             out->theme_mode = (strcmp(str, "paper") == 0) ? FARI_THEME_LIGHT : FARI_THEME_DARK;
         } else if (sscanf(line, "accent_index = %u", &u) == 1 && u < (unsigned int)FARI_ACCENT_COUNT) {
@@ -693,6 +727,16 @@ static bool parse_appearance_file(FILE *fp, player_appearance *out, bool legacy)
         } else if (sscanf(line, "reduced_motion = %d", &d) == 1) {
             out->reduced_motion = d != 0;
         }
+    }
+    /* Files written before skins existed: the old defaults hand control to the skin. */
+    if (!has_accent_key) {
+        out->accent_follows_skin = (out->accent_index == 0U);
+    }
+    if (!has_radius_key) {
+        out->radius_follows_skin = fabsf(out->corner_radius - 14.0f) < 0.05f;
+    }
+    if (!has_skin_key && fabsf(out->opacity - 0.94f) < 0.005f) {
+        out->opacity = 1.0f;
     }
     player_appearance_resolve_palette(out);
     return true;
@@ -742,11 +786,13 @@ bool player_appearance_save(const player_appearance *cfg) {
         return false;
     }
     fprintf(fp,
-            "theme_mode = \"%s\"\naccent_index = %u\nopacity = %.3f\nscale = %.3f\n"
-            "width = %u\nheight = %u\nbottom_margin = %d\ncorner_radius = %.1f\n"
+            "skin = \"%s\"\ntheme_mode = \"%s\"\naccent = \"%s\"\naccent_index = %u\nopacity = %.3f\nscale = %.3f\n"
+            "width = %u\nheight = %u\nbottom_margin = %d\nradius = \"%s\"\ncorner_radius = %.1f\n"
             "reduced_motion = %d\n",
-            player_theme_mode_name(cfg->theme_mode), cfg->accent_index, cfg->opacity, cfg->scale, cfg->width,
-            cfg->height, cfg->bottom_margin, cfg->corner_radius, cfg->reduced_motion ? 1 : 0);
+            fari_skin_id_name(cfg->skin), player_theme_mode_name(cfg->theme_mode),
+            cfg->accent_follows_skin ? "skin" : "custom", cfg->accent_index, cfg->opacity, cfg->scale, cfg->width,
+            cfg->height, cfg->bottom_margin, cfg->radius_follows_skin ? "skin" : "custom", cfg->corner_radius,
+            cfg->reduced_motion ? 1 : 0);
     fclose(fp);
     return rename(tmp, path) == 0;
 }

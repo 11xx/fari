@@ -16,6 +16,9 @@ fari = "fari.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/fari"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"gui/fonts" = "fari/assets/fonts"
+
 [dependency-groups]
 dev = ["pytest>=8.3"]
 

@@ -9,6 +9,7 @@ import secrets
 import shutil
 import signal
 import socket
+import statistics
 import struct
 import subprocess
 import sys
@@ -18,7 +19,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import catalog, prep
+from . import catalog, credentials, prep, telemetry
 from .protocol import CHANNELS, SAMPLE_RATE, SAMPLE_WIDTH
 
 PCM_STREAM_MAGIC = b"FARIPCM1"
@@ -460,6 +461,124 @@ def _privacy_badge(spec: catalog.RouteSpec, today: date) -> str:
     return "cloud"
 
 
+_PROVIDER_GROUP_ORDER = {
+    "local": 0,
+    "gemini": 1,
+    "openrouter": 2,
+    "openai": 3,
+}
+
+_ROUTE_DISPLAY_NAMES = {
+    "local:kokoro": "Kokoro",
+    "openrouter:kokoro-82m": "Kokoro 82M",
+    "openrouter:gemini-3.8-flash-lite-tts": "Gemini 3.8 Flash Lite",
+    "openrouter:gemini-3.8-flash-tts": "Gemini 3.8 Flash",
+    "openrouter:qwen3-tts": "Qwen3 TTS 1.7B",
+    "openrouter:eleven-v4-turbo": "Eleven v4 Turbo",
+    "openrouter:eleven-v4": "Eleven v4",
+    "gemini:gemini-3.8-flash-lite-tts": "Gemini 3.8 Flash Lite",
+    "gemini:gemini-3.8-flash-tts": "Gemini 3.8 Flash",
+    "openai:gpt-4o-mini-tts": "GPT-4o mini TTS",
+}
+
+
+def _route_display_name(spec: catalog.RouteSpec) -> str:
+    known = _ROUTE_DISPLAY_NAMES.get(spec.route)
+    if known:
+        return known
+    tail = spec.route.split(":", 1)[1] if ":" in spec.route else spec.route
+    parts = [p for p in tail.replace("_", "-").split("-") if p]
+    formatted: list[str] = []
+    for part in parts:
+        low = part.lower()
+        if low in {"tts", "gpt"}:
+            formatted.append(low.upper())
+        elif low.startswith("v") and len(low) > 1 and low[1].isdigit():
+            formatted.append(low)
+        elif any(ch.isdigit() for ch in part):
+            formatted.append(part.upper() if low.endswith(("m", "b")) else part)
+        else:
+            formatted.append(part.capitalize())
+    return " ".join(formatted) if formatted else spec.route
+
+
+def _route_subtitle(spec: catalog.RouteSpec) -> str:
+    parts: list[str] = []
+    if spec.voices:
+        n = len(spec.voices)
+        parts.append(f"{n} voice" if n == 1 else f"{n} voices")
+    caps = set(spec.capabilities)
+    if "multi_speaker_2" in caps and "style" in caps:
+        parts.append("style, 2 speakers")
+    elif "multi_speaker_2" in caps:
+        parts.append("two speakers")
+    elif "style" in caps:
+        parts.append("style prompts")
+    elif not parts and "streaming" in caps:
+        parts.append("streaming")
+    return ", ".join(parts)
+
+
+def _declared_provider_tier(configured: dict[str, Any], spec: catalog.RouteSpec) -> str:
+    keys_cfg = configured.get("keys")
+    if not isinstance(keys_cfg, dict):
+        return "unknown"
+    _, entry = credentials.lookup_key_entry(keys_cfg, spec.provider, spec.auth_host)
+    if not isinstance(entry, dict):
+        return "unknown"
+    raw = str(entry.get("tier", "unknown")).strip().lower()
+    return raw or "unknown"
+
+
+def _provider_group_meta(configured: dict[str, Any], spec: catalog.RouteSpec) -> tuple[str, str, str]:
+    """Return ``(group, group_note, tier)`` for ``spec``."""
+    if spec.is_local or spec.provider == "local":
+        return "On this computer", "private", "free"
+    declared = _declared_provider_tier(configured, spec)
+    if spec.provider == "gemini":
+        if declared == "free":
+            return "Gemini", "your key, free tier", "free tier"
+        if declared in {"paid", "zdr_enterprise"}:
+            return "Gemini", "your key, paid", "paid"
+        tier = "free tier" if spec.free_tier_privacy is not None else "paid"
+        note = "your key, free tier" if tier == "free tier" else "your key"
+        return "Gemini", note, tier
+    if spec.provider == "openrouter":
+        return "OpenRouter", "paid", "paid" if spec.is_metered else "free"
+    if spec.provider == "openai":
+        return "OpenAI", "paid", "paid" if spec.is_metered else "free"
+    group = spec.provider.capitalize() if spec.provider else "Models"
+    if not spec.is_metered:
+        return group, "free", "free"
+    if declared == "free":
+        return group, "free tier", "free tier"
+    return group, "paid", "paid"
+
+
+def _median_first_audio_ms_by_route() -> dict[str, int]:
+    """Compute per-route median first-audio latency (ms) from fari telemetry."""
+    try:
+        entries = telemetry.read_events()
+    except Exception:
+        return {}
+    samples: dict[str, list[float]] = {}
+    for entry in entries:
+        route = str(entry.get("route", "")).strip()
+        if not route:
+            continue
+        timings = entry.get("stage_timings")
+        if not isinstance(timings, dict):
+            continue
+        val = timings.get("first_audio_seconds")
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            samples.setdefault(route, []).append(float(val))
+    medians: dict[str, int] = {}
+    for route, vals in samples.items():
+        if vals:
+            medians[route] = int(round(statistics.median(vals) * 1000.0))
+    return medians
+
+
 def build_ui_snapshot(
     configured: dict[str, Any],
     *,
@@ -470,6 +589,14 @@ def build_ui_snapshot(
     now = date.today() if today is None else today
     loaded = catalog.load_catalog() if route_catalog is None else route_catalog
     ranked = catalog.rank_routes(loaded, include_fixtures=False, today=now)
+    grouped_routes = sorted(
+        ranked,
+        key=lambda spec: (
+            _PROVIDER_GROUP_ORDER.get(spec.provider, 99),
+            spec.provider if spec.provider not in _PROVIDER_GROUP_ORDER else "",
+        ),
+    )
+    first_audio_ms = _median_first_audio_ms_by_route()
 
     items: list[dict[str, Any]] = []
     setups = configured.get("setups") or {}
@@ -482,30 +609,48 @@ def build_ui_snapshot(
             spec = loaded.get(route_id)
             badge = _privacy_badge(spec, now) if spec is not None else "cloud"
             price = round(spec.estimate_usd(1000, today=now, use_standard_only=True), 5) if spec is not None else 0.0
-            items.append(
-                {
-                    "kind": "setup",
-                    "id": name,
-                    "label": name,
-                    "route": route_id,
-                    "badge": badge,
-                    "price_per_1k": price,
-                    "prep_backend": str(entry.get("prep_backend", "")).strip(),
-                }
-            )
-
-    for spec in ranked:
-        items.append(
-            {
-                "kind": "route",
-                "id": spec.route,
-                "label": spec.route,
-                "route": spec.route,
-                "badge": _privacy_badge(spec, now),
-                "price_per_1k": round(spec.estimate_usd(1000, today=now, use_standard_only=True), 5),
-                "prep_backend": "",
+            tier = _provider_group_meta(configured, spec)[2] if spec is not None else ("paid" if price > 0.0 else "free")
+            sub = _route_display_name(spec) if spec is not None else route_id
+            voice = str(entry.get("voice", "")).strip()
+            if voice:
+                sub = f"{sub}, {voice}"
+            item: dict[str, Any] = {
+                "kind": "setup",
+                "id": name,
+                "label": name,
+                "name": name,
+                "subtitle": sub,
+                "group": "Your setups",
+                "group_note": "saved",
+                "tier": tier,
+                "route": route_id,
+                "badge": badge,
+                "price_per_1k": price,
+                "prep_backend": str(entry.get("prep_backend", "")).strip(),
             }
-        )
+            if route_id in first_audio_ms:
+                item["first_audio_ms"] = first_audio_ms[route_id]
+            items.append(item)
+
+    for spec in grouped_routes:
+        group, group_note, tier = _provider_group_meta(configured, spec)
+        item = {
+            "kind": "route",
+            "id": spec.route,
+            "label": spec.route,
+            "name": _route_display_name(spec),
+            "subtitle": _route_subtitle(spec),
+            "group": group,
+            "group_note": group_note,
+            "tier": tier,
+            "route": spec.route,
+            "badge": _privacy_badge(spec, now),
+            "price_per_1k": round(spec.estimate_usd(1000, today=now, use_standard_only=True), 5),
+            "prep_backend": "",
+        }
+        if spec.route in first_audio_ms:
+            item["first_audio_ms"] = first_audio_ms[spec.route]
+        items.append(item)
 
     speech_cfg = configured.get("speech", {})
     routing_cfg = configured.get("routing", {})

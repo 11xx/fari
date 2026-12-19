@@ -1,6 +1,8 @@
 #ifndef FARI_GUI_PCM_STREAM_H
 #define FARI_GUI_PCM_STREAM_H
 
+#include "skin.h"
+
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -48,6 +50,9 @@ enum {
 };
 
 typedef struct player_appearance {
+    fari_skin_id skin;
+    bool accent_follows_skin;
+    bool radius_follows_skin;
     fari_theme_mode theme_mode;
     bool system_prefers_light;
     uint32_t accent_index;
@@ -100,6 +105,9 @@ bool player_appearance_set_theme_mode(player_appearance *cfg, fari_theme_mode mo
 bool player_appearance_set_system_light(player_appearance *cfg, bool prefers_light);
 uint32_t player_appearance_accent_swatch(uint32_t accent_index);
 bool player_appearance_apply_accent(player_appearance *cfg, uint32_t accent_index);
+/* Hands the accent back to the skin's own primary. */
+void player_appearance_follow_skin_accent(player_appearance *cfg);
+bool player_appearance_set_skin(player_appearance *cfg, fari_skin_id skin);
 uint32_t player_appearance_bg_with_opacity(const player_appearance *cfg);
 bool player_appearance_load(player_appearance *out);
 bool player_appearance_save(const player_appearance *cfg);

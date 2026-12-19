@@ -2,6 +2,7 @@
 #define FARI_GUI_UI_LAYOUT_H
 
 #include "pcm_stream.h"
+#include "skin.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -12,7 +13,11 @@ enum {
     FARI_DEFAULT_OUTPUT_W = 1920,
     FARI_DEFAULT_OUTPUT_H = 1080,
     FARI_MAX_CATALOG_ITEMS = 64,
-    FARI_MAX_DROPDOWN_VISIBLE = 6,
+    FARI_MAX_PICKER_GROUPS = 12,
+    FARI_MAX_PICKER_ENTRIES = FARI_MAX_CATALOG_ITEMS + FARI_MAX_PICKER_GROUPS,
+    FARI_PICKER_FILTER_BYTES = 64,
+    FARI_SHADOW_GUTTER = 12,
+    FARI_LEGEND_KEYS = 5,
     FARI_MAX_SAVED_OUTPUTS = 16,
 };
 
@@ -67,6 +72,8 @@ typedef enum fari_hit_kind {
     FARI_HIT_BTN_BACK_PLAYBACK,
     FARI_HIT_ROUTE_PICKER,
     FARI_HIT_ROUTE_ITEM,
+    FARI_HIT_PICKER_SEARCH,
+    FARI_HIT_PICKER_PANEL,
     FARI_HIT_PREP_TOGGLE,
     /* Playback controls */
     FARI_HIT_WAVEFORM,
@@ -74,11 +81,15 @@ typedef enum fari_hit_kind {
     FARI_HIT_BTN_SPEED_DEC,
     FARI_HIT_BTN_SPEED_RESET,
     FARI_HIT_BTN_SPEED_INC,
+    FARI_HIT_BTN_SPEED_CYCLE,
+    FARI_HIT_SEEK_BACK,
+    FARI_HIT_SEEK_FWD,
     FARI_HIT_BTN_REPLAY,
     FARI_HIT_BTN_COMPOSE,
     FARI_HIT_BTN_RETRY,
     FARI_HIT_BTN_BACK_COMPOSE,
     /* Customize controls */
+    FARI_HIT_SKIN,
     FARI_HIT_THEME_MODE,
     FARI_HIT_ACCENT,
     FARI_HIT_SLIDER_OPACITY,
@@ -137,8 +148,10 @@ typedef struct fari_hit_result {
     int32_t item_index;
 } fari_hit_result;
 
+/* Compose card, in card-local logical pixels. */
 typedef struct fari_compose_layout {
     fari_rect header;
+    fari_rect title;
     fari_rect btn_back_playback;
     fari_rect btn_customize;
     fari_rect btn_close;
@@ -149,23 +162,55 @@ typedef struct fari_compose_layout {
     fari_rect btn_speak;
     fari_rect btn_region;
     fari_rect btn_scroll;
-    fari_rect dropdown_panel;
-    fari_rect dropdown_items[FARI_MAX_DROPDOWN_VISIBLE];
-    uint32_t dropdown_visible_count;
 } fari_compose_layout;
 
+typedef enum fari_picker_entry_kind {
+    FARI_PICKER_GROUP = 0,
+    FARI_PICKER_ITEM = 1,
+} fari_picker_entry_kind;
+
+/* One row of the model picker list; y is relative to the top of the list content. */
+typedef struct fari_picker_entry {
+    uint8_t kind;
+    uint8_t first;   /* first group in the list (no separator above it) */
+    uint16_t index;  /* catalog index for items, first catalog index of the group for headers */
+    float y;
+    float h;
+} fari_picker_entry;
+
+typedef struct fari_picker_model {
+    fari_picker_entry entries[FARI_MAX_PICKER_ENTRIES];
+    size_t count;
+    size_t item_count;
+    float content_h;
+} fari_picker_model;
+
+/* Picker panel placed above (or below) the compose card, in card-local coordinates. */
+typedef struct fari_picker_layout {
+    bool above;
+    fari_rect panel;
+    fari_rect search;
+    fari_rect list;
+} fari_picker_layout;
+
 typedef struct fari_playback_layout {
-    fari_rect waveform;
+    fari_rect progress;     /* scrub target: meter, bar, waveform or ring */
     fari_rect time_label;
-    fari_rect btn_compose;
-    fari_rect btn_close;
+    fari_rect label;
+    fari_rect status;
+    fari_rect reading;
+    fari_rect art;
+    fari_rect tally;
     fari_rect btn_play_pause;
     fari_rect btn_speed;
     fari_rect btn_speed_dec;
     fari_rect btn_speed_mid;
     fari_rect btn_speed_inc;
     fari_rect btn_replay;
-    fari_rect route_badge;
+    fari_rect btn_compose;
+    fari_rect btn_close;
+    fari_rect legend;
+    fari_rect legend_keys[FARI_LEGEND_KEYS];
 } fari_playback_layout;
 
 typedef struct fari_job_layout {
@@ -179,15 +224,34 @@ typedef struct fari_job_layout {
 
 typedef struct fari_customize_layout {
     fari_rect header;
+    fari_rect title;
     fari_rect btn_back;
     fari_rect btn_close;
+    fari_rect skins[FARI_SKIN_COUNT];
     fari_rect theme_modes[FARI_THEME_MODE_COUNT];
-    fari_rect accents[FARI_ACCENT_COUNT];
+    fari_rect accents[FARI_ACCENT_COUNT + 1];
     fari_rect slider_opacity;
     fari_rect slider_scale;
     fari_rect slider_radius;
     fari_rect btn_reset_defaults;
+    float label_x;
 } fari_customize_layout;
+
+/* Everything hit testing needs about the visible overlay. */
+typedef struct fari_hit_ctx {
+    fari_ui_mode mode;
+    const fari_skin *skin;
+    float scale;
+    float width;
+    float height;
+    bool has_audio;
+    bool has_back;
+    fari_job_state job_state;
+    bool picker_open;
+    const fari_picker_layout *picker;
+    const fari_picker_model *model;
+    float picker_scroll;
+} fari_hit_ctx;
 
 typedef struct fari_route_item {
     bool is_setup;
@@ -196,6 +260,12 @@ typedef struct fari_route_item {
     char route[96];
     char badge[32];
     char prep_backend[32];
+    char name[64];
+    char subtitle[96];
+    char group[48];
+    char group_note[48];
+    char tier[16];
+    int32_t first_audio_ms; /* median from telemetry, -1 when unmeasured */
     double price_per_1k;
 } fari_route_item;
 
@@ -249,26 +319,35 @@ fari_geom fari_morph_target_geometry(fari_geom current, fari_ui_mode target_mode
 void fari_morph_start(fari_morph *m, fari_geom from, fari_geom to, uint64_t now_ms, bool reduced_motion);
 fari_geom fari_morph_sample(fari_morph *m, fari_ui_mode mode, uint64_t now_ms, uint32_t output_w, uint32_t output_h);
 
-/* Layout calculation & hit testing */
+/* Layout calculation & hit testing; S is the appearance scale. */
 bool fari_rect_contains(fari_rect r, float x, float y);
-fari_compose_layout fari_layout_compose(float width, float height, bool has_audio, bool dropdown_open,
-                                        size_t route_count);
-fari_playback_layout fari_layout_playback(float width, float height);
-fari_job_layout fari_layout_job_status(float width, float height, bool show_retry);
-fari_customize_layout fari_layout_customize(float width, float height, bool has_back);
+fari_compose_layout fari_layout_compose(const fari_skin *skin, float s, float width, float height, bool has_audio);
+void fari_picker_build(const fari_route_catalog *cat, const char *filter, const fari_skin *skin, float s,
+                       fari_picker_model *out);
+/* Places the picker beside a compose card of CARD_W x CARD_H, preferring the side with room for its content. */
+fari_picker_layout fari_layout_picker(const fari_skin *skin, float s, float card_w, float card_h, float content_h,
+                                      float room_above, float room_below);
+/* Entry under list-relative y (scrolled), or -1. */
+int32_t fari_picker_entry_at(const fari_picker_model *model, float list_y);
+fari_playback_layout fari_layout_playback(const fari_skin *skin, float s, float width, float height);
+fari_job_layout fari_layout_job_status(const fari_skin *skin, float s, float width, float height, bool show_retry);
+fari_customize_layout fari_layout_customize(const fari_skin *skin, float s, float width, float height, bool has_back);
+/* Preferred playback pill size for SKIN at scale S. */
+void fari_playback_size(const fari_skin *skin, float s, uint32_t *w, uint32_t *h);
 
-fari_hit_result fari_hit_test(fari_ui_mode mode, float width, float height, float px, float py, bool has_audio,
-                              bool dropdown_open, size_t route_count, bool has_back);
-fari_hit_result fari_hit_test_job(fari_job_state job_state, float width, float height, float px, float py);
+fari_hit_result fari_hit_test(const fari_hit_ctx *ctx, float px, float py);
 fari_cursor_hint fari_cursor_for_hit(fari_hit_kind kind, bool dragging);
 float fari_slider_value_from_x(fari_rect track, float px, float min_val, float max_val);
 double fari_speed_clamp(double speed);
 double fari_speed_step(double speed, int delta_tenths);
+/* Next preset in the 1.0, 1.25, 1.5, 2.0, 0.75 speed cycle. */
+double fari_speed_cycle(double speed);
 
 /* Status channel NDJSON line parser */
 bool fari_status_parse_line(const char *line, fari_status_event *out);
 
 /* Catalog snapshot parsing (supports fari open --snapshot JSON and fari models --json) */
+void fari_catalog_fill_display(fari_route_item *item);
 void fari_catalog_init_fallback(fari_route_catalog *cat);
 bool fari_catalog_parse_json(const char *json, fari_route_catalog *out);
 bool fari_catalog_load_file(const char *path, fari_route_catalog *out);
