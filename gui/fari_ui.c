@@ -385,6 +385,9 @@ typedef struct player_app {
     double press_y;
     double pointer_x;
     double pointer_y;
+    bool pointer_inside;
+    double pointer_gx; /* last pointer position in output-logical pixels */
+    double pointer_gy;
     double grab_local_x;
     double grab_local_y;
     bool drag_dirty;
@@ -1076,7 +1079,10 @@ static float effective_card_radius(const player_app *app, float h, bool is_pill)
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     float rad = app->theme.radius_follows_skin ? (is_pill ? m.pill_radius : m.card_radius) : app->theme.corner_radius;
     if (rad < 0.0f) {
-        return h * 0.5f;
+        /* A capsule takes its rounding from the height it is heading to, so a card shrinking into
+         * the pill keeps its corners instead of ballooning into an ellipse. */
+        float settle_h = (app->morph.active && app->morph.to.height > 0U) ? (float)app->morph.to.height : h;
+        return fminf(h, settle_h) * 0.5f;
     }
     float cap = h * 0.5f;
     return (rad > cap) ? cap : rad;
@@ -1193,8 +1199,10 @@ static void picker_rebuild(player_app *app, bool snap_to_selected) {
     float room_below = fminf(
         max_picker_h,
         fmaxf(0.0f, (float)((int32_t)app->output_h - FARI_VIEWPORT_MARGIN - (app->geom.margin_top + (int32_t)app->geom.height))));
+    fari_compose_layout cl = fari_layout_compose(app->skin, app->ui_scale, (float)app->geom.width,
+                                                 (float)app->geom.height, app->has_audio);
     app->picker_layout = fari_layout_picker(app->skin, app->ui_scale, (float)app->geom.width, (float)app->geom.height,
-                                            app->picker_model.content_h, room_above, room_below);
+                                            app->picker_model.content_h, room_above, room_below, cl.route_picker);
 
     size_t first_item = app->picker_model.count;
     size_t sel_entry = app->picker_model.count;
@@ -1436,6 +1444,33 @@ static void apply_surface_geometry(player_app *app, bool commit_now) {
     (void)ush_layer_flush(app->layer);
 }
 
+/* A pointer gesture that takes over the geometry lands any running morph on its target first, so
+ * the overlay never stays at an intermediate size. */
+static void finish_morph(player_app *app) {
+    if (!app->morph.active) {
+        return;
+    }
+    refresh_output_metrics(app);
+    app->geom = fari_morph_sample(&app->morph, app->mode, app->morph.start_ms + (uint64_t)app->morph.duration_ms,
+                                  app->output_w, app->output_h);
+    app->morph.active = false;
+    apply_surface_geometry(app, true);
+    app->needs_redraw = true;
+}
+
+/* Origin of the surface as the compositor presents it, in output-logical pixels. Pointer events
+ * are surface-local, so adding this gives positions that stay put while the surface resizes. */
+static void presented_origin(const player_app *app, double *ox, double *oy) {
+    ush_layer_geometry g = {0};
+    if (app->surface != NULL && ush_layer_surface_applied_geometry(app->surface, &g)) {
+        *ox = (double)g.margins.left;
+        *oy = (double)g.margins.top;
+        return;
+    }
+    *ox = (double)app->surface_left;
+    *oy = (double)app->surface_top;
+}
+
 static void apply_surface_keyboard_mode(player_app *app) {
     if (app->surface == NULL) {
         return;
@@ -1489,8 +1524,15 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
         tw = (app->saved_compose_w > 0U) ? app->saved_compose_w : def_w;
         th = compose_desired_height(app, tw, (app->saved_compose_h > 0U) ? app->saved_compose_h : def_h);
     } else if (next_mode == FARI_MODE_CUSTOMIZE) {
-        tw = app->saved_customize_w;
-        th = app->saved_customize_h;
+        /* Customize opens at the size of the card it came from, so the card keeps its shape. */
+        if (old_mode == FARI_MODE_COMPOSE || old_mode == FARI_MODE_NOWPLAYING) {
+            fari_geom from = app->morph.active ? app->morph.to : app->geom;
+            tw = from.width;
+            th = from.height;
+        } else {
+            tw = app->saved_customize_w;
+            th = app->saved_customize_h;
+        }
     } else if (next_mode == FARI_MODE_NOWPLAYING) {
         tw = app->saved_nowplaying_w;
         th = app->saved_nowplaying_h;
@@ -3201,9 +3243,43 @@ static void end_drag_safety(player_app *app) {
     update_cursor_shape(app, USH_LAYER_CURSOR_DEFAULT);
 }
 
+static fari_cursor_hint cursor_hint_for_hit(player_app *app, fari_hit_kind kind) {
+    if (kind == FARI_HIT_PREP_TOGGLE && active_prep_backend(app) == NULL) {
+        return FARI_CURSOR_DEFAULT;
+    }
+    return fari_cursor_for_hit(kind, false);
+}
+
+/* Re-resolves hover and cursor for a pointer that stayed still while the card changed shape
+ * under it, since the compositor sends no motion for that. */
+static void refresh_hover_at_pointer(player_app *app) {
+    if (!app->pointer_inside || app->active_action != ACTION_NONE || app->surface == NULL) {
+        return;
+    }
+    ush_layer_geometry g = {0};
+    (void)ush_layer_surface_pending_geometry(app->surface, &g);
+    float px = (float)(app->pointer_gx - (double)g.margins.left) - app->card_ox;
+    float py = (float)(app->pointer_gy - (double)g.margins.top) - app->card_oy;
+    sync_skin_state(app);
+    fari_hit_result hit = hit_test_app(app, (float)app->geom.width, (float)app->geom.height, px, py);
+    if (hit.kind != app->hover_hit.kind || hit.item_index != app->hover_hit.item_index) {
+        app->hover_hit = hit;
+        app->needs_redraw = true;
+    }
+    update_cursor_shape(app, to_layer_cursor(cursor_hint_for_hit(app, hit.kind)));
+}
+
 static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *ev) {
     player_app *app = user_data;
+    if (ev->kind != USH_LAYER_POINTER_LEAVE) {
+        double ox = 0.0;
+        double oy = 0.0;
+        presented_origin(app, &ox, &oy);
+        app->pointer_gx = ev->x + ox;
+        app->pointer_gy = ev->y + oy;
+    }
     if (ev->kind == USH_LAYER_POINTER_ENTER) {
+        app->pointer_inside = true;
         app->pointer_enter_serial = ev->serial;
         app->pointer_x = ev->x;
         app->pointer_y = ev->y;
@@ -3214,6 +3290,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             end_drag_safety(app);
         }
     } else if (ev->kind == USH_LAYER_POINTER_LEAVE) {
+        app->pointer_inside = false;
         app->hover_hit = (fari_hit_result){.kind = FARI_HIT_NONE, .item_index = -1};
         app->needs_redraw = true;
         return;
@@ -3268,12 +3345,17 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
         return;
     }
 
-    if (ev->kind == USH_LAYER_POINTER_MOTION) {
+    if (ev->kind == USH_LAYER_POINTER_MOTION || ev->kind == USH_LAYER_POINTER_ENTER) {
         if (app->active_action == ACTION_PENDING_CLICK_OR_DRAG) {
-            if (fari_drag_exceeds_threshold(app->press_x, app->press_y, ev->x, ev->y)) {
+            double ox = 0.0;
+            double oy = 0.0;
+            presented_origin(app, &ox, &oy);
+            if (fari_drag_exceeds_threshold(app->press_x, app->press_y, ev->x + ox, ev->y + oy)) {
+                finish_morph(app);
                 app->active_action = ACTION_DRAG_SURFACE;
+                app->grab_local_x = app->press_x - ox;
+                app->grab_local_y = app->press_y - oy;
                 app->drag_dirty = true;
-                app->morph.active = false;
                 update_cursor_shape(app, USH_LAYER_CURSOR_GRABBING);
             }
             return;
@@ -3336,11 +3418,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             app->hover_hit = hit;
             app->needs_redraw = true;
         }
-        fari_cursor_hint cur_hint =
-            (hit.kind == FARI_HIT_PREP_TOGGLE && active_prep_backend(app) == NULL)
-                ? FARI_CURSOR_DEFAULT
-                : fari_cursor_for_hit(hit.kind, false);
-        update_cursor_shape(app, to_layer_cursor(cur_hint));
+        update_cursor_shape(app, to_layer_cursor(cursor_hint_for_hit(app, hit.kind)));
         return;
     }
 
@@ -3389,7 +3467,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 }
             }
             fari_hit_result hit = hit_test_app(app, w, h, px, py);
-            update_cursor_shape(app, to_layer_cursor(fari_cursor_for_hit(hit.kind, false)));
+            update_cursor_shape(app, to_layer_cursor(cursor_hint_for_hit(app, hit.kind)));
             if (prev_act != ACTION_DRAG_SURFACE) {
                 app->needs_redraw = true;
             }
@@ -3413,11 +3491,11 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
 
         switch (hit.kind) {
         case FARI_HIT_DRAG:
+            finish_morph(app);
             app->active_action = ACTION_DRAG_SURFACE;
             app->grab_local_x = ev->x;
             app->grab_local_y = ev->y;
             app->drag_dirty = false;
-            app->morph.active = false;
             update_cursor_shape(app, USH_LAYER_CURSOR_GRABBING);
             break;
         case FARI_HIT_RESIZE_RIGHT:
@@ -3426,11 +3504,11 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             app->active_action = (hit.kind == FARI_HIT_RESIZE_RIGHT)
                                      ? ACTION_RESIZE_RIGHT
                                      : ((hit.kind == FARI_HIT_RESIZE_BOTTOM) ? ACTION_RESIZE_BOTTOM : ACTION_RESIZE_CORNER);
+            finish_morph(app);
             app->resize_start_w = app->geom.width;
             app->resize_start_h = app->geom.height;
             app->resize_start_x = ev->x;
             app->resize_start_y = ev->y;
-            app->morph.active = false;
             break;
         case FARI_HIT_TEXT_AREA:
             if (app->editor != NULL) {
@@ -3514,15 +3592,19 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
         case FARI_HIT_BTN_NEW:
             morph_to_mode(app, FARI_MODE_COMPOSE);
             break;
-        case FARI_HIT_TITLE:
+        case FARI_HIT_TITLE: {
+            double ox = 0.0;
+            double oy = 0.0;
+            presented_origin(app, &ox, &oy);
             app->active_action = ACTION_PENDING_CLICK_OR_DRAG;
             app->pending_click_hit = hit;
-            app->press_x = ev->x;
-            app->press_y = ev->y;
+            app->press_x = ev->x + ox;
+            app->press_y = ev->y + oy;
             app->grab_local_x = ev->x;
             app->grab_local_y = ev->y;
             app->drag_dirty = false;
             break;
+        }
         case FARI_HIT_BTN_RETRY:
             submit_compose_speak(app);
             break;
@@ -6328,9 +6410,6 @@ static bool surface_needs_geometry_sync(player_app *app) {
     if (app->surface == NULL || !ush_layer_surface_is_configured(app->surface)) {
         return false;
     }
-    if (ush_layer_surface_geometry_pending(app->surface)) {
-        return false;
-    }
     if (app->active_action == ACTION_NONE) {
         uint32_t prev_ow = app->output_w;
         uint32_t prev_oh = app->output_h;
@@ -6340,15 +6419,15 @@ static bool surface_needs_geometry_sync(player_app *app) {
             restore_ui_state_for_output(app);
             apply_surface_geometry(app, true);
             app->needs_redraw = true;
-            return !ush_layer_surface_geometry_pending(app->surface);
+            return true;
         }
     }
     uint32_t scale = ush_layer_surface_scale_num(app->surface);
-    ush_layer_geometry applied = {0};
-    (void)ush_layer_surface_applied_geometry(app->surface, &applied);
-    uint32_t log_w = (applied.width > 0U) ? applied.width : app->geom.width;
-    uint32_t log_h = (applied.height > 0U) ? applied.height : app->geom.height;
-    return app->cpu_target == NULL || ush_layer_cpu_target_is_shed(app->cpu_target) || scale != app->drawn_scale ||
+    ush_layer_geometry next = {0};
+    (void)ush_layer_surface_pending_geometry(app->surface, &next);
+    uint32_t log_w = (next.width > 0U) ? next.width : app->geom.width;
+    uint32_t log_h = (next.height > 0U) ? next.height : app->geom.height;
+    return ush_layer_surface_geometry_pending(app->surface) || app->cpu_target == NULL || ush_layer_cpu_target_is_shed(app->cpu_target) || scale != app->drawn_scale ||
            log_w != app->drawn_w || log_h != app->drawn_h;
 }
 
@@ -6396,31 +6475,21 @@ static void draw_overlay_frame(player_app *app) {
     if (app->surface == NULL || !ush_layer_surface_is_configured(app->surface)) {
         return;
     }
-    if (ush_layer_surface_geometry_pending(app->surface)) {
-        return;
-    }
-
     if (app->has_audio && (app->seek_pending || app->mpv_seeking || (!app->paused && !app->eof_reached))) {
         refresh_mpv_state(app);
     }
 
-    ush_layer_geometry applied = {0};
-    (void)ush_layer_surface_applied_geometry(app->surface, &applied);
-
-    /* Advance eased morph only once the previously configured morph frame has been presented. */
-    bool awaiting_morph_present = (applied.width != app->drawn_w || applied.height != app->drawn_h);
-    if (app->morph.active && !awaiting_morph_present) {
+    if (app->morph.active) {
         refresh_output_metrics(app);
         fari_geom sampled = fari_morph_sample(&app->morph, app->mode, mono_ms(), app->output_w, app->output_h);
+        bool morph_landed = !app->morph.active;
         if (sampled.margin_left != app->geom.margin_left || sampled.margin_top != app->geom.margin_top ||
             sampled.width != app->geom.width || sampled.height != app->geom.height) {
             app->geom = sampled;
             apply_surface_geometry(app, true);
-            if (ush_layer_surface_geometry_pending(app->surface)) {
-                app->needs_redraw = true;
-                return;
-            }
-            (void)ush_layer_surface_applied_geometry(app->surface, &applied);
+        }
+        if (morph_landed) {
+            refresh_hover_at_pointer(app);
         }
         app->needs_redraw = true;
     }
@@ -6430,9 +6499,12 @@ static void draw_overlay_frame(player_app *app) {
         return;
     }
 
+    /* This draw presents the pending geometry: the buffer size and the card offset both come from it. */
+    ush_layer_geometry next = {0};
+    (void)ush_layer_surface_pending_geometry(app->surface, &next);
     uint32_t scale = ush_layer_surface_scale_num(app->surface);
-    uint32_t log_w = (applied.width > 0U) ? applied.width : app->geom.width;
-    uint32_t log_h = (applied.height > 0U) ? applied.height : app->geom.height;
+    uint32_t log_w = (next.width > 0U) ? next.width : app->geom.width;
+    uint32_t log_h = (next.height > 0U) ? next.height : app->geom.height;
 
     uint32_t target_pw_u = ush_layer_scale_pixels(log_w, scale);
     uint32_t target_ph_u = ush_layer_scale_pixels(log_h, scale);
@@ -6459,9 +6531,8 @@ static void draw_overlay_frame(player_app *app) {
     }
     app->text_scale = snapped_ts;
 
-    /* Derive the card origin and dimensions for the applied geometry so content never pairs with a stale size. */
-    float draw_ox = (float)(app->geom.margin_left - applied.margins.left);
-    float draw_oy = (float)(app->geom.margin_top - applied.margins.top);
+    float draw_ox = (float)(app->geom.margin_left - next.margins.left);
+    float draw_oy = (float)(app->geom.margin_top - next.margins.top);
     float w = (float)app->geom.width;
     float h = (float)app->geom.height;
     if (draw_ox < 0.0f) {
@@ -7127,18 +7198,15 @@ int main(int argc, char **argv) {
         }
 
         bool frame_busy = (app.surface != NULL && ush_layer_surface_frame_pending(app.surface));
-        bool geom_pending = (app.surface != NULL && ush_layer_surface_geometry_pending(app.surface));
         bool animating = overlay_is_animating(&app);
         bool want_draw =
-            app.mapped && !geom_pending &&
+            app.mapped &&
             (app.needs_redraw || animating || surface_needs_geometry_sync(&app) || playback_visual_changed(&app));
 
         int timeout_ms = -1;
         if (app.mapped) {
             if ((want_draw || app.drag_dirty) && !frame_busy) {
                 timeout_ms = 0;
-            } else if (geom_pending) {
-                timeout_ms = 100;
             } else if (frame_busy) {
                 /* Wait on the compositor's wl_surface frame callback; 250 ms guards against occlusion stalls. */
                 timeout_ms = 250;
@@ -7236,24 +7304,23 @@ int main(int argc, char **argv) {
         }
 
         frame_busy = (app.surface != NULL && ush_layer_surface_frame_pending(app.surface));
-        geom_pending = (app.surface != NULL && ush_layer_surface_geometry_pending(app.surface));
         if (frame_busy) {
             uint64_t now_f = mono_ms();
-            if (!geom_pending && app.morph.active && now_f >= app.morph.start_ms + (uint64_t)app.morph.duration_ms) {
+            if (app.morph.active && now_f >= app.morph.start_ms + (uint64_t)app.morph.duration_ms) {
                 refresh_output_metrics(&app);
                 app.geom = fari_morph_sample(&app.morph, app.mode, now_f, app.output_w, app.output_h);
                 apply_surface_geometry(&app, true);
-                geom_pending = ush_layer_surface_geometry_pending(app.surface);
+                refresh_hover_at_pointer(&app);
                 app.needs_redraw = true;
             }
-            if (app.needs_redraw && !geom_pending && app.frame_req_ms > 0U && now_f >= app.frame_req_ms + 200U) {
+            if (app.needs_redraw && app.frame_req_ms > 0U && now_f >= app.frame_req_ms + 200U) {
                 /* Compositor throttled frame callbacks (e.g. DPMS off / occluded); allow explicit redraws to commit. */
                 ush_layer_surface_cancel_frame(app.surface);
                 app.frame_req_ms = 0U;
                 frame_busy = false;
             }
         }
-        if (app.layer != NULL && app.mapped && !frame_busy && !geom_pending &&
+        if (app.layer != NULL && app.mapped && !frame_busy &&
             (app.needs_redraw || overlay_is_animating(&app) || surface_needs_geometry_sync(&app) ||
              playback_visual_changed(&app))) {
             draw_overlay_frame(&app);

@@ -122,13 +122,13 @@ static void test_viewport_clamping_and_taste_bounds(void) {
     assert(comp_over.margin_left == FARI_VIEWPORT_MARGIN);
     assert(comp_over.margin_top == FARI_VIEWPORT_MARGIN);
 
-    /* 3. Customize bounds on 1000x800: <= min(460, 55%)=460 x <= min(380, 55%)=380 */
+    /* 3. Customize bounds on 1000x800 match the expanded player: <= min(760, 65%)=650 x <= min(640, 70%)=560 */
     fari_geom cust_over = fari_clamp_geometry(FARI_MODE_CUSTOMIZE,
                                               (fari_geom){.margin_left = 9999, .margin_top = 9999, .width = 900U, .height = 900U},
                                               1000U, 800U);
-    assert(cust_over.width == 460U && cust_over.height == 380U);
-    assert(cust_over.margin_left == 1000 - 460 - FARI_VIEWPORT_MARGIN);
-    assert(cust_over.margin_top == 800 - 380 - FARI_VIEWPORT_MARGIN);
+    assert(cust_over.width == 650U && cust_over.height == 560U);
+    assert(cust_over.margin_left == 1000 - 650 - FARI_VIEWPORT_MARGIN);
+    assert(cust_over.margin_top == 800 - 560 - FARI_VIEWPORT_MARGIN);
 
     /* 4. Tiny 400x300 monitor: overlay and margins NEVER escape monitor */
     fari_geom tiny_comp = fari_clamp_geometry(FARI_MODE_COMPOSE,
@@ -145,7 +145,7 @@ static void test_viewport_clamping_and_taste_bounds(void) {
     fari_geom tiny_cust = fari_clamp_geometry(FARI_MODE_CUSTOMIZE,
                                               (fari_geom){.margin_left = -100, .margin_top = 999, .width = 500U, .height = 500U},
                                               400U, 300U);
-    assert(tiny_cust.width == 220U && tiny_cust.height == 165U);
+    assert(tiny_cust.width == 260U && tiny_cust.height == 210U);
     assert(tiny_cust.margin_left == FARI_VIEWPORT_MARGIN);
     assert((uint32_t)tiny_cust.margin_top + tiny_cust.height == 300U - FARI_VIEWPORT_MARGIN);
 
@@ -285,8 +285,21 @@ static void test_hit_testing_and_cursor_routing(void) {
     fari_picker_build(&pcat, "", studio, 1.0f, &pmodel);
     assert(pmodel.item_count == 3U);
     assert(pmodel.count == 6U); /* 3 group headers + 3 items */
-    fari_picker_layout playout = fari_layout_picker(studio, 1.0f, 460.0f, 240.0f, pmodel.content_h, 600.0f, 60.0f);
-    assert(playout.above);
+    /* A tall card holds the dropdown above the chip, inside the card. */
+    fari_compose_layout tall = fari_layout_compose(studio, 1.0f, 460.0f, 420.0f, false);
+    fari_picker_layout inside =
+        fari_layout_picker(studio, 1.0f, 460.0f, 420.0f, pmodel.content_h, 600.0f, 60.0f, tall.route_picker);
+    assert(inside.inside && inside.above);
+    assert(inside.panel.y >= 0.0f && inside.panel.y + inside.panel.h <= tall.route_picker.y);
+    assert(inside.panel.x == tall.route_picker.x);
+    /* A short card has no room for it, so it opens outside the card. */
+    fari_compose_layout shortl = fari_layout_compose(studio, 1.0f, 460.0f, 150.0f, false);
+    fari_picker_layout outside =
+        fari_layout_picker(studio, 1.0f, 460.0f, 150.0f, pmodel.content_h, 600.0f, 60.0f, shortl.route_picker);
+    assert(!outside.inside);
+    fari_picker_layout playout = fari_layout_picker(studio, 1.0f, 460.0f, 240.0f, pmodel.content_h, 600.0f, 60.0f,
+                                                    (fari_rect){0.0f, 0.0f, 0.0f, 0.0f});
+    assert(playout.above && !playout.inside);
     assert(playout.panel.y < 0.0f);
 
     ctx.picker_open = true;

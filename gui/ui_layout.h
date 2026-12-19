@@ -201,6 +201,7 @@ typedef struct fari_picker_model {
 /* Picker panel placed above (or below) the compose card, in card-local coordinates. */
 typedef struct fari_picker_layout {
     bool above;
+    bool inside; /* panel lies within the card, so opening it leaves the surface size alone */
     fari_rect panel;
     fari_rect search;
     fari_rect list;
@@ -361,8 +362,10 @@ fari_compose_layout fari_layout_compose(const fari_skin *skin, float s, float wi
 void fari_picker_build(const fari_route_catalog *cat, const char *filter, const fari_skin *skin, float s,
                        fari_picker_model *out);
 /* Places the picker beside a compose card of CARD_W x CARD_H, preferring the side with room for its content. */
+/* Dropdown for the model chip ANCHOR. It opens over the card above the chip when a comfortable
+ * list fits there; otherwise it spans the card width outside it, above or below by ROOM_*. */
 fari_picker_layout fari_layout_picker(const fari_skin *skin, float s, float card_w, float card_h, float content_h,
-                                      float room_above, float room_below);
+                                      float room_above, float room_below, fari_rect anchor);
 /* Entry under list-relative y (scrolled), or -1. */
 int32_t fari_picker_entry_at(const fari_picker_model *model, float list_y);
 fari_playback_layout fari_layout_playback(const fari_skin *skin, float s, float width, float height);

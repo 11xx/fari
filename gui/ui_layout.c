@@ -141,12 +141,12 @@ fari_size_bounds fari_mode_bounds(fari_ui_mode mode, uint32_t output_w, uint32_t
         break;
     }
     case FARI_MODE_CUSTOMIZE: {
-        uint32_t cap_w = (uint32_t)((double)output_w * 0.55);
-        uint32_t cap_h = (uint32_t)((double)output_h * 0.55);
+        uint32_t cap_w = (uint32_t)((double)output_w * 0.65);
+        uint32_t cap_h = (uint32_t)((double)output_h * 0.70);
         b.min_w = 340U;
         b.min_h = 240U;
-        b.max_w = u32_min(460U, u32_max(1U, cap_w));
-        b.max_h = u32_min(380U, u32_max(1U, cap_h));
+        b.max_w = u32_min(760U, u32_max(1U, cap_w));
+        b.max_h = u32_min(640U, u32_max(1U, cap_h));
         b.default_w = 400U;
         b.default_h = 300U;
         break;
@@ -535,23 +535,38 @@ void fari_picker_build(const fari_route_catalog *cat, const char *filter, const 
 }
 
 fari_picker_layout fari_layout_picker(const fari_skin *skin, float s, float card_w, float card_h, float content_h,
-                                      float room_above, float room_below) {
+                                      float room_above, float room_below, fari_rect anchor) {
     skin = skin_or_default(skin);
     fari_skin_metrics m = metrics_for(skin, s);
     fari_picker_layout L = {0};
     float chrome = 2.0f * m.menu_pad + m.search_h + m.search_gap;
     float desired = chrome + fmaxf(content_h, m.row_h);
     float min_h = chrome + fminf(desired - chrome, 2.0f * m.row_h);
-    room_above -= m.menu_gap;
-    room_below -= m.menu_gap;
-    L.above = (room_above >= desired) || (room_above >= room_below) || (room_above >= min_h && room_below < min_h);
-    float room = L.above ? room_above : room_below;
-    float panel_h = fmaxf(fminf(desired, room), fminf(min_h, fmaxf(room, chrome)));
-    float y = L.above ? -(m.menu_gap + panel_h) : (card_h + m.menu_gap);
-    L.panel = (fari_rect){0.0f, y, card_w, panel_h};
-    L.search = (fari_rect){m.menu_pad, y + m.menu_pad, fmaxf(20.0f, card_w - 2.0f * m.menu_pad), m.search_h};
+    float comfy = chrome + fminf(desired - chrome, 3.0f * m.row_h);
+    float inside_room = anchor.y - m.menu_gap - m.pad_top;
+    float x = 0.0f;
+    float w = card_w;
+    float y = 0.0f;
+    float panel_h = 0.0f;
+    if (anchor.w > 0.0f && anchor.h > 0.0f && inside_room >= comfy) {
+        L.above = true;
+        L.inside = true;
+        panel_h = fminf(desired, inside_room);
+        y = anchor.y - m.menu_gap - panel_h;
+        x = anchor.x;
+        w = fmaxf(anchor.w, card_w - 2.0f * anchor.x);
+    } else {
+        room_above -= m.menu_gap;
+        room_below -= m.menu_gap;
+        L.above = (room_above >= desired) || (room_above >= room_below) || (room_above >= min_h && room_below < min_h);
+        float room = L.above ? room_above : room_below;
+        panel_h = fmaxf(fminf(desired, room), fminf(min_h, fmaxf(room, chrome)));
+        y = L.above ? -(m.menu_gap + panel_h) : (card_h + m.menu_gap);
+    }
+    L.panel = (fari_rect){x, y, w, panel_h};
+    L.search = (fari_rect){x + m.menu_pad, y + m.menu_pad, fmaxf(20.0f, w - 2.0f * m.menu_pad), m.search_h};
     float list_y = L.search.y + m.search_h + m.search_gap;
-    L.list = (fari_rect){m.menu_pad, list_y, L.search.w, fmaxf(0.0f, y + panel_h - m.menu_pad - list_y)};
+    L.list = (fari_rect){x + m.menu_pad, list_y, L.search.w, fmaxf(0.0f, y + panel_h - m.menu_pad - list_y)};
     return L;
 }
 
