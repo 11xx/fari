@@ -601,18 +601,32 @@ static void test_live_libmpv_fari_ui_ipc_roundtrip(void) {
     unlink(sock_path);
 
     int pipefd[2];
+    int statusfd[2];
     assert(pipe(pipefd) == 0);
+    assert(pipe(statusfd) == 0);
+    char sfd_str[16];
+    snprintf(sfd_str, sizeof sfd_str, "%d", statusfd[0]);
     pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
         dup2(pipefd[0], STDIN_FILENO);
         close(pipefd[0]);
         close(pipefd[1]);
+        close(statusfd[1]);
         execl(bin, bin, "--mode", "playback", "--no-window", "--audio-device", "null", "--linger", "10",
-              "--control-socket", sock_path, "--route", "fixture:tone", (char *)NULL);
+              "--control-socket", sock_path, "--route", "fixture:tone", "--status-fd", sfd_str, (char *)NULL);
         _exit(127);
     }
     close(pipefd[0]);
+    close(statusfd[0]);
+
+    /* Emit a text event with a prep title and an ignored lifecycle event over the standalone status pipe. */
+    const char *st_lines =
+        "{\"event\":\"text\",\"index\":1,\"start_sample\":0,\"sample_rate\":24000,"
+        "\"text\":\"Hello standalone spoken text.\",\"title\":\"Prep Headline\"}\n"
+        "{\"event\":\"failed\",\"error_class\":\"Ignored\",\"message\":\"must not disturb standalone\"}\n";
+    assert(write(statusfd[1], st_lines, strlen(st_lines)) == (ssize_t)strlen(st_lines));
+    close(statusfd[1]);
 
     /* Write FARIPCM1 header + 1.0s of 24 kHz PCM + clean EOF frame. */
     uint8_t hdr[20] = {0};
@@ -648,6 +662,19 @@ static void test_live_libmpv_fari_ui_ipc_roundtrip(void) {
     assert(ready);
     assert(strstr(resp, "\"ok\": true") != NULL);
     assert(strstr(resp, "\"mode\": \"playback\"") != NULL);
+    /* Wait briefly for the standalone status pipe to be drained. */
+    bool got_spoken = false;
+    for (int i = 0; i < 50; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"spoken_chars\": 29") != NULL) {
+            got_spoken = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(got_spoken);
+    assert(strstr(resp, "\"title\": \"Prep Headline\"") != NULL);
+    assert(strstr(resp, "\"job_state\": \"idle\"") != NULL);
 
     assert(send_ipc(sock_path, "{\"verb\": \"pause\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"paused\": true") != NULL);

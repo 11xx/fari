@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Protocol
 
 from . import playback as playback_mod
+from . import status as status_mod
 from .protocol import CHANNELS, SAMPLE_RATE, SAMPLE_WIDTH
 
 
@@ -129,6 +130,8 @@ def fari_ui_command(
     setup: str,
     linger: float | None,
     catalog_json: Path | None = None,
+    status_fd: int | None = None,
+    audio_device: str | None = None,
 ) -> list[str]:
     exe = playback_mod.fari_ui_binary()
     if not exe:
@@ -146,6 +149,11 @@ def fari_ui_command(
         cmd.extend(["--setup", setup])
     if catalog_json is not None:
         cmd.extend(["--catalog-json", str(catalog_json)])
+    if status_fd is not None:
+        cmd.extend(["--status-fd", str(status_fd)])
+    dev = audio_device or os.environ.get("FARI_UI_AUDIO_DEVICE", "").strip()
+    if dev:
+        cmd.extend(["--audio-device", dev])
     if window:
         cmd.append("--overlay")
     else:
@@ -254,6 +262,7 @@ class Player:
         self.timeline_path = timeline_path
         self.control_socket: Path | None = None
         self.framed_pcm = False
+        self.status_emitter: status_mod.StatusEmitter | None = None
 
         kind, _ = playback_mod.resolve_player_kind(command, window=window)
         self.player_kind = kind
@@ -270,11 +279,18 @@ class Player:
             )
             self.control_socket.unlink(missing_ok=True)
 
+        status_r: int | None = None
+        status_w: int | None = None
+        pass_fds: tuple[int, ...] = ()
+
         if kind == "custom":
             self.command = shlex_split(command)
         elif kind == "fari-ui":
             assert self.control_socket is not None
             self.framed_pcm = True
+            status_r, status_w = os.pipe()
+            os.set_inheritable(status_r, True)
+            pass_fds = (status_r,)
             self.command = fari_ui_command(
                 window=window,
                 speed=speed,
@@ -284,6 +300,7 @@ class Player:
                 setup=setup,
                 linger=linger,
                 catalog_json=catalog_json,
+                status_fd=status_r,
             )
         else:
             self.command = default_player(
@@ -295,11 +312,29 @@ class Player:
                 ipc_socket=self.control_socket,
             )
 
-        self.process = subprocess.Popen(
-            self.command,
-            stdin=subprocess.PIPE,
-            start_new_session=should_linger,
-        )
+        try:
+            self.process = subprocess.Popen(
+                self.command,
+                stdin=subprocess.PIPE,
+                start_new_session=should_linger,
+                pass_fds=pass_fds,
+            )
+        except Exception:
+            if status_w is not None:
+                try:
+                    os.close(status_w)
+                except OSError:
+                    pass
+            raise
+        finally:
+            if status_r is not None:
+                try:
+                    os.close(status_r)
+                except OSError:
+                    pass
+
+        if status_w is not None:
+            self.status_emitter = status_mod.StatusEmitter.from_fd(status_w, close_fd=True)
         self.stopped = False
         self._eof_sent = False
 
@@ -340,6 +375,8 @@ class Player:
             self._write_raw(chunk)
 
     def close(self) -> None:
+        if self.status_emitter is not None:
+            self.status_emitter.close()
         stdin = self.process.stdin
         if stdin is not None and not stdin.closed:
             try:

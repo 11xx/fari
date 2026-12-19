@@ -627,3 +627,67 @@ def test_supervised_fari_ui_fixture_and_refusal_roundtrip(runtime, tmp_path):
         if proc.poll() is None:
             proc.terminate()
             proc.wait(timeout=3)
+
+
+def test_standalone_fari_ui_player_receives_spoken_text_and_title(runtime, tmp_path, monkeypatch):
+    import threading
+    from fari import config as configlib
+    from fari import playback as playback_mod
+
+    repo_root = Path(__file__).resolve().parents[1]
+    fari_ui = repo_root / "gui" / "build" / "fari-ui"
+    if not (fari_ui.is_file() and os.access(fari_ui, os.X_OK)):
+        pytest.skip("gui/build/fari-ui not built")
+
+    monkeypatch.setenv("FARI_UI_BIN", str(fari_ui))
+    monkeypatch.setenv("FARI_UI_AUDIO_DEVICE", "null")
+    monkeypatch.setenv("FARI_DAEMON_ENABLED", "0")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+    cfg, _ = configlib.load(tmp_path / "config.toml")
+    configlib.merge(cfg, "prep", {"enabled": False, "backend": "none"})
+    configlib.merge(cfg, "speech", {"route": "fixture:tone", "player": "fari-ui", "window": False, "linger": 30})
+    configlib.merge(cfg, "artifacts", {"retain": False})
+    sample_text = "Standalone player receives spoken text and title over status pipe."
+    errors: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            pipeline.speak(sample_text, cfg, source="region-single", surface="region")
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+
+    sock_path: Path | None = None
+    st: dict[str, Any] = {}
+    deadline = time.monotonic() + 10.0
+    try:
+        while time.monotonic() < deadline:
+            session = playback_mod.read_session()
+            if session and session.get("control_socket"):
+                sock_path = Path(str(session["control_socket"]))
+                try:
+                    st = _ipc_send(sock_path, {"verb": "status"})
+                    if st.get("spoken_chars", 0) >= len(sample_text) and st.get("has_audio") is True:
+                        break
+                except OSError:
+                    pass
+            time.sleep(0.05)
+        assert not errors, f"pipeline.speak raised: {errors!r}"
+        assert st.get("ok") is True
+        assert st.get("spoken_chars") == len(sample_text)
+        assert st.get("title") != "Reading aloud"
+        assert st.get("title", "").startswith("Standalone player receives")
+    finally:
+        if sock_path is not None:
+            try:
+                _ipc_send(sock_path, {"verb": "stop"})
+            except OSError:
+                pass
+        thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    assert not errors

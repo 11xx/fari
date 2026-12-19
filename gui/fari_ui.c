@@ -278,6 +278,7 @@ typedef struct player_app {
 
     /* Supervised `fari speak` child job */
     supervised_job job;
+    bool standalone_status;
     catalog_refresh refresh;
 
     /* IPC server */
@@ -1802,6 +1803,13 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
     if (ev->route[0] != '\0') {
         snprintf(app->job.route_label, sizeof app->job.route_label, "%s", ev->route);
     }
+    if (app->standalone_status) {
+        if (ev->kind == FARI_STATUS_TEXT) {
+            spoken_append(&app->spoken, ev->text, ev->start_seconds, ev->title);
+            app->needs_redraw = true;
+        }
+        return;
+    }
     switch (ev->kind) {
     case FARI_STATUS_ACCEPTED:
         snprintf(app->job.stage, sizeof app->job.stage, "Accepted...");
@@ -2209,6 +2217,7 @@ static void submit_compose_speak(player_app *app) {
 
     (void)fcntl(status_pipe[0], F_SETFL, O_NONBLOCK);
     (void)fcntl(stderr_pipe[0], F_SETFL, O_NONBLOCK);
+    app->standalone_status = false;
     app->job = (supervised_job){
         .pid = child,
         .status_fd = status_pipe[0],
@@ -2473,7 +2482,8 @@ static void handle_ipc_client(player_app *app, int fd) {
     } else if (strcmp(verb, "stop_playback") == 0) {
         stop_supervised_job(app);
         teardown_playback_pipeline(app);
-        app->job.state = FARI_JOB_IDLE;
+        app->standalone_status = false;
+    app->job.state = FARI_JOB_IDLE;
         if (app->resident_mode && app->mapped &&
             (app->mode == FARI_MODE_PLAYBACK || app->mode == FARI_MODE_NOWPLAYING)) {
             hide_overlay_surface(app);
@@ -2564,12 +2574,20 @@ static void handle_ipc_client(player_app *app, int fd) {
     char esc_err_msg[512] = "";
     char esc_route[160] = "";
     char esc_prep[64] = "";
+    char raw_title[160] = "";
+    char esc_title[320] = "";
+    char esc_spoken_title[256] = "";
+    char esc_output[128] = "";
+    player_title(app, raw_title, sizeof raw_title);
     escape_json_str(app->job.stage, esc_stage, sizeof esc_stage);
     escape_json_str(app->job.error_class, esc_err_cls, sizeof esc_err_cls);
     escape_json_str(app->job.error_msg, esc_err_msg, sizeof esc_err_msg);
     escape_json_str(active_route, esc_route, sizeof esc_route);
     escape_json_str((prep_be != NULL) ? prep_be : "", esc_prep, sizeof esc_prep);
-    char resp[2560];
+    escape_json_str(raw_title, esc_title, sizeof esc_title);
+    escape_json_str(app->spoken.title, esc_spoken_title, sizeof esc_spoken_title);
+    escape_json_str(app->output_name, esc_output, sizeof esc_output);
+    char resp[3584];
     int m = snprintf(resp, sizeof resp,
                      "{\"ok\": true, \"mode\": \"%s\", \"skin\": \"%s\", \"picker_open\": %s, "
                      "\"last_skin_switch_ms\": %.3f, \"mapped\": %s, \"resident\": %s, \"has_audio\": %s, "
@@ -2578,8 +2596,10 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"route\": \"%s\", \"prep_enabled\": %s, \"prep_backend\": \"%s\", "
                      "\"theme_mode\": \"%s\", \"dark_theme\": %s, \"scale_num\": %u, "
                      "\"pixel_w\": %d, \"pixel_h\": %d, \"margin_left\": %d, \"margin_top\": %d, "
+                     "\"width\": %u, \"height\": %u, \"output_name\": \"%s\", "
                      "\"surface_left\": %d, \"surface_top\": %d, \"surface_w\": %u, \"surface_h\": %u, "
-                     "\"last_frame_ms\": %.3f, "
+                     "\"last_frame_ms\": %.3f, \"frames_drawn\": %llu, "
+                     "\"title\": \"%s\", \"spoken_title\": \"%s\", \"spoken_chars\": %zu, "
                      "\"compose_len\": %zu, \"time_pos\": %.3f, \"duration\": %.3f, "
                      "\"buffered_seconds\": %.3f, \"paused\": %s, \"speed\": %.3f, \"eof_reached\": %s, "
                      "\"seekable_ranges\": [{\"start\": 0.0, \"end\": %.3f}]}\n",
@@ -2589,9 +2609,11 @@ static void handle_ipc_client(player_app *app, int fd) {
                      app->job.pid > 0 ? "true" : "false", esc_stage, esc_err_cls, esc_err_msg, esc_route,
                      app->prep_enabled ? "true" : "false", esc_prep, player_theme_mode_name(app->theme.theme_mode),
                      app->theme.dark_theme ? "true" : "false", scale_num, tpw, tph, app->geom.margin_left,
-                     app->geom.margin_top, app->surface_left, app->surface_top, app->surface_w, app->surface_h,
-                     app->last_frame_ms, compose_len, app->time_pos, buffered, buffered,
-                     app->paused ? "true" : "false", app->speed, app->eof_reached ? "true" : "false", buffered);
+                     app->geom.margin_top, app->geom.width, app->geom.height, esc_output, app->surface_left,
+                     app->surface_top, app->surface_w, app->surface_h, app->last_frame_ms,
+                     (unsigned long long)cstats.frames_drawn, esc_title, esc_spoken_title, app->spoken.len,
+                     compose_len, app->time_pos, buffered, buffered, app->paused ? "true" : "false", app->speed,
+                     app->eof_reached ? "true" : "false", buffered);
     if (m > 0) {
         (void)write(fd, resp, (size_t)m);
     }
@@ -5833,6 +5855,7 @@ static void hide_overlay_surface(player_app *app) {
     spoken_reset(&app->spoken);
     widget_release(&app->widget);
     unload_mpv(&app->mpv_lib);
+    app->standalone_status = false;
     app->job.state = FARI_JOB_IDLE;
     app->job.error_class[0] = '\0';
     app->job.error_msg[0] = '\0';
@@ -6390,6 +6413,18 @@ int main(int argc, char **argv) {
                 app.linger_forever = false;
                 app.linger_seconds = strtod(v, NULL);
             }
+        } else if (strcmp(argv[i], "--status-fd") == 0 && i + 1 < argc) {
+            char *endp = NULL;
+            long fd_val = strtol(argv[++i], &endp, 10);
+            if (endp != NULL && *endp == '\0' && fd_val >= 0 && fd_val <= INT_MAX) {
+                int sfd = (int)fd_val;
+                int flags = fcntl(sfd, F_GETFL, 0);
+                if (flags >= 0) {
+                    (void)fcntl(sfd, F_SETFL, flags | O_NONBLOCK);
+                    app.job.status_fd = sfd;
+                    app.standalone_status = true;
+                }
+            }
         } else if (strcmp(argv[i], "--audio-device") == 0 && i + 1 < argc) {
             app.audio_device = argv[++i];
         } else if (strcmp(argv[i], "--no-window") == 0) {
@@ -6404,7 +6439,7 @@ int main(int argc, char **argv) {
             puts("usage: fari-ui [--mode open|resident|playback|customize] [--hidden] [--control-socket PATH] "
                  "[--catalog-json PATH] [--route R] [--setup S] [--prep P] [--speed RATE] "
                  "[--theme system|dark|light] [--output NAME] [--linger SEC|never] "
-                 "[--overlay|--no-window] [--no-resident] [--check-headless]");
+                 "[--status-fd FD] [--overlay|--no-window] [--no-resident] [--check-headless]");
             return 0;
         }
     }

@@ -902,6 +902,13 @@ def _speak(
                 player = audio.Player(**player_opts) if should_play else None
             if player is not None:
                 stack.callback(player.close)
+                player_status = getattr(player, "status_emitter", None)
+                if player_status is not None:
+                    status = (
+                        status_mod.MultiStatusEmitter(status, player_status)
+                        if status is not None
+                        else player_status
+                    )
             sink = audio.open_sink(
                 audio_path,
                 audio_format,

@@ -157,3 +157,21 @@ class StatusEmitter:
                 os.close(fd)
             except OSError:
                 pass
+
+
+class MultiStatusEmitter:
+    """Fan out status events to multiple emitters without taking ownership of them."""
+
+    def __init__(self, *emitters: StatusEmitter | None) -> None:
+        self._emitters = tuple(e for e in emitters if e is not None)
+
+    @property
+    def terminal_emitted(self) -> bool:
+        return any(e.terminal_emitted for e in self._emitters)
+
+    def emit(self, event: str, **fields: Any) -> None:
+        for emitter in self._emitters:
+            emitter.emit(event, **fields)
+
+    def close(self) -> None:
+        pass
