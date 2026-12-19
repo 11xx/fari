@@ -5735,7 +5735,7 @@ static bool show_overlay_surface(player_app *app, bool reload_state) {
     }
     if (ush_layer_roundtrip(app->layer) != USH_OK) {
         clear_liquid_backdrop(app, false);
-    ush_layer_cpu_target_shed(app->cpu_target);
+        ush_layer_cpu_target_shed(app->cpu_target);
         ush_layer_surface_close(app->surface);
         app->surface = NULL;
         return false;
@@ -5771,8 +5771,11 @@ static bool show_overlay_surface(player_app *app, bool reload_state) {
         }
         app->backdrop_scale = ush_layer_surface_scale_num(app->surface);
         if (ush_layer_cpu_target_capture_backdrop(app->cpu_target, (uint32_t)BACKDROP_CAPTURE_TIMEOUT_MS,
-                                                  on_backdrop_ready, app) == USH_OK) {
-            (void)ush_layer_cpu_target_wait_backdrop(app->cpu_target, (uint32_t)BACKDROP_PREMAP_WAIT_MS);
+                                                  on_backdrop_ready, app) == USH_OK &&
+            ush_layer_cpu_target_wait_backdrop(app->cpu_target, (uint32_t)BACKDROP_PREMAP_WAIT_MS) != USH_OK) {
+            /* A capture still pending once the first buffer attaches would complete with the overlay
+             * itself in frame, so a missed pre-map window falls back to the translucent surface. */
+            clear_liquid_backdrop(app, true);
         }
     }
 
