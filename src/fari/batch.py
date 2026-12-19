@@ -27,7 +27,7 @@ from . import (
     usage,
 )
 from .adapters.contract import CancelToken, SynthesisRequest
-from .adapters.gemini import GeminiTTSAdapter
+from .adapters.gemini import GeminiTTSAdapter, inline_pcm
 from .adapters.http_transport import PersistentHttpsClient
 from .protocol import SAMPLE_WIDTH
 
@@ -180,7 +180,7 @@ class GeminiBatchAdapter:
                     inline = part.get("inlineData") or part.get("inline_data") or {}
                     b64 = inline.get("data")
                     if b64:
-                        pcm_chunks.append(base64.b64decode(b64))
+                        pcm_chunks.append(inline_pcm(base64.b64decode(b64), str(inline.get("mimeType") or "")))
             pcm = b"".join(pcm_chunks)
             usage_meta = resp_obj.get("usageMetadata", {}) if isinstance(resp_obj, dict) else {}
             in_tok = int(usage_meta.get("promptTokenCount", 0) or 0)

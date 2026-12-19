@@ -337,12 +337,192 @@ def test_gemini_adapter_payload_multispeaker_and_token_accounting():
         assert received[0][1] == "gm-secret"
         speech_cfg = received[0][2]["generationConfig"]["speechConfig"]
         assert "multiSpeakerVoiceConfig" in speech_cfg
+        parts = received[0][2]["contents"][0]["parts"]
+        assert parts[0] == {"text": "Hello Bob.", "speechMetadata": {"speaker": "Alice", "style": "warm narrator; calm"}}
+        assert parts[1]["speechMetadata"]["speaker"] == "Bob"
         assert adapter.last_usage["input_tokens"] == 100
         assert adapter.last_usage["output_tokens"] == 500
         assert adapter.last_cost_usd is not None and adapter.last_cost_usd > 0
         adapter.close()
     finally:
         server.shutdown()
+
+
+
+def _gemini_adapter(**kwargs):
+    spec = catalog.load_catalog()["gemini:gemini-3.8-flash-lite-tts"]
+    cred = credentials.ResolvedCredential(
+        provider="gemini",
+        secret="gm-secret",
+        source="env:GEMINI_API_KEY",
+        fingerprint=credentials.fingerprint("gm-secret"),
+        declared_tier="paid",
+    )
+    return GeminiTTSAdapter(spec, cred, client=PersistentHttpsClient("https://127.0.0.1"), **kwargs)
+
+
+def _seg(n, text, speaker="narrator", cues=()):
+    return script.Segment(id=f"seg-{n:04d}", render_key=f"k{n}", text=text, speaker=speaker, cues=cues)
+
+
+def test_gemini_payload_single_speaker_keeps_style_out_of_transcript():
+    adapter = _gemini_adapter(voice="Kore", style="warm narrator")
+    req = adapters.SynthesisRequest(
+        segments=(_seg(1, "First line.", cues=("calm",)), _seg(2, "Second line.")),
+        voice="Charon",
+        lang="a",
+    )
+    payload = adapter.build_payload(req)
+    parts = payload["contents"][0]["parts"]
+    assert parts == [
+        {"text": "First line.\n\nSecond line.", "speechMetadata": {"style": "warm narrator; calm"}}
+    ]
+    speech = payload["generationConfig"]["speechConfig"]
+    assert speech == {"voiceConfig": {"voice": "Charon"}}
+    assert "systemInstruction" not in payload
+    assert not {"temperature", "topP", "topK"} & set(payload["generationConfig"])
+
+
+def test_gemini_payload_single_speaker_without_style_has_no_metadata():
+    adapter = _gemini_adapter()
+    req = adapters.SynthesisRequest(segments=(_seg(1, "Plain."),), voice="", lang="a")
+    payload = adapter.build_payload(req)
+    assert payload["contents"][0]["parts"] == [{"text": "Plain."}]
+    assert payload["generationConfig"]["speechConfig"] == {"voiceConfig": {"voice": "Kore"}}
+
+
+def test_gemini_payload_two_speakers_one_part_per_turn():
+    adapter = _gemini_adapter(voice="Kore", cast={"Ana": {"voice": "Leda"}, "Ben": {"voice": "Puck"}})
+    req = adapters.SynthesisRequest(
+        segments=(
+            _seg(1, "Did the boats come in?", speaker="Ana"),
+            _seg(2, "Just before dawn.", speaker="Ben", cues=("sleepy",)),
+            _seg(3, "", speaker="Ana"),
+            _seg(4, "Good.", speaker="Ana"),
+        ),
+        voice="Kore",
+        lang="a",
+        style="cheerful",
+    )
+    payload = adapter.build_payload(req)
+    assert payload["contents"][0]["parts"] == [
+        {"text": "Did the boats come in?", "speechMetadata": {"speaker": "Ana", "style": "cheerful"}},
+        {"text": "Just before dawn.", "speechMetadata": {"speaker": "Ben", "style": "cheerful; sleepy"}},
+        {"text": "Good.", "speechMetadata": {"speaker": "Ana", "style": "cheerful"}},
+    ]
+    assert payload["generationConfig"]["speechConfig"] == {
+        "multiSpeakerVoiceConfig": {
+            "speakerVoiceConfigs": [
+                {"speaker": "Ana", "voiceConfig": {"voice": "Leda"}},
+                {"speaker": "Ben", "voiceConfig": {"voice": "Puck"}},
+            ]
+        }
+    }
+    for part in payload["contents"][0]["parts"]:
+        assert "Ana:" not in part["text"] and "Ben:" not in part["text"]
+
+
+def test_gemini_payload_three_speakers_falls_back_to_single_voice():
+    adapter = _gemini_adapter(voice="Kore")
+    req = adapters.SynthesisRequest(
+        segments=(_seg(1, "A.", speaker="x"), _seg(2, "B.", speaker="y"), _seg(3, "C.", speaker="z")),
+        voice="",
+        lang="a",
+    )
+    payload = adapter.build_payload(req)
+    assert len(payload["contents"][0]["parts"]) == 1
+    assert "voiceConfig" in payload["generationConfig"]["speechConfig"]
+
+
+def _wav(pcm, channels=1, bits=16, rate=24000, extra=b""):
+    block = channels * bits // 8
+    fmt = (
+        (1).to_bytes(2, "little")
+        + channels.to_bytes(2, "little")
+        + rate.to_bytes(4, "little")
+        + (rate * block).to_bytes(4, "little")
+        + block.to_bytes(2, "little")
+        + bits.to_bytes(2, "little")
+    )
+    chunks = b"fmt " + len(fmt).to_bytes(4, "little") + fmt + extra
+    chunks += b"data" + len(pcm).to_bytes(4, "little") + pcm
+    return b"RIFF" + (4 + len(chunks)).to_bytes(4, "little") + b"WAVE" + chunks
+
+
+def test_gemini_inline_pcm_strips_wav_header():
+    from fari.adapters.gemini import inline_pcm
+
+    pcm = b"\x01\x00\x02\x00" * 10
+    odd_chunk = b"LIST" + (3).to_bytes(4, "little") + b"abc" + b"\x00"
+    assert inline_pcm(_wav(pcm), "audio/wav") == pcm
+    assert inline_pcm(_wav(pcm, extra=odd_chunk), "") == pcm
+    assert inline_pcm(pcm, "audio/L16;codec=pcm;rate=24000") == pcm
+    with pytest.raises(ValueError, match="expected mono 16-bit"):
+        inline_pcm(_wav(pcm, channels=2), "audio/wav")
+    with pytest.raises(ValueError, match="malformed"):
+        inline_pcm(b"not a wav", "audio/wav")
+
+
+def test_gemini_adapter_plays_only_wav_samples():
+    pcm = b"\x05\x00" * 2400
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            resp = {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "inlineData": {
+                                        "mimeType": "audio/wav",
+                                        "data": base64.b64encode(_wav(pcm)).decode("ascii"),
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+            blob = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(blob)))
+            self.end_headers()
+            self.wfile.write(blob)
+
+    server, base_url = _start_mock_server(Handler)
+    try:
+        spec = catalog.load_catalog()["gemini:gemini-3.8-flash-lite-tts"]
+        local_spec = catalog.RouteSpec(**{**spec.__dict__, "base_url": base_url})
+        cred = credentials.ResolvedCredential(
+            provider="gemini",
+            secret="gm-secret",
+            source="env:GEMINI_API_KEY",
+            fingerprint=credentials.fingerprint("gm-secret"),
+            declared_tier="paid",
+        )
+        adapter = GeminiTTSAdapter(local_spec, cred)
+        req = adapters.SynthesisRequest(segments=(_seg(1, "Hello."),), voice="", lang="a")
+        with adapter.frames(req) as stream:
+            assert b"".join(stream) == pcm
+        assert adapter.last_usage["audio_seconds"] == pytest.approx(0.1)
+        adapter.close()
+    finally:
+        server.shutdown()
+
+
+def test_openrouter_gemini_routes_do_not_claim_two_speakers():
+    routes = catalog.load_catalog()
+    for key in ("openrouter:gemini-3.8-flash-tts", "openrouter:gemini-3.8-flash-lite-tts"):
+        assert "multi_speaker_2" not in routes[key].capabilities
+        assert "style" in routes[key].capabilities
+    for key in ("gemini:gemini-3.8-flash-tts", "gemini:gemini-3.8-flash-lite-tts"):
+        assert "multi_speaker_2" in routes[key].capabilities
 
 
 def test_pipeline_cost_ceiling_expired_promo_notice_and_plausibility(monkeypatch):

@@ -82,46 +82,47 @@ class GeminiTTSAdapter:
         return True
 
     def build_payload(self, request: SynthesisRequest) -> dict[str, Any]:
+        """Build a Gemini 3.8 TTS request.
+
+        Gemini 3.8 reads every ``text`` part as a verbatim transcript, so
+        speaker names, style and cues travel only in ``speechMetadata``.
+        Two distinct speakers on a route declaring ``multi_speaker_2`` yield
+        one part per segment tagged with its speaker; anything else is one
+        single-voice part.
+        """
         speakers: list[str] = []
         for seg in request.segments:
             if seg.speaker and seg.speaker not in speakers:
                 speakers.append(seg.speaker)
 
-        style_text = request.style or self.style
-        cue_tokens = [cue for seg in request.segments for cue in seg.cues if cue]
+        base_style = (request.style or self.style).strip()
         if len(speakers) == 2 and "multi_speaker_2" in self.spec.capabilities:
-            lines = [f"{seg.speaker}: {seg.text}" for seg in request.segments if seg.text]
-            prompt = "\n".join(lines)
+            parts: list[dict[str, Any]] = []
+            for seg in request.segments:
+                if not seg.text:
+                    continue
+                metadata: dict[str, str] = {"speaker": seg.speaker}
+                style = _compose_style(base_style, seg.cues)
+                if style:
+                    metadata["style"] = style
+                parts.append({"text": seg.text, "speechMetadata": metadata})
             speaker_configs = []
             for sp in speakers:
                 sp_voice = str(self.cast.get(sp, {}).get("voice") or request.voice or self.voice)
-                speaker_configs.append(
-                    {
-                        "speaker": sp,
-                        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": sp_voice}},
-                    }
-                )
+                speaker_configs.append({"speaker": sp, "voiceConfig": {"voice": sp_voice}})
             speech_config: dict[str, Any] = {
                 "multiSpeakerVoiceConfig": {"speakerVoiceConfigs": speaker_configs}
             }
         else:
-            prompt = request.text
-            speech_config = {
-                "voiceConfig": {
-                    "prebuiltVoiceConfig": {"voiceName": request.voice or self.voice}
-                }
-            }
-
-        directions: list[str] = []
-        if style_text:
-            directions.append(style_text.strip())
-        if cue_tokens:
-            directions.append("Cues: " + ", ".join(dict.fromkeys(cue_tokens)))
-        if directions:
-            prompt = f"[Delivery: {'; '.join(directions)}]\n{prompt}"
+            part: dict[str, Any] = {"text": request.text}
+            style = _compose_style(base_style, [cue for seg in request.segments for cue in seg.cues])
+            if style:
+                part["speechMetadata"] = {"style": style}
+            parts = [part]
+            speech_config = {"voiceConfig": {"voice": request.voice or self.voice}}
 
         return {
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
                 "speechConfig": speech_config,
@@ -183,7 +184,7 @@ class GeminiTTSAdapter:
                     encoded = inline.get("data")
                     if not isinstance(encoded, str) or not encoded:
                         continue
-                    pcm = base64.b64decode(encoded)
+                    pcm = inline_pcm(base64.b64decode(encoded), str(inline.get("mimeType") or ""))
                     rem = len(pcm) % SAMPLE_WIDTH
                     if rem:
                         pcm = pcm[:-rem]
@@ -212,3 +213,39 @@ class GeminiTTSAdapter:
                 )
 
         yield _stream()
+
+
+def _compose_style(base: str, cues: Any) -> str:
+    """Join a delivery style and segment cue tokens into one style string."""
+    pieces = [base] if base else []
+    pieces.extend(dict.fromkeys(str(cue).strip() for cue in cues if str(cue).strip()))
+    return "; ".join(pieces)
+
+
+def inline_pcm(data: bytes, mime_type: str = "") -> bytes:
+    """Return raw 16-bit PCM from a Gemini ``inlineData`` payload.
+
+    Unary Gemini 3.8 responses carry a complete WAV file (``audio/wav``);
+    raw ``audio/L16`` payloads pass through unchanged. A WAV payload must be
+    16-bit mono, and only its ``data`` chunk is returned so no header bytes
+    reach playback.
+    """
+    if not (mime_type.lower().startswith(("audio/wav", "audio/x-wav", "audio/wave")) or data[:4] == b"RIFF"):
+        return data
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise ValueError("Gemini returned a malformed WAV payload")
+    offset = 12
+    while offset + 8 <= len(data):
+        chunk_id = data[offset : offset + 4]
+        size = int.from_bytes(data[offset + 4 : offset + 8], "little")
+        body_start = offset + 8
+        if chunk_id == b"fmt ":
+            fmt = data[body_start : body_start + size]
+            channels = int.from_bytes(fmt[2:4], "little")
+            bits = int.from_bytes(fmt[14:16], "little")
+            if channels != 1 or bits != SAMPLE_WIDTH * 8:
+                raise ValueError(f"Gemini WAV is {channels}ch {bits}-bit; expected mono 16-bit")
+        elif chunk_id == b"data":
+            return data[body_start : min(body_start + size, len(data))]
+        offset = body_start + size + (size & 1)
+    raise ValueError("Gemini WAV payload has no data chunk")
