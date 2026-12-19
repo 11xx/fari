@@ -3181,6 +3181,16 @@ static void test_prep_choice_invokes_settings_cli_and_ignores_ui_state(void) {
         "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
         "\"default_prep\":\"none\",\"prep_on_backend\":\"openrouter\","
         "\"prep_default_backend\":\"openrouter\",\"prep_default_model\":\"deepseek/flash\","
+        "\"prep_entry\":\"openrouter:deepseek/flash\",\"prep_fallback_entry\":\"groq:openai/gpt-oss-20b\","
+        "\"prep_entries\":["
+        "{\"id\":\"openrouter:deepseek/flash\",\"backend\":\"openrouter\",\"model\":\"deepseek/flash\","
+        "\"effort\":\"lowest\",\"label\":\"DeepSeek Flash\",\"short\":\"DeepSeek\",\"provider\":\"OpenRouter\","
+        "\"group\":\"API\",\"origin\":\"curated\",\"enabled\":true,\"hidden\":false,\"available\":true,"
+        "\"reason\":\"\",\"badge\":\"ZDR\",\"effort_supported\":true},"
+        "{\"id\":\"groq:openai/gpt-oss-20b\",\"backend\":\"groq\",\"model\":\"openai/gpt-oss-20b\","
+        "\"effort\":\"lowest\",\"label\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\",\"provider\":\"Groq\","
+        "\"group\":\"API\",\"origin\":\"curated\",\"enabled\":true,\"hidden\":false,\"available\":true,"
+        "\"reason\":\"\",\"badge\":\"\",\"effort_supported\":true}],"
         "\"prep_items\":["
         "{\"backend\":\"openrouter\",\"name\":\"DeepSeek Flash\",\"short\":\"DeepSeek\","
         "\"provider\":\"OpenRouter\",\"group\":\"API\",\"badge\":\"ZDR\",\"available\":true,"
@@ -3193,6 +3203,12 @@ static void test_prep_choice_invokes_settings_cli_and_ignores_ui_state(void) {
         "{\"id\":\"openai/gpt-oss-20b\",\"name\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\"}]}],"
         "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"label\":\"local:kokoro\","
         "\"route\":\"local:kokoro\",\"badge\":\"local\",\"price_per_1k\":0.0}]}\n";
+    fari_route_catalog parsed_snap = {0};
+    assert(fari_catalog_parse_json(snap_json, &parsed_snap));
+    assert(strcmp(parsed_snap.prep_entry, "openrouter:deepseek/flash") == 0);
+    assert(strcmp(parsed_snap.prep_fallback_entry, "groq:openai/gpt-oss-20b") == 0);
+    assert(parsed_snap.prep_count == 2U);
+    assert(parsed_snap.count == 1U);
     FILE *cf = fopen(cache_file, "w");
     assert(cf != NULL);
     fputs(snap_json, cf);
@@ -3296,19 +3312,20 @@ static void test_prep_choice_invokes_settings_cli_and_ignores_ui_state(void) {
     assert(waitpid(pid, &wstatus, 0) == pid);
     assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
 
-    /* Assert the shim received fari settings set invocations before open --snapshot. */
+    /* Assert the shim received fari settings set prep.entry before open --snapshot. */
     FILE *lf = fopen(log_path, "r");
     assert(lf != NULL);
     char log_buf[4096] = "";
     size_t got = fread(log_buf, 1U, sizeof log_buf - 1U, lf);
     fclose(lf);
     log_buf[got] = '\0';
-    const char *p_be = strstr(log_buf, "settings set prep.backend groq\n");
-    const char *p_mo = strstr(log_buf, "settings set prep.model openai/gpt-oss-20b\n");
+    const char *p_ent = strstr(log_buf, "settings set prep.entry groq:openai/gpt-oss-20b\n");
     const char *p_en = strstr(log_buf, "settings set prep.enabled true\n");
     const char *p_sn = strstr(log_buf, "open --snapshot\n");
-    assert(p_be != NULL && p_mo != NULL && p_en != NULL && p_sn != NULL);
-    assert(p_be < p_sn && p_mo < p_sn && p_en < p_sn);
+    assert(p_ent != NULL && p_en != NULL && p_sn != NULL);
+    assert(p_ent < p_sn && p_en < p_sn);
+    assert(strstr(log_buf, "settings set prep.backend ") == NULL);
+    assert(strstr(log_buf, "settings set prep.model ") == NULL);
 
     /* ui-state.json was not written by choosing a prep entry. */
     FILE *sf2 = fopen(state_file, "r");

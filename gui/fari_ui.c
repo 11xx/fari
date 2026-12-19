@@ -1734,6 +1734,9 @@ static void prep_choose(player_app *app, size_t item_idx, const char *model) {
     }
     const fari_prep_item *it = &app->catalog.prep_items[item_idx];
     const char *chosen_model = (model != NULL && model[0] != '\0') ? model : it->model;
+    char entry_id[160];
+    snprintf(entry_id, sizeof entry_id, "%s:%s", it->backend, chosen_model);
+    snprintf(app->catalog.prep_entry, sizeof app->catalog.prep_entry, "%s", entry_id);
     snprintf(app->catalog.prep_on_backend, sizeof app->catalog.prep_on_backend, "%s", it->backend);
     snprintf(app->catalog.prep_default_backend, sizeof app->catalog.prep_default_backend, "%s", it->backend);
     snprintf(app->catalog.prep_default_model, sizeof app->catalog.prep_default_model, "%s", chosen_model);
@@ -1741,8 +1744,7 @@ static void prep_choose(player_app *app, size_t item_idx, const char *model) {
     app->explicit_prep = false;
     app->prep_enabled = true;
     picker_set_open(app, false);
-    queue_settings_set(app, "prep.backend", it->backend);
-    queue_settings_set(app, "prep.model", chosen_model);
+    queue_settings_set(app, "prep.entry", entry_id);
     queue_settings_set(app, "prep.enabled", "true");
     app->needs_redraw = true;
 }

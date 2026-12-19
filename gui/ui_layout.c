@@ -2155,6 +2155,9 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
                                  sizeof parsed.prep_default_backend);
         (void)extract_obj_string(start, root_end, "prep_default_model", parsed.prep_default_model,
                                  sizeof parsed.prep_default_model);
+        (void)extract_obj_string(start, root_end, "prep_entry", parsed.prep_entry, sizeof parsed.prep_entry);
+        (void)extract_obj_string(start, root_end, "prep_fallback_entry", parsed.prep_fallback_entry,
+                                 sizeof parsed.prep_fallback_entry);
         parse_prep_items(start, root_end, &parsed);
 
         const char *items_key = strstr(start, "\"items\"");

@@ -343,6 +343,8 @@ typedef struct fari_route_catalog {
     char prep_on_backend[32];
     char prep_default_backend[32];
     char prep_default_model[96];
+    char prep_entry[160];
+    char prep_fallback_entry[160];
     fari_prep_item prep_items[FARI_MAX_PREP_ITEMS];
     size_t prep_count;
 } fari_route_catalog;
