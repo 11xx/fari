@@ -3149,6 +3149,188 @@ static void test_live_picker_bounds_catalog_shrink_and_reset(void) {
     rmdir(state_root);
 }
 
+static void test_prep_choice_invokes_settings_cli_and_ignores_ui_state(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+
+    char root[] = "/tmp/fari-s1-gui-XXXXXX";
+    assert(mkdtemp(root) != NULL);
+
+    char cache_fari[128];
+    char state_fari[128];
+    char cache_file[160];
+    char state_file[160];
+    char shim_path[160];
+    char log_path[160];
+    char sock_path[160];
+
+    snprintf(cache_fari, sizeof cache_fari, "%s/cache", root);
+    assert(mkdir(cache_fari, 0755) == 0);
+    snprintf(cache_fari, sizeof cache_fari, "%s/cache/fari", root);
+    assert(mkdir(cache_fari, 0755) == 0);
+
+    snprintf(state_fari, sizeof state_fari, "%s/state", root);
+    assert(mkdir(state_fari, 0755) == 0);
+    snprintf(state_fari, sizeof state_fari, "%s/state/fari", root);
+    assert(mkdir(state_fari, 0755) == 0);
+
+    snprintf(cache_file, sizeof cache_file, "%s/ui-catalog.json", cache_fari);
+    const char *snap_json =
+        "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
+        "\"default_prep\":\"none\",\"prep_on_backend\":\"openrouter\","
+        "\"prep_default_backend\":\"openrouter\",\"prep_default_model\":\"deepseek/flash\","
+        "\"prep_items\":["
+        "{\"backend\":\"openrouter\",\"name\":\"DeepSeek Flash\",\"short\":\"DeepSeek\","
+        "\"provider\":\"OpenRouter\",\"group\":\"API\",\"badge\":\"ZDR\",\"available\":true,"
+        "\"reason\":\"\",\"model\":\"deepseek/flash\",\"models\":["
+        "{\"id\":\"deepseek/flash\",\"name\":\"DeepSeek Flash\",\"short\":\"DeepSeek\"},"
+        "{\"id\":\"openai/gpt-oss-20b\",\"name\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\"}]},"
+        "{\"backend\":\"groq\",\"name\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\","
+        "\"provider\":\"Groq\",\"group\":\"API\",\"badge\":\"ZDR\",\"available\":true,"
+        "\"reason\":\"\",\"model\":\"openai/gpt-oss-20b\",\"models\":["
+        "{\"id\":\"openai/gpt-oss-20b\",\"name\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\"}]}],"
+        "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"label\":\"local:kokoro\","
+        "\"route\":\"local:kokoro\",\"badge\":\"local\",\"price_per_1k\":0.0}]}\n";
+    FILE *cf = fopen(cache_file, "w");
+    assert(cf != NULL);
+    fputs(snap_json, cf);
+    fclose(cf);
+
+    /* Legacy choice_prep_* in ui-state.json must be ignored by fari-ui and never rewritten by prep_choose. */
+    snprintf(state_file, sizeof state_file, "%s/ui-state.json", state_fari);
+    const char *legacy_state =
+        "{\n"
+        "  \"choice_prep_enabled\": true,\n"
+        "  \"choice_prep_backend\": \"groq\",\n"
+        "  \"choice_prep_model\": \"legacy-model\",\n"
+        "  \"outputs\": []\n"
+        "}\n";
+    FILE *sf = fopen(state_file, "w");
+    assert(sf != NULL);
+    fputs(legacy_state, sf);
+    fclose(sf);
+
+    snprintf(log_path, sizeof log_path, "%s/fari-argv.log", root);
+    snprintf(shim_path, sizeof shim_path, "%s/fari-shim.sh", root);
+    FILE *sh = fopen(shim_path, "w");
+    assert(sh != NULL);
+    fprintf(sh,
+            "#!/bin/sh\n"
+            "printf '%%s\\n' \"$*\" >> '%s'\n"
+            "if [ \"$1\" = \"open\" ] && [ \"$2\" = \"--snapshot\" ]; then\n"
+            "  cat '%s'\n"
+            "fi\n",
+            log_path, cache_file);
+    fclose(sh);
+    assert(chmod(shim_path, 0755) == 0);
+
+    snprintf(sock_path, sizeof sock_path, "%s/s1.sock", root);
+    char cache_home[128];
+    char state_home[128];
+    snprintf(cache_home, sizeof cache_home, "%s/cache", root);
+    snprintf(state_home, sizeof state_home, "%s/state", root);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        setenv("XDG_CACHE_HOME", cache_home, 1);
+        setenv("XDG_STATE_HOME", state_home, 1);
+        setenv("XDG_RUNTIME_DIR", root, 1);
+        setenv("FARI_BIN", shim_path, 1);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--mode", "open", "--no-window", "--control-socket", sock_path, (char *)NULL);
+        _exit(127);
+    }
+
+    char resp[4096] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(15);
+    }
+    assert(ready);
+    /* Snapshot wins over legacy choice_prep_* in ui-state.json. */
+    assert(strstr(resp, "\"prep_enabled\": false") != NULL);
+    assert(strstr(resp, "\"prep_backend\": \"openrouter\"") != NULL);
+    assert(strstr(resp, "\"prep_model\": \"deepseek/flash\"") != NULL);
+
+    /* Open prep dropdown and choose index 1 (groq). */
+    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"prep\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"picker_prep\": true") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"choose:1\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"prep_enabled\": true") != NULL);
+    assert(strstr(resp, "\"prep_backend\": \"groq\"") != NULL);
+    assert(strstr(resp, "\"prep_model\": \"openai/gpt-oss-20b\"") != NULL);
+
+    /* Wait for the async settings writes and the follow-up snapshot refresh to run. */
+    bool saw_refresh = false;
+    for (int i = 0; i < 100; ++i) {
+        FILE *lf_poll = fopen(log_path, "r");
+        if (lf_poll != NULL) {
+            char poll_buf[4096] = "";
+            size_t poll_got = fread(poll_buf, 1U, sizeof poll_buf - 1U, lf_poll);
+            fclose(lf_poll);
+            poll_buf[poll_got] = '\0';
+            if (strstr(poll_buf, "open --snapshot\n") != NULL) {
+                saw_refresh = true;
+                break;
+            }
+        }
+        sleep_ms(15);
+    }
+    assert(saw_refresh);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    /* Assert the shim received fari settings set invocations before open --snapshot. */
+    FILE *lf = fopen(log_path, "r");
+    assert(lf != NULL);
+    char log_buf[4096] = "";
+    size_t got = fread(log_buf, 1U, sizeof log_buf - 1U, lf);
+    fclose(lf);
+    log_buf[got] = '\0';
+    const char *p_be = strstr(log_buf, "settings set prep.backend groq\n");
+    const char *p_mo = strstr(log_buf, "settings set prep.model openai/gpt-oss-20b\n");
+    const char *p_en = strstr(log_buf, "settings set prep.enabled true\n");
+    const char *p_sn = strstr(log_buf, "open --snapshot\n");
+    assert(p_be != NULL && p_mo != NULL && p_en != NULL && p_sn != NULL);
+    assert(p_be < p_sn && p_mo < p_sn && p_en < p_sn);
+
+    /* ui-state.json was not written by choosing a prep entry. */
+    FILE *sf2 = fopen(state_file, "r");
+    assert(sf2 != NULL);
+    char st_buf[1024] = "";
+    size_t st_got = fread(st_buf, 1U, sizeof st_buf - 1U, sf2);
+    fclose(sf2);
+    st_buf[st_got] = '\0';
+    assert(strcmp(st_buf, legacy_state) == 0);
+
+    unlink(sock_path);
+    unlink(log_path);
+    unlink(shim_path);
+    unlink(state_file);
+    unlink(cache_file);
+    rmdir(state_fari);
+    rmdir(state_home);
+    rmdir(cache_fari);
+    rmdir(cache_home);
+    rmdir(root);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
@@ -3176,6 +3358,7 @@ int main(void) {
     test_offscreen_one_shot_driven_and_no_wayland();
     test_widened_chip_gap_hit_testing();
     test_live_picker_bounds_catalog_shrink_and_reset();
+    test_prep_choice_invokes_settings_cli_and_ignores_ui_state();
     puts("test_gui: OK");
     return 0;
 }

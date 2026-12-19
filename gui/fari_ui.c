@@ -202,6 +202,18 @@ typedef struct catalog_refresh {
     bool started_once;
 } catalog_refresh;
 
+typedef struct settings_write_item {
+    char key[64];
+    char value[160];
+} settings_write_item;
+
+typedef struct settings_writer {
+    pid_t pid;
+    settings_write_item queue[8];
+    size_t count;
+    bool need_refresh;
+} settings_writer;
+
 typedef struct open_trace {
     const char *log_path;
     bool pending;
@@ -319,6 +331,7 @@ typedef struct player_app {
     supervised_job job;
     bool standalone_status;
     catalog_refresh refresh;
+    settings_writer settings_writer;
 
     /* IPC server */
     int ipc_fd;
@@ -621,19 +634,12 @@ static const fari_route_item *current_route_item(const player_app *app) {
     return &app->catalog.items[idx];
 }
 
-/* The prep backend a reading uses: a setup's own backend, then the operator's dropdown choice
- * while it is available, then the configured default. */
+/* The prep backend a reading uses: a setup's own backend, then the effective backend from the
+ * catalog snapshot (which reflects config.toml and settings.toml). */
 static const char *active_prep_backend(const player_app *app) {
     const fari_route_item *item = current_route_item(app);
     if (item != NULL && item->prep_backend[0] != '\0' && strcmp(item->prep_backend, "none") != 0) {
         return item->prep_backend;
-    }
-    const char *choice = app->state_store.choice_prep_backend;
-    if (!app->explicit_prep && choice[0] != '\0') {
-        int32_t i = fari_prep_find(&app->catalog, choice);
-        if ((i >= 0 && app->catalog.prep_items[i].available) || app->catalog.prep_count == 0U) {
-            return choice;
-        }
     }
     if (app->catalog.prep_on_backend[0] != '\0' && strcmp(app->catalog.prep_on_backend, "none") != 0) {
         return app->catalog.prep_on_backend;
@@ -646,22 +652,19 @@ static const fari_prep_item *active_prep_item(const player_app *app) {
     return (i >= 0) ? &app->catalog.prep_items[i] : NULL;
 }
 
-/* Model for the active prep backend: the operator's choice for that backend, else its curated
- * best model; NULL leaves the backend to its own default. */
+/* Model for the active prep backend: the effective model from the snapshot for that backend,
+ * else its curated default model; NULL leaves the backend to its own default. */
 static const char *active_prep_model(const player_app *app) {
     const char *be = active_prep_backend(app);
     if (be == NULL) {
         return NULL;
     }
-    if (strcmp(be, app->state_store.choice_prep_backend) == 0 && app->state_store.choice_prep_model[0] != '\0') {
-        return app->state_store.choice_prep_model;
+    if (strcmp(be, app->catalog.prep_default_backend) == 0 && app->catalog.prep_default_model[0] != '\0') {
+        return app->catalog.prep_default_model;
     }
     const fari_prep_item *it = active_prep_item(app);
     if (it != NULL && it->model[0] != '\0') {
         return it->model;
-    }
-    if (strcmp(be, app->catalog.prep_default_backend) == 0 && app->catalog.prep_default_model[0] != '\0') {
-        return app->catalog.prep_default_model;
     }
     return NULL;
 }
@@ -852,8 +855,6 @@ static void apply_catalog_selection(player_app *app, const char *preserve_route,
         if (app->prep_enabled) {
             snprintf(app->catalog.prep_on_backend, sizeof app->catalog.prep_on_backend, "%s", app->initial_prep);
         }
-    } else if (app->state_store.has_choice_prep) {
-        app->prep_enabled = app->state_store.choice_prep_enabled && (active_prep_backend(app) != NULL);
     } else {
         app->prep_enabled = (app->catalog.default_prep[0] != '\0' && strcmp(app->catalog.default_prep, "none") != 0 &&
                              active_prep_backend(app) != NULL);
@@ -1047,12 +1048,8 @@ static void poll_catalog_refresh(player_app *app) {
                             snprintf(prev_route, sizeof prev_route, "%s", cur->route);
                         }
                     }
-                    bool prev_prep = app->prep_enabled;
                     app->catalog = next;
                     apply_catalog_selection(app, prev_route, prev_setup);
-                    if (prev_prep && active_prep_backend(app) != NULL) {
-                        app->prep_enabled = true;
-                    }
                     reconcile_picker_after_catalog(app);
                     app->needs_redraw = true;
                 }
@@ -1063,6 +1060,120 @@ static void poll_catalog_refresh(player_app *app) {
             app->refresh.cap = 0U;
         }
     }
+}
+
+/* Spawns `fari settings set <key> <value>` for the head of the pending settings queue. */
+static void start_next_settings_write(player_app *app) {
+    if (app->settings_writer.pid > 0 || app->settings_writer.count == 0U) {
+        return;
+    }
+    settings_write_item item = app->settings_writer.queue[0];
+    if (app->settings_writer.count > 1U) {
+        memmove(&app->settings_writer.queue[0], &app->settings_writer.queue[1],
+                (app->settings_writer.count - 1U) * sizeof app->settings_writer.queue[0]);
+    }
+    app->settings_writer.count--;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        return;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            (void)dup2(devnull, STDOUT_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) {
+                close(devnull);
+            }
+        }
+        char bin_buf[256];
+        snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
+        char arg1[] = "settings";
+        char arg2[] = "set";
+        char *argv[] = {bin_buf, arg1, arg2, item.key, item.value, NULL};
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    app->settings_writer.pid = pid;
+}
+
+static void queue_settings_set(player_app *app, const char *key, const char *value) {
+    if (key == NULL || key[0] == '\0' || value == NULL) {
+        return;
+    }
+    /* Cancel any earlier snapshot refresh so stale data cannot overwrite the new choice. */
+    if (app->refresh.pid > 0) {
+        stop_catalog_refresh(app);
+    }
+    app->settings_writer.need_refresh = true;
+    for (size_t i = 0U; i < app->settings_writer.count; ++i) {
+        if (strcmp(app->settings_writer.queue[i].key, key) == 0) {
+            snprintf(app->settings_writer.queue[i].value, sizeof app->settings_writer.queue[i].value, "%s", value);
+            if (app->settings_writer.pid <= 0) {
+                start_next_settings_write(app);
+            }
+            return;
+        }
+    }
+    size_t cap = sizeof app->settings_writer.queue / sizeof app->settings_writer.queue[0];
+    if (app->settings_writer.count < cap) {
+        settings_write_item *slot = &app->settings_writer.queue[app->settings_writer.count++];
+        snprintf(slot->key, sizeof slot->key, "%s", key);
+        snprintf(slot->value, sizeof slot->value, "%s", value);
+    }
+    if (app->settings_writer.pid <= 0) {
+        start_next_settings_write(app);
+    }
+}
+
+static void poll_settings_writer(player_app *app) {
+    if (app->settings_writer.pid > 0) {
+        int st = 0;
+        pid_t r = waitpid(app->settings_writer.pid, &st, WNOHANG);
+        if (r == app->settings_writer.pid || (r < 0 && errno != EINTR)) {
+            app->settings_writer.pid = -1;
+        }
+    }
+    if (app->settings_writer.pid <= 0) {
+        if (app->settings_writer.count > 0U) {
+            start_next_settings_write(app);
+        } else if (app->settings_writer.need_refresh) {
+            app->settings_writer.need_refresh = false;
+            app->last_catalog_refresh_ms = mono_ms();
+            start_catalog_refresh(app);
+        }
+    }
+}
+
+static void drain_settings_writer(player_app *app) {
+    uint64_t deadline = mono_ms() + 2000U;
+    while (app->settings_writer.pid > 0 || app->settings_writer.count > 0U) {
+        if (app->settings_writer.pid <= 0) {
+            start_next_settings_write(app);
+            if (app->settings_writer.pid <= 0) {
+                break;
+            }
+        }
+        int st = 0;
+        pid_t r = waitpid(app->settings_writer.pid, &st, WNOHANG);
+        if (r == app->settings_writer.pid || (r < 0 && errno != EINTR)) {
+            app->settings_writer.pid = -1;
+            continue;
+        }
+        if (mono_ms() >= deadline) {
+            (void)kill(app->settings_writer.pid, SIGTERM);
+            while (waitpid(app->settings_writer.pid, &st, 0) < 0 && errno == EINTR) {
+            }
+            app->settings_writer.pid = -1;
+            break;
+        }
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 10000000L};
+        nanosleep(&ts, NULL);
+    }
+    app->settings_writer.count = 0U;
+    app->settings_writer.need_refresh = false;
 }
 
 static void refresh_output_metrics(player_app *app) {
@@ -1099,8 +1210,6 @@ static void sync_overlay_choices_into_store(player_app *app) {
             snprintf(app->state_store.choice_route, sizeof app->state_store.choice_route, "%s", sel->route);
         }
     }
-    app->state_store.has_choice_prep = true;
-    app->state_store.choice_prep_enabled = app->prep_enabled && (active_prep_backend(app) != NULL);
 }
 
 static void persist_ui_state(player_app *app) {
@@ -1618,19 +1727,23 @@ static void prep_show_models(player_app *app, int32_t sub) {
     app->needs_redraw = true;
 }
 
-/* Makes BACKEND with MODEL the prep choice and turns prep on. */
+/* Makes BACKEND with MODEL the prep choice and persists it through `fari settings set`. */
 static void prep_choose(player_app *app, size_t item_idx, const char *model) {
     if (item_idx >= app->catalog.prep_count || !app->catalog.prep_items[item_idx].available) {
         return;
     }
     const fari_prep_item *it = &app->catalog.prep_items[item_idx];
-    snprintf(app->state_store.choice_prep_backend, sizeof app->state_store.choice_prep_backend, "%s", it->backend);
-    snprintf(app->state_store.choice_prep_model, sizeof app->state_store.choice_prep_model, "%s",
-             (model != NULL && model[0] != '\0') ? model : it->model);
+    const char *chosen_model = (model != NULL && model[0] != '\0') ? model : it->model;
+    snprintf(app->catalog.prep_on_backend, sizeof app->catalog.prep_on_backend, "%s", it->backend);
+    snprintf(app->catalog.prep_default_backend, sizeof app->catalog.prep_default_backend, "%s", it->backend);
+    snprintf(app->catalog.prep_default_model, sizeof app->catalog.prep_default_model, "%s", chosen_model);
+    snprintf(app->catalog.default_prep, sizeof app->catalog.default_prep, "%s", it->backend);
     app->explicit_prep = false;
     app->prep_enabled = true;
     picker_set_open(app, false);
-    persist_ui_state(app);
+    queue_settings_set(app, "prep.backend", it->backend);
+    queue_settings_set(app, "prep.model", chosen_model);
+    queue_settings_set(app, "prep.enabled", "true");
     app->needs_redraw = true;
 }
 
@@ -1648,9 +1761,11 @@ static void prep_commit_entry(player_app *app, size_t index) {
         return;
     }
     const fari_prep_item *it = &app->catalog.prep_items[index];
-    const char *model = (strcmp(it->backend, app->state_store.choice_prep_backend) == 0)
-                            ? app->state_store.choice_prep_model
-                            : it->model;
+    const char *cur_be = active_prep_backend(app);
+    const char *cur_model = active_prep_model(app);
+    const char *model =
+        (cur_be != NULL && strcmp(it->backend, cur_be) == 0 && cur_model != NULL && cur_model[0] != '\0') ? cur_model
+                                                                                                          : it->model;
     prep_choose(app, index, model);
 }
 
@@ -3013,9 +3128,9 @@ static void handle_open_or_customize_ipc(player_app *app, const char *req, fari_
         app->prep_enabled = (strcmp(opt_prep, "none") != 0);
         if (app->prep_enabled) {
             snprintf(app->catalog.prep_on_backend, sizeof app->catalog.prep_on_backend, "%s", opt_prep);
-            snprintf(app->state_store.choice_prep_backend, sizeof app->state_store.choice_prep_backend, "%s",
-                     opt_prep);
-            app->state_store.choice_prep_model[0] = '\0';
+            snprintf(app->catalog.default_prep, sizeof app->catalog.default_prep, "%s", opt_prep);
+        } else {
+            snprintf(app->catalog.default_prep, sizeof app->catalog.default_prep, "none");
         }
     }
     if (has_theme) {
@@ -4050,7 +4165,14 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
         case FARI_HIT_PREP_TOGGLE:
             if (active_prep_backend(app) != NULL) {
                 app->prep_enabled = !app->prep_enabled;
-                persist_ui_state(app);
+                app->explicit_prep = false;
+                if (app->prep_enabled) {
+                    snprintf(app->catalog.default_prep, sizeof app->catalog.default_prep, "%s",
+                             active_prep_backend(app));
+                } else {
+                    snprintf(app->catalog.default_prep, sizeof app->catalog.default_prep, "none");
+                }
+                queue_settings_set(app, "prep.enabled", app->prep_enabled ? "true" : "false");
                 app->needs_redraw = true;
             }
             break;
@@ -5081,8 +5203,9 @@ static void draw_prep_list(const player_app *app, draw_ctx *d, fari_rect list) {
         } else {
             is_sel = (it == active);
             const char *cur = (it == active) ? active_model : NULL;
-            if (cur == NULL && strcmp(it->backend, app->state_store.choice_prep_backend) == 0) {
-                cur = app->state_store.choice_prep_model;
+            if (cur == NULL && strcmp(it->backend, app->catalog.prep_default_backend) == 0 &&
+                app->catalog.prep_default_model[0] != '\0') {
+                cur = app->catalog.prep_default_model;
             }
             const fari_prep_model *pm = prep_item_model(it, cur);
             if (pm != NULL) {
@@ -7716,7 +7839,8 @@ static void draw_overlay_frame(player_app *app) {
         maybe_warm_kokoro_daemon(app);
     }
     uint64_t now_ms = mono_ms();
-    if (presented && (!app->refresh.started_once || (now_ms - app->last_catalog_refresh_ms) >= 30000U)) {
+    if (presented && app->settings_writer.pid <= 0 && app->settings_writer.count == 0U &&
+        (!app->refresh.started_once || (now_ms - app->last_catalog_refresh_ms) >= 30000U)) {
         app->last_catalog_refresh_ms = now_ms;
         start_catalog_refresh(app);
     }
@@ -8379,6 +8503,7 @@ int main(int argc, char **argv) {
         .ipc_lock_fd = -1,
         .job = {.pid = -1, .status_fd = -1, .pcm_fd = -1, .stderr_fd = -1},
         .refresh = {.pid = -1, .fd = -1},
+        .settings_writer = {.pid = -1},
         .overlay_mode = true,
         .linger_seconds = 600.0,
         .speed = 1.0,
@@ -8785,7 +8910,8 @@ int main(int argc, char **argv) {
                 timeout_ms = 1000;
             }
         }
-        if ((app.job.pid > 0 || app.refresh.pid > 0) && (timeout_ms < 0 || timeout_ms > 50)) {
+        if ((app.job.pid > 0 || app.refresh.pid > 0 || app.settings_writer.pid > 0) &&
+            (timeout_ms < 0 || timeout_ms > 50)) {
             timeout_ms = 50;
         }
         if (app.has_audio && app.eof_reached && !app.linger_forever && app.linger_seconds > 0.0 &&
@@ -8833,6 +8959,7 @@ int main(int argc, char **argv) {
         }
 
         poll_supervised_job(&app);
+        poll_settings_writer(&app);
         poll_catalog_refresh(&app);
 
         if (app.ipc_fd >= 0) {
@@ -8915,6 +9042,7 @@ int main(int argc, char **argv) {
     }
 
     stop_supervised_job(&app);
+    drain_settings_writer(&app);
     stop_catalog_refresh(&app);
     close_overlay_ui(&app);
     close_offscreen_renderer(&app);
