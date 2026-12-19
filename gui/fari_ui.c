@@ -4034,29 +4034,61 @@ static void push_shadow(draw_ctx *d, fari_rect r, float radius, float blur_px, f
 }
 
 /* Anti-aliased diagonal stroke rendered with overlapping round dots (works identically on umber_cpu and GPU). */
+/* Device-space box with fractional edges and no snapping; the rasterizer covers fractional edges
+ * exactly, so strips one device pixel wide build antialiased strokes and shapes. */
+static void push_device_box(draw_ctx *d, float x0, float y0, float x1, float y1, float radius, uint32_t colour,
+                            uint16_t clip) {
+    if (d->count >= (uint32_t)MAX_DRAW_CMDS || x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    d->cmds[d->count++] = (umber_command){
+        .kind = UMBER_FILL,
+        .clip = clip,
+        .x = x0,
+        .y = y0,
+        .w = x1 - x0,
+        .h = y1 - y0,
+        .radii = {radius, radius, radius, radius},
+        .colour = colour,
+    };
+}
+
+/* Straight stroke with round caps, in logical coordinates. */
 static void draw_line_seg(draw_ctx *d, float x0, float y0, float x1, float y1, float thick, uint32_t colour,
                           uint16_t clip) {
     if ((colour >> 24U) == 0U || thick <= 0.0f) {
         return;
     }
-    float dx = x1 - x0;
-    float dy = y1 - y0;
-    float dist = hypotf(dx, dy);
-    float step = fmaxf(0.65f, thick * 0.45f);
-    int n = (int)ceilf(dist / step);
-    if (n < 1) {
-        n = 1;
+    float ax = (x0 + d->ox) * d->scale_x;
+    float ay = (y0 + d->oy) * d->scale_y;
+    float bx = (x1 + d->ox) * d->scale_x;
+    float by = (y1 + d->oy) * d->scale_y;
+    float t = thick * 0.5f * (d->scale_x + d->scale_y);
+    float r = t * 0.5f;
+    float dx = bx - ax;
+    float dy = by - ay;
+    float len = hypotf(dx, dy);
+    if (len > 0.01f) {
+        bool horizontal = fabsf(dx) >= fabsf(dy);
+        float lo = horizontal ? fminf(ax, bx) : fminf(ay, by);
+        float hi = horizontal ? fmaxf(ax, bx) : fmaxf(ay, by);
+        float span = horizontal ? dx : dy;
+        float half = r * len / fabsf(span);
+        for (float c = floorf(lo); c < hi && d->count < (uint32_t)MAX_DRAW_CMDS; c += 1.0f) {
+            float c0 = fmaxf(c, lo);
+            float c1 = fminf(c + 1.0f, hi);
+            float mid = 0.5f * (c0 + c1);
+            if (horizontal) {
+                float yc = ay + (mid - ax) * dy / dx;
+                push_device_box(d, c0, yc - half, c1, yc + half, 0.0f, colour, clip);
+            } else {
+                float xc = ax + (mid - ay) * dx / dy;
+                push_device_box(d, xc - half, c0, xc + half, c1, 0.0f, colour, clip);
+            }
+        }
     }
-    if (n > 24) {
-        n = 24;
-    }
-    float r = thick * 0.5f;
-    for (int i = 0; i <= n && d->count < (uint32_t)MAX_DRAW_CMDS; ++i) {
-        float t = (float)i / (float)n;
-        float cx = x0 + dx * t;
-        float cy = y0 + dy * t;
-        push_fill(d, (fari_rect){cx - r, cy - r, thick, thick}, -1.0f, colour, clip);
-    }
+    push_device_box(d, ax - r, ay - r, ax + r, ay + r, r, colour, clip);
+    push_device_box(d, bx - r, by - r, bx + r, by + r, r, colour, clip);
 }
 
 static float measure_text_logical_w(const player_app *app, const draw_ctx *d, const char *str, fari_font font) {
@@ -4196,19 +4228,34 @@ static void draw_icon_pause(draw_ctx *d, fari_rect r, float s, uint32_t col, uin
     push_fill(d, (fari_rect){cx + gap * 0.5f, cy - bh * 0.5f, bw, bh}, 1.2f * s, col, clip);
 }
 
+/* Right-pointing play triangle filled column by column in device pixels, so its slanted edges are
+ * antialiased and its tip ends in a point. */
 static void draw_icon_play(draw_ctx *d, fari_rect r, float s, uint32_t col, uint16_t clip) {
-    /* Stepped vertical slices forming a crisp right-pointing play triangle. */
-    float cx = r.x + r.w * 0.5f + 0.8f * s;
-    float cy = r.y + r.h * 0.5f;
     float w = 9.0f * s;
     float h = 11.0f * s;
-    const int slices = 6;
-    float sw = w / (float)slices;
-    for (int i = 0; i < slices; ++i) {
-        float frac = 1.0f - ((float)i + 0.5f) / (float)slices;
-        float sh = fmaxf(1.5f * s, h * frac);
-        push_fill(d, (fari_rect){cx - w * 0.5f + (float)i * sw, cy - sh * 0.5f, sw + 0.5f, sh}, 0.6f * s, col, clip);
+    float lx = r.x + r.w * 0.5f + 0.8f * s - w * 0.5f;
+    float cy = r.y + r.h * 0.5f;
+    float x0 = (lx + d->ox) * d->scale_x;
+    float x1 = (lx + w + d->ox) * d->scale_x;
+    float ymid = (cy + d->oy) * d->scale_y;
+    float half_h = 0.5f * h * d->scale_y;
+    for (float c = floorf(x0); c < x1 && d->count < (uint32_t)MAX_DRAW_CMDS; c += 1.0f) {
+        float c0 = fmaxf(c, x0);
+        float c1 = fminf(c + 1.0f, x1);
+        float u = (0.5f * (c0 + c1) - x0) / (x1 - x0);
+        float hh = half_h * (1.0f - u);
+        push_device_box(d, c0, ymid - hh, c1, ymid + hh, 0.0f, col, clip);
     }
+}
+
+static void draw_icon_chevron_left(draw_ctx *d, fari_rect r, float s, uint32_t col, uint16_t clip) {
+    float cx = r.x + r.w * 0.5f - 0.8f * s;
+    float cy = r.y + r.h * 0.5f;
+    float dx = 2.6f * s;
+    float dy = 5.0f * s;
+    float th = 1.8f * s;
+    draw_line_seg(d, cx + dx, cy - dy, cx - dx, cy, th, col, clip);
+    draw_line_seg(d, cx - dx, cy, cx + dx, cy + dy, th, col, clip);
 }
 
 static void draw_icon_region(draw_ctx *d, float cx, float cy, float s, uint32_t col, uint16_t clip) {
@@ -5616,7 +5663,8 @@ static void draw_customize_ui(player_app *app, draw_ctx *d, float w, float h) {
     /* Header adapted to active skin */
     if (m.header == FARI_HEADER_SHEET) {
         if (app->has_prev_mode) {
-            draw_header_btn(app, d, L.btn_back, "<", false, false, app->hover_hit.kind == FARI_HIT_BTN_BACK, 0U);
+            draw_header_btn(app, d, L.btn_back, NULL, false, false, app->hover_hit.kind == FARI_HIT_BTN_BACK, 0U);
+            draw_icon_chevron_left(d, L.btn_back, s, p->hbtn_text, 0U);
             draw_header_btn(app, d, L.btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
         } else {
             draw_header_btn(app, d, L.btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
