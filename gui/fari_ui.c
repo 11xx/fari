@@ -186,6 +186,8 @@ typedef struct mpv_api {
     int (*command)(mpv_handle *, const char **);
     mpv_event *(*wait_event)(mpv_handle *, double);
     int (*stream_cb_add_ro)(mpv_handle *, const char *, void *, mpv_stream_cb_open_ro_fn);
+    void (*set_wakeup_callback)(mpv_handle *, void (*cb)(void *d), void *d);
+    int (*observe_property)(mpv_handle *, uint64_t, const char *, mpv_format);
 } mpv_api;
 
 typedef struct catalog_refresh {
@@ -259,6 +261,7 @@ typedef struct spoken_text {
     float wrap_scale;
     const fari_skin *wrap_skin;
     float scroll;
+    bool scroll_animating;
 } spoken_text;
 
 /* Sound-reactive widget state: smoothed drive and a double-buffered image upload. */
@@ -279,6 +282,7 @@ typedef struct player_app {
     pthread_t pump_thread;
     mpv_api mpv_lib;
     mpv_handle *mpv;
+    int mpv_wake_pipe[2];
     const char *audio_device;
 
     /* Supervised `fari speak` child job */
@@ -377,6 +381,7 @@ typedef struct player_app {
     double grab_local_x;
     double grab_local_y;
     bool drag_dirty;
+    bool drag_reanchor_on_enter;
     uint32_t resize_start_w;
     uint32_t resize_start_h;
     double resize_start_x;
@@ -616,7 +621,10 @@ static bool ensure_mpv_loaded(mpv_api *api) {
               load_mpv_symbol(h, "mpv_get_property", &loaded.get_property, sizeof loaded.get_property) &&
               load_mpv_symbol(h, "mpv_command", &loaded.command, sizeof loaded.command) &&
               load_mpv_symbol(h, "mpv_wait_event", &loaded.wait_event, sizeof loaded.wait_event) &&
-              load_mpv_symbol(h, "mpv_stream_cb_add_ro", &loaded.stream_cb_add_ro, sizeof loaded.stream_cb_add_ro);
+              load_mpv_symbol(h, "mpv_stream_cb_add_ro", &loaded.stream_cb_add_ro, sizeof loaded.stream_cb_add_ro) &&
+              load_mpv_symbol(h, "mpv_set_wakeup_callback", &loaded.set_wakeup_callback,
+                              sizeof loaded.set_wakeup_callback) &&
+              load_mpv_symbol(h, "mpv_observe_property", &loaded.observe_property, sizeof loaded.observe_property);
     if (!ok) {
         dlclose(h);
         return false;
@@ -3107,6 +3115,12 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
         app->pointer_x = ev->x;
         app->pointer_y = ev->y;
         app->has_last_cursor = false;
+        if (app->active_action == ACTION_DRAG_SURFACE && app->drag_reanchor_on_enter) {
+            app->grab_local_x = ev->x;
+            app->grab_local_y = ev->y;
+            app->drag_reanchor_on_enter = false;
+            update_cursor_shape(app, USH_LAYER_CURSOR_GRABBING);
+        }
     } else if (ev->kind == USH_LAYER_POINTER_LEAVE) {
         app->hover_hit = (fari_hit_result){.kind = FARI_HIT_NONE, .item_index = -1};
         app->needs_redraw = true;
@@ -5271,7 +5285,8 @@ static void draw_spoken_body(player_app *app, draw_ctx *d, fari_rect body) {
     target = fminf(fmaxf(target, 0.0f), max_scroll);
     float delta = target - sp->scroll;
     sp->scroll = (fabsf(delta) < 0.5f) ? target : sp->scroll + delta * 0.2f;
-    if (sp->scroll != target) {
+    sp->scroll_animating = (sp->scroll != target);
+    if (sp->scroll_animating) {
         app->needs_redraw = true;
     }
 
@@ -5991,6 +6006,95 @@ static bool open_overlay_ui(player_app *app) {
     return show_overlay_surface(app, false);
 }
 
+static void draw_overlay_frame(player_app *app);
+
+static bool retarget_overlay_output(player_app *app, const fari_output_rect *dst, fari_geom new_geom) {
+    if (app->layer == NULL || app->surface == NULL || dst == NULL || dst->name[0] == '\0') {
+        return false;
+    }
+    ush_layer_surface *old_surface = app->surface;
+    uint32_t prev_ow = app->output_w;
+    uint32_t prev_oh = app->output_h;
+    char prev_name[64];
+    char prev_restored[64];
+    fari_geom prev_geom = app->geom;
+    snprintf(prev_name, sizeof prev_name, "%s", app->output_name);
+    snprintf(prev_restored, sizeof prev_restored, "%s", app->restored_output_name);
+
+    app->output_w = dst->w;
+    app->output_h = dst->h;
+    snprintf(app->output_name, sizeof app->output_name, "%s", dst->name);
+    snprintf(app->restored_output_name, sizeof app->restored_output_name, "%s", dst->name);
+    app->geom = new_geom;
+
+    int32_t sleft = 0;
+    int32_t stop = 0;
+    uint32_t sw = 0U;
+    uint32_t sh = 0U;
+    float new_ox = 0.0f;
+    float new_oy = 0.0f;
+    compute_surface_geom(app, &sleft, &stop, &sw, &sh, &new_ox, &new_oy);
+
+    ush_layer_surface_config scfg = ush_layer_surface_config_default();
+    scfg.namespace_name = "fari-ui";
+    scfg.output_name = dst->name;
+    scfg.plane = USH_LAYER_OVERLAY;
+    scfg.anchor = USH_LAYER_ANCHOR_TOP | USH_LAYER_ANCHOR_LEFT;
+    scfg.exclusive_zone = -1;
+    scfg.margins.left = sleft;
+    scfg.margins.top = stop;
+    scfg.width = sw;
+    scfg.height = sh;
+    scfg.keyboard = fari_mode_wants_keyboard(app->mode) ? USH_LAYER_KEYBOARD_ON_DEMAND : USH_LAYER_KEYBOARD_NONE;
+    scfg.input_mode = USH_LAYER_INPUT_FULL;
+
+    ush_layer_surface *new_surface = NULL;
+    if (ush_layer_surface_open(app->layer, &scfg, &new_surface) != USH_OK) {
+        app->output_w = prev_ow;
+        app->output_h = prev_oh;
+        snprintf(app->output_name, sizeof app->output_name, "%s", prev_name);
+        snprintf(app->restored_output_name, sizeof app->restored_output_name, "%s", prev_restored);
+        app->geom = prev_geom;
+        return false;
+    }
+    if (app->cpu_target != NULL && ush_layer_cpu_target_restore(app->cpu_target, new_surface) != USH_OK) {
+        ush_layer_surface_close(new_surface);
+        app->output_w = prev_ow;
+        app->output_h = prev_oh;
+        snprintf(app->output_name, sizeof app->output_name, "%s", prev_name);
+        snprintf(app->restored_output_name, sizeof app->restored_output_name, "%s", prev_restored);
+        app->geom = prev_geom;
+        return false;
+    }
+    (void)ush_layer_roundtrip(app->layer);
+
+    app->surface = new_surface;
+    app->card_ox = new_ox;
+    app->card_oy = new_oy;
+    app->surface_left = sleft;
+    app->surface_top = stop;
+    app->surface_w = sw;
+    app->surface_h = sh;
+    app->drawn_scale = 0U;
+    app->drag_reanchor_on_enter = true;
+
+    const fari_output_state *saved = fari_ui_state_find(&app->state_store, dst->name);
+    if (saved != NULL) {
+        app->saved_compose_w = saved->compose_w;
+        app->saved_compose_h = saved->compose_h;
+        app->saved_customize_w = saved->customize_w;
+        app->saved_customize_h = saved->customize_h;
+        app->saved_playback_w = saved->playback_w;
+        app->saved_playback_h = saved->playback_h;
+    }
+
+    ush_layer_surface_cancel_frame(old_surface);
+    ush_layer_surface_close(old_surface);
+    app->needs_redraw = true;
+    draw_overlay_frame(app);
+    return true;
+}
+
 static void apply_drag_move(player_app *app) {
     if (app->surface == NULL || !ush_layer_surface_is_configured(app->surface)) {
         return;
@@ -6003,6 +6107,38 @@ static void apply_drag_move(player_app *app) {
     int32_t dx = (int32_t)llround(app->pointer_x - app->grab_local_x);
     int32_t dy = (int32_t)llround(app->pointer_y - app->grab_local_y);
     if (dx != 0 || dy != 0) {
+        size_t n_out = ush_layer_output_count(app->layer);
+        if (n_out >= 2U) {
+            fari_output_rect outputs[FARI_MAX_SAVED_OUTPUTS];
+            size_t cap = (n_out < (size_t)FARI_MAX_SAVED_OUTPUTS) ? n_out : (size_t)FARI_MAX_SAVED_OUTPUTS;
+            size_t got = 0U;
+            size_t cur_idx = cap;
+            for (size_t i = 0U; i < cap; ++i) {
+                ush_layer_output_info oi = {0};
+                if (ush_layer_output_info_at(app->layer, i, &oi) && oi.logical_w > 0U && oi.logical_h > 0U) {
+                    outputs[got] = (fari_output_rect){
+                        .x = oi.logical_x,
+                        .y = oi.logical_y,
+                        .w = oi.logical_w,
+                        .h = oi.logical_h,
+                    };
+                    snprintf(outputs[got].name, sizeof outputs[got].name, "%s", oi.name);
+                    if (strcmp(oi.name, app->output_name) == 0) {
+                        cur_idx = got;
+                    }
+                    ++got;
+                }
+            }
+            if (cur_idx < got && got >= 2U) {
+                fari_drag_transfer tr = fari_drag_check_output_transfer(
+                    outputs, got, cur_idx, app->mode, app->geom, dx, dy, app->pointer_x - app->card_ox,
+                    app->pointer_y - app->card_oy);
+                if (tr.switched && retarget_overlay_output(app, &outputs[tr.target_index], tr.new_geom)) {
+                    app->drag_dirty = false;
+                    return;
+                }
+            }
+        }
         fari_geom next = app->geom;
         next.margin_left += dx;
         next.margin_top += dy;
@@ -6070,6 +6206,19 @@ static bool player_widget_animating(const player_app *app) {
     return (!app->paused && !app->eof_reached) || fari_signal_moving(&app->widget.sig);
 }
 
+static bool overlay_is_animating(const player_app *app) {
+    if (!app->mapped || app->surface == NULL) {
+        return false;
+    }
+    if (app->morph.active || player_widget_animating(app)) {
+        return true;
+    }
+    if (app->mode == FARI_MODE_NOWPLAYING && app->spoken.scroll_animating) {
+        return true;
+    }
+    return false;
+}
+
 static bool playback_visual_changed(player_app *app) {
     if (!app->has_audio || (app->mode != FARI_MODE_PLAYBACK && app->mode != FARI_MODE_NOWPLAYING) ||
         playback_showing_job_status(app)) {
@@ -6091,6 +6240,10 @@ static bool playback_visual_changed(player_app *app) {
 static void draw_overlay_frame(player_app *app) {
     if (app->surface == NULL || !ush_layer_surface_is_configured(app->surface)) {
         return;
+    }
+
+    if (app->has_audio && !app->paused && !app->eof_reached) {
+        refresh_mpv_state(app);
     }
 
     /* Advance eased morph animation with strict per-frame viewport clamping. */
@@ -6203,7 +6356,29 @@ static void draw_overlay_frame(player_app *app) {
     if (scale_changed) {
         (void)ush_layer_cpu_target_resize(app->cpu_target, scale);
     }
+    bool want_frame_cb =
+        overlay_is_animating(app) || app->active_action == ACTION_SCRUB_WAVEFORM ||
+        app->active_action == ACTION_SLIDER_OPACITY || app->active_action == ACTION_SLIDER_SCALE ||
+        app->active_action == ACTION_SLIDER_RADIUS || app->active_action == ACTION_RESIZE_RIGHT ||
+        app->active_action == ACTION_RESIZE_BOTTOM || app->active_action == ACTION_RESIZE_CORNER;
+    if (want_frame_cb) {
+        (void)ush_layer_surface_request_frame(app->surface);
+    }
+    ush_layer_cpu_stats before_st = {0};
+    ush_layer_cpu_target_stats(app->cpu_target, &before_st);
     bool presented = (ush_layer_cpu_target_draw(app->cpu_target, &frame) == USH_OK);
+    ush_layer_cpu_stats after_st = {0};
+    ush_layer_cpu_target_stats(app->cpu_target, &after_st);
+    if (presented && after_st.frames_drawn == before_st.frames_drawn && want_frame_cb) {
+        if (overlay_is_animating(app)) {
+            (void)ush_layer_surface_commit(app->surface);
+            (void)ush_layer_flush(app->layer);
+        } else {
+            ush_layer_surface_cancel_frame(app->surface);
+        }
+    } else if (!presented && want_frame_cb) {
+        ush_layer_surface_cancel_frame(app->surface);
+    }
     if (presented) {
         app->last_frame_ms = (double)(mono_ns() - draw_start_ns) / 1e6;
     }
@@ -6288,14 +6463,60 @@ static int run_headless_self_check(player_app *app) {
     return 0;
 }
 
+static void on_mpv_wakeup(void *ctx) {
+    int fd = *(int *)ctx;
+    if (fd >= 0) {
+        uint8_t b = 1U;
+        ssize_t r = write(fd, &b, 1U);
+        (void)r;
+    }
+}
+
+static void drain_mpv_events(player_app *app) {
+    if (app->mpv_wake_pipe[0] >= 0) {
+        uint8_t drain[64];
+        while (read(app->mpv_wake_pipe[0], drain, sizeof drain) > 0) {
+        }
+    }
+    if (app->mpv == NULL || app->mpv_lib.wait_event == NULL) {
+        return;
+    }
+    bool changed = false;
+    for (;;) {
+        mpv_event *ev = app->mpv_lib.wait_event(app->mpv, 0.0);
+        if (ev == NULL || ev->event_id == MPV_EVENT_NONE) {
+            break;
+        }
+        if (ev->event_id == MPV_EVENT_SHUTDOWN) {
+            app->quit = true;
+            break;
+        }
+        if (ev->event_id == MPV_EVENT_PROPERTY_CHANGE || ev->event_id == MPV_EVENT_END_FILE ||
+            ev->event_id == MPV_EVENT_PLAYBACK_RESTART || ev->event_id == MPV_EVENT_SEEK) {
+            changed = true;
+        }
+    }
+    if (changed) {
+        refresh_mpv_state(app);
+        app->needs_redraw = true;
+    }
+}
+
 static void teardown_playback_pipeline(player_app *app) {
     bool had_mpv = (app->mpv != NULL || app->mpv_lib.handle != NULL);
     if (app->has_audio) {
         pcm_stream_cancel(&app->stream);
-        if (app->mpv != NULL && app->mpv_lib.terminate_destroy != NULL) {
-            app->mpv_lib.terminate_destroy(app->mpv);
+        if (app->mpv != NULL) {
+            if (app->mpv_lib.set_wakeup_callback != NULL) {
+                app->mpv_lib.set_wakeup_callback(app->mpv, NULL, NULL);
+            }
+            if (app->mpv_lib.terminate_destroy != NULL) {
+                app->mpv_lib.terminate_destroy(app->mpv);
+            }
             app->mpv = NULL;
         }
+        close_fd_slot(&app->mpv_wake_pipe[0]);
+        close_fd_slot(&app->mpv_wake_pipe[1]);
         if (app->pump_running) {
             pthread_join(app->pump_thread, NULL);
             app->pump_running = false;
@@ -6308,6 +6529,9 @@ static void teardown_playback_pipeline(player_app *app) {
         app->time_pos_anchor = 0.0;
         app->time_pos_anchor_mono = 0.0;
         app->eof_since = 0.0;
+    } else {
+        close_fd_slot(&app->mpv_wake_pipe[0]);
+        close_fd_slot(&app->mpv_wake_pipe[1]);
     }
     unload_mpv(&app->mpv_lib);
     if (had_mpv) {
@@ -6398,6 +6622,13 @@ static bool init_playback_from_fd(player_app *app, int fd, bool close_fd) {
         return false;
     }
 
+    if (pipe2(app->mpv_wake_pipe, O_CLOEXEC | O_NONBLOCK) == 0) {
+        app->mpv_lib.set_wakeup_callback(app->mpv, on_mpv_wakeup, &app->mpv_wake_pipe[1]);
+    }
+    (void)app->mpv_lib.observe_property(app->mpv, 1U, "eof-reached", MPV_FORMAT_FLAG);
+    (void)app->mpv_lib.observe_property(app->mpv, 2U, "pause", MPV_FORMAT_FLAG);
+    (void)app->mpv_lib.observe_property(app->mpv, 3U, "speed", MPV_FORMAT_DOUBLE);
+
     const char *load_cmd[] = {"loadfile", "faripcm://live", NULL};
     app->mpv_lib.command(app->mpv, load_cmd);
     return true;
@@ -6413,6 +6644,7 @@ static bool init_playback_pipeline(player_app *app) {
 
 int main(int argc, char **argv) {
     player_app app = {
+        .mpv_wake_pipe = {-1, -1},
         .ipc_fd = -1,
         .ipc_lock_fd = -1,
         .job = {.pid = -1, .status_fd = -1, .pcm_fd = -1, .stderr_fd = -1},
@@ -6663,93 +6895,115 @@ int main(int argc, char **argv) {
         }
     }
 
+    uint64_t last_loading_tick_ms = 0U;
+
     while (!app.quit && !g_stop_signal) {
-        if (app.mpv != NULL && app.mpv_lib.wait_event != NULL) {
-            double wait_s = app.morph.active ? 0.008 : (player_widget_animating(&app) ? 0.016 : 0.025);
-            mpv_event *ev = app.mpv_lib.wait_event(app.mpv, wait_s);
-            if (ev != NULL && ev->event_id == MPV_EVENT_SHUTDOWN) {
+        if (app.mpv != NULL) {
+            drain_mpv_events(&app);
+            if (app.quit) {
+                break;
+            }
+        }
+
+        struct pollfd pfds[8];
+        nfds_t nfds = 0;
+        int wl_idx = -1;
+        bool prepared = false;
+
+        if (app.layer != NULL) {
+            if (ush_layer_dispatch(app.layer) != USH_OK) {
                 app.quit = true;
                 break;
             }
-            refresh_mpv_state(&app);
-        } else {
-            struct pollfd pfds[7];
-            nfds_t nfds = 0;
-            int wl_idx = -1;
-            bool prepared = false;
+            (void)ush_layer_flush(app.layer);
+            if (ush_layer_prepare_read(app.layer) == USH_OK) {
+                prepared = true;
+                wl_idx = (int)nfds;
+                pfds[nfds++] = (struct pollfd){.fd = ush_layer_display_fd(app.layer), .events = POLLIN};
+            }
+        }
+        if (app.mpv_wake_pipe[0] >= 0) {
+            pfds[nfds++] = (struct pollfd){.fd = app.mpv_wake_pipe[0], .events = POLLIN};
+        }
+        if (app.ipc_fd >= 0) {
+            pfds[nfds++] = (struct pollfd){.fd = app.ipc_fd, .events = POLLIN};
+        }
+        if (app.job.status_fd >= 0) {
+            pfds[nfds++] = (struct pollfd){.fd = app.job.status_fd, .events = POLLIN};
+        }
+        if (app.job.pcm_fd >= 0) {
+            pfds[nfds++] = (struct pollfd){.fd = app.job.pcm_fd, .events = POLLIN};
+        }
+        if (app.job.stderr_fd >= 0) {
+            pfds[nfds++] = (struct pollfd){.fd = app.job.stderr_fd, .events = POLLIN};
+        }
+        if (app.refresh.fd >= 0) {
+            pfds[nfds++] = (struct pollfd){.fd = app.refresh.fd, .events = POLLIN};
+        }
 
-            if (app.layer != NULL) {
-                (void)ush_layer_dispatch(app.layer);
-                (void)ush_layer_flush(app.layer);
-                if (ush_layer_prepare_read(app.layer) == USH_OK) {
-                    prepared = true;
-                    wl_idx = (int)nfds;
-                    pfds[nfds++] = (struct pollfd){.fd = ush_layer_display_fd(app.layer), .events = POLLIN};
+        bool frame_busy = (app.surface != NULL && ush_layer_surface_frame_pending(app.surface));
+        bool animating = overlay_is_animating(&app);
+        bool want_draw =
+            app.mapped && (app.needs_redraw || animating || surface_needs_geometry_sync(&app) ||
+                           playback_visual_changed(&app));
+
+        int timeout_ms = -1;
+        if (app.mapped) {
+            if ((want_draw || app.drag_dirty) && !frame_busy) {
+                timeout_ms = 0;
+            } else if (frame_busy) {
+                /* Wait on the compositor's wl_surface frame callback; 250 ms guards against occlusion stalls. */
+                timeout_ms = 250;
+            } else if (app.job.state == FARI_JOB_LOADING) {
+                timeout_ms = 100;
+            } else if (app.portal != NULL) {
+                timeout_ms = 1000;
+            }
+        }
+        if ((app.job.pid > 0 || app.refresh.pid > 0) && (timeout_ms < 0 || timeout_ms > 50)) {
+            timeout_ms = 50;
+        }
+        if (app.has_audio && app.eof_reached && !app.linger_forever && app.linger_seconds > 0.0 &&
+            (timeout_ms < 0 || timeout_ms > 500)) {
+            timeout_ms = 500;
+        }
+        if (app.mapped && app.layer != NULL) {
+            int rep_ms = ush_layer_repeat_timeout_ms(app.layer, mono_ms());
+            if (rep_ms >= 0 && (timeout_ms < 0 || rep_ms < timeout_ms)) {
+                timeout_ms = rep_ms;
+            }
+        }
+
+        int pr = (nfds > 0U) ? poll(pfds, nfds, timeout_ms) : 0;
+        if (prepared) {
+            if (pr > 0 && wl_idx >= 0 && (pfds[wl_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                ush_layer_cancel_read(app.layer);
+                app.quit = true;
+                break;
+            }
+            if (pr > 0 && wl_idx >= 0 && (pfds[wl_idx].revents & POLLIN) != 0) {
+                if (ush_layer_read_events(app.layer) != USH_OK) {
+                    app.quit = true;
+                    break;
                 }
+            } else {
+                ush_layer_cancel_read(app.layer);
             }
-            if (app.ipc_fd >= 0) {
-                pfds[nfds++] = (struct pollfd){.fd = app.ipc_fd, .events = POLLIN};
+        }
+        if (app.layer != NULL) {
+            if (ush_layer_dispatch(app.layer) != USH_OK) {
+                app.quit = true;
+                break;
             }
-            if (app.job.status_fd >= 0) {
-                pfds[nfds++] = (struct pollfd){.fd = app.job.status_fd, .events = POLLIN};
-            }
-            if (app.job.pcm_fd >= 0) {
-                pfds[nfds++] = (struct pollfd){.fd = app.job.pcm_fd, .events = POLLIN};
-            }
-            if (app.job.stderr_fd >= 0) {
-                pfds[nfds++] = (struct pollfd){.fd = app.job.stderr_fd, .events = POLLIN};
-            }
-            if (app.refresh.fd >= 0) {
-                pfds[nfds++] = (struct pollfd){.fd = app.refresh.fd, .events = POLLIN};
-            }
-
-            int timeout_ms = -1;
             if (app.mapped) {
-                if (app.needs_redraw || app.drag_dirty) {
-                    timeout_ms = 0;
-                } else {
-                    timeout_ms = (app.morph.active || app.job.state == FARI_JOB_LOADING) ? 16 : 250;
-                    if (app.morph.active) {
-                        timeout_ms = 8;
-                    }
-                    if ((app.job.pid > 0 || app.refresh.pid > 0) && timeout_ms > 50) {
-                        timeout_ms = 50;
-                    }
-                    if (app.layer != NULL) {
-                        int rep_ms = ush_layer_repeat_timeout_ms(app.layer, mono_ms());
-                        if (rep_ms >= 0 && rep_ms < timeout_ms) {
-                            timeout_ms = rep_ms;
-                        }
-                    }
-                }
-            } else if (app.job.pid > 0 || app.refresh.pid > 0) {
-                timeout_ms = 50;
+                ush_layer_dispatch_repeat(app.layer, mono_ms());
             }
-            int pr = (nfds > 0U) ? poll(pfds, nfds, timeout_ms) : 0;
-            if (prepared) {
-                if (pr > 0 && wl_idx >= 0 && (pfds[wl_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-                    ush_layer_cancel_read(app.layer);
-                    app.quit = true;
-                    break;
-                }
-                if (pr > 0 && wl_idx >= 0 && (pfds[wl_idx].revents & POLLIN) != 0) {
-                    if (ush_layer_read_events(app.layer) != USH_OK) {
-                        app.quit = true;
-                        break;
-                    }
-                } else {
-                    ush_layer_cancel_read(app.layer);
-                }
-            }
-            if (app.layer != NULL) {
-                if (ush_layer_dispatch(app.layer) != USH_OK) {
-                    app.quit = true;
-                    break;
-                }
-                uint64_t after_ms = mono_ms();
-                if (app.mapped) {
-                    ush_layer_dispatch_repeat(app.layer, after_ms);
-                }
+        }
+
+        if (app.mpv != NULL) {
+            drain_mpv_events(&app);
+            if (app.quit) {
+                break;
             }
         }
 
@@ -6764,30 +7018,6 @@ int main(int argc, char **argv) {
                 }
                 handle_ipc_client(&app, cfd);
                 close(cfd);
-            }
-        }
-
-        if (app.layer != NULL && app.mpv != NULL) {
-            if (ush_layer_dispatch(app.layer) != USH_OK) {
-                app.quit = true;
-                break;
-            }
-            (void)ush_layer_flush(app.layer);
-            if (ush_layer_prepare_read(app.layer) == USH_OK) {
-                struct pollfd pfd = {.fd = ush_layer_display_fd(app.layer), .events = POLLIN};
-                if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0) {
-                    (void)ush_layer_read_events(app.layer);
-                } else {
-                    ush_layer_cancel_read(app.layer);
-                }
-            }
-            if (ush_layer_dispatch(app.layer) != USH_OK) {
-                app.quit = true;
-                break;
-            }
-            uint64_t mpv_now_ms = mono_ms();
-            if (app.mapped) {
-                ush_layer_dispatch_repeat(app.layer, mpv_now_ms);
             }
         }
 
@@ -6809,9 +7039,18 @@ int main(int argc, char **argv) {
             apply_drag_move(&app);
         }
 
-        if (app.layer != NULL && app.mapped &&
-            (app.needs_redraw || app.morph.active || surface_needs_geometry_sync(&app) ||
-             playback_visual_changed(&app) || app.job.state == FARI_JOB_LOADING)) {
+        if (app.mapped && app.job.state == FARI_JOB_LOADING) {
+            uint64_t now_tick = mono_ms();
+            if (now_tick >= last_loading_tick_ms + 100U) {
+                last_loading_tick_ms = now_tick;
+                app.needs_redraw = true;
+            }
+        }
+
+        frame_busy = (app.surface != NULL && ush_layer_surface_frame_pending(app.surface));
+        if (app.layer != NULL && app.mapped && !frame_busy &&
+            (app.needs_redraw || overlay_is_animating(&app) || surface_needs_geometry_sync(&app) ||
+             playback_visual_changed(&app))) {
             draw_overlay_frame(&app);
         }
 

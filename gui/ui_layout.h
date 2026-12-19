@@ -402,6 +402,25 @@ size_t fari_align_passage_sentences(const char *passage, size_t len, double star
                                     fari_sentence_timing *out, size_t max_out, bool *out_used_gaps);
 size_t fari_sentence_index_at(const fari_sentence_timing *sentences, size_t count, double playhead_seconds);
 
+/* Cross-monitor drag transfer using outputs' logical desktop layout */
+typedef struct fari_output_rect {
+    char name[64];
+    int32_t x;
+    int32_t y;
+    uint32_t w;
+    uint32_t h;
+} fari_output_rect;
+
+typedef struct fari_drag_transfer {
+    bool switched;
+    size_t target_index;
+    fari_geom new_geom;
+} fari_drag_transfer;
+
+fari_drag_transfer fari_drag_check_output_transfer(const fari_output_rect *outputs, size_t count, size_t cur_idx,
+                                                   fari_ui_mode mode, fari_geom geom, int32_t dx, int32_t dy,
+                                                   double ptr_card_x, double ptr_card_y);
+
 /* Status channel NDJSON line parser */
 bool fari_status_parse_line(const char *line, fari_status_event *out);
 

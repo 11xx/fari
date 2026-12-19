@@ -1370,6 +1370,92 @@ size_t fari_sentence_index_at(const fari_sentence_timing *sentences, size_t coun
     return count - 1U;
 }
 
+static bool point_in_output(const fari_output_rect *o, double gx, double gy, double inset) {
+    if (o == NULL || o->w == 0U || o->h == 0U) {
+        return false;
+    }
+    double x0 = (double)o->x + inset;
+    double y0 = (double)o->y + inset;
+    double x1 = (double)o->x + (double)o->w - inset;
+    double y1 = (double)o->y + (double)o->h - inset;
+    if (x1 <= x0) {
+        x0 = (double)o->x;
+        x1 = (double)o->x + (double)o->w;
+    }
+    if (y1 <= y0) {
+        y0 = (double)o->y;
+        y1 = (double)o->y + (double)o->h;
+    }
+    return gx >= x0 && gx < x1 && gy >= y0 && gy < y1;
+}
+
+fari_drag_transfer fari_drag_check_output_transfer(const fari_output_rect *outputs, size_t count, size_t cur_idx,
+                                                   fari_ui_mode mode, fari_geom geom, int32_t dx, int32_t dy,
+                                                   double ptr_card_x, double ptr_card_y) {
+    fari_drag_transfer none = {.switched = false};
+    if (outputs == NULL || count < 2U || cur_idx >= count) {
+        return none;
+    }
+    const fari_output_rect *cur = &outputs[cur_idx];
+    if (cur->w == 0U || cur->h == 0U) {
+        return none;
+    }
+
+    int32_t prop_left = geom.margin_left + dx;
+    int32_t prop_top = geom.margin_top + dy;
+    bool pushed_edge = prop_left < FARI_VIEWPORT_MARGIN ||
+                       prop_left + (int32_t)geom.width > (int32_t)cur->w - FARI_VIEWPORT_MARGIN ||
+                       prop_top < FARI_VIEWPORT_MARGIN ||
+                       prop_top + (int32_t)geom.height > (int32_t)cur->h - FARI_VIEWPORT_MARGIN;
+    if (!pushed_edge) {
+        return none;
+    }
+
+    double ptr_gx = (double)cur->x + (double)geom.margin_left + ptr_card_x;
+    double ptr_gy = (double)cur->y + (double)geom.margin_top + ptr_card_y;
+    double mid_gx = (double)cur->x + (double)prop_left + 0.5 * (double)geom.width;
+    double mid_gy = (double)cur->y + (double)prop_top + 0.5 * (double)geom.height;
+
+    size_t target = count;
+    /* Prefer an output that the pointer has stepped cleanly into (2 px hysteresis avoids seam oscillation). */
+    for (size_t i = 0U; i < count; ++i) {
+        if (i == cur_idx) {
+            continue;
+        }
+        if (point_in_output(&outputs[i], ptr_gx, ptr_gy, 2.0)) {
+            target = i;
+            break;
+        }
+    }
+    if (target == count) {
+        for (size_t i = 0U; i < count; ++i) {
+            if (i == cur_idx) {
+                continue;
+            }
+            if (point_in_output(&outputs[i], mid_gx, mid_gy, 0.0)) {
+                target = i;
+                break;
+            }
+        }
+    }
+    if (target == count) {
+        return none;
+    }
+
+    const fari_output_rect *dst = &outputs[target];
+    fari_geom req = {
+        .margin_left = (cur->x + prop_left) - dst->x,
+        .margin_top = (cur->y + prop_top) - dst->y,
+        .width = geom.width,
+        .height = geom.height,
+    };
+    return (fari_drag_transfer){
+        .switched = true,
+        .target_index = target,
+        .new_geom = fari_clamp_geometry(mode, req, dst->w, dst->h),
+    };
+}
+
 /* --- Minimal zero-dependency JSON helpers for catalog snapshot and ui-state.json --- */
 
 static const char *skip_ws(const char *p) {

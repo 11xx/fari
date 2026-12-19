@@ -1851,6 +1851,63 @@ static void test_light_band_fixed_seam_and_independent_halves(void) {
     fari_widget_scratch_free(&scratch);
 }
 
+static void test_cross_monitor_drag_transfer(void) {
+    /* Side-by-side layout matching DP-2 (2048x1152 at 0,0) left of DP-1 (2560x1440 at 2048,0). */
+    const fari_output_rect outs[2] = {
+        {.name = "DP-2", .x = 0, .y = 0, .w = 2048U, .h = 1152U},
+        {.name = "DP-1", .x = 2048, .y = 0, .w = 2560U, .h = 1440U},
+    };
+    fari_geom pill = {.margin_left = 12, .margin_top = 400, .width = 470U, .height = 66U};
+
+    /* 1. Dragging well inside DP-1 does not switch outputs. */
+    fari_drag_transfer t0 =
+        fari_drag_check_output_transfer(outs, 2U, 1U, FARI_MODE_PLAYBACK, pill, 50, 0, 100.0, 30.0);
+    assert(!t0.switched);
+
+    /* 2. Pushing past DP-1's left edge with pointer entering DP-2 transfers seamlessly to DP-2's right edge. */
+    fari_drag_transfer t1 =
+        fari_drag_check_output_transfer(outs, 2U, 1U, FARI_MODE_PLAYBACK, pill, -30, 0, -20.0, 30.0);
+    assert(t1.switched && t1.target_index == 0U);
+    assert(t1.new_geom.margin_left == (int32_t)(2048U - 470U) - FARI_VIEWPORT_MARGIN);
+    assert(t1.new_geom.margin_top == 400);
+
+    /* 3. Pushing past DP-1's right edge (no monitor there) stays on DP-1. */
+    fari_geom right_pill = {.margin_left = 2078, .margin_top = 400, .width = 470U, .height = 66U};
+    fari_drag_transfer t2 =
+        fari_drag_check_output_transfer(outs, 2U, 1U, FARI_MODE_PLAYBACK, right_pill, 100, 0, 520.0, 30.0);
+    assert(!t2.switched);
+
+    /* 4. Dragging from DP-2 right edge across onto DP-1 lands near DP-1's left edge and preserves y. */
+    fari_geom dp2_right = {.margin_left = 1566, .margin_top = 1000, .width = 470U, .height = 66U};
+    fari_drag_transfer t3 =
+        fari_drag_check_output_transfer(outs, 2U, 0U, FARI_MODE_PLAYBACK, dp2_right, 80, 0, 500.0, 30.0);
+    assert(t3.switched && t3.target_index == 1U);
+    assert(t3.new_geom.margin_left == FARI_VIEWPORT_MARGIN);
+    assert(t3.new_geom.margin_top == 1000);
+
+    /* 5. Crossing from tall DP-1 (y=1350) onto shorter DP-2 (h=1152) clamps y safely inside DP-2. */
+    fari_geom low_pill = {.margin_left = 12, .margin_top = 1350, .width = 470U, .height = 66U};
+    /* Pointer at card_x=-30 -> gx = 2048+12-30 = 2030 (in DP-2 x), gy = 1380 (below DP-2 h=1152), so test card center or gy inside DP-2. */
+    fari_geom mid_low = {.margin_left = 12, .margin_top = 1120, .width = 470U, .height = 66U};
+    fari_drag_transfer t4 =
+        fari_drag_check_output_transfer(outs, 2U, 1U, FARI_MODE_PLAYBACK, mid_low, -40, 0, -25.0, 20.0);
+    assert(t4.switched && t4.target_index == 0U);
+    assert((uint32_t)t4.new_geom.margin_top + t4.new_geom.height <= 1152U - FARI_VIEWPORT_MARGIN);
+    (void)low_pill;
+
+    /* 6. Vertical stacking (top monitor above bottom monitor) transfers across horizontal seam. */
+    const fari_output_rect vert[2] = {
+        {.name = "TOP", .x = 0, .y = 0, .w = 1920U, .h = 1080U},
+        {.name = "BOT", .x = 0, .y = 1080, .w = 1920U, .h = 1080U},
+    };
+    fari_geom bot_top = {.margin_left = 700, .margin_top = 12, .width = 470U, .height = 66U};
+    fari_drag_transfer t5 =
+        fari_drag_check_output_transfer(vert, 2U, 1U, FARI_MODE_PLAYBACK, bot_top, 0, -40, 200.0, -25.0);
+    assert(t5.switched && t5.target_index == 0U);
+    assert(t5.new_geom.margin_left == 700);
+    assert(t5.new_geom.margin_top == (int32_t)(1080U - 66U) - FARI_VIEWPORT_MARGIN);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
@@ -1859,6 +1916,7 @@ int main(void) {
     test_truncation_sweep_all_skins();
     test_highlight_envelope_alignment();
     test_light_band_fixed_seam_and_independent_halves();
+    test_cross_monitor_drag_transfer();
     test_mode_state_catalog_and_persistence();
     test_status_parser_and_job_layout_hits();
     test_live_libmpv_fari_ui_ipc_roundtrip();
