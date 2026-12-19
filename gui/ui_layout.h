@@ -292,6 +292,7 @@ typedef struct fari_hit_ctx {
     const fari_picker_model *model;
     float picker_scroll;
     bool picker_prep;      /* the open dropdown lists prep backends rather than speech models */
+    bool chip_widened;     /* the open dropdown's chip covers the entire chip row */
     int32_t prep_sub;      /* prep item whose models are listed, or -1 for the backend list */
     uint32_t prep_models;  /* bit i set when prep item i offers more than one model */
 } fari_hit_ctx;

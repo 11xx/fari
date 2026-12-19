@@ -1104,6 +1104,17 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
         if (fari_rect_contains(L.btn_scroll, px, py)) {
             return hit(FARI_HIT_BTN_SCROLL, -1);
         }
+        if (c->picker_open && c->chip_widened) {
+            fari_rect chip_row = {
+                L.route_picker.x,
+                L.route_picker.y,
+                (L.prep_toggle.x + L.prep_toggle.w) - L.route_picker.x,
+                L.route_picker.h,
+            };
+            if (fari_rect_contains(chip_row, px, py)) {
+                return hit(c->picker_prep ? FARI_HIT_PREP_MENU : FARI_HIT_ROUTE_PICKER, -1);
+            }
+        }
         if (fari_rect_contains(L.route_picker, px, py)) {
             return hit(FARI_HIT_ROUTE_PICKER, -1);
         }

@@ -860,6 +860,31 @@ static void apply_catalog_selection(player_app *app, const char *preserve_route,
     }
 }
 
+static void picker_rebuild(player_app *app, bool snap_to_selected);
+static void picker_force_close(player_app *app);
+
+static void reconcile_picker_after_catalog(player_app *app) {
+    if (!app->picker_open) {
+        if (app->menu_surface != NULL) {
+            picker_force_close(app);
+        }
+        app->prep_sub = -1;
+        return;
+    }
+    if (app->picker_prep && app->prep_sub >= 0 &&
+        ((size_t)app->prep_sub >= app->catalog.prep_count ||
+         app->catalog.prep_items[app->prep_sub].model_count == 0U)) {
+        app->prep_sub = -1;
+        app->picker_scroll = 0.0f;
+    }
+    if ((app->picker_prep && app->catalog.prep_count == 0U) ||
+        (!app->picker_prep && app->catalog.count <= 1U)) {
+        picker_force_close(app);
+    } else {
+        picker_rebuild(app, false);
+    }
+}
+
 static void load_app_catalog(player_app *app) {
     fari_catalog_init_fallback(&app->catalog);
     const char *env_path = getenv("FARI_UI_CATALOG_JSON");
@@ -883,6 +908,7 @@ static void load_app_catalog(player_app *app) {
         }
     }
     apply_catalog_selection(app, NULL, NULL);
+    reconcile_picker_after_catalog(app);
 }
 
 static void stop_catalog_refresh(player_app *app) {
@@ -1027,6 +1053,7 @@ static void poll_catalog_refresh(player_app *app) {
                     if (prev_prep && active_prep_backend(app) != NULL) {
                         app->prep_enabled = true;
                     }
+                    reconcile_picker_after_catalog(app);
                     app->needs_redraw = true;
                 }
             }
@@ -1531,6 +1558,7 @@ static void picker_set_open(player_app *app, bool open) {
 /* Closes the dropdown at once, without the morph, for mode, skin and surface changes. */
 static void picker_force_close(player_app *app) {
     app->picker_open = false;
+    app->prep_sub = -1;
     app->picker_filter[0] = '\0';
     app->picker_scroll = 0.0f;
     menu_close(app);
@@ -1581,7 +1609,10 @@ static void prep_show_models(player_app *app, int32_t sub) {
     if (!app->picker_open || !app->picker_prep) {
         return;
     }
-    app->prep_sub = sub;
+    if (sub >= 0 && ((size_t)sub >= app->catalog.prep_count || app->catalog.prep_items[sub].model_count == 0U)) {
+        return;
+    }
+    app->prep_sub = (sub >= 0) ? sub : -1;
     app->picker_scroll = 0.0f;
     picker_rebuild(app, true);
     app->needs_redraw = true;
@@ -2065,8 +2096,8 @@ static void reset_overlay_defaults(player_app *app) {
     app->explicit_route = false;
     app->explicit_prep = false;
     sync_skin_state(app);
+    picker_force_close(app);
     if (prev_skin != app->theme.skin && app->cpu_target != NULL) {
-        picker_force_close(app);
         ush_layer_cpu_target_close(app->cpu_target);
         app->cpu_target = NULL;
         app->skin_faces.skin = -1;
@@ -3126,10 +3157,19 @@ static void handle_ipc_client(player_app *app, int fd) {
                 }
             } else if (strcmp(arg, "close") == 0) {
                 picker_set_open(app, false);
-            } else if (strncmp(arg, "models:", 7U) == 0 && app->picker_prep) {
-                prep_show_models(app, (int32_t)strtol(arg + 7, NULL, 10));
-            } else if (strncmp(arg, "choose:", 7U) == 0 && app->picker_prep) {
-                prep_commit_entry(app, (size_t)strtoul(arg + 7, NULL, 10));
+            } else if (strncmp(arg, "models:", 7U) == 0 && app->picker_open && app->picker_prep) {
+                char *end = NULL;
+                long sub = strtol(arg + 7, &end, 10);
+                if (end != arg + 7 && *end == '\0' && sub >= -1 && sub <= INT32_MAX) {
+                    prep_show_models(app, (int32_t)sub);
+                }
+            } else if (strncmp(arg, "choose:", 7U) == 0 && app->picker_open && app->picker_prep) {
+                char *end = NULL;
+                errno = 0;
+                unsigned long idx = strtoul(arg + 7, &end, 10);
+                if (arg[7] != '-' && end != arg + 7 && *end == '\0' && errno == 0) {
+                    prep_commit_entry(app, (size_t)idx);
+                }
             }
             char filt[FARI_PICKER_FILTER_BYTES] = "";
             if (app->picker_open && extract_json_string(req, "filter", filt, sizeof filt)) {
@@ -3651,6 +3691,7 @@ static fari_hit_result hit_test_app(const player_app *app, float w, float h, flo
         .model = app->picker_open ? &app->picker_model : NULL,
         .picker_scroll = app->picker_scroll,
         .picker_prep = app->picker_prep,
+        .chip_widened = app->picker_open && app->menu_surface != NULL,
         .prep_sub = app->prep_sub,
     };
     for (size_t i = 0U; i < app->catalog.prep_count && i < 32U; ++i) {
@@ -3918,13 +3959,6 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
         app->left_button_held = true;
 
         fari_hit_result hit = hit_test_app(app, w, h, px, py);
-        /* While a dropdown is out its chip widens over the whole chip row, so a click anywhere on
-         * the row lands on that chip and closes the dropdown. */
-        if (app->picker_open && app->menu_surface != NULL &&
-            (hit.kind == FARI_HIT_PREP_TOGGLE || hit.kind == FARI_HIT_PREP_MENU ||
-             hit.kind == FARI_HIT_ROUTE_PICKER)) {
-            hit.kind = app->picker_prep ? FARI_HIT_PREP_MENU : FARI_HIT_ROUTE_PICKER;
-        }
         if (app->picker_open && hit.kind != FARI_HIT_ROUTE_ITEM && hit.kind != FARI_HIT_ROUTE_PICKER &&
             hit.kind != FARI_HIT_PICKER_SEARCH && hit.kind != FARI_HIT_PICKER_PANEL &&
             hit.kind != FARI_HIT_PREP_MENU && hit.kind != FARI_HIT_PREP_ITEM && hit.kind != FARI_HIT_PREP_MODELS &&
@@ -4990,6 +5024,9 @@ static void draw_prep_list(const player_app *app, draw_ctx *d, fari_rect list) {
         }
         fari_rect row = {list.x, ry + 1.0f, fmaxf(20.0f, list.w - row_right_inset), fmaxf(12.0f, e->h - 2.0f)};
         if (e->kind == FARI_PICKER_GROUP) {
+            if (e->index >= app->catalog.prep_count) {
+                continue;
+            }
             const fari_prep_item *rep = &app->catalog.prep_items[e->index];
             float gy = ry;
             if (!e->first && m.group_rules) {
@@ -5005,6 +5042,9 @@ static void draw_prep_list(const player_app *app, draw_ctx *d, fari_rect list) {
             continue;
         }
         if (e->kind == FARI_PICKER_BACK) {
+            if (e->index >= app->catalog.prep_count) {
+                continue;
+            }
             const fari_prep_item *it = &app->catalog.prep_items[e->index];
             bool hov = (app->hover_hit.kind == FARI_HIT_PREP_BACK);
             if (hov) {
@@ -5022,6 +5062,11 @@ static void draw_prep_list(const player_app *app, draw_ctx *d, fari_rect list) {
         }
 
         bool sub = app->prep_sub >= 0;
+        if (sub ? ((size_t)app->prep_sub >= app->catalog.prep_count ||
+                   e->index >= app->catalog.prep_items[app->prep_sub].model_count)
+                : (e->index >= app->catalog.prep_count)) {
+            continue;
+        }
         const fari_prep_item *it = sub ? &app->catalog.prep_items[app->prep_sub] : &app->catalog.prep_items[e->index];
         const char *name = it->name;
         const char *subtitle = it->provider;
@@ -7174,6 +7219,7 @@ static void hide_overlay_surface(player_app *app) {
     if (app->surface != NULL) {
         ush_layer_surface_cancel_frame(app->surface);
     }
+    app->frame_req_ms = 0U;
     menu_close(app);
     ush_layer_surface_close(app->surface);
     app->surface = NULL;
@@ -7190,10 +7236,16 @@ static void hide_overlay_surface(player_app *app) {
     app->morph.active = false;
     picker_force_close(app);
     app->active_action = ACTION_NONE;
+    app->pending_click_hit = (fari_hit_result){.kind = FARI_HIT_NONE, .item_index = -1};
     app->drag_dirty = false;
     app->left_button_held = false;
     app->drawer_shifted = false;
     app->hover_hit = (fari_hit_result){.kind = FARI_HIT_NONE, .item_index = -1};
+    app->pointer_inside = false;
+    app->pointer_x = 0.0;
+    app->pointer_y = 0.0;
+    app->pointer_gx = 0.0;
+    app->pointer_gy = 0.0;
     app->has_last_cursor = false;
     app->pointer_enter_serial = 0U;
     app->active_mods = 0U;
@@ -7303,6 +7355,7 @@ static bool retarget_overlay_output(player_app *app, const fari_output_rect *dst
     }
 
     ush_layer_surface_cancel_frame(old_surface);
+    app->frame_req_ms = 0U;
     ush_layer_surface_close(old_surface);
     app->needs_redraw = true;
     draw_overlay_frame(app);
@@ -7382,10 +7435,28 @@ static void apply_drag_move(player_app *app) {
             app->surface_top = stop;
             app->surface_w = sw;
             app->surface_h = sh;
-            (void)ush_layer_surface_request_frame(app->surface);
+            ush_layer_geometry applied = {0};
+            bool can_commit_move = ush_layer_surface_applied_geometry(app->surface, &applied) &&
+                                   !ush_layer_surface_geometry_pending(app->surface) && applied.width == sw &&
+                                   applied.height == sh;
+            bool requested_frame = false;
+            if (can_commit_move && ush_layer_surface_request_frame(app->surface) == USH_OK) {
+                app->frame_req_ms = mono_ms();
+                requested_frame = true;
+            }
             (void)ush_layer_surface_request_geometry(app->surface, sleft, stop, sw, sh);
-            (void)ush_layer_flush(app->layer);
-            ush_layer_surface_clear_dirty(app->surface);
+            if (ush_layer_surface_geometry_pending(app->surface)) {
+                /* A pending size change defers commit until the next CPU target draw; cancel any
+                 * uncommitted frame callback so draw_overlay_frame runs immediately. */
+                if (requested_frame) {
+                    ush_layer_surface_cancel_frame(app->surface);
+                    app->frame_req_ms = 0U;
+                }
+                app->needs_redraw = true;
+            } else {
+                (void)ush_layer_flush(app->layer);
+                ush_layer_surface_clear_dirty(app->surface);
+            }
         }
     }
     app->drag_dirty = false;
@@ -7660,6 +7731,22 @@ static void draw_overlay_frame(player_app *app) {
 static void close_overlay_ui(player_app *app) {
     ush_portal_close(app->portal);
     app->portal = NULL;
+    if (app->menu_target != NULL) {
+        ush_layer_cpu_target_close(app->menu_target);
+        app->menu_target = NULL;
+    }
+    if (app->menu_surface != NULL) {
+        ush_layer_surface_close(app->menu_surface);
+        app->menu_surface = NULL;
+    }
+    free(app->menu_ctx);
+    app->menu_ctx = NULL;
+    app->menu_drawn_scale = 0U;
+    app->picker_open = false;
+    app->prep_sub = -1;
+    app->picker_t = 0.0f;
+    app->picker_anim_active = false;
+    app->picker_layout = (fari_picker_layout){0};
     ush_layer_cpu_target_close(app->cpu_target);
     app->cpu_target = NULL;
     ush_layer_surface_close(app->surface);
@@ -8795,7 +8882,7 @@ int main(int argc, char **argv) {
                 refresh_hover_at_pointer(&app);
                 app.needs_redraw = true;
             }
-            if (app.needs_redraw && app.frame_req_ms > 0U && now_f >= app.frame_req_ms + 200U) {
+            if ((app.needs_redraw || app.drag_dirty) && app.frame_req_ms > 0U && now_f >= app.frame_req_ms + 200U) {
                 /* Compositor throttled frame callbacks (e.g. DPMS off / occluded); allow explicit redraws to commit. */
                 ush_layer_surface_cancel_frame(app.surface);
                 app.frame_req_ms = 0U;

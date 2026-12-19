@@ -2952,6 +2952,203 @@ static void test_offscreen_one_shot_driven_and_no_wayland(void) {
     rmdir(dir);
 }
 
+static void test_widened_chip_gap_hit_testing(void) {
+    for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *skin = fari_skin_get((fari_skin_id)si);
+        fari_compose_layout cl = fari_layout_compose(skin, 1.0f, 460.0f, 240.0f, false);
+        float gap_left = cl.route_picker.x + cl.route_picker.w;
+        float gap_right = cl.prep_toggle.x;
+        assert(gap_right > gap_left + 1.0f);
+        float gap_x = (gap_left + gap_right) * 0.5f;
+        float row_y = cl.route_picker.y + cl.route_picker.h * 0.5f;
+
+        /* Closed or non-widened chip row: gap hit-tests as surface drag. */
+        fari_hit_ctx hc = {
+            .mode = FARI_MODE_COMPOSE,
+            .skin = skin,
+            .scale = 1.0f,
+            .width = 460.0f,
+            .height = 240.0f,
+            .prep_sub = -1,
+        };
+        assert(fari_hit_test(&hc, gap_x, row_y).kind == FARI_HIT_DRAG);
+        hc.picker_open = true;
+        assert(fari_hit_test(&hc, gap_x, row_y).kind == FARI_HIT_DRAG);
+
+        /* Widened route chip: gap and both chips resolve to FARI_HIT_ROUTE_PICKER (pointer cursor). */
+        hc.chip_widened = true;
+        hc.picker_prep = false;
+        fari_hit_result h = fari_hit_test(&hc, gap_x, row_y);
+        assert(h.kind == FARI_HIT_ROUTE_PICKER);
+        assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_POINTER);
+        assert(fari_hit_test(&hc, cl.prep_toggle.x + 6.0f, row_y).kind == FARI_HIT_ROUTE_PICKER);
+        assert(fari_hit_test(&hc, cl.prep_menu.x + 4.0f, row_y).kind == FARI_HIT_ROUTE_PICKER);
+
+        /* Widened prep chip: gap and both chips resolve to FARI_HIT_PREP_MENU (pointer cursor). */
+        hc.picker_prep = true;
+        h = fari_hit_test(&hc, gap_x, row_y);
+        assert(h.kind == FARI_HIT_PREP_MENU);
+        assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_POINTER);
+        assert(fari_hit_test(&hc, cl.route_picker.x + 12.0f, row_y).kind == FARI_HIT_PREP_MENU);
+        assert(fari_hit_test(&hc, cl.prep_toggle.x + 6.0f, row_y).kind == FARI_HIT_PREP_MENU);
+    }
+}
+
+static void test_live_picker_bounds_catalog_shrink_and_reset(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char sock_path[128];
+    char cat_full[128];
+    char cat_small[128];
+    char state_root[128];
+    snprintf(sock_path, sizeof sock_path, "/tmp/fari-ui-picker-repairs-%d.sock", (int)getpid());
+    snprintf(cat_full, sizeof cat_full, "/tmp/fari-ui-picker-full-%d.json", (int)getpid());
+    snprintf(cat_small, sizeof cat_small, "/tmp/fari-ui-picker-small-%d.json", (int)getpid());
+    snprintf(state_root, sizeof state_root, "/tmp/fari-ui-picker-state-%d", (int)getpid());
+    unlink(sock_path);
+    (void)mkdir(state_root, 0700);
+
+    FILE *cf = fopen(cat_full, "w");
+    assert(cf != NULL);
+    fputs("{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\",\"default_prep\":\"none\","
+          "\"prep_on_backend\":\"openrouter\",\"prep_default_backend\":\"openrouter\","
+          "\"prep_default_model\":\"deepseek/flash\","
+          "\"prep_items\":["
+          "{\"backend\":\"openrouter\",\"name\":\"DeepSeek Flash\",\"short\":\"DS Flash\",\"provider\":\"OpenRouter\","
+          "\"group\":\"API\",\"available\":true,\"model\":\"deepseek/flash\","
+          "\"models\":[{\"id\":\"deepseek/flash\",\"name\":\"DeepSeek Flash\",\"short\":\"DS Flash\"},"
+          "{\"id\":\"openai/gpt-oss-20b\",\"name\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\"}]},"
+          "{\"backend\":\"groq\",\"name\":\"Llama 3.3\",\"short\":\"Llama\",\"provider\":\"Groq\","
+          "\"group\":\"API\",\"available\":true,\"model\":\"llama-3.3\","
+          "\"models\":[{\"id\":\"llama-3.3\",\"name\":\"Llama 3.3\",\"short\":\"Llama\"},"
+          "{\"id\":\"qwen-32b\",\"name\":\"Qwen 32B\",\"short\":\"Qwen\"}]},"
+          "{\"backend\":\"emptybe\",\"name\":\"Empty\",\"short\":\"Empty\",\"provider\":\"Empty\","
+          "\"group\":\"API\",\"available\":true,\"model\":\"\",\"models\":[]}"
+          "],"
+          "\"items\":["
+          "{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"},"
+          "{\"kind\":\"route\",\"id\":\"local:piper\",\"route\":\"local:piper\",\"name\":\"Piper\"}"
+          "]}\n",
+          cf);
+    fclose(cf);
+
+    cf = fopen(cat_small, "w");
+    assert(cf != NULL);
+    fputs("{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\",\"default_prep\":\"none\","
+          "\"prep_on_backend\":\"openrouter\",\"prep_default_backend\":\"openrouter\","
+          "\"prep_default_model\":\"deepseek/flash\","
+          "\"prep_items\":["
+          "{\"backend\":\"openrouter\",\"name\":\"DeepSeek Flash\",\"short\":\"DS Flash\",\"provider\":\"OpenRouter\","
+          "\"group\":\"API\",\"available\":true,\"model\":\"deepseek/flash\","
+          "\"models\":[{\"id\":\"deepseek/flash\",\"name\":\"DeepSeek Flash\",\"short\":\"DS Flash\"},"
+          "{\"id\":\"openai/gpt-oss-20b\",\"name\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\"}]}"
+          "],"
+          "\"items\":["
+          "{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"},"
+          "{\"kind\":\"route\",\"id\":\"local:piper\",\"route\":\"local:piper\",\"name\":\"Piper\"}"
+          "]}\n",
+          cf);
+    fclose(cf);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        setenv("XDG_STATE_HOME", state_root, 1);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--mode", "open", "--no-window", "--control-socket", sock_path, "--catalog-json", cat_full,
+              (char *)NULL);
+        _exit(127);
+    }
+
+    char resp[4096] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+    assert(strstr(resp, "\"mode\": \"compose\"") != NULL);
+    assert(strstr(resp, "\"skin\": \"studio\"") != NULL);
+    assert(strstr(resp, "\"picker_open\": false") != NULL);
+    assert(strstr(resp, "\"prep_sub\": -1") != NULL);
+
+    /* IPC reset with the default skin already active still closes an open dropdown. */
+    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"open\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"picker_open\": true") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"reset\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"skin\": \"studio\"") != NULL);
+    assert(strstr(resp, "\"picker_open\": false") != NULL);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"prep\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"picker_open\": true") != NULL);
+    assert(strstr(resp, "\"picker_prep\": true") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"reset\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"picker_open\": false") != NULL);
+    assert(strstr(resp, "\"prep_sub\": -1") != NULL);
+
+    /* Out-of-bounds, empty-model, and non-numeric prep_sub values are rejected. */
+    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"prep\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"picker_open\": true") != NULL);
+    assert(strstr(resp, "\"prep_sub\": -1") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"models:99\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"prep_sub\": -1") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"models:2\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"prep_sub\": -1") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"models:abc\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"prep_sub\": -1") != NULL);
+
+    /* Valid sub opens models; out-of-range choose is ignored. */
+    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"models:1\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"prep_sub\": 1") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"choose:99\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"picker_open\": true") != NULL);
+    assert(strstr(resp, "\"prep_sub\": 1") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"choose:-1\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"picker_open\": true") != NULL);
+    assert(strstr(resp, "\"prep_sub\": 1") != NULL);
+
+    /* Shrinking the catalog invalidates prep_sub == 1 and resets it to -1 while keeping the picker valid. */
+    char open_req[256];
+    snprintf(open_req, sizeof open_req, "{\"verb\": \"open\", \"catalog_json\": \"%s\"}\n", cat_small);
+    assert(send_ipc(sock_path, open_req, resp, sizeof resp));
+    assert(strstr(resp, "\"picker_open\": true") != NULL);
+    assert(strstr(resp, "\"prep_sub\": -1") != NULL);
+
+    /* Choosing a valid model after rebuild succeeds and closes the picker. */
+    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"models:0\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"prep_sub\": 0") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"choose:1\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"picker_open\": false") != NULL);
+    assert(strstr(resp, "\"prep_enabled\": true") != NULL);
+    assert(strstr(resp, "\"prep_backend\": \"openrouter\"") != NULL);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    unlink(sock_path);
+    unlink(cat_full);
+    unlink(cat_small);
+    char state_file[256];
+    char state_dir[192];
+    snprintf(state_file, sizeof state_file, "%s/fari/ui-state.json", state_root);
+    snprintf(state_dir, sizeof state_dir, "%s/fari", state_root);
+    unlink(state_file);
+    rmdir(state_dir);
+    rmdir(state_root);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
@@ -2977,6 +3174,8 @@ int main(void) {
     test_replay_glyph_choice_and_render();
     test_live_replay_at_eof_toggle_and_resume();
     test_offscreen_one_shot_driven_and_no_wayland();
+    test_widened_chip_gap_hit_testing();
+    test_live_picker_bounds_catalog_shrink_and_reset();
     puts("test_gui: OK");
     return 0;
 }
