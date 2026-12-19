@@ -36,6 +36,13 @@ typedef struct pcm_stream {
     uint32_t bin_samples;
     uint32_t bin_accum_count;
     float bin_accum_peak;
+    /* Per-bin peaks of three crossover bands (low < 400 Hz < mid < 2.5 kHz < high), 3 floats per bin. */
+    float *bands;
+    float band_accum[3];
+    float lp_low;
+    float lp_mid;
+    float lp_k_low;
+    float lp_k_mid;
 } pcm_stream;
 
 typedef enum fari_theme_mode {
@@ -91,6 +98,9 @@ int64_t pcm_stream_seek(pcm_stream *s, int64_t offset);
 double pcm_stream_buffered_seconds(pcm_stream *s);
 size_t pcm_stream_peak_count(pcm_stream *s);
 size_t pcm_stream_copy_peaks(pcm_stream *s, float *dst, size_t max_bins);
+/* Envelope at a playback position: overall peak and the three band peaks of the 20 ms bin under
+ * SECONDS. Returns false when that bin has not been written yet. */
+bool pcm_stream_level_at(pcm_stream *s, double seconds, float *out_level, float out_bands[3]);
 
 /* Overlay speed ($XDG_STATE_HOME/fari/player.json) and appearance ($XDG_STATE_HOME/fari/appearance.toml). */
 double player_load_saved_speed(double fallback);

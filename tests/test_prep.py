@@ -540,3 +540,33 @@ def test_stopping_the_stream_drops_chunks_not_yet_prepared(monkeypatch):
     stream.close()
     assert time.monotonic() - started < 1.0
     assert len(calls) < 4
+
+
+def test_json_backends_ask_for_a_title_and_return_it(monkeypatch):
+    sent = {}
+
+    def capture(url, body, headers, timeout):
+        sent.update(body)
+        reply = {"text": "ok\n", "title": "  The   quiet harbour "}
+        return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+
+    monkeypatch.setattr(prep, "_post", capture)
+    monkeypatch.setattr(prep, "credential", lambda host: "key")
+    out = prep.groq("some text", "openai/gpt-oss-20b", 10.0)
+    assert out == prep.PrepOutput(text="ok\n", title="The quiet harbour")
+    assert '"title"' in sent["messages"][0]["content"]
+
+
+def test_prepare_carries_the_title_and_tolerates_its_absence(monkeypatch):
+    monkeypatch.setitem(
+        prep.CORRECTORS,
+        "groq",
+        lambda t, m, o: prep.PrepOutput(text="I went to the harbour.\n", title="Harbour"),
+    )
+    result = prep.prepare(SAMPLE, "groq", "model")
+    assert result.accepted and result.title == "Harbour"
+    assert result.text == "I went to the harbour.\n"
+
+    monkeypatch.setitem(prep.CORRECTORS, "groq", lambda t, m, o: "I went to the harbour.\n")
+    result = prep.prepare(SAMPLE, "groq", "model")
+    assert result.accepted and result.title is None

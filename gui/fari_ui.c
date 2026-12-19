@@ -2,6 +2,7 @@
 
 #include "pcm_stream.h"
 #include "ui_layout.h"
+#include "widgets.h"
 
 #include <ctype.h>
 #include <dlfcn.h>
@@ -32,6 +33,7 @@
 #include <umber-shell/layer.h>
 #include <umber-shell/plat.h>
 #include <umber.h>
+#include <umber/cpu.h>
 #include <unistd.h>
 
 #if !defined(MPV_CLIENT_API_VERSION) || MPV_CLIENT_API_VERSION < MPV_MAKE_VERSION(2, 0)
@@ -46,9 +48,11 @@ enum {
     MAX_DRAW_MATERIALS = 8,
     MAX_DRAW_PLACEMENTS = 8,
     TEXT_ARENA_BYTES = 16384,
+    SPOKEN_MAX_CHUNKS = 512,
+    SPOKEN_MAX_BYTES = 1U << 20,
+    WIDGET_SLOT_A = 1U,
+    WIDGET_SLOT_B = 2U,
     BTN_LEFT = 272U,
-    BACKDROP_CAPTURE_TIMEOUT_MS = 200U,
-    BACKDROP_PREMAP_WAIT_MS = 25U,
 };
 
 typedef enum pointer_action {
@@ -134,7 +138,6 @@ typedef struct draw_ctx {
     uint32_t placement_count;
     umber_studio studio;
     bool has_studio;
-    bool has_liquid_backdrop;
     char text_arena[TEXT_ARENA_BYTES];
     size_t text_used;
     float scale_x;
@@ -162,7 +165,7 @@ typedef struct supervised_job {
     char error_class[64];
     char error_msg[256];
     uint64_t started_ms;
-    char status_buf[4096];
+    char status_buf[32768];
     size_t status_buf_len;
     char stderr_buf[1024];
     size_t stderr_buf_len;
@@ -227,6 +230,42 @@ typedef struct skin_trace {
     char to[16];
 } skin_trace;
 
+/* A passage of the spoken text and the stream time its audio starts at. */
+typedef struct spoken_chunk {
+    size_t off;
+    size_t len;
+    double start;
+} spoken_chunk;
+
+/* Text the speak job reports as it synthesizes (post-prep when prep ran), plus its wrapped layout. */
+typedef struct spoken_text {
+    char *buf;
+    size_t len;
+    size_t cap;
+    spoken_chunk chunks[SPOKEN_MAX_CHUNKS];
+    size_t count;
+    char title[128];
+    size_t *lines; /* wrapped line start offsets into buf */
+    size_t line_count;
+    size_t line_cap;
+    size_t wrap_len;
+    float wrap_w;
+    float wrap_ts;
+    float wrap_scale;
+    const fari_skin *wrap_skin;
+    float scroll;
+} spoken_text;
+
+/* Sound-reactive widget state: smoothed drive and a double-buffered image upload. */
+typedef struct widget_state {
+    fari_signal sig;
+    fari_widget_scratch scratch;
+    uint8_t *pixels;
+    size_t pixels_cap;
+    uint32_t slot;
+    uint64_t last_ns;
+} widget_state;
+
 typedef struct player_app {
     /* Audio / playback state (lazy: only active when PCM stream is loaded) */
     pcm_stream stream;
@@ -285,6 +324,9 @@ typedef struct player_app {
     double last_drawn_time_pos;
     size_t last_drawn_peaks;
     bool last_drawn_paused;
+    spoken_text spoken;
+    widget_state widget;
+    bool hover_seek;
 
     /* Appearance & mode state machine */
     ush_portal *portal;
@@ -309,6 +351,8 @@ typedef struct player_app {
     uint32_t saved_customize_h;
     uint32_t saved_playback_w;
     uint32_t saved_playback_h;
+    uint32_t saved_nowplaying_w;
+    uint32_t saved_nowplaying_h;
     bool state_restored;
     float text_scale;
 
@@ -353,23 +397,6 @@ typedef struct player_app {
     uint32_t drawn_h;
     double last_frame_ms;
 
-    /* Pre-map desktop backdrop snapshot for CPU Liquid Glass refraction (freed on hide). */
-    uint8_t *backdrop_pixels;
-    uint32_t backdrop_pw;
-    uint32_t backdrop_ph;
-    size_t backdrop_stride;
-    umber_cpu_format backdrop_format;
-    int32_t backdrop_left;
-    int32_t backdrop_top;
-    uint32_t backdrop_w;
-    uint32_t backdrop_h;
-    uint32_t backdrop_scale;
-    int32_t backdrop_off_x;
-    int32_t backdrop_off_y;
-    bool backdrop_valid;
-    bool backdrop_applied;
-    ush_layer_capture_protocol backdrop_protocol;
-    uint64_t backdrop_elapsed_us;
     open_trace trace;
 } player_app;
 
@@ -1035,6 +1062,11 @@ static void preferred_mode_size(const player_app *app, fari_ui_mode mode, uint32
         fari_playback_size(skin, s, out_w, out_h);
         return;
     }
+    if (mode == FARI_MODE_NOWPLAYING) {
+        *out_w = (uint32_t)lroundf(470.0f * s);
+        *out_h = (uint32_t)lroundf(300.0f * s);
+        return;
+    }
     if (mode == FARI_MODE_COMPOSE) {
         float text_min = (skin == fari_skin_get(FARI_SKIN_LIQUID)) ? 120.0f : 104.0f;
         float min_h = m.pad_top + m.header_h + m.header_gap + text_min * s + m.field_gap + m.chip_h + m.row_gap +
@@ -1151,292 +1183,6 @@ static void compute_surface_geom(const player_app *app, int32_t *out_left, int32
 
 static void apply_surface_geometry(player_app *app, bool commit_now);
 
-static const char *backdrop_protocol_name(ush_layer_capture_protocol proto) {
-    switch (proto) {
-    case USH_LAYER_CAPTURE_EXT_IMAGE_COPY:
-        return "ext_image_copy";
-    case USH_LAYER_CAPTURE_WLR_SCREENCOPY:
-        return "wlr_screencopy";
-    case USH_LAYER_CAPTURE_NONE:
-    default:
-        return "none";
-    }
-}
-
-static void clear_liquid_backdrop(player_app *app, bool clear_target) {
-    if (app == NULL) {
-        return;
-    }
-    free(app->backdrop_pixels);
-    app->backdrop_pixels = NULL;
-    app->backdrop_pw = 0U;
-    app->backdrop_ph = 0U;
-    app->backdrop_stride = 0U;
-    app->backdrop_format = UMBER_CPU_FORMAT_XRGB8888;
-    app->backdrop_left = 0;
-    app->backdrop_top = 0;
-    app->backdrop_w = 0U;
-    app->backdrop_h = 0U;
-    app->backdrop_scale = 0U;
-    app->backdrop_off_x = 0;
-    app->backdrop_off_y = 0;
-    app->backdrop_valid = false;
-    app->backdrop_applied = false;
-    app->backdrop_protocol = USH_LAYER_CAPTURE_NONE;
-    app->backdrop_elapsed_us = 0U;
-    if (clear_target && app->cpu_target != NULL) {
-        ush_layer_cpu_target_clear_backdrop(app->cpu_target);
-    }
-}
-
-static void on_backdrop_ready(void *user_data, const ush_layer_capture_result *res) {
-    player_app *app = user_data;
-    if (app == NULL || res == NULL) {
-        return;
-    }
-    app->backdrop_protocol = res->protocol;
-    app->backdrop_elapsed_us = res->elapsed_us;
-    if (res->state != USH_LAYER_CAPTURE_READY || res->pixels == NULL || res->width == 0U || res->height == 0U) {
-        free(app->backdrop_pixels);
-        app->backdrop_pixels = NULL;
-        app->backdrop_pw = 0U;
-        app->backdrop_ph = 0U;
-        app->backdrop_stride = 0U;
-        app->backdrop_valid = false;
-        app->backdrop_applied = false;
-        return;
-    }
-    size_t row_bytes = (size_t)res->width * 4U;
-    if (res->stride >= row_bytes && (size_t)res->height <= SIZE_MAX / row_bytes) {
-        uint8_t *copy = malloc((size_t)res->height * row_bytes);
-        if (copy != NULL) {
-            for (uint32_t y = 0U; y < res->height; ++y) {
-                memcpy(copy + (size_t)y * row_bytes, res->pixels + (size_t)y * res->stride, row_bytes);
-            }
-            free(app->backdrop_pixels);
-            app->backdrop_pixels = copy;
-            app->backdrop_pw = res->width;
-            app->backdrop_ph = res->height;
-            app->backdrop_stride = row_bytes;
-            app->backdrop_format = res->format;
-        }
-    }
-    app->backdrop_valid = true;
-    app->backdrop_applied = true;
-    app->backdrop_off_x = 0;
-    app->backdrop_off_y = 0;
-    if (app->cpu_target != NULL) {
-        ush_layer_cpu_target_invalidate(app->cpu_target);
-    }
-    app->needs_redraw = true;
-}
-
-typedef struct strip_cap_ctx {
-    bool done;
-    ush_layer_capture_state state;
-    ush_layer_capture_protocol protocol;
-    uint64_t elapsed_us;
-    uint8_t *pixels;
-    uint32_t width;
-    uint32_t height;
-    size_t stride;
-    umber_cpu_format format;
-} strip_cap_ctx;
-
-static void on_strip_capture_done(void *user_data, const ush_layer_capture_result *res) {
-    strip_cap_ctx *ctx = user_data;
-    if (ctx == NULL || res == NULL) {
-        return;
-    }
-    ctx->done = true;
-    ctx->state = res->state;
-    ctx->protocol = res->protocol;
-    ctx->elapsed_us = res->elapsed_us;
-    if (res->state != USH_LAYER_CAPTURE_READY || res->pixels == NULL || res->width == 0U || res->height == 0U) {
-        return;
-    }
-    size_t row_bytes = (size_t)res->width * 4U;
-    if (res->stride < row_bytes || (size_t)res->height > SIZE_MAX / row_bytes) {
-        return;
-    }
-    uint8_t *copy = malloc((size_t)res->height * row_bytes);
-    if (copy == NULL) {
-        return;
-    }
-    for (uint32_t y = 0U; y < res->height; ++y) {
-        memcpy(copy + (size_t)y * row_bytes, res->pixels + (size_t)y * res->stride, row_bytes);
-    }
-    ctx->pixels = copy;
-    ctx->width = res->width;
-    ctx->height = res->height;
-    ctx->stride = row_bytes;
-    ctx->format = res->format;
-}
-
-/* Captures only the newly exposed desktop strip outside the already-mapped compose surface before
- * enlarging the surface for the tall picker, stitching it onto the existing unoccluded backdrop so
- * neither the compose sheet nor the picker self-captures. */
-static void extend_liquid_backdrop_for_picker(player_app *app) {
-    if (app == NULL || app->theme.skin != FARI_SKIN_LIQUID || !app->mapped || !app->backdrop_valid ||
-        app->backdrop_pixels == NULL || app->surface == NULL || app->layer == NULL ||
-        !ush_layer_has_capture(app->layer)) {
-        return;
-    }
-    int32_t new_left = 0;
-    int32_t new_top = 0;
-    uint32_t new_w = 0U;
-    uint32_t new_h = 0U;
-    float dummy_ox = 0.0f;
-    float dummy_oy = 0.0f;
-    compute_surface_geom(app, &new_left, &new_top, &new_w, &new_h, &dummy_ox, &dummy_oy);
-
-    uint32_t scale = ush_layer_surface_scale_num(app->surface);
-    if (scale == 0U || scale != app->backdrop_scale || new_left != app->backdrop_left || new_w != app->backdrop_w) {
-        return;
-    }
-    bool grow_above = new_top < app->backdrop_top;
-    int32_t old_bottom = app->backdrop_top + (int32_t)app->backdrop_h;
-    int32_t new_bottom = new_top + (int32_t)new_h;
-    bool grow_below = !grow_above && (new_bottom > old_bottom);
-    if (!grow_above && !grow_below) {
-        return;
-    }
-
-    int32_t strip_top = grow_above ? new_top : old_bottom;
-    uint32_t strip_h = grow_above ? (uint32_t)(app->backdrop_top - new_top) : (uint32_t)(new_bottom - old_bottom);
-    uint32_t merged_h = app->backdrop_h + strip_h;
-    uint32_t merged_ph = ush_layer_scale_pixels(merged_h, scale);
-    if (strip_h == 0U || merged_ph <= app->backdrop_ph || app->backdrop_pw == 0U) {
-        return;
-    }
-    uint32_t strip_ph = merged_ph - app->backdrop_ph;
-
-    ush_layer_capture_config cfg = ush_layer_capture_config_default();
-    cfg.output_name = ush_layer_surface_output_name(app->surface);
-    cfg.region = (ush_layer_rect){
-        .x = new_left,
-        .y = strip_top,
-        .width = (int32_t)new_w,
-        .height = (int32_t)strip_h,
-    };
-    cfg.target_width = app->backdrop_pw;
-    cfg.target_height = strip_ph;
-    cfg.timeout_ms = (uint32_t)BACKDROP_PREMAP_WAIT_MS;
-
-    strip_cap_ctx sctx = {0};
-    ush_layer_capture *cap = NULL;
-    if (ush_layer_capture_start(app->layer, &cfg, on_strip_capture_done, &sctx, &cap) != USH_OK || cap == NULL) {
-        return;
-    }
-
-    uint64_t deadline = mono_ms() + (uint64_t)BACKDROP_PREMAP_WAIT_MS;
-    while (!sctx.done) {
-        uint64_t now = mono_ms();
-        ush_layer_capture_check_timeout(cap, now);
-        if (sctx.done) {
-            break;
-        }
-        int step = (now >= deadline) ? 0 : (int)(deadline - now);
-        if (ush_layer_prepare_read(app->layer) == USH_OK) {
-            if (ush_layer_flush(app->layer) == USH_ERR_IO) {
-                ush_layer_cancel_read(app->layer);
-                break;
-            }
-            struct pollfd pfd = {.fd = ush_layer_display_fd(app->layer), .events = POLLIN};
-            int pr = poll(&pfd, 1U, step);
-            if (pr > 0) {
-                if (ush_layer_read_events(app->layer) != USH_OK) {
-                    break;
-                }
-            } else {
-                ush_layer_cancel_read(app->layer);
-                if (pr < 0 && errno != EINTR) {
-                    break;
-                }
-            }
-        }
-        if (ush_layer_dispatch(app->layer) != USH_OK) {
-            break;
-        }
-        if (!sctx.done && mono_ms() >= deadline) {
-            ush_layer_capture_check_timeout(cap, mono_ms());
-            break;
-        }
-    }
-    ush_layer_capture_close(cap);
-
-    if (sctx.state == USH_LAYER_CAPTURE_READY && sctx.pixels != NULL && sctx.width == app->backdrop_pw &&
-        sctx.height == strip_ph && sctx.format == app->backdrop_format) {
-        size_t row_bytes = (size_t)app->backdrop_pw * 4U;
-        if ((size_t)merged_ph <= SIZE_MAX / row_bytes) {
-            uint8_t *merged = malloc((size_t)merged_ph * row_bytes);
-            if (merged != NULL) {
-                size_t strip_bytes = (size_t)strip_ph * row_bytes;
-                size_t old_bytes = (size_t)app->backdrop_ph * row_bytes;
-                if (grow_above) {
-                    memcpy(merged, sctx.pixels, strip_bytes);
-                    memcpy(merged + strip_bytes, app->backdrop_pixels, old_bytes);
-                    app->backdrop_top = new_top;
-                } else {
-                    memcpy(merged, app->backdrop_pixels, old_bytes);
-                    memcpy(merged + old_bytes, sctx.pixels, strip_bytes);
-                }
-                free(app->backdrop_pixels);
-                app->backdrop_pixels = merged;
-                app->backdrop_h = merged_h;
-                app->backdrop_ph = merged_ph;
-                app->backdrop_stride = row_bytes;
-                app->backdrop_applied = false;
-                app->backdrop_protocol = sctx.protocol;
-            }
-        }
-    }
-    free(sctx.pixels);
-}
-
-static void sync_liquid_backdrop_for_draw(player_app *app, uint32_t scale, float scale_x, float scale_y) {
-    if (app == NULL || app->cpu_target == NULL) {
-        return;
-    }
-    if (app->theme.skin != FARI_SKIN_LIQUID) {
-        if (app->backdrop_valid || app->backdrop_pixels != NULL || ush_layer_cpu_target_has_backdrop(app->cpu_target)) {
-            clear_liquid_backdrop(app, true);
-        }
-        return;
-    }
-    if (!app->backdrop_valid) {
-        return;
-    }
-    if (app->backdrop_scale != scale) {
-        clear_liquid_backdrop(app, true);
-        return;
-    }
-    int32_t off_x = (int32_t)lroundf((float)(app->backdrop_left - app->surface_left) * scale_x);
-    int32_t off_y = (int32_t)lroundf((float)(app->backdrop_top - app->surface_top) * scale_y);
-    if (app->backdrop_pixels != NULL &&
-        (!app->backdrop_applied || off_x != app->backdrop_off_x || off_y != app->backdrop_off_y ||
-         !ush_layer_cpu_target_has_backdrop(app->cpu_target))) {
-        umber_cpu *cpu = ush_layer_cpu_target_cpu(app->cpu_target);
-        if (cpu != NULL) {
-            umber_cpu_backdrop bd = {
-                .pixels = app->backdrop_pixels,
-                .width = (int)app->backdrop_pw,
-                .height = (int)app->backdrop_ph,
-                .stride = app->backdrop_stride,
-                .format = app->backdrop_format,
-                .x = off_x,
-                .y = off_y,
-            };
-            if (umber_cpu_set_backdrop(cpu, &bd)) {
-                app->backdrop_applied = true;
-                app->backdrop_off_x = off_x;
-                app->backdrop_off_y = off_y;
-                ush_layer_cpu_target_invalidate(app->cpu_target);
-            }
-        }
-    }
-}
-
 static void picker_set_open(player_app *app, bool open) {
     if (app->mode != FARI_MODE_COMPOSE) {
         open = false;
@@ -1451,9 +1197,6 @@ static void picker_set_open(player_app *app, bool open) {
         app->picker_scroll = 0.0f;
         refresh_output_metrics(app);
         picker_rebuild(app, true);
-        if (!was_open) {
-            extend_liquid_backdrop_for_picker(app);
-        }
     } else {
         app->picker_filter[0] = '\0';
         app->picker_scroll = 0.0f;
@@ -1521,7 +1264,6 @@ static void apply_skin_change(player_app *app, fari_skin_id new_skin, bool persi
         (void)player_appearance_save(&app->theme);
     }
     /* Close the CPU target so the next draw opens lazily with the new skin's vendored faces only. */
-    clear_liquid_backdrop(app, false);
     if (app->cpu_target != NULL) {
         ush_layer_cpu_target_close(app->cpu_target);
         app->cpu_target = NULL;
@@ -1592,9 +1334,6 @@ static void restore_ui_state_for_output(player_app *app) {
         } else if (app->mode == FARI_MODE_CUSTOMIZE && saved->customize_w > 0U && saved->customize_h > 0U) {
             g.width = saved->customize_w;
             g.height = saved->customize_h;
-        } else if (app->mode == FARI_MODE_PLAYBACK && saved->playback_w > 0U && saved->playback_h > 0U) {
-            g.width = saved->playback_w;
-            g.height = saved->playback_h;
         }
     }
     app->geom = fari_clamp_geometry(app->mode, g, app->output_w, app->output_h);
@@ -1658,6 +1397,9 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
     } else if (app->mode == FARI_MODE_PLAYBACK) {
         app->saved_playback_w = app->geom.width;
         app->saved_playback_h = app->geom.height;
+    } else if (app->mode == FARI_MODE_NOWPLAYING) {
+        app->saved_nowplaying_w = app->geom.width;
+        app->saved_nowplaying_h = app->geom.height;
     }
     app->prev_mode = app->mode;
     app->has_prev_mode = true;
@@ -1677,6 +1419,9 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
     } else if (next_mode == FARI_MODE_CUSTOMIZE) {
         tw = app->saved_customize_w;
         th = app->saved_customize_h;
+    } else if (next_mode == FARI_MODE_NOWPLAYING) {
+        tw = app->saved_nowplaying_w;
+        th = app->saved_nowplaying_h;
     } else if (next_mode == FARI_MODE_PLAYBACK) {
         /* Always adopt the active skin's playback pill dimensions when entering playback. */
         preferred_mode_size(app, FARI_MODE_PLAYBACK, &tw, &th);
@@ -1785,9 +1530,6 @@ static void reset_overlay_defaults(player_app *app) {
     app->explicit_route = false;
     app->explicit_prep = false;
     sync_skin_state(app);
-    if (prev_skin != app->theme.skin) {
-        clear_liquid_backdrop(app, false);
-    }
     if (prev_skin != app->theme.skin && app->cpu_target != NULL) {
         ush_layer_cpu_target_close(app->cpu_target);
         app->cpu_target = NULL;
@@ -1901,12 +1643,157 @@ static void stop_supervised_job(player_app *app) {
     app->job.pid = -1;
 }
 
+static void spoken_reset(spoken_text *sp) {
+    free(sp->buf);
+    free(sp->lines);
+    *sp = (spoken_text){0};
+}
+
+/* Appends one reported passage; passages arrive in playback order. */
+static void spoken_append(spoken_text *sp, const char *text, double start, const char *title) {
+    if (title != NULL && title[0] != '\0') {
+        snprintf(sp->title, sizeof sp->title, "%s", title);
+    }
+    size_t n = strlen(text);
+    while (n > 0U && isspace((unsigned char)text[n - 1U])) {
+        --n;
+    }
+    while (n > 0U && isspace((unsigned char)*text)) {
+        ++text;
+        --n;
+    }
+    if (n == 0U || sp->count >= (size_t)SPOKEN_MAX_CHUNKS) {
+        return;
+    }
+    size_t sep = (sp->len > 0U) ? 1U : 0U;
+    size_t need = sp->len + sep + n + 1U;
+    if (need > (size_t)SPOKEN_MAX_BYTES) {
+        return;
+    }
+    if (need > sp->cap) {
+        size_t cap = (sp->cap == 0U) ? 4096U : sp->cap;
+        while (cap < need) {
+            cap *= 2U;
+        }
+        char *grown = realloc(sp->buf, cap);
+        if (grown == NULL) {
+            return;
+        }
+        sp->buf = grown;
+        sp->cap = cap;
+    }
+    if (sep > 0U) {
+        sp->buf[sp->len++] = ' ';
+    }
+    /* Line breaks and tabs read as spaces in the flowing transcript. */
+    for (size_t k = 0U; k < n; ++k) {
+        char c = text[k];
+        sp->buf[sp->len + k] = (c == '\n' || c == '\r' || c == '\t') ? ' ' : c;
+    }
+    sp->chunks[sp->count++] = (spoken_chunk){.off = sp->len, .len = n, .start = start};
+    sp->len += n;
+    sp->buf[sp->len] = '\0';
+}
+
+/* Index of the passage being heard at stream time T, or SIZE_MAX before any text arrives. */
+static size_t spoken_chunk_at(const spoken_text *sp, double t) {
+    if (sp->count == 0U) {
+        return SIZE_MAX;
+    }
+    size_t idx = 0U;
+    for (size_t i = 1U; i < sp->count; ++i) {
+        if (sp->chunks[i].start <= t + 0.05) {
+            idx = i;
+        } else {
+            break;
+        }
+    }
+    return idx;
+}
+
+/* Copies up to MAX_WORDS words of SRC (collapsed whitespace) into OUT, with an ellipsis when cut. */
+static void first_words(const char *src, size_t src_len, size_t max_words, char *out, size_t cap) {
+    size_t j = 0U;
+    size_t words = 0U;
+    bool in_word = false;
+    bool cut = false;
+    out[0] = '\0';
+    for (size_t i = 0U; i < src_len && src[i] != '\0'; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        if (isspace(c)) {
+            in_word = false;
+            continue;
+        }
+        if (!in_word) {
+            if (words == max_words) {
+                cut = true;
+                break;
+            }
+            if (words > 0U) {
+                if (j + 1U >= cap) {
+                    break;
+                }
+                out[j++] = ' ';
+            }
+            ++words;
+            in_word = true;
+        }
+        if (j + 1U >= cap) {
+            break;
+        }
+        out[j++] = (char)c;
+    }
+    while (j > 0U && ((unsigned char)out[j - 1U] & 0xC0U) == 0x80U) {
+        --j; /* never end on a partial UTF-8 sequence */
+    }
+    if (j > 0U && ((unsigned char)out[j - 1U] & 0x80U) != 0U) {
+        --j;
+    }
+    out[j] = '\0';
+    if (cut && j + 4U < cap) {
+        memcpy(out + j, "\xE2\x80\xA6", 4U);
+    }
+}
+
+/* The prep-generated title when prep ran, otherwise the opening words of what is being read. */
+static void player_title(const player_app *app, char *out, size_t cap) {
+    if (app->spoken.title[0] != '\0') {
+        snprintf(out, cap, "%s", app->spoken.title);
+        return;
+    }
+    if (app->spoken.len > 0U) {
+        first_words(app->spoken.buf, app->spoken.len, 8U, out, cap);
+        return;
+    }
+    if (app->editor != NULL) {
+        ush_text_view tv = ush_text_area_text(app->editor);
+        if (tv.data != NULL && tv.len > 0U) {
+            first_words(tv.data, tv.len, 8U, out, cap);
+            if (out[0] != '\0') {
+                return;
+            }
+        }
+    }
+    snprintf(out, cap, "%s", "Reading aloud");
+}
+
+/* The pill is not resizable: it always takes the active skin's size. */
+static void morph_pill_preferred(player_app *app) {
+    uint32_t pw = 0U;
+    uint32_t ph = 0U;
+    preferred_mode_size(app, FARI_MODE_PLAYBACK, &pw, &ph);
+    morph_pill_size(app, pw, ph);
+}
+
 static void set_job_error(player_app *app, fari_job_state state, const char *err_cls, const char *msg) {
     app->job.state = state;
     snprintf(app->job.error_class, sizeof app->job.error_class, "%s",
              (err_cls != NULL && err_cls[0] != '\0') ? err_cls : "Error");
     snprintf(app->job.error_msg, sizeof app->job.error_msg, "%s",
              (msg != NULL && msg[0] != '\0') ? msg : "Job failed");
+    if (app->mode == FARI_MODE_NOWPLAYING) {
+        morph_to_mode(app, FARI_MODE_PLAYBACK);
+    }
     morph_pill_size(app, 460U, 88U);
     app->needs_redraw = true;
 }
@@ -1955,6 +1842,9 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
         set_job_error(app, FARI_JOB_FAILED, ev->error_class[0] != '\0' ? ev->error_class : "Error",
                       ev->message[0] != '\0' ? ev->message : "Synthesis failed");
         return;
+    case FARI_STATUS_TEXT:
+        spoken_append(&app->spoken, ev->text, ev->start_seconds, ev->title);
+        break;
     case FARI_STATUS_UNKNOWN:
         break;
     }
@@ -2092,7 +1982,7 @@ static void try_start_job_audio(player_app *app) {
             app->job.pcm_fd = -1;
             app->job.audio_started = true;
             app->job.state = FARI_JOB_PLAYING;
-            morph_pill_size(app, app->saved_playback_w, app->saved_playback_h);
+            morph_pill_preferred(app);
             app->needs_redraw = true;
         } else {
             close_fd_slot(&app->job.pcm_fd);
@@ -2275,6 +2165,7 @@ static void submit_compose_speak(player_app *app) {
     persist_ui_state(app);
     stop_supervised_job(app);
     teardown_playback_pipeline(app);
+    spoken_reset(&app->spoken);
 
     int tfd = stage_compose_text_fd(tv);
     if (tfd < 0) {
@@ -2331,7 +2222,7 @@ static void submit_compose_speak(player_app *app) {
              (item != NULL && item->label[0] != '\0') ? item->label : app->catalog.default_route);
 
     if (app->mode == FARI_MODE_PLAYBACK) {
-        morph_pill_size(app, app->saved_playback_w, app->saved_playback_h);
+        morph_pill_preferred(app);
     } else {
         morph_to_mode(app, FARI_MODE_PLAYBACK);
     }
@@ -2559,6 +2450,15 @@ static void handle_ipc_client(player_app *app, int fd) {
         app->needs_redraw = true;
     } else if (strcmp(verb, "toggle") == 0) {
         apply_toggle_pause(app);
+    } else if (strcmp(verb, "expand") == 0) {
+        if (app->mode == FARI_MODE_PLAYBACK && app->job.state != FARI_JOB_REFUSED &&
+            app->job.state != FARI_JOB_FAILED) {
+            morph_to_mode(app, FARI_MODE_NOWPLAYING);
+        }
+    } else if (strcmp(verb, "collapse") == 0) {
+        if (app->mode == FARI_MODE_NOWPLAYING) {
+            morph_to_mode(app, FARI_MODE_PLAYBACK);
+        }
     } else if (strcmp(verb, "speed") == 0 && has_arg) {
         apply_speed(app, strtod(arg, NULL), true);
     } else if (strcmp(verb, "seek") == 0 && has_arg) {
@@ -2574,7 +2474,8 @@ static void handle_ipc_client(player_app *app, int fd) {
         stop_supervised_job(app);
         teardown_playback_pipeline(app);
         app->job.state = FARI_JOB_IDLE;
-        if (app->resident_mode && app->mapped && app->mode == FARI_MODE_PLAYBACK) {
+        if (app->resident_mode && app->mapped &&
+            (app->mode == FARI_MODE_PLAYBACK || app->mode == FARI_MODE_NOWPLAYING)) {
             hide_overlay_surface(app);
         } else {
             app->needs_redraw = true;
@@ -2678,7 +2579,6 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"theme_mode\": \"%s\", \"dark_theme\": %s, \"scale_num\": %u, "
                      "\"pixel_w\": %d, \"pixel_h\": %d, \"margin_left\": %d, \"margin_top\": %d, "
                      "\"surface_left\": %d, \"surface_top\": %d, \"surface_w\": %u, \"surface_h\": %u, "
-                     "\"has_backdrop\": %s, \"backdrop_protocol\": \"%s\", \"backdrop_elapsed_us\": %llu, "
                      "\"last_frame_ms\": %.3f, "
                      "\"compose_len\": %zu, \"time_pos\": %.3f, \"duration\": %.3f, "
                      "\"buffered_seconds\": %.3f, \"paused\": %s, \"speed\": %.3f, \"eof_reached\": %s, "
@@ -2690,8 +2590,6 @@ static void handle_ipc_client(player_app *app, int fd) {
                      app->prep_enabled ? "true" : "false", esc_prep, player_theme_mode_name(app->theme.theme_mode),
                      app->theme.dark_theme ? "true" : "false", scale_num, tpw, tph, app->geom.margin_left,
                      app->geom.margin_top, app->surface_left, app->surface_top, app->surface_w, app->surface_h,
-                     ush_layer_cpu_target_has_backdrop(app->cpu_target) ? "true" : "false",
-                     backdrop_protocol_name(app->backdrop_protocol), (unsigned long long)app->backdrop_elapsed_us,
                      app->last_frame_ms, compose_len, app->time_pos, buffered, buffered,
                      app->paused ? "true" : "false", app->speed, app->eof_reached ? "true" : "false", buffered);
     if (m > 0) {
@@ -3025,13 +2923,30 @@ static void apply_customizer_slider(player_app *app, pointer_action act, float p
     app->needs_redraw = true;
 }
 
+static fari_rect player_seek_rect(const player_app *app) {
+    float w = (float)app->geom.width;
+    float h = (float)app->geom.height;
+    if (app->mode == FARI_MODE_NOWPLAYING) {
+        return fari_layout_nowplaying(app->skin, app->ui_scale, w, h).progress;
+    }
+    return fari_layout_playback(app->skin, app->ui_scale, w, h).progress;
+}
+
+static fari_rect player_speed_rect(const player_app *app) {
+    float w = (float)app->geom.width;
+    float h = (float)app->geom.height;
+    if (app->mode == FARI_MODE_NOWPLAYING) {
+        return fari_layout_nowplaying(app->skin, app->ui_scale, w, h).btn_speed;
+    }
+    return fari_layout_playback(app->skin, app->ui_scale, w, h).btn_speed;
+}
+
 static void apply_waveform_scrub(player_app *app, float px) {
-    fari_playback_layout L =
-        fari_layout_playback(app->skin, app->ui_scale, (float)app->geom.width, (float)app->geom.height);
-    if (L.progress.w <= 0.0f) {
+    fari_rect bar = player_seek_rect(app);
+    if (bar.w <= 0.0f || !app->has_audio) {
         return;
     }
-    double frac = (double)(px - L.progress.x) / (double)L.progress.w;
+    double frac = (double)(px - bar.x) / (double)bar.w;
     if (frac < 0.0) {
         frac = 0.0;
     }
@@ -3107,7 +3022,9 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 }
                 return;
             }
-        } else if (app->mode == FARI_MODE_PLAYBACK && !playback_showing_job_status(app)) {
+        } else if ((app->mode == FARI_MODE_PLAYBACK && !playback_showing_job_status(app)) ||
+                   app->mode == FARI_MODE_NOWPLAYING) {
+            /* Over the speed control the wheel steps speed; anywhere else on the player it seeks. */
             int steps = 0;
             if (ev->axis_discrete != 0) {
                 steps = -ev->axis_discrete;
@@ -3117,12 +3034,10 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 steps = -1;
             }
             if (steps != 0) {
-                fari_playback_layout L = fari_layout_playback(app->skin, app->ui_scale, w, h);
-                if (fari_rect_contains(L.progress, px, py) && app->has_audio &&
-                    app->skin->metrics.player != FARI_PLAYER_LIQUID) {
-                    apply_seek_abs(app, app->time_pos + (double)steps * 2.0);
-                } else if (fari_rect_contains(L.btn_speed, px, py)) {
+                if (fari_rect_contains(player_speed_rect(app), px, py)) {
                     apply_speed(app, fari_speed_step(app->speed, steps), true);
+                } else if (app->has_audio) {
+                    apply_seek_abs(app, app->time_pos + (double)steps * 2.0);
                 }
             }
         }
@@ -3324,7 +3239,14 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             apply_replay(app);
             break;
         case FARI_HIT_BTN_COMPOSE:
+        case FARI_HIT_BTN_NEW:
             morph_to_mode(app, FARI_MODE_COMPOSE);
+            break;
+        case FARI_HIT_TITLE:
+            morph_to_mode(app, FARI_MODE_NOWPLAYING);
+            break;
+        case FARI_HIT_BTN_COLLAPSE:
+            morph_to_mode(app, FARI_MODE_PLAYBACK);
             break;
         case FARI_HIT_BTN_RETRY:
             submit_compose_speak(app);
@@ -3428,6 +3350,23 @@ static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
             } else {
                 dismiss_overlay(app);
             }
+        } else if (app->mode == FARI_MODE_NOWPLAYING) {
+            morph_to_mode(app, FARI_MODE_PLAYBACK);
+        }
+        return;
+    }
+
+    if (app->mode == FARI_MODE_NOWPLAYING) {
+        if (ev->key == USH_KEY_SPACE) {
+            apply_toggle_pause(app);
+        } else if (ev->key == USH_KEY_LEFT && app->has_audio) {
+            apply_seek_abs(app, app->time_pos - 5.0);
+        } else if (ev->key == USH_KEY_RIGHT && app->has_audio) {
+            apply_seek_abs(app, app->time_pos + 5.0);
+        } else if (ev->utf8_len == 1U && ev->utf8[0] == '[') {
+            apply_speed(app, fari_speed_step(app->speed, -1), true);
+        } else if (ev->utf8_len == 1U && ev->utf8[0] == ']') {
+            apply_speed(app, fari_speed_step(app->speed, 1), true);
         }
         return;
     }
@@ -3734,28 +3673,6 @@ static void push_shadow(draw_ctx *d, fari_rect r, float radius, float blur_px, f
     };
 }
 
-static void push_arc(draw_ctx *d, fari_rect r, float width_px, float start_turns, float sweep_turns, uint32_t colour,
-                     uint16_t clip) {
-    if (d->count >= (uint32_t)MAX_DRAW_CMDS || r.w <= 0.0f || r.h <= 0.0f || (colour >> 24U) == 0U) {
-        return;
-    }
-    umber_rect sr = umber_snap_rect(r.x + d->ox, r.y + d->oy, r.w, r.h, d->scale_x, d->scale_y);
-    if (sr.w <= 0.0f || sr.h <= 0.0f) {
-        return;
-    }
-    float bw = fmaxf(1.0f, width_px * d->text_scale);
-    d->cmds[d->count++] = (umber_command){
-        .kind = UMBER_ARC,
-        .clip = clip,
-        .x = sr.x,
-        .y = sr.y,
-        .w = sr.w,
-        .h = sr.h,
-        .colour = colour,
-        .p = {bw, start_turns, sweep_turns, 0.0f},
-    };
-}
-
 /* Anti-aliased diagonal stroke rendered with overlapping round dots (works identically on umber_cpu and GPU). */
 static void draw_line_seg(draw_ctx *d, float x0, float y0, float x1, float y1, float thick, uint32_t colour,
                           uint16_t clip) {
@@ -3970,7 +3887,7 @@ static void draw_icon_wave_art(draw_ctx *d, fari_rect r, float s, uint32_t col, 
     }
 }
 
-/* --- Liquid Glass surface (CPU UMBER_LENS over captured desktop backdrop, with translucent fallback) --- */
+/* --- Liquid Glass surface: translucent fill, sheen and specular rim over the compositor's blur --- */
 static void draw_liquid_glass_surface(const player_app *app, draw_ctx *d, fari_rect r, float rad, uint32_t fill_col,
                                       uint32_t edge_col, uint16_t clip) {
     const fari_palette *p = &app->pal;
@@ -3979,45 +3896,7 @@ static void draw_liquid_glass_surface(const player_app *app, draw_ctx *d, fari_r
         push_shadow(d, r, rad, m.shadow_blur, m.shadow_y, p->shadow, clip);
     }
 
-    float panel_x = (float)app->surface_left + d->ox + r.x;
-    float panel_y = (float)app->surface_top + d->oy + r.y;
-    bool use_lens =
-        d->has_liquid_backdrop &&
-        fari_liquid_backdrop_covers(app->backdrop_left, app->backdrop_top, app->backdrop_w, app->backdrop_h, panel_x,
-                                    panel_y, r.w, r.h) &&
-        d->lens_count < (uint32_t)MAX_DRAW_LENSES && d->count < (uint32_t)MAX_DRAW_CMDS;
-
-    if (use_lens) {
-        umber_rect sr = umber_snap_rect(r.x + d->ox, r.y + d->oy, r.w, r.h, d->scale_x, d->scale_y);
-        if (sr.w > 0.0f && sr.h > 0.0f) {
-            uint32_t lidx = d->lens_count++;
-            bool compact = (r.h <= 80.0f * app->ui_scale);
-            fari_liquid_glass_lens(fill_col, d->text_scale, compact, &d->lenses[lidx]);
-            float rad_px = resolve_rad(r, rad) * d->text_scale;
-            d->cmds[d->count++] = (umber_command){
-                .kind = UMBER_LENS,
-                .clip = clip,
-                .x = sr.x,
-                .y = sr.y,
-                .w = sr.w,
-                .h = sr.h,
-                .radii = {rad_px, rad_px, rad_px, rad_px},
-                .ref = lidx,
-                .plane = 0U,
-            };
-            /* Darkened iOS 27 outer edge + bright angled specular rim highlight. */
-            push_border(d, r, rad, m.border_w > 0.0f ? m.border_w : 0.5f, edge_col, clip);
-            if (m.rim_w > 0.0f && (p->rim >> 24U) > 0U) {
-                uint32_t rim_lo = blend_alpha(p->rim, 0U);
-                push_specular_border(
-                    d, (fari_rect){r.x + 0.5f, r.y + 0.5f, fmaxf(2.0f, r.w - 1.0f), fmaxf(2.0f, r.h - 1.0f)},
-                    rad > 0.5f ? rad - 0.5f : rad, m.rim_w, p->rim, rim_lo, m.rim_angle, m.rim_tail, clip);
-            }
-            return;
-        }
-    }
-
-    /* Translucent fallback when backdrop capture is unavailable, pending, or out of captured bounds. */
+    /* Translucent glass: the compositor's layer blur supplies the frost behind the alpha. */
     push_fill(d, r, rad, fill_col, clip);
     uint32_t sheen_top = app->theme.dark_theme ? pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0x12U)
                                                : pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0x2EU);
@@ -4857,121 +4736,258 @@ static void draw_playback_error(player_app *app, draw_ctx *d, float w, float h) 
     draw_header_btn(app, d, L.btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
 }
 
-static void draw_speed_stepper(const player_app *app, draw_ctx *d, const fari_playback_layout *L, float rad,
-                               bool bordered, uint32_t mid_col) {
+/* --- Player: sound-reactive widget, seek bar, controls, pill and expanded view --- */
+
+static void widget_release(widget_state *ws) {
+    fari_widget_scratch_free(&ws->scratch);
+    free(ws->pixels);
+    *ws = (widget_state){0};
+}
+
+static fari_widget_kind widget_kind_for(const player_app *app) {
+    switch ((fari_player_style)app->skin->metrics.player) {
+    case FARI_PLAYER_LIQUID:
+        return FARI_WIDGET_SPECTRAL;
+    case FARI_PLAYER_GLASS:
+        return FARI_WIDGET_VIBRANCY;
+    case FARI_PLAYER_STUDIO:
+        return FARI_WIDGET_VU;
+    case FARI_PLAYER_READER:
+        return FARI_WIDGET_INK;
+    case FARI_PLAYER_CONSOLE:
+    default:
+        return FARI_WIDGET_BLOCKS;
+    }
+}
+
+/* Renders the skin's widget at the rect's device-pixel size and draws it as an image. Uploads alternate
+ * between two slots so the changed command damages the widget rect on every animated frame. */
+static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r) {
+    if (app->cpu_target == NULL || d->count >= (uint32_t)MAX_DRAW_CMDS) {
+        return;
+    }
+    umber_cpu *cpu = ush_layer_cpu_target_cpu(app->cpu_target);
+    if (cpu == NULL) {
+        return;
+    }
+    umber_rect sr = umber_snap_rect(r.x + d->ox, r.y + d->oy, r.w, r.h, d->scale_x, d->scale_y);
+    int pw = (int)lroundf(sr.w);
+    int ph = (int)lroundf(sr.h);
+    if (pw < 4 || ph < 4 || pw > 1024 || ph > 1024) {
+        return;
+    }
+    widget_state *ws = &app->widget;
+    uint64_t now = mono_ns();
+    float dt = (ws->last_ns == 0U || now <= ws->last_ns) ? (1.0f / 60.0f) : (float)((double)(now - ws->last_ns) / 1e9);
+    if (dt > 0.1f) {
+        dt = 0.1f;
+    }
+    ws->last_ns = now;
+
+    float level = 0.0f;
+    float bands[FARI_SIGNAL_BANDS] = {0.0f, 0.0f, 0.0f};
+    bool active = app->has_audio && !app->paused && !app->eof_reached;
+    if (active && !pcm_stream_level_at(&app->stream, app->time_pos, &level, bands)) {
+        level = 0.0f;
+        memset(bands, 0, sizeof bands);
+    }
+    double t = (double)now / 1e9;
+    fari_signal_step(&ws->sig, level, bands, active, t, dt);
+
+    size_t need = (size_t)pw * (size_t)ph * 4U;
+    if (need > ws->pixels_cap) {
+        uint8_t *grown = realloc(ws->pixels, need);
+        if (grown == NULL) {
+            return;
+        }
+        ws->pixels = grown;
+        ws->pixels_cap = need;
+    }
     const fari_palette *p = &app->pal;
-    if (bordered) {
-        push_fill(d, L->btn_speed, rad, p->btn_fill, 0U);
-        push_border(d, L->btn_speed, rad, app->skin->metrics.border_w > 0.0f ? app->skin->metrics.border_w : 1.0f,
-                    p->btn_border, 0U);
+    fari_widget_style st = {
+        .accent = p->accent,
+        .text = p->text,
+        .muted = p->text3,
+        .alert = p->tally,
+        .dark = app->theme.dark_theme,
+    };
+    if (!fari_widget_render(widget_kind_for(app), &st, &ws->sig, t, pw, ph, &ws->scratch, ws->pixels)) {
+        return;
+    }
+    uint32_t slot = (ws->slot == (uint32_t)WIDGET_SLOT_A) ? (uint32_t)WIDGET_SLOT_B : (uint32_t)WIDGET_SLOT_A;
+    if (!umber_cpu_set_image_ex(cpu, slot, pw, ph, ws->pixels, UMBER_IMAGE_TRANSPARENT)) {
+        return;
+    }
+    ws->slot = slot;
+    d->cmds[d->count++] = (umber_command){
+        .kind = UMBER_IMAGE,
+        .x = sr.x,
+        .y = sr.y,
+        .w = (float)pw,
+        .h = (float)ph,
+        .colour = 0xFFFFFFFFU,
+        .ref = slot,
+    };
+}
+
+static double player_progress(player_app *app, double *out_buffered) {
+    double buffered = app->has_audio ? pcm_stream_buffered_seconds(&app->stream) : 0.0;
+    double progress = (buffered > 0.0) ? (app->time_pos / buffered) : 0.0;
+    if (out_buffered != NULL) {
+        *out_buffered = buffered;
+    }
+    return (progress < 0.0) ? 0.0 : ((progress > 1.0) ? 1.0 : progress);
+}
+
+/* Thin seek bar centred in the hit rect HIT; every skin draws its own flavour and thickens on hover. */
+static void draw_seek_bar(const player_app *app, draw_ctx *d, fari_rect hit, double progress) {
+    const fari_palette *p = &app->pal;
+    float s = app->ui_scale;
+    bool hot = app->hover_hit.kind == FARI_HIT_WAVEFORM || app->active_action == ACTION_SCRUB_WAVEFORM;
+    float cy = hit.y + hit.h * 0.5f;
+    float fw = hit.w * (float)progress;
+    switch ((fari_player_style)app->skin->metrics.player) {
+    case FARI_PLAYER_LIQUID: {
+        float th = (hot ? 7.0f : 4.0f) * s;
+        fari_rect bar = {hit.x, cy - th * 0.5f, hit.w, th};
+        push_fill(d, bar, -1.0f, p->track, 0U);
+        if (fw > 0.5f) {
+            push_fill(d, (fari_rect){bar.x, bar.y, fmaxf(th, fw), th}, -1.0f, blend_alpha(p->text, 0xE6U), 0U);
+        }
+        break;
+    }
+    case FARI_PLAYER_GLASS: {
+        float th = (hot ? 5.0f : 3.0f) * s;
+        fari_rect bar = {hit.x, cy - th * 0.5f, hit.w, th};
+        push_fill(d, bar, -1.0f, p->track, 0U);
+        if (fw > 0.5f) {
+            push_gradient(d, (fari_rect){bar.x, bar.y, fmaxf(th, fw), th}, -1.0f, p->wave_on, p->accent, 0.0f, 0U);
+        }
+        break;
+    }
+    case FARI_PLAYER_STUDIO: {
+        float th = (hot ? 3.0f : 2.0f) * s;
+        fari_rect bar = {hit.x, cy - th * 0.5f, hit.w, th};
+        push_fill(d, bar, 0.0f, p->meter_off, 0U);
+        for (int i = 1; i < 10; ++i) {
+            float tx = floorf(hit.x + hit.w * (float)i / 10.0f);
+            float tick = ((i % 5) == 0 ? 6.0f : 4.0f) * s;
+            push_fill(d, (fari_rect){tx, cy - tick * 0.5f, 1.0f, tick}, 0.0f, p->divider, 0U);
+        }
+        if (fw > 0.5f) {
+            push_fill(d, (fari_rect){bar.x, bar.y, fw, th}, 0.0f, p->meter_on_top, 0U);
+        }
+        break;
+    }
+    case FARI_PLAYER_READER: {
+        float th = hot ? 2.0f : 1.0f;
+        push_fill(d, (fari_rect){hit.x, floorf(cy), hit.w, th}, 0.0f, p->text3, 0U);
+        if (fw > 0.5f) {
+            push_fill(d, (fari_rect){hit.x, floorf(cy), fw, th}, 0.0f, p->text, 0U);
+        }
+        float dot = (hot ? 7.0f : 5.0f) * s;
+        push_fill(d, (fari_rect){hit.x + fw - dot * 0.5f, floorf(cy) + th * 0.5f - dot * 0.5f, dot, dot}, -1.0f,
+                  p->accent, 0U);
+        break;
+    }
+    case FARI_PLAYER_CONSOLE:
+    default: {
+        /* A heavy rule up to a half-height cap, then a light rule: a box-drawing progress line. */
+        float heavy = (hot ? 4.0f : 3.0f) * s;
+        float light = 1.0f;
+        float cap = 6.0f * s;
+        push_fill(d, (fari_rect){hit.x, floorf(cy), hit.w, light}, 0.0f, p->text3, 0U);
+        if (fw > 0.5f) {
+            push_fill(d, (fari_rect){hit.x, cy - heavy * 0.5f, fw, heavy}, 0.0f, p->tally, 0U);
+            push_fill(d, (fari_rect){hit.x + fw, cy - heavy * 0.5f, fminf(cap, hit.w - fw), heavy * 0.5f}, 0.0f,
+                      p->tally, 0U);
+        }
+        break;
+    }
+    }
+}
+
+/* Plain play/pause glyph in a neutral circle (a square for the terminal skin). */
+static void draw_play_button(const player_app *app, draw_ctx *d, fari_rect r) {
+    const fari_palette *p = &app->pal;
+    float s = app->ui_scale;
+    bool hov = app->hover_hit.kind == FARI_HIT_BTN_PLAY_PAUSE;
+    bool console = (fari_player_style)app->skin->metrics.player == FARI_PLAYER_CONSOLE;
+    float rad = console ? 0.0f : -1.0f;
+    uint32_t fill = hov ? brighten_hover(p->btn_fill, app->theme.dark_theme) : p->btn_fill;
+    push_fill(d, r, rad, fill, 0U);
+    if ((p->btn_border >> 24U) > 0U) {
+        push_border(d, r, rad, 1.0f, p->btn_border, 0U);
+    }
+    if (app->paused || !app->has_audio) {
+        draw_icon_play(d, r, s * 0.9f, p->text, 0U);
+    } else {
+        draw_icon_pause(d, r, s * 0.9f, p->text, 0U);
+    }
+}
+
+/* Bare close glyph that gains a neutral circle under the pointer. */
+static void draw_close_glyph(const player_app *app, draw_ctx *d, fari_rect r) {
+    const fari_palette *p = &app->pal;
+    bool hov = app->hover_hit.kind == FARI_HIT_BTN_CLOSE;
+    bool console = (fari_player_style)app->skin->metrics.player == FARI_PLAYER_CONSOLE;
+    if (hov) {
+        push_fill(d, r, console ? 0.0f : -1.0f, brighten_hover(p->btn_fill, app->theme.dark_theme), 0U);
+    }
+    draw_icon_close(d, r, 10.0f * app->ui_scale, hov ? p->text : p->text2, 0U);
+}
+
+/* Split speed control: step down, current value (click resets to 1.0x), step up. */
+static void draw_speed_split(const player_app *app, draw_ctx *d, fari_rect all, fari_rect dec, fari_rect mid,
+                             fari_rect inc) {
+    const fari_palette *p = &app->pal;
+    fari_player_style style = (fari_player_style)app->skin->metrics.player;
+    bool round = style == FARI_PLAYER_LIQUID || style == FARI_PLAYER_GLASS;
+    float rad = round ? -1.0f : ((style == FARI_PLAYER_CONSOLE) ? 0.0f : 6.0f * app->ui_scale);
+    push_fill(d, all, rad, p->btn_fill, 0U);
+    if (!round && (p->btn_border >> 24U) > 0U) {
+        push_border(d, all, rad, 1.0f, p->btn_border, 0U);
     }
     uint32_t hov = brighten_hover(p->btn_fill, app->theme.dark_theme);
     if (app->hover_hit.kind == FARI_HIT_BTN_SPEED_DEC) {
-        push_fill(d, L->btn_speed_dec, rad, hov, 0U);
+        push_fill(d, dec, rad, hov, 0U);
     } else if (app->hover_hit.kind == FARI_HIT_BTN_SPEED_RESET) {
-        push_fill(d, L->btn_speed_mid, 2.0f, hov, 0U);
+        push_fill(d, mid, 2.0f, hov, 0U);
     } else if (app->hover_hit.kind == FARI_HIT_BTN_SPEED_INC) {
-        push_fill(d, L->btn_speed_inc, rad, hov, 0U);
+        push_fill(d, inc, rad, hov, 0U);
     }
     char sp[24];
     format_speed_label(app->speed, sp, sizeof sp);
-    push_text_font(app, d, L->btn_speed_dec, "−", app->skin->type.pill_small, p->text2, 0U, 1, true);
-    push_text_font(app, d, L->btn_speed_mid, sp, app->skin->type.pill_small, mid_col, 0U, 1, true);
-    push_text_font(app, d, L->btn_speed_inc, "+", app->skin->type.pill_small, p->text2, 0U, 1, true);
+    fari_font f = app->skin->type.pill_small;
+    push_text_font(app, d, dec, "\xE2\x88\x92", f, p->text2, 0U, 1, true);
+    push_text_font(app, d, mid, sp, f, (fabs(app->speed - 1.0) < 0.001) ? p->text : p->accent, 0U, 1, true);
+    push_text_font(app, d, inc, "+", f, p->text2, 0U, 1, true);
 }
 
-static void draw_reader_excerpt(const player_app *app, draw_ctx *d, fari_rect box, double progress, const char *fallback) {
-    const fari_palette *p = &app->pal;
-    float s = app->ui_scale;
-    uint16_t clip = push_clip(d, box);
+/* Right-aligns "elapsed / duration" to R's right edge, widening leftward rather than truncating.
+ * Returns the left edge of the drawn text. */
+static float draw_time_text(const player_app *app, draw_ctx *d, fari_rect r, double buffered) {
+    char pos_s[24];
+    char dur_s[24];
+    char tc[64];
+    format_timecode(app->time_pos, pos_s, sizeof pos_s);
+    format_timecode(buffered, dur_s, sizeof dur_s);
+    snprintf(tc, sizeof tc, "%s / %s", pos_s, dur_s);
+    float tw = measure_text_logical_w(app, d, tc, app->skin->type.pill_time) + 2.0f;
+    float right = r.x + r.w;
+    float left = fminf(r.x, right - tw);
+    push_text_font(app, d, (fari_rect){left, r.y, right - left, r.h}, tc, app->skin->type.pill_time, app->pal.text2,
+                   0U, 2, true);
+    return right - fminf(tw, right - left);
+}
 
-    char raw[256] = "";
-    if (app->editor != NULL) {
-        ush_text_view tv = ush_text_area_text(app->editor);
-        if (tv.data != NULL && tv.len > 0U) {
-            size_t j = 0U;
-            for (size_t i = 0U; i < tv.len && j + 1U < sizeof raw; ++i) {
-                char c = tv.data[i];
-                if (c == '\n' || c == '\r' || c == '\t') {
-                    c = ' ';
-                }
-                if (c == ' ' && (j == 0U || raw[j - 1U] == ' ')) {
-                    continue;
-                }
-                raw[j++] = c;
-            }
-            raw[j] = '\0';
-        }
-    }
-    if (raw[0] == '\0') {
-        snprintf(raw, sizeof raw, "%s — reading aloud", fallback);
-    }
-
-    /* Lay out up to 2 lines with a warm highlighter sweep over the currently spoken phrase. */
-    float line_h = app->skin->type.pill_reading.size * s * 1.45f;
-    size_t max_chars = (size_t)fmaxf(28.0f, box.w / (app->skin->type.pill_reading.size * s * 0.48f));
-    char l1[140] = "";
-    char l2[140] = "";
-    split_two_lines(raw, max_chars, l1, sizeof l1, l2, sizeof l2);
-    size_t n1 = strlen(l1);
-    size_t n2 = strlen(l2);
-    size_t total = n1 + n2;
-    if (total == 0U) {
-        return;
-    }
-    size_t hi_start = (size_t)floor(progress * (double)total);
-    if (hi_start >= total) {
-        hi_start = (total > 12U) ? (total - 12U) : 0U;
-    }
-    size_t hi_end = hi_start + ((total > 40U) ? (total / 3U) : total);
-    if (hi_end > total) {
-        hi_end = total;
-    }
-
-    const char *lines[2] = {l1, l2};
-    size_t offs[2] = {0U, n1};
-    size_t lens[2] = {n1, n2};
-    for (int li = 0; li < 2; ++li) {
-        if (lens[li] == 0U) {
-            continue;
-        }
-        float ly = box.y + (float)li * line_h;
-        size_t ls = offs[li];
-        size_t le = ls + lens[li];
-        size_t s_a = (hi_start > ls) ? ((hi_start < le) ? (hi_start - ls) : lens[li]) : 0U;
-        size_t s_b = (hi_end > ls) ? ((hi_end < le) ? (hi_end - ls) : lens[li]) : 0U;
-        /* Snap highlight endpoints to word boundaries for crisp reading flow. */
-        while (s_a > 0U && s_a < lens[li] && lines[li][s_a] != ' ' && lines[li][s_a - 1U] != ' ') {
-            --s_a;
-        }
-        while (s_b > s_a && s_b < lens[li] && lines[li][s_b] != ' ') {
-            ++s_b;
-        }
-
-        float cx = box.x;
-        if (s_a > 0U) {
-            char seg[140];
-            copy_bounded(seg, sizeof seg, lines[li], s_a);
-            float seg_w = push_text_font(app, d, (fari_rect){cx, ly, box.x + box.w - cx, line_h}, seg,
-                                         app->skin->type.pill_reading, p->done_text, clip, 0, true);
-            cx += seg_w;
-        }
-        if (s_b > s_a && cx < box.x + box.w) {
-            char seg[140];
-            copy_bounded(seg, sizeof seg, lines[li] + s_a, s_b - s_a);
-            float mw = measure_text_logical_w(app, d, seg, app->skin->type.pill_reading);
-            float draw_w = fminf(mw + 3.0f * s, box.x + box.w - cx);
-            push_fill(d, (fari_rect){cx - 1.5f * s, ly + line_h * 0.14f, draw_w, line_h * 0.72f}, 3.0f * s, p->mark,
-                      clip);
-            float seg_w = push_text_font(app, d, (fari_rect){cx, ly, box.x + box.w - cx, line_h}, seg,
-                                         app->skin->type.pill_reading, p->mark_text, clip, 0, true);
-            cx += seg_w;
-        }
-        if (s_b < lens[li] && cx < box.x + box.w) {
-            push_text_font(app, d, (fari_rect){cx, ly, box.x + box.w - cx, line_h}, lines[li] + s_b,
-                           app->skin->type.pill_reading, p->text, clip, 0, true);
-        }
-    }
+/* The seek bar ends a gap before the time text even when the text outgrows its slot. */
+static void draw_seek_row(const player_app *app, draw_ctx *d, fari_rect bar, fari_rect time_r, double progress,
+                          double buffered) {
+    float text_x = draw_time_text(app, d, time_r, buffered);
+    float end = fminf(bar.x + bar.w, text_x - 8.0f * app->ui_scale);
+    bar.w = fmaxf(10.0f * app->ui_scale, end - bar.x);
+    draw_seek_bar(app, d, bar, progress);
 }
 
 static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
@@ -4983,196 +4999,240 @@ static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
         draw_playback_error(app, d, w, h);
         return;
     }
-
     const fari_palette *p = &app->pal;
-    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     float s = app->ui_scale;
     fari_playback_layout L = fari_layout_playback(app->skin, s, w, h);
+    double buffered = 0.0;
+    double progress = player_progress(app, &buffered);
 
-    double buffered = app->has_audio ? pcm_stream_buffered_seconds(&app->stream) : 0.0;
-    double progress = (buffered > 0.0) ? (app->time_pos / buffered) : 0.0;
-    if (progress < 0.0) {
-        progress = 0.0;
-    } else if (progress > 1.0) {
-        progress = 1.0;
+    draw_player_widget(app, d, L.widget);
+
+    /* The title opens the expanded player; a chevron appears beside it under the pointer. */
+    char title[160];
+    player_title(app, title, sizeof title);
+    bool title_hot = app->hover_hit.kind == FARI_HIT_TITLE;
+    float tw = push_text_font(app, d, (fari_rect){L.label.x, L.label.y, L.label.w - 14.0f * s, L.label.h}, title,
+                              app->skin->type.pill_label, p->text, 0U, 0, true);
+    if (title_hot) {
+        draw_icon_chevron(d, L.label.x + fminf(tw, L.label.w - 14.0f * s) + 8.0f * s, L.label.y + L.label.h * 0.5f,
+                          s * 0.85f, true, p->text2, 0U);
     }
 
-    const fari_route_item *sel = current_route_item(app);
-    const char *model_name = (sel != NULL && sel->name[0] != '\0') ? sel->name : "Kokoro";
-    char pos_s[24];
-    char dur_s[24];
-    format_timecode(app->time_pos, pos_s, sizeof pos_s);
-    format_timecode(buffered, dur_s, sizeof dur_s);
+    draw_seek_row(app, d, L.progress, L.time_label, progress, buffered);
+    draw_speed_split(app, d, L.btn_speed, L.btn_speed_dec, L.btn_speed_mid, L.btn_speed_inc);
+    draw_play_button(app, d, L.btn_play_pause);
+    draw_close_glyph(app, d, L.btn_close);
+}
 
-    switch ((fari_player_style)m.player) {
-    case FARI_PLAYER_STUDIO: {
-        /* Red glowing ON AIR tally + model label + timecode + close */
-        if (!app->paused && (p->tally_glow >> 24U) > 0U) {
-            push_shadow(d, L.tally, 4.0f * s, 7.0f * s, 0.0f, p->tally_glow, 0U);
+/* Greedy word wrap of the spoken text into line start offsets, cached per text, width and scale. */
+static void spoken_wrap(player_app *app, const draw_ctx *d, float width, fari_font font) {
+    spoken_text *sp = &app->spoken;
+    if (sp->lines != NULL && sp->wrap_len == sp->len && sp->wrap_w == width && sp->wrap_ts == d->text_scale &&
+        sp->wrap_scale == app->ui_scale && sp->wrap_skin == app->skin) {
+        return;
+    }
+    sp->line_count = 0U;
+    sp->wrap_len = sp->len;
+    sp->wrap_w = width;
+    sp->wrap_ts = d->text_scale;
+    sp->wrap_scale = app->ui_scale;
+    sp->wrap_skin = app->skin;
+    /* Each candidate line is measured whole, so kerning and spaces count exactly as drawn. */
+    float limit = width - 2.0f;
+    size_t line_start = 0U;
+    size_t i = 0U;
+    char cand[512];
+    while (i < sp->len) {
+        while (i < sp->len && sp->buf[i] == ' ') {
+            ++i;
         }
-        push_fill(d, L.tally, 4.0f * s, app->paused ? p->btn_fill : p->tally, 0U);
-        push_text_font(app, d, L.tally, app->paused ? "Paused" : "On air", app->skin->type.pill_small,
-                       app->paused ? p->text2 : p->tally_text, 0U, 1, true);
-        push_text_font(app, d, L.label, model_name, app->skin->type.pill_label, p->text2, 0U, 0, true);
-        char tc[64];
-        snprintf(tc, sizeof tc, "%s / %s", pos_s, dur_s);
-        push_text_font(app, d, L.time_label, tc, app->skin->type.pill_time, p->text, 0U, 2, true);
-        draw_header_btn(app, d, L.btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
-
-        /* 44-segment broadcast LED meter */
-        const size_t segs = 44U;
-        float gap = 3.0f * s;
-        float seg_w = fmaxf(2.0f, (L.progress.w - (float)(segs - 1U) * gap) / (float)segs);
-        size_t lit = (size_t)llround(progress * (double)segs);
-        for (size_t i = 0U; i < segs; ++i) {
-            fari_rect b = {L.progress.x + (float)i * (seg_w + gap), L.progress.y, seg_w, L.progress.h};
-            if (i < lit) {
-                push_gradient(d, b, 2.0f * s, p->meter_on_top, p->meter_on_bottom, 90.0f, 0U);
+        if (i >= sp->len) {
+            break;
+        }
+        size_t ws = i;
+        while (i < sp->len && sp->buf[i] != ' ') {
+            ++i;
+        }
+        bool new_line = (sp->line_count == 0U);
+        if (!new_line) {
+            size_t cl = i - line_start;
+            if (cl >= sizeof cand) {
+                new_line = true;
             } else {
-                push_fill(d, b, 2.0f * s, (i > 33U) ? p->meter_hot : p->meter_off, 0U);
+                copy_bounded(cand, sizeof cand, sp->buf + line_start, cl);
+                new_line = measure_text_logical_w(app, d, cand, font) > limit;
             }
         }
-
-        draw_skin_button(app, d, L.btn_play_pause, m.btn_radius, app->paused ? "Play" : "Pause", NULL,
-                         app->skin->type.pill_small, false, app->hover_hit.kind == FARI_HIT_BTN_PLAY_PAUSE, false, 0U);
-        draw_speed_stepper(app, d, &L, m.btn_radius, true, p->accent);
-        draw_skin_button(app, d, L.btn_replay, m.btn_radius, "Replay", NULL, app->skin->type.pill_small, false,
-                         app->hover_hit.kind == FARI_HIT_BTN_REPLAY, false, 0U);
-        draw_skin_button(app, d, L.btn_compose, m.btn_radius, "Expand", NULL, app->skin->type.pill_small, false,
-                         app->hover_hit.kind == FARI_HIT_BTN_COMPOSE, false, 0U);
-        break;
+        if (new_line) {
+            if (sp->line_count == sp->line_cap) {
+                size_t cap = (sp->line_cap == 0U) ? 64U : sp->line_cap * 2U;
+                size_t *grown = realloc(sp->lines, cap * sizeof *grown);
+                if (grown == NULL) {
+                    return;
+                }
+                sp->lines = grown;
+                sp->line_cap = cap;
+            }
+            sp->lines[sp->line_count++] = ws;
+            line_start = ws;
+        }
     }
-    case FARI_PLAYER_READER: {
-        draw_reader_excerpt(app, d, L.reading, progress, model_name);
-        push_fill(d, L.btn_play_pause, -1.0f,
-                  app->hover_hit.kind == FARI_HIT_BTN_PLAY_PAUSE ? brighten_hover(p->accent, true) : p->accent, 0U);
-        if (app->paused) {
-            draw_icon_play(d, L.btn_play_pause, s * 0.85f, p->on_accent, 0U);
-        } else {
-            draw_icon_pause(d, L.btn_play_pause, s * 0.82f, p->on_accent, 0U);
-        }
-        float bar_h = 4.0f * s;
-        float bar_y = L.progress.y + (L.progress.h - bar_h) * 0.5f;
-        push_fill(d, (fari_rect){L.progress.x, bar_y, L.progress.w, bar_h}, -1.0f, p->track, 0U);
-        float fill_w = L.progress.w * (float)progress;
-        if (fill_w > 1.0f) {
-            push_fill(d, (fari_rect){L.progress.x, bar_y, fill_w, bar_h}, -1.0f, p->accent, 0U);
-        }
-        push_text_font(app, d, L.time_label, pos_s, app->skin->type.pill_time, p->text2, 0U, 2, true);
-        draw_speed_stepper(app, d, &L, 6.0f * s, false, p->text);
-        draw_header_btn(app, d, L.btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
-        break;
+}
+
+/* Draws [A, B) of the spoken text at X on baseline box Y; returns the logical advance. */
+static float draw_spoken_segment(const player_app *app, draw_ctx *d, float x, float y, float right, float lh, size_t a,
+                                 size_t b, fari_font font, uint32_t col, uint32_t mark, uint16_t clip) {
+    if (b <= a || x >= right) {
+        return 0.0f;
     }
-    case FARI_PLAYER_GLASS: {
-        push_gradient(d, L.btn_play_pause, -1.0f, p->pri_top, p->pri_bottom, 90.0f, 0U);
-        if (app->paused) {
-            draw_icon_play(d, L.btn_play_pause, s, p->pri_text, 0U);
-        } else {
-            draw_icon_pause(d, L.btn_play_pause, s * 0.9f, p->pri_text, 0U);
-        }
-
-        float peaks[52];
-        size_t bins = app->has_audio ? pcm_stream_copy_peaks(&app->stream, peaks, 52U) : 0U;
-        const size_t nbars = 52U;
-        float gap = 2.0f * s;
-        float bw = fmaxf(1.5f, (L.progress.w - (float)(nbars - 1U) * gap) / (float)nbars);
-        float mid_y = L.progress.y + L.progress.h * 0.5f;
-        float max_bh = fmaxf(6.0f, L.progress.h - 6.0f * s);
-        for (size_t i = 0U; i < nbars; ++i) {
-            float pk = (bins > 0U) ? peaks[(i * bins) / nbars]
-                                   : (0.20f + 0.72f * fabsf(sinf((float)i * 0.7f) * cosf((float)i * 0.23f)));
-            float bh = (0.18f + 0.82f * pk) * max_bh;
-            bool played = ((double)i / (double)nbars) <= progress;
-            push_fill(d, (fari_rect){L.progress.x + (float)i * (bw + gap), mid_y - bh * 0.5f, bw, bh}, 2.0f * s,
-                      played ? p->wave_on : p->wave_off, 0U);
-        }
-        push_text_font(app, d, L.time_label, pos_s, app->skin->type.pill_time, p->text, 0U, 2, true);
-
-        push_text_font(app, d, L.label, model_name, app->skin->type.pill_label, p->text2, 0U, 0, true);
-        draw_speed_stepper(app, d, &L, -1.0f, true, p->text);
-        draw_header_btn(app, d, L.btn_compose, "Expand", false, false, app->hover_hit.kind == FARI_HIT_BTN_COMPOSE, 0U);
-        draw_header_btn(app, d, L.btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
-        break;
+    char seg[512];
+    copy_bounded(seg, sizeof seg, app->spoken.buf + a, b - a);
+    float sw = measure_text_logical_w(app, d, seg, font);
+    if ((mark >> 24U) > 0U) {
+        push_fill(d, (fari_rect){x - 2.0f, y + lh * 0.1f, sw + 4.0f, lh * 0.82f}, 3.0f, mark, clip);
     }
-    case FARI_PLAYER_LIQUID: {
-        push_gradient(d, L.art, 14.0f * s, p->art_top, p->art_bottom, 135.0f, 0U);
-        draw_icon_wave_art(d, L.art, s, pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0xFFU), 0U);
+    push_text_font(app, d, (fari_rect){x, y, fmaxf(4.0f, right - x), lh}, seg, font, col, clip, 0, true);
+    return sw;
+}
 
-        push_text_font(app, d, L.label, model_name, app->skin->type.pill_label, p->text, 0U, 0, true);
-        char st_line[64];
-        snprintf(st_line, sizeof st_line, "%s, %s of %s", app->paused ? "Paused" : "Reading", pos_s, dur_s);
-        push_text_font(app, d, L.status, st_line, app->skin->type.pill_time, p->text2, 0U, 0, true);
-
-        char sp[24];
-        format_speed_label(app->speed, sp, sizeof sp);
-        uint32_t sp_bg =
-            (app->hover_hit.kind == FARI_HIT_BTN_SPEED_CYCLE) ? brighten_hover(p->search_fill, app->theme.dark_theme)
-                                                               : p->search_fill;
-        push_fill(d, L.btn_speed, -1.0f, sp_bg, 0U);
-        push_text_font(app, d, L.btn_speed, sp, app->skin->type.pill_small, p->text, 0U, 1, true);
-
-        /* Play/pause wrapped in a system-blue UMBER_ARC progress ring */
-        push_arc(d, L.btn_play_pause, 2.4f * s, 0.0f, 1.0f, p->search_fill, 0U);
-        if (progress > 0.005) {
-            push_arc(d, L.btn_play_pause, 2.4f * s, -0.25f, (float)progress, p->accent, 0U);
-        }
-        if (app->paused) {
-            draw_icon_play(d, L.btn_play_pause, s * 0.9f, p->text, 0U);
-        } else {
-            draw_icon_pause(d, L.btn_play_pause, s * 0.9f, p->text, 0U);
-        }
-
-        uint32_t cl_bg =
-            (app->hover_hit.kind == FARI_HIT_BTN_CLOSE) ? brighten_hover(p->search_fill, app->theme.dark_theme)
-                                                        : p->search_fill;
-        push_fill(d, L.btn_close, -1.0f, cl_bg, 0U);
-        draw_icon_close(d, L.btn_close, 10.5f * s, p->text, 0U);
-        break;
+/* The sentence being heard: the reported passage under the playhead, narrowed to the sentence at the
+ * playhead's proportional position through that passage's audio. */
+static void spoken_lit_range(player_app *app, size_t *out_a, size_t *out_b) {
+    const spoken_text *sp = &app->spoken;
+    size_t cur = spoken_chunk_at(sp, app->time_pos);
+    if (cur == SIZE_MAX) {
+        *out_a = 0U;
+        *out_b = 0U;
+        return;
     }
-    case FARI_PLAYER_CONSOLE:
-    default: {
-        if (app->paused) {
-            draw_icon_pause(d, L.btn_play_pause, s * 0.7f, p->tally, 0U);
-        } else {
-            draw_icon_play(d, L.btn_play_pause, s * 0.78f, p->tally, 0U);
+    const spoken_chunk *ch = &sp->chunks[cur];
+    double end = (cur + 1U < sp->count) ? sp->chunks[cur + 1U].start
+                                        : (app->has_audio ? pcm_stream_buffered_seconds(&app->stream) : 0.0);
+    double span = end - ch->start;
+    double f = (span > 0.05) ? (app->time_pos - ch->start) / span : 0.0;
+    f = (f < 0.0) ? 0.0 : ((f > 1.0) ? 1.0 : f);
+    size_t a = ch->off;
+    size_t b = ch->off + ch->len;
+    size_t target = a + (size_t)(f * (double)ch->len);
+    size_t sa = a;
+    for (size_t k = a; k + 1U < b && k < target; ++k) {
+        char c = sp->buf[k];
+        if ((c == '.' || c == '!' || c == '?' || c == ';') && sp->buf[k + 1U] == ' ') {
+            sa = k + 2U;
         }
-        char tc[64];
-        snprintf(tc, sizeof tc, "%s/%s", pos_s, dur_s);
-        push_text_font(app, d, L.time_label, tc, app->skin->type.pill_time, p->text, 0U, 0, true);
-
-        float bar_h = 3.0f * s;
-        float bar_y = L.progress.y + (L.progress.h - bar_h) * 0.5f;
-        push_fill(d, (fari_rect){L.progress.x, bar_y, L.progress.w, bar_h}, 0.0f, p->track, 0U);
-        float fw = L.progress.w * (float)progress;
-        if (fw > 1.0f) {
-            push_fill(d, (fari_rect){L.progress.x, bar_y, fw, bar_h}, 0.0f, p->accent, 0U);
-        }
-
-        char sp[24];
-        format_speed_label(app->speed, sp, sizeof sp);
-        push_text_font(app, d, L.btn_speed, sp, app->skin->type.pill_time, p->group, 0U, 2, true);
-
-        char low_name[64];
-        size_t ni = 0U;
-        for (; model_name[ni] != '\0' && ni + 1U < sizeof low_name; ++ni) {
-            low_name[ni] = (char)tolower((unsigned char)model_name[ni]);
-        }
-        low_name[ni] = '\0';
-        push_text_font(app, d, L.label, low_name, app->skin->type.pill_label, p->text2, 0U, 2, true);
-
-        /* Hairline divider + clickable key legend */
-        push_fill(d, (fari_rect){L.legend.x, L.legend.y, L.legend.w, 1.0f}, 0.0f, p->divider, 0U);
-        static const char *const k_keys[FARI_LEGEND_KEYS] = {"spc", "[ ]", "<- ->", "e", "q"};
-        static const char *const k_lbls[FARI_LEGEND_KEYS] = {" pause", " speed", " seek", " expand", " close"};
-        for (size_t i = 0U; i < (size_t)FARI_LEGEND_KEYS; ++i) {
-            fari_rect kr = L.legend_keys[i];
-            float kw = push_text_font(app, d, kr, k_keys[i], app->skin->type.pill_small, p->text, 0U, 0, true);
-            push_text_font(app, d, (fari_rect){kr.x + kw, kr.y, fmaxf(8.0f, kr.w - kw), kr.h}, k_lbls[i],
-                           app->skin->type.pill_small, p->text2, 0U, 0, true);
-        }
-        break;
     }
+    size_t sb = b;
+    for (size_t k = (target > sa) ? target : sa; k + 1U < b; ++k) {
+        char c = sp->buf[k];
+        if ((c == '.' || c == '!' || c == '?' || c == ';') && sp->buf[k + 1U] == ' ') {
+            sb = k + 1U;
+            break;
+        }
     }
+    *out_a = (sa < b) ? sa : a;
+    *out_b = sb;
+}
+
+static void draw_spoken_body(player_app *app, draw_ctx *d, fari_rect body) {
+    const fari_palette *p = &app->pal;
+    float s = app->ui_scale;
+    spoken_text *sp = &app->spoken;
+    fari_font font = app->skin->type.pill_reading;
+    font.size *= 1.12f;
+    float lh = font.size * s * 1.55f;
+    uint16_t clip = push_clip(d, body);
+    if (sp->len == 0U) {
+        const char *wait = (app->job.state == FARI_JOB_LOADING) ? app->job.stage : "Waiting for the text\xE2\x80\xA6";
+        push_text_font(app, d, (fari_rect){body.x, body.y, body.w, lh}, wait, font, p->text3, clip, 0, true);
+        return;
+    }
+    spoken_wrap(app, d, body.w, font);
+    if (sp->line_count == 0U) {
+        return;
+    }
+    size_t cs = 0U;
+    size_t ce = 0U;
+    spoken_lit_range(app, &cs, &ce);
+
+    /* Keep the passage being heard about a third of the way down, easing as it moves. */
+    size_t cur_line = 0U;
+    for (size_t li = 0U; li < sp->line_count; ++li) {
+        if (sp->lines[li] <= cs) {
+            cur_line = li;
+        }
+    }
+    float content_h = (float)sp->line_count * lh;
+    float target = (float)cur_line * lh - body.h * 0.3f;
+    float max_scroll = fmaxf(0.0f, content_h - body.h);
+    target = fminf(fmaxf(target, 0.0f), max_scroll);
+    float delta = target - sp->scroll;
+    sp->scroll = (fabsf(delta) < 0.5f) ? target : sp->scroll + delta * 0.2f;
+    if (sp->scroll != target) {
+        app->needs_redraw = true;
+    }
+
+    bool reader = (fari_player_style)app->skin->metrics.player == FARI_PLAYER_READER;
+    uint32_t lit = reader ? p->mark_text : p->text;
+    uint32_t mark = reader ? p->mark : 0U;
+    float right = body.x + body.w;
+    for (size_t li = 0U; li < sp->line_count; ++li) {
+        float y = body.y + (float)li * lh - sp->scroll;
+        if (y + lh < body.y || y > body.y + body.h) {
+            continue;
+        }
+        size_t ls = sp->lines[li];
+        size_t le = (li + 1U < sp->line_count) ? sp->lines[li + 1U] : sp->len;
+        while (le > ls && sp->buf[le - 1U] == ' ') {
+            --le;
+        }
+        size_t a = ls;
+        size_t b = (cs > ls) ? ((cs < le) ? cs : le) : ls;
+        size_t c = (ce > b) ? ((ce < le) ? ce : le) : b;
+        float x = body.x;
+        x += draw_spoken_segment(app, d, x, y, right, lh, a, b, font, p->text3, 0U, clip);
+        x += draw_spoken_segment(app, d, x, y, right, lh, b, c, font, lit, mark, clip);
+        (void)draw_spoken_segment(app, d, x, y, right, lh, c, le, font, p->text3, 0U, clip);
+    }
+}
+
+static void draw_nowplaying_ui(player_app *app, draw_ctx *d, float w, float h) {
+    const fari_palette *p = &app->pal;
+    float s = app->ui_scale;
+    fari_nowplaying_layout L = fari_layout_nowplaying(app->skin, s, w, h);
+    double buffered = 0.0;
+    double progress = player_progress(app, &buffered);
+
+    draw_player_widget(app, d, L.widget);
+
+    char title[160];
+    player_title(app, title, sizeof title);
+    fari_font tf = app->skin->type.pill_label;
+    tf.size *= 1.15f;
+    push_text_font(app, d, L.title, title, tf, p->text, 0U, 0, true);
+    char sub[256];
+    const fari_route_item *sel = current_route_item(app);
+    const char *model = (app->job.route_label[0] != '\0') ? app->job.route_label
+                                                          : ((sel != NULL && sel->name[0] != '\0') ? sel->name : "Kokoro");
+    if (app->job.state == FARI_JOB_LOADING && app->job.stage[0] != '\0') {
+        snprintf(sub, sizeof sub, "%s \xC2\xB7 %s", model, app->job.stage);
+    } else {
+        snprintf(sub, sizeof sub, "%s", model);
+    }
+    push_text_font(app, d, L.subtitle, sub, app->skin->type.pill_time, p->text2, 0U, 0, true);
+
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, s);
+    draw_header_btn(app, d, L.btn_new, m.lowercase ? "new" : "New", false, false,
+                    app->hover_hit.kind == FARI_HIT_BTN_NEW, 0U);
+    draw_header_btn(app, d, L.btn_collapse, NULL, false, false, app->hover_hit.kind == FARI_HIT_BTN_COLLAPSE, 0U);
+    draw_icon_chevron(d, L.btn_collapse.x + L.btn_collapse.w * 0.5f, L.btn_collapse.y + L.btn_collapse.h * 0.5f, s,
+                      false, p->hbtn_text, 0U);
+    draw_header_btn(app, d, L.btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
+
+    draw_spoken_body(app, d, L.body);
+
+    draw_seek_row(app, d, L.progress, L.time_label, progress, buffered);
+    draw_speed_split(app, d, L.btn_speed, L.btn_speed_dec, L.btn_speed_mid, L.btn_speed_inc);
+    draw_play_button(app, d, L.btn_play_pause);
 }
 
 static void draw_slider_row(const player_app *app, draw_ctx *d, fari_rect track, float label_x, const char *label,
@@ -5734,7 +5794,6 @@ static bool show_overlay_surface(player_app *app, bool reload_state) {
         return false;
     }
     if (ush_layer_roundtrip(app->layer) != USH_OK) {
-        clear_liquid_backdrop(app, false);
         ush_layer_cpu_target_shed(app->cpu_target);
         ush_layer_surface_close(app->surface);
         app->surface = NULL;
@@ -5751,32 +5810,6 @@ static bool show_overlay_surface(player_app *app, bool reload_state) {
         restore_ui_state_for_output(app);
         apply_surface_geometry(app, true);
         (void)ush_layer_roundtrip(app->layer);
-    }
-
-    /* Capture desktop pixels beneath the unmapped surface before first buffer attach so Liquid Glass
-     * refracts real background content without self-capturing the overlay. */
-    clear_liquid_backdrop(app, false);
-    if (app->theme.skin == FARI_SKIN_LIQUID && app->cpu_target != NULL && ush_layer_has_capture(app->layer)) {
-        ush_layer_rect bd_rect = {0};
-        if (ush_layer_surface_logical_rect(app->surface, &bd_rect) && bd_rect.width > 0 && bd_rect.height > 0) {
-            app->backdrop_left = bd_rect.x;
-            app->backdrop_top = bd_rect.y;
-            app->backdrop_w = (uint32_t)bd_rect.width;
-            app->backdrop_h = (uint32_t)bd_rect.height;
-        } else {
-            app->backdrop_left = app->surface_left;
-            app->backdrop_top = app->surface_top;
-            app->backdrop_w = app->surface_w;
-            app->backdrop_h = app->surface_h;
-        }
-        app->backdrop_scale = ush_layer_surface_scale_num(app->surface);
-        if (ush_layer_cpu_target_capture_backdrop(app->cpu_target, (uint32_t)BACKDROP_CAPTURE_TIMEOUT_MS,
-                                                  on_backdrop_ready, app) == USH_OK &&
-            ush_layer_cpu_target_wait_backdrop(app->cpu_target, (uint32_t)BACKDROP_PREMAP_WAIT_MS) != USH_OK) {
-            /* A capture still pending once the first buffer attaches would complete with the overlay
-             * itself in frame, so a missed pre-map window falls back to the translucent surface. */
-            clear_liquid_backdrop(app, true);
-        }
     }
 
     if (app->editor != NULL) {
@@ -5797,6 +5830,8 @@ static void hide_overlay_surface(player_app *app) {
     stop_supervised_job(app);
     stop_catalog_refresh(app);
     teardown_playback_pipeline(app);
+    spoken_reset(&app->spoken);
+    widget_release(&app->widget);
     unload_mpv(&app->mpv_lib);
     app->job.state = FARI_JOB_IDLE;
     app->job.error_class[0] = '\0';
@@ -5809,7 +5844,6 @@ static void hide_overlay_surface(player_app *app) {
     if (app->layer != NULL) {
         (void)ush_layer_flush(app->layer);
     }
-    clear_liquid_backdrop(app, false);
     ush_layer_cpu_target_shed(app->cpu_target);
     app->mapped = false;
     app->daemon_warmed = false;
@@ -5919,9 +5953,22 @@ static bool surface_needs_geometry_sync(player_app *app) {
            log_w != app->drawn_w || log_h != app->drawn_h;
 }
 
-static bool playback_visual_changed(player_app *app) {
-    if (!app->has_audio || app->mode != FARI_MODE_PLAYBACK || playback_showing_job_status(app)) {
+/* True while the player's widget is moving: audio is playing or the drive is still settling. */
+static bool player_widget_animating(const player_app *app) {
+    if (!app->mapped || !app->has_audio || playback_showing_job_status(app) ||
+        (app->mode != FARI_MODE_PLAYBACK && app->mode != FARI_MODE_NOWPLAYING)) {
         return false;
+    }
+    return (!app->paused && !app->eof_reached) || fari_signal_moving(&app->widget.sig);
+}
+
+static bool playback_visual_changed(player_app *app) {
+    if (!app->has_audio || (app->mode != FARI_MODE_PLAYBACK && app->mode != FARI_MODE_NOWPLAYING) ||
+        playback_showing_job_status(app)) {
+        return false;
+    }
+    if (player_widget_animating(app)) {
+        return true;
     }
     size_t peaks = pcm_stream_peak_count(&app->stream);
     if (app->paused != app->last_drawn_paused || peaks != app->last_drawn_peaks) {
@@ -5992,11 +6039,8 @@ static void draw_overlay_frame(player_app *app) {
     app->text_scale = snapped_ts;
 
     uint64_t draw_start_ns = mono_ns();
-    sync_liquid_backdrop_for_draw(app, scale, scale_x, scale_y);
 
     draw_ctx d = {
-        .has_liquid_backdrop = (app->theme.skin == FARI_SKIN_LIQUID && app->backdrop_valid &&
-                                app->backdrop_scale == scale && ush_layer_cpu_target_has_backdrop(app->cpu_target)),
         .scale_x = scale_x,
         .scale_y = scale_y,
         .text_scale = snapped_ts,
@@ -6022,6 +6066,8 @@ static void draw_overlay_frame(player_app *app) {
         draw_compose_ui(app, &d, w, h);
     } else if (app->mode == FARI_MODE_PLAYBACK) {
         draw_playback_ui(app, &d, w, h);
+    } else if (app->mode == FARI_MODE_NOWPLAYING) {
+        draw_nowplaying_ui(app, &d, w, h);
     } else if (app->mode == FARI_MODE_CUSTOMIZE) {
         draw_customize_ui(app, &d, w, h);
     }
@@ -6080,7 +6126,6 @@ static void draw_overlay_frame(player_app *app) {
 }
 
 static void close_overlay_ui(player_app *app) {
-    clear_liquid_backdrop(app, false);
     ush_portal_close(app->portal);
     app->portal = NULL;
     ush_layer_cpu_target_close(app->cpu_target);
@@ -6498,7 +6543,8 @@ int main(int argc, char **argv) {
 
     while (!app.quit && !g_stop_signal) {
         if (app.mpv != NULL && app.mpv_lib.wait_event != NULL) {
-            mpv_event *ev = app.mpv_lib.wait_event(app.mpv, app.morph.active ? 0.008 : 0.025);
+            double wait_s = app.morph.active ? 0.008 : (player_widget_animating(&app) ? 0.016 : 0.025);
+            mpv_event *ev = app.mpv_lib.wait_event(app.mpv, wait_s);
             if (ev != NULL && ev->event_id == MPV_EVENT_SHUTDOWN) {
                 app.quit = true;
                 break;
@@ -6557,12 +6603,6 @@ int main(int argc, char **argv) {
             } else if (app.job.pid > 0 || app.refresh.pid > 0) {
                 timeout_ms = 50;
             }
-            if (app.cpu_target != NULL && timeout_ms != 0) {
-                int bd_ms = ush_layer_cpu_target_backdrop_timeout_ms(app.cpu_target, mono_ms());
-                if (bd_ms >= 0 && (timeout_ms < 0 || bd_ms < timeout_ms)) {
-                    timeout_ms = bd_ms;
-                }
-            }
             int pr = (nfds > 0U) ? poll(pfds, nfds, timeout_ms) : 0;
             if (prepared) {
                 if (pr > 0 && wl_idx >= 0 && (pfds[wl_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
@@ -6585,9 +6625,6 @@ int main(int argc, char **argv) {
                     break;
                 }
                 uint64_t after_ms = mono_ms();
-                if (app.cpu_target != NULL) {
-                    ush_layer_cpu_target_check_backdrop_timeout(app.cpu_target, after_ms);
-                }
                 if (app.mapped) {
                     ush_layer_dispatch_repeat(app.layer, after_ms);
                 }
@@ -6627,9 +6664,6 @@ int main(int argc, char **argv) {
                 break;
             }
             uint64_t mpv_now_ms = mono_ms();
-            if (app.cpu_target != NULL) {
-                ush_layer_cpu_target_check_backdrop_timeout(app.cpu_target, mpv_now_ms);
-            }
             if (app.mapped) {
                 ush_layer_dispatch_repeat(app.layer, mpv_now_ms);
             }

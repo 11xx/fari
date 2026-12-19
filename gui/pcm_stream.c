@@ -48,6 +48,9 @@ bool pcm_stream_init(pcm_stream *s, uint32_t sample_rate, uint16_t channels, uin
         .max_bytes = (max_bytes > 0U) ? max_bytes : (size_t)FARI_PCM_DEFAULT_CAP_BYTES,
         .state = PCM_FILLING,
         .bin_samples = (sample_rate / 50U > 0U) ? (sample_rate / 50U) : 1U, /* 20 ms bins */
+        /* One-pole low-pass coefficients for the 400 Hz and 2.5 kHz crossovers. */
+        .lp_k_low = 1.0f - expf(-6.2831853f * 400.0f / (float)sample_rate),
+        .lp_k_mid = 1.0f - expf(-6.2831853f * 2500.0f / (float)sample_rate),
     };
     if (pthread_mutex_init(&s->mu, NULL) != 0) {
         return false;
@@ -67,6 +70,7 @@ void pcm_stream_deinit(pcm_stream *s) {
     pthread_cond_destroy(&s->cv);
     free(s->buf);
     free(s->peaks);
+    free(s->bands);
     *s = (pcm_stream){0};
 }
 
@@ -102,9 +106,16 @@ static bool push_peak_bin_locked(pcm_stream *s, float peak) {
             return false;
         }
         s->peaks = grown;
+        float *grown_bands = realloc(s->bands, next_cap * 3U * sizeof *grown_bands);
+        if (grown_bands == NULL) {
+            return false;
+        }
+        s->bands = grown_bands;
         s->peak_cap = next_cap;
     }
+    memcpy(s->bands + s->peak_count * 3U, s->band_accum, sizeof s->band_accum);
     s->peaks[s->peak_count++] = peak;
+    s->band_accum[0] = s->band_accum[1] = s->band_accum[2] = 0.0f;
     return true;
 }
 
@@ -114,9 +125,18 @@ static void update_peaks_locked(pcm_stream *s, const uint8_t *data, size_t n) {
         uint16_t raw = read_u16_le(data + i * 2U);
         int16_t sv = 0;
         memcpy(&sv, &raw, sizeof sv);
-        float amp = fabsf((float)sv) / 32768.0f;
+        float x = (float)sv / 32768.0f;
+        float amp = fabsf(x);
         if (amp > s->bin_accum_peak) {
             s->bin_accum_peak = amp;
+        }
+        s->lp_low += s->lp_k_low * (x - s->lp_low);
+        s->lp_mid += s->lp_k_mid * (x - s->lp_mid);
+        float b[3] = {fabsf(s->lp_low), fabsf(s->lp_mid - s->lp_low), fabsf(x - s->lp_mid)};
+        for (int k = 0; k < 3; ++k) {
+            if (b[k] > s->band_accum[k]) {
+                s->band_accum[k] = b[k];
+            }
         }
         s->bin_accum_count += 1U;
         if (s->bin_accum_count >= s->bin_samples) {
@@ -367,6 +387,26 @@ size_t pcm_stream_copy_peaks(pcm_stream *s, float *dst, size_t max_bins) {
     }
     pthread_mutex_unlock(&s->mu);
     return max_bins;
+}
+
+bool pcm_stream_level_at(pcm_stream *s, double seconds, float *out_level, float out_bands[3]) {
+    if (s == NULL || !(seconds >= 0.0) || s->bin_samples == 0U) {
+        return false;
+    }
+    pthread_mutex_lock(&s->mu);
+    double bin = seconds * (double)s->sample_rate / (double)s->bin_samples;
+    bool ok = bin < (double)s->peak_count && s->peaks != NULL && s->bands != NULL;
+    if (ok) {
+        size_t i = (size_t)bin;
+        if (out_level != NULL) {
+            *out_level = s->peaks[i];
+        }
+        if (out_bands != NULL) {
+            memcpy(out_bands, s->bands + i * 3U, 3U * sizeof *out_bands);
+        }
+    }
+    pthread_mutex_unlock(&s->mu);
+    return ok;
 }
 
 static void mkdir_parent(const char *path) {

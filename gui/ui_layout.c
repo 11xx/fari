@@ -70,6 +70,8 @@ const char *fari_mode_name(fari_ui_mode mode) {
         return "playback";
     case FARI_MODE_CUSTOMIZE:
         return "customize";
+    case FARI_MODE_NOWPLAYING:
+        return "nowplaying";
     }
     return "unknown";
 }
@@ -91,11 +93,11 @@ const char *fari_job_state_name(fari_job_state state) {
 }
 
 bool fari_mode_wants_keyboard(fari_ui_mode mode) {
-    return mode == FARI_MODE_COMPOSE || mode == FARI_MODE_CUSTOMIZE;
+    return mode == FARI_MODE_COMPOSE || mode == FARI_MODE_CUSTOMIZE || mode == FARI_MODE_NOWPLAYING;
 }
 
 bool fari_mode_is_resizable(fari_ui_mode mode) {
-    return mode == FARI_MODE_COMPOSE || mode == FARI_MODE_CUSTOMIZE;
+    return mode == FARI_MODE_COMPOSE || mode == FARI_MODE_CUSTOMIZE || mode == FARI_MODE_NOWPLAYING;
 }
 
 fari_size_bounds fari_mode_bounds(fari_ui_mode mode, uint32_t output_w, uint32_t output_h) {
@@ -125,6 +127,17 @@ fari_size_bounds fari_mode_bounds(fari_ui_mode mode, uint32_t output_w, uint32_t
         b.max_h = u32_min(540U, u32_max(1U, cap_h));
         b.default_w = 460U;
         b.default_h = 240U;
+        break;
+    }
+    case FARI_MODE_NOWPLAYING: {
+        uint32_t cap_w = (uint32_t)((double)output_w * 0.65);
+        uint32_t cap_h = (uint32_t)((double)output_h * 0.70);
+        b.min_w = 360U;
+        b.min_h = 220U;
+        b.max_w = u32_min(760U, u32_max(1U, cap_w));
+        b.max_h = u32_min(640U, u32_max(1U, cap_h));
+        b.default_w = 470U;
+        b.default_h = 300U;
         break;
     }
     case FARI_MODE_CUSTOMIZE: {
@@ -318,14 +331,15 @@ fari_compose_layout fari_layout_compose(const fari_skin *skin, float s, float wi
 
     L.header = (fari_rect){m.pad_x, m.pad_top, inner_w, m.header_h};
     if (m.header == FARI_HEADER_SHEET) {
+        /* Close sits at the far right, beside the way back to the player, away from the title. */
         float d = m.header_h;
-        L.btn_close = (fari_rect){m.pad_x, m.pad_top, d, d};
-        L.btn_customize = (fari_rect){width - m.pad_x - d, m.pad_top, d, d};
+        L.btn_customize = (fari_rect){m.pad_x, m.pad_top, d, d};
+        L.btn_close = (fari_rect){width - m.pad_x - d, m.pad_top, d, d};
         if (has_audio) {
-            L.btn_back_playback = (fari_rect){L.btn_customize.x - gap - d, m.pad_top, d, d};
+            L.btn_back_playback = (fari_rect){L.btn_close.x - gap - d, m.pad_top, d, d};
         }
-        float tx = L.btn_close.x + d + gap;
-        float tr = (has_audio ? L.btn_back_playback.x : L.btn_customize.x) - gap;
+        float tx = L.btn_customize.x + d + gap;
+        float tr = (has_audio ? L.btn_back_playback.x : L.btn_close.x) - gap;
         float half = fminf(width * 0.5f - tx, tr - width * 0.5f);
         L.title = (fari_rect){width * 0.5f - half, m.pad_top, 2.0f * fmaxf(10.0f, half), d};
     } else {
@@ -538,103 +552,84 @@ static void split_speed(fari_playback_layout *L, fari_rect r, float side_frac) {
     L->btn_speed_inc = (fari_rect){r.x + r.w - side, r.y, side, r.h};
 }
 
+void fari_widget_size(const fari_skin *skin, float s, float *w, float *h) {
+    skin = skin_or_default(skin);
+    fari_player_style style = (fari_player_style)skin->metrics.player;
+    bool band = style == FARI_PLAYER_LIQUID || style == FARI_PLAYER_GLASS;
+    if (w != NULL) {
+        *w = (band ? 58.0f : 44.0f) * s;
+    }
+    if (h != NULL) {
+        *h = (band ? 40.0f : 44.0f) * s;
+    }
+}
+
+/* One pill for every skin: widget, title over a thin seek bar with the time, split speed control,
+ * play/pause and close. Skins differ in how each part is drawn, not where it sits. */
 fari_playback_layout fari_layout_playback(const fari_skin *skin, float s, float width, float height) {
     skin = skin_or_default(skin);
-    fari_skin_metrics m = metrics_for(skin, s);
     fari_playback_layout L = {0};
-    const float px = m.pill_pad_x;
-    const float py = m.pill_pad_y;
-    const float inner_w = fmaxf(60.0f, width - 2.0f * px);
-    const float bh = m.pbtn_h;
-    switch ((fari_player_style)m.player) {
-    case FARI_PLAYER_STUDIO: {
-        float top_h = 24.0f * s;
-        float tally_w = text_w(skin->type.pill_small, s, 6U) + 14.0f * s;
-        L.tally = (fari_rect){px, py + (top_h - 19.0f * s) * 0.5f, tally_w, 19.0f * s};
-        L.btn_close = (fari_rect){width - px - top_h, py, top_h, top_h};
-        L.time_label = (fari_rect){L.btn_close.x - 10.0f * s - 92.0f * s, py, 92.0f * s, top_h};
-        L.label = (fari_rect){L.tally.x + tally_w + 10.0f * s, py,
-                              fmaxf(10.0f, L.time_label.x - (L.tally.x + tally_w + 20.0f * s)), top_h};
-        float meter_y = py + top_h + 9.0f * s;
-        L.progress = (fari_rect){px, meter_y, inner_w, 14.0f * s};
-        float row_y = fmaxf(meter_y + 14.0f * s + 9.0f * s, height - py - bh);
-        float x = px;
-        float gap = 8.0f * s;
-        L.btn_play_pause = (fari_rect){x, row_y, 62.0f * s, bh};
-        x += L.btn_play_pause.w + gap;
-        split_speed(&L, (fari_rect){x, row_y, 92.0f * s, bh}, 0.3f);
-        x += 92.0f * s + gap;
-        L.btn_replay = (fari_rect){x, row_y, 66.0f * s, bh};
-        x += L.btn_replay.w + gap;
-        L.btn_compose = (fari_rect){x, row_y, 68.0f * s, bh};
-        break;
-    }
-    case FARI_PLAYER_READER: {
-        float row_y = height - 12.0f * s - bh;
-        L.reading = (fari_rect){px, py, inner_w, fmaxf(16.0f, row_y - 8.0f * s - py)};
-        L.btn_compose = L.reading;
-        L.btn_play_pause = (fari_rect){px, row_y, bh, bh};
-        L.btn_close = (fari_rect){width - px - 20.0f * s, row_y, 20.0f * s, bh};
-        split_speed(&L, (fari_rect){L.btn_close.x - 10.0f * s - 78.0f * s, row_y, 78.0f * s, bh}, 0.27f);
-        L.time_label = (fari_rect){L.btn_speed.x - 8.0f * s - 40.0f * s, row_y, 40.0f * s, bh};
-        float bx = px + bh + 12.0f * s;
-        L.progress = (fari_rect){bx, row_y, fmaxf(20.0f, L.time_label.x - 12.0f * s - bx), bh};
-        break;
-    }
-    case FARI_PLAYER_GLASS: {
-        float d = 36.0f * s;
-        L.btn_play_pause = (fari_rect){px, py, d, d};
-        L.time_label = (fari_rect){width - px - 40.0f * s, py, 40.0f * s, d};
-        float wx = px + d + 12.0f * s;
-        L.progress = (fari_rect){wx, py, fmaxf(20.0f, L.time_label.x - 12.0f * s - wx), d};
-        float row_y = fmaxf(py + d + 8.0f * s, height - py - bh);
-        L.btn_close = (fari_rect){width - px - bh, row_y, bh, bh};
-        L.btn_compose = (fari_rect){L.btn_close.x - 8.0f * s - 72.0f * s, row_y, 72.0f * s, bh};
-        split_speed(&L, (fari_rect){L.btn_compose.x - 8.0f * s - 86.0f * s, row_y, 86.0f * s, bh}, 0.3f);
-        L.label = (fari_rect){px, row_y, fmaxf(10.0f, L.btn_speed.x - 10.0f * s - px), bh};
-        break;
-    }
-    case FARI_PLAYER_LIQUID: {
-        float art = height - 2.0f * py;
-        float d = bh;
-        float cy = (height - d) * 0.5f;
-        L.art = (fari_rect){px, py, art, art};
-        L.btn_close = (fari_rect){width - px - 4.0f * s - d, cy, d, d};
-        L.btn_play_pause = (fari_rect){L.btn_close.x - 10.0f * s - d, cy, d, d};
-        float sw = 54.0f * s;
-        float sh = 32.0f * s;
-        L.btn_speed = (fari_rect){L.btn_play_pause.x - 10.0f * s - sw, (height - sh) * 0.5f, sw, sh};
-        float tx = L.art.x + art + 10.0f * s;
-        float tw = fmaxf(20.0f, L.btn_speed.x - 10.0f * s - tx);
-        L.label = (fari_rect){tx, height * 0.5f - 18.0f * s, tw, 18.0f * s};
-        L.status = (fari_rect){tx, height * 0.5f + 1.0f * s, tw, 17.0f * s};
-        L.btn_compose = (fari_rect){px, py, (tx + tw) - px, art};
-        L.progress = L.btn_play_pause;
-        break;
-    }
-    case FARI_PLAYER_CONSOLE:
-    default: {
-        float row_h = 18.0f * s;
-        L.btn_play_pause = (fari_rect){px, py, 14.0f * s, row_h};
-        L.time_label = (fari_rect){px + 22.0f * s, py, 78.0f * s, row_h};
-        L.label = (fari_rect){width - px - 64.0f * s, py, 64.0f * s, row_h};
-        L.btn_speed = (fari_rect){L.label.x - 12.0f * s - 46.0f * s, py, 46.0f * s, row_h};
-        float bx = L.time_label.x + L.time_label.w + 10.0f * s;
-        L.progress = (fari_rect){bx, py, fmaxf(20.0f, L.btn_speed.x - 12.0f * s - bx), row_h};
-        float lg_y = py + row_h + 8.0f * s;
-        L.legend = (fari_rect){px, lg_y, inner_w, fmaxf(14.0f, height - lg_y - py + 4.0f * s)};
-        static const size_t key_chars[FARI_LEGEND_KEYS] = {10U, 10U, 11U, 9U, 8U};
-        float kx = px;
-        float ky = lg_y + 7.0f * s;
-        float kh = fmaxf(14.0f, height - ky - 4.0f * s);
-        for (size_t i = 0U; i < (size_t)FARI_LEGEND_KEYS; ++i) {
-            float kw = text_w(skin->type.pill_small, s, key_chars[i]) + 10.0f * s;
-            L.legend_keys[i] = (fari_rect){kx, ky, kw, kh};
-            kx += kw + 10.0f * s;
-        }
-        break;
-    }
-    }
+    float ww = 0.0f;
+    float wh = 0.0f;
+    fari_widget_size(skin, s, &ww, &wh);
+    const float pad_l = 11.0f * s;
+    const float pad_r = 12.0f * s;
+    const float d = 32.0f * s;
+    L.widget = (fari_rect){pad_l, (height - wh) * 0.5f, ww, wh};
+    L.btn_close = (fari_rect){width - pad_r - d, (height - d) * 0.5f, d, d};
+    L.btn_play_pause = (fari_rect){L.btn_close.x - 8.0f * s - d, L.btn_close.y, d, d};
+    float sw = 62.0f * s;
+    float sh = 30.0f * s;
+    split_speed(&L, (fari_rect){L.btn_play_pause.x - 10.0f * s - sw, (height - sh) * 0.5f, sw, sh}, 0.28f);
+    float x0 = L.widget.x + ww + 12.0f * s;
+    float x1 = fmaxf(x0 + 40.0f * s, L.btn_speed.x - 12.0f * s);
+    L.label = (fari_rect){x0, height * 0.5f - 17.0f * s, x1 - x0, 18.0f * s};
+    /* Room for "m:ss / m:ss" in the skin's time face (monospace faces run wider). */
+    float tw = fmaxf(70.0f * s, text_w(skin->type.pill_time, s, 12U));
+    float row_y = height * 0.5f + 3.0f * s;
+    L.time_label = (fari_rect){x1 - tw, row_y, tw, 12.0f * s};
+    L.progress = (fari_rect){x0, row_y, fmaxf(20.0f * s, L.time_label.x - 8.0f * s - x0), 12.0f * s};
+    L.status = L.time_label;
+    return L;
+}
+
+fari_nowplaying_layout fari_layout_nowplaying(const fari_skin *skin, float s, float width, float height) {
+    skin = skin_or_default(skin);
+    fari_nowplaying_layout L = {0};
+    float ww = 0.0f;
+    float wh = 0.0f;
+    fari_widget_size(skin, s, &ww, &wh);
+    ww *= 1.25f;
+    wh *= 1.25f;
+    const float pad = 18.0f * s;
+    const float d = 32.0f * s;
+    const float head_y = 16.0f * s;
+    const float head_h = fmaxf(wh, 50.0f * s);
+    L.widget = (fari_rect){pad, head_y + (head_h - wh) * 0.5f, ww, wh};
+    L.btn_close = (fari_rect){width - pad - d, head_y + (head_h - d) * 0.5f, d, d};
+    L.btn_collapse = (fari_rect){L.btn_close.x - 8.0f * s - d, L.btn_close.y, d, d};
+    float nw = 52.0f * s;
+    L.btn_new = (fari_rect){L.btn_collapse.x - 10.0f * s - nw, L.btn_close.y, nw, d};
+    float tx = L.widget.x + ww + 12.0f * s;
+    float tw = fmaxf(40.0f * s, L.btn_new.x - 12.0f * s - tx);
+    L.title = (fari_rect){tx, head_y + head_h * 0.5f - 21.0f * s, tw, 20.0f * s};
+    L.subtitle = (fari_rect){tx, head_y + head_h * 0.5f + 2.0f * s, tw, 16.0f * s};
+    float foot_h = 32.0f * s;
+    float foot_y = height - 16.0f * s - foot_h;
+    L.btn_play_pause = (fari_rect){width - pad - d, foot_y, d, d};
+    float sw = 62.0f * s;
+    float sh = 30.0f * s;
+    fari_rect sp = {L.btn_play_pause.x - 10.0f * s - sw, foot_y + (foot_h - sh) * 0.5f, sw, sh};
+    L.btn_speed = sp;
+    float side = sw * 0.28f;
+    L.btn_speed_dec = (fari_rect){sp.x, sp.y, side, sh};
+    L.btn_speed_mid = (fari_rect){sp.x + side, sp.y, sw - 2.0f * side, sh};
+    L.btn_speed_inc = (fari_rect){sp.x + sw - side, sp.y, side, sh};
+    float tlw = fmaxf(74.0f * s, text_w(skin->type.pill_time, s, 12U));
+    L.time_label = (fari_rect){sp.x - 12.0f * s - tlw, foot_y + (foot_h - 12.0f * s) * 0.5f, tlw, 12.0f * s};
+    L.progress = (fari_rect){pad, L.time_label.y, fmaxf(20.0f * s, L.time_label.x - 8.0f * s - pad), 12.0f * s};
+    float body_y = head_y + head_h + 12.0f * s;
+    L.body = (fari_rect){pad, body_y, width - 2.0f * pad, fmaxf(20.0f * s, foot_y - 12.0f * s - body_y)};
     return L;
 }
 
@@ -696,7 +691,7 @@ fari_customize_layout fari_layout_customize(const fari_skin *skin, float s, floa
             L.btn_back = (fari_rect){m.pad_x, m.pad_top, d, d};
             L.btn_close = (fari_rect){width - m.pad_x - d, m.pad_top, d, d};
         } else {
-            L.btn_close = (fari_rect){m.pad_x, m.pad_top, d, d};
+            L.btn_close = (fari_rect){width - m.pad_x - d, m.pad_top, d, d};
         }
         L.title = (fari_rect){m.pad_x + d + gap, m.pad_top, fmaxf(10.0f, inner_w - 2.0f * (d + gap)), d};
     } else {
@@ -795,58 +790,63 @@ static fari_hit_result hit_job(const fari_hit_ctx *c, float px, float py) {
     return hit(FARI_HIT_DRAG, -1);
 }
 
+static fari_hit_result hit_speed(fari_rect sp, fari_rect dec, fari_rect inc, float px, float py, bool *found) {
+    *found = fari_rect_contains(sp, px, py);
+    if (!*found) {
+        return hit(FARI_HIT_NONE, -1);
+    }
+    if (fari_rect_contains(dec, px, py)) {
+        return hit(FARI_HIT_BTN_SPEED_DEC, -1);
+    }
+    if (fari_rect_contains(inc, px, py)) {
+        return hit(FARI_HIT_BTN_SPEED_INC, -1);
+    }
+    return hit(FARI_HIT_BTN_SPEED_RESET, -1);
+}
+
 static fari_hit_result hit_playback(const fari_hit_ctx *c, float px, float py) {
     fari_playback_layout L = fari_layout_playback(c->skin, c->scale, c->width, c->height);
-    const fari_skin *skin = skin_or_default(c->skin);
-    fari_player_style style = (fari_player_style)skin->metrics.player;
     if (fari_rect_contains(L.btn_close, px, py)) {
         return hit(FARI_HIT_BTN_CLOSE, -1);
     }
     if (fari_rect_contains(L.btn_play_pause, px, py)) {
         return hit(FARI_HIT_BTN_PLAY_PAUSE, -1);
     }
-    if (style == FARI_PLAYER_LIQUID || style == FARI_PLAYER_CONSOLE) {
-        if (fari_rect_contains(L.btn_speed, px, py)) {
-            return hit(FARI_HIT_BTN_SPEED_CYCLE, -1);
-        }
-    } else if (fari_rect_contains(L.btn_speed, px, py)) {
-        if (fari_rect_contains(L.btn_speed_dec, px, py)) {
-            return hit(FARI_HIT_BTN_SPEED_DEC, -1);
-        }
-        if (fari_rect_contains(L.btn_speed_inc, px, py)) {
-            return hit(FARI_HIT_BTN_SPEED_INC, -1);
-        }
-        return hit(FARI_HIT_BTN_SPEED_RESET, -1);
+    bool in_speed = false;
+    fari_hit_result sh = hit_speed(L.btn_speed, L.btn_speed_dec, L.btn_speed_inc, px, py, &in_speed);
+    if (in_speed) {
+        return sh;
     }
-    if (fari_rect_contains(L.btn_replay, px, py)) {
-        return hit(FARI_HIT_BTN_REPLAY, -1);
-    }
-    if (style == FARI_PLAYER_CONSOLE) {
-        for (int32_t i = 0; i < (int32_t)FARI_LEGEND_KEYS; ++i) {
-            fari_rect k = L.legend_keys[i];
-            if (!fari_rect_contains(k, px, py)) {
-                continue;
-            }
-            bool left = px < k.x + k.w * 0.5f;
-            switch (i) {
-            case 0:
-                return hit(FARI_HIT_BTN_PLAY_PAUSE, -1);
-            case 1:
-                return hit(left ? FARI_HIT_BTN_SPEED_DEC : FARI_HIT_BTN_SPEED_INC, -1);
-            case 2:
-                return hit(left ? FARI_HIT_SEEK_BACK : FARI_HIT_SEEK_FWD, -1);
-            case 3:
-                return hit(FARI_HIT_BTN_COMPOSE, -1);
-            default:
-                return hit(FARI_HIT_BTN_CLOSE, -1);
-            }
-        }
-    }
-    if (style != FARI_PLAYER_LIQUID && fari_rect_contains(L.progress, px, py)) {
+    if (c->has_audio && fari_rect_contains(L.progress, px, py)) {
         return hit(FARI_HIT_WAVEFORM, -1);
     }
-    if (fari_rect_contains(L.btn_compose, px, py)) {
-        return hit(FARI_HIT_BTN_COMPOSE, -1);
+    if (fari_rect_contains(L.label, px, py)) {
+        return hit(FARI_HIT_TITLE, -1);
+    }
+    return hit(FARI_HIT_DRAG, -1);
+}
+
+static fari_hit_result hit_nowplaying(const fari_hit_ctx *c, float px, float py) {
+    fari_nowplaying_layout L = fari_layout_nowplaying(c->skin, c->scale, c->width, c->height);
+    if (fari_rect_contains(L.btn_close, px, py)) {
+        return hit(FARI_HIT_BTN_CLOSE, -1);
+    }
+    if (fari_rect_contains(L.btn_collapse, px, py)) {
+        return hit(FARI_HIT_BTN_COLLAPSE, -1);
+    }
+    if (fari_rect_contains(L.btn_new, px, py)) {
+        return hit(FARI_HIT_BTN_NEW, -1);
+    }
+    if (fari_rect_contains(L.btn_play_pause, px, py)) {
+        return hit(FARI_HIT_BTN_PLAY_PAUSE, -1);
+    }
+    bool in_speed = false;
+    fari_hit_result sh = hit_speed(L.btn_speed, L.btn_speed_dec, L.btn_speed_inc, px, py, &in_speed);
+    if (in_speed) {
+        return sh;
+    }
+    if (c->has_audio && fari_rect_contains(L.progress, px, py)) {
+        return hit(FARI_HIT_WAVEFORM, -1);
     }
     return hit(FARI_HIT_DRAG, -1);
 }
@@ -920,6 +920,10 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
             return hit_job(c, px, py);
         }
         return hit_playback(c, px, py);
+    }
+
+    if (c->mode == FARI_MODE_NOWPLAYING) {
+        return hit_nowplaying(c, px, py);
     }
 
     if (c->mode == FARI_MODE_CUSTOMIZE) {
@@ -1031,6 +1035,25 @@ static const char *skip_ws(const char *p) {
     return p;
 }
 
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+static void put_byte(char *out, size_t cap, size_t *i, unsigned v) {
+    if (out != NULL && *i + 1U < cap) {
+        out[(*i)++] = (char)(unsigned char)v;
+    }
+}
+
 static bool parse_json_str(const char **pp, char *out, size_t cap) {
     const char *p = skip_ws(*pp);
     if (*p != '"') {
@@ -1042,22 +1065,86 @@ static bool parse_json_str(const char **pp, char *out, size_t cap) {
         char c = *p++;
         if (c == '\\' && *p != '\0') {
             char esc = *p++;
+            if (esc == 'u') {
+                unsigned cp = 0U;
+                bool ok = true;
+                for (int k = 0; k < 4; ++k) {
+                    int hv = hex_val(*p);
+                    if (hv < 0) {
+                        ok = false;
+                        break;
+                    }
+                    cp = cp * 16U + (unsigned)hv;
+                    ++p;
+                }
+                if (!ok) {
+                    continue;
+                }
+                if (cp >= 0xD800U && cp < 0xDC00U && p[0] == '\\' && p[1] == 'u') {
+                    /* High surrogate: combine with the following low surrogate. */
+                    unsigned lo = 0U;
+                    bool lo_ok = true;
+                    for (int k = 0; k < 4; ++k) {
+                        int hv = hex_val(p[2 + k]);
+                        if (hv < 0) {
+                            lo_ok = false;
+                            break;
+                        }
+                        lo = lo * 16U + (unsigned)hv;
+                    }
+                    if (lo_ok && lo >= 0xDC00U && lo < 0xE000U) {
+                        p += 6;
+                        cp = 0x10000U + ((cp - 0xD800U) << 10U) + (lo - 0xDC00U);
+                    }
+                }
+                if (cp >= 0xD800U && cp < 0xE000U) {
+                    cp = 0xFFFDU; /* unpaired surrogate */
+                }
+                if (cp < 0x80U) {
+                    put_byte(out, cap, &i, cp < 0x20U ? (unsigned)' ' : cp);
+                } else if (cp < 0x800U) {
+                    put_byte(out, cap, &i, 0xC0U | (cp >> 6U));
+                    put_byte(out, cap, &i, 0x80U | (cp & 0x3FU));
+                } else if (cp < 0x10000U) {
+                    put_byte(out, cap, &i, 0xE0U | (cp >> 12U));
+                    put_byte(out, cap, &i, 0x80U | ((cp >> 6U) & 0x3FU));
+                    put_byte(out, cap, &i, 0x80U | (cp & 0x3FU));
+                } else {
+                    put_byte(out, cap, &i, 0xF0U | (cp >> 18U));
+                    put_byte(out, cap, &i, 0x80U | ((cp >> 12U) & 0x3FU));
+                    put_byte(out, cap, &i, 0x80U | ((cp >> 6U) & 0x3FU));
+                    put_byte(out, cap, &i, 0x80U | (cp & 0x3FU));
+                }
+                continue;
+            }
             if (esc == 'n') {
                 c = '\n';
             } else if (esc == 't') {
                 c = '\t';
+            } else if (esc == 'r' || esc == 'b' || esc == 'f') {
+                c = ' ';
             } else {
                 c = esc;
             }
         }
-        if (out != NULL && i + 1U < cap) {
-            out[i++] = c;
-        }
+        put_byte(out, cap, &i, (unsigned)(unsigned char)c);
     }
     if (*p != '"') {
         return false;
     }
     if (out != NULL && cap > 0U) {
+        /* A value cut at the buffer edge must not end inside a UTF-8 sequence. */
+        size_t j = i;
+        while (j > 0U && ((unsigned char)out[j - 1U] & 0xC0U) == 0x80U) {
+            --j;
+        }
+        if (j > 0U && ((unsigned char)out[j - 1U] & 0x80U) != 0U) {
+            unsigned char lead = (unsigned char)out[j - 1U];
+            size_t need = (lead >= 0xF0U) ? 4U : (lead >= 0xE0U) ? 3U : 2U;
+            if (i - (j - 1U) < need) {
+                i = j - 1U;
+            }
+        }
         out[i] = '\0';
     }
     *pp = p + 1;
@@ -1194,6 +1281,8 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
         parsed.kind = FARI_STATUS_FIRST_AUDIO;
     } else if (strcmp(ev_name, "playing") == 0) {
         parsed.kind = FARI_STATUS_PLAYING;
+    } else if (strcmp(ev_name, "text") == 0) {
+        parsed.kind = FARI_STATUS_TEXT;
     } else if (strcmp(ev_name, "complete") == 0) {
         parsed.kind = FARI_STATUS_COMPLETE;
     } else if (strcmp(ev_name, "failed") == 0) {
@@ -1209,6 +1298,17 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
         (void)extract_obj_string(start, end, "reason", parsed.message, sizeof parsed.message);
     }
     (void)extract_obj_bool(start, end, "stopped", &parsed.stopped);
+    if (parsed.kind == FARI_STATUS_TEXT) {
+        if (!extract_obj_string(start, end, "text", parsed.text, sizeof parsed.text) || parsed.text[0] == '\0') {
+            return false;
+        }
+        (void)extract_obj_string(start, end, "title", parsed.title, sizeof parsed.title);
+        double start_sample = 0.0;
+        double rate = 0.0;
+        (void)extract_obj_double(start, end, "start_sample", &start_sample);
+        (void)extract_obj_double(start, end, "sample_rate", &rate);
+        parsed.start_seconds = (rate > 0.0 && start_sample >= 0.0) ? start_sample / rate : 0.0;
+    }
     *out = parsed;
     return true;
 }

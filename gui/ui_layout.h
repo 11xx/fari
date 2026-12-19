@@ -26,6 +26,7 @@ typedef enum fari_ui_mode {
     FARI_MODE_CAPTURE_HANDOFF = 1,
     FARI_MODE_PLAYBACK = 2,
     FARI_MODE_CUSTOMIZE = 3,
+    FARI_MODE_NOWPLAYING = 4, /* expanded player: the spoken text, seek bar and controls */
 } fari_ui_mode;
 
 typedef enum fari_job_state {
@@ -44,9 +45,14 @@ typedef enum fari_status_event_kind {
     FARI_STATUS_SYNTHESIZING,
     FARI_STATUS_FIRST_AUDIO,
     FARI_STATUS_PLAYING,
+    FARI_STATUS_TEXT,
     FARI_STATUS_COMPLETE,
     FARI_STATUS_FAILED,
 } fari_status_event_kind;
+
+enum {
+    FARI_STATUS_TEXT_BYTES = 12800,
+};
 
 typedef struct fari_status_event {
     fari_status_event_kind kind;
@@ -55,6 +61,10 @@ typedef struct fari_status_event {
     char error_class[64];
     char message[256];
     bool stopped;
+    /* FARI_STATUS_TEXT: one spoken chunk (post-prep) and where its audio starts. */
+    char title[128];
+    char text[FARI_STATUS_TEXT_BYTES];
+    double start_seconds;
 } fari_status_event;
 
 typedef enum fari_hit_kind {
@@ -88,6 +98,9 @@ typedef enum fari_hit_kind {
     FARI_HIT_BTN_COMPOSE,
     FARI_HIT_BTN_RETRY,
     FARI_HIT_BTN_BACK_COMPOSE,
+    FARI_HIT_TITLE,         /* pill title: opens the expanded player */
+    FARI_HIT_BTN_COLLAPSE,  /* expanded player back to the pill */
+    FARI_HIT_BTN_NEW,       /* expanded player to compose */
     /* Customize controls */
     FARI_HIT_SKIN,
     FARI_HIT_THEME_MODE,
@@ -194,7 +207,8 @@ typedef struct fari_picker_layout {
 } fari_picker_layout;
 
 typedef struct fari_playback_layout {
-    fari_rect progress;     /* scrub target: meter, bar, waveform or ring */
+    fari_rect widget;       /* sound-reactive widget */
+    fari_rect progress;     /* seek bar hit target (the drawn bar is thinner, centred in it) */
     fari_rect time_label;
     fari_rect label;
     fari_rect status;
@@ -212,6 +226,24 @@ typedef struct fari_playback_layout {
     fari_rect legend;
     fari_rect legend_keys[FARI_LEGEND_KEYS];
 } fari_playback_layout;
+
+/* Expanded player, in card-local logical pixels. */
+typedef struct fari_nowplaying_layout {
+    fari_rect widget;
+    fari_rect title;
+    fari_rect subtitle;
+    fari_rect btn_new;
+    fari_rect btn_collapse;
+    fari_rect btn_close;
+    fari_rect body;
+    fari_rect progress;
+    fari_rect time_label;
+    fari_rect btn_speed;
+    fari_rect btn_speed_dec;
+    fari_rect btn_speed_mid;
+    fari_rect btn_speed_inc;
+    fari_rect btn_play_pause;
+} fari_nowplaying_layout;
 
 typedef struct fari_job_layout {
     fari_rect status_bar;
@@ -330,6 +362,9 @@ fari_picker_layout fari_layout_picker(const fari_skin *skin, float s, float card
 /* Entry under list-relative y (scrolled), or -1. */
 int32_t fari_picker_entry_at(const fari_picker_model *model, float list_y);
 fari_playback_layout fari_layout_playback(const fari_skin *skin, float s, float width, float height);
+fari_nowplaying_layout fari_layout_nowplaying(const fari_skin *skin, float s, float width, float height);
+/* Logical size of the widget for SKIN: wide for light bands, square for the others. */
+void fari_widget_size(const fari_skin *skin, float s, float *w, float *h);
 fari_job_layout fari_layout_job_status(const fari_skin *skin, float s, float width, float height, bool show_retry);
 fari_customize_layout fari_layout_customize(const fari_skin *skin, float s, float width, float height, bool has_back);
 /* Preferred playback pill size for SKIN at scale S. */

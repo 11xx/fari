@@ -2,6 +2,7 @@
 
 #include "pcm_stream.h"
 #include "ui_layout.h"
+#include "widgets.h"
 
 #include <assert.h>
 #include <fcntl.h>
@@ -61,6 +62,14 @@ static void test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup(void) {
     size_t bins = pcm_stream_copy_peaks(&s, peaks, 16U);
     assert(bins == 5U);
     assert(fabsf(peaks[0] - 0.5f) < 0.02f);
+
+    /* A Nyquist square wave lands in the high band; reads past the written extent fail. */
+    float level = 0.0f;
+    float bands[3] = {0.0f, 0.0f, 0.0f};
+    assert(pcm_stream_level_at(&s, 0.05, &level, bands));
+    assert(fabsf(level - 0.5f) < 0.02f);
+    assert(bands[2] > bands[0] && bands[2] > bands[1]);
+    assert(!pcm_stream_level_at(&s, 0.5, &level, bands));
 
     /* Seeking within written extent succeeds; seeking past written extent fails cleanly. */
     assert(pcm_stream_seek(&s, 2400) == 2400);
@@ -276,8 +285,62 @@ static void test_hit_testing_and_cursor_routing(void) {
 
     h = fari_hit_test(&pctx, pl.progress.x + 10.0f, pl.progress.y + 6.0f);
     assert(h.kind == FARI_HIT_WAVEFORM);
-    h = fari_hit_test(&pctx, pl.btn_compose.x + 5.0f, pl.btn_compose.y + 5.0f);
-    assert(h.kind == FARI_HIT_BTN_COMPOSE);
+    /* The title opens the expanded player; the widget and the gaps drag the pill. */
+    h = fari_hit_test(&pctx, pl.label.x + 6.0f, pl.label.y + pl.label.h * 0.5f);
+    assert(h.kind == FARI_HIT_TITLE);
+    h = fari_hit_test(&pctx, pl.widget.x + pl.widget.w * 0.5f, pl.widget.y + pl.widget.h * 0.5f);
+    assert(h.kind == FARI_HIT_DRAG);
+    h = fari_hit_test(&pctx, pl.btn_play_pause.x + 5.0f, pl.btn_play_pause.y + 5.0f);
+    assert(h.kind == FARI_HIT_BTN_PLAY_PAUSE);
+    /* No part of the pill jumps straight to compose. */
+    for (float hx = 1.0f; hx < (float)pw; hx += 3.0f) {
+        for (float hy = 1.0f; hy < (float)ph; hy += 3.0f) {
+            fari_hit_result any = fari_hit_test(&pctx, hx, hy);
+            assert(any.kind != FARI_HIT_BTN_COMPOSE);
+        }
+    }
+    /* Without audio the seek bar is inert. */
+    pctx.has_audio = false;
+    h = fari_hit_test(&pctx, pl.progress.x + 10.0f, pl.progress.y + 6.0f);
+    assert(h.kind != FARI_HIT_WAVEFORM);
+    pctx.has_audio = true;
+
+    /* Every skin shares the pill geometry with the controls in order and inside the pill. */
+    for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+        uint32_t sw = 0U, sh = 0U;
+        fari_playback_size(sk, 1.0f, &sw, &sh);
+        assert(sw == 470U && sh == 66U);
+        fari_playback_layout q = fari_layout_playback(sk, 1.0f, (float)sw, (float)sh);
+        assert(q.widget.x > 0.0f && q.widget.x + q.widget.w < q.label.x);
+        assert(q.label.x + q.label.w <= q.btn_speed.x);
+        assert(q.progress.x + q.progress.w < q.time_label.x);
+        assert(q.btn_speed.x + q.btn_speed.w < q.btn_play_pause.x);
+        assert(q.btn_play_pause.x + q.btn_play_pause.w < q.btn_close.x);
+        assert(q.btn_close.x + q.btn_close.w <= (float)sw);
+    }
+
+    /* Expanded player: header buttons, body drag, footer controls. */
+    fari_nowplaying_layout np = fari_layout_nowplaying(studio, 1.0f, 470.0f, 300.0f);
+    fari_hit_ctx nctx = pctx;
+    nctx.mode = FARI_MODE_NOWPLAYING;
+    nctx.width = 470.0f;
+    nctx.height = 300.0f;
+    h = fari_hit_test(&nctx, np.btn_new.x + 5.0f, np.btn_new.y + 5.0f);
+    assert(h.kind == FARI_HIT_BTN_NEW);
+    h = fari_hit_test(&nctx, np.btn_collapse.x + 5.0f, np.btn_collapse.y + 5.0f);
+    assert(h.kind == FARI_HIT_BTN_COLLAPSE);
+    h = fari_hit_test(&nctx, np.btn_close.x + 5.0f, np.btn_close.y + 5.0f);
+    assert(h.kind == FARI_HIT_BTN_CLOSE);
+    h = fari_hit_test(&nctx, np.progress.x + 10.0f, np.progress.y + 6.0f);
+    assert(h.kind == FARI_HIT_WAVEFORM);
+    h = fari_hit_test(&nctx, np.btn_play_pause.x + 5.0f, np.btn_play_pause.y + 5.0f);
+    assert(h.kind == FARI_HIT_BTN_PLAY_PAUSE);
+    h = fari_hit_test(&nctx, np.btn_speed_mid.x + np.btn_speed_mid.w * 0.5f, np.btn_speed_mid.y + 5.0f);
+    assert(h.kind == FARI_HIT_BTN_SPEED_RESET);
+    h = fari_hit_test(&nctx, np.body.x + 30.0f, np.body.y + 20.0f);
+    assert(h.kind == FARI_HIT_DRAG);
+    assert(np.body.y > np.title.y + np.title.h && np.body.y + np.body.h < np.progress.y);
     h = fari_hit_test(&pctx, pl.btn_close.x + 5.0f, pl.btn_close.y + 5.0f);
     assert(h.kind == FARI_HIT_BTN_CLOSE);
 
@@ -711,6 +774,20 @@ static void test_status_parser_and_job_layout_hits(void) {
 
     assert(fari_status_parse_line("{\"event\":\"prepping\",\"prep_backend\":\"groq\"}", &ev));
     assert(ev.kind == FARI_STATUS_PREPPING && strcmp(ev.prep_backend, "groq") == 0);
+
+    /* Spoken text with its start time, prep title, and JSON escapes decoded to UTF-8. */
+    assert(fari_status_parse_line("{\"event\":\"text\",\"index\":1,\"start_sample\":48000,\"sample_rate\":24000,"
+                                  "\"text\":\"Caf\\u00e9 \\\"quoted\\\"\\nline \\ud83d\\ude00\",\"title\":\"Short title\"}",
+                                  &ev));
+    assert(ev.kind == FARI_STATUS_TEXT);
+    assert(strcmp(ev.text, "Caf\xC3\xA9 \"quoted\"\nline \xF0\x9F\x98\x80") == 0 ||
+           strcmp(ev.text, "Caf\xC3\xA9 \"quoted\" line \xF0\x9F\x98\x80") == 0);
+    assert(strcmp(ev.title, "Short title") == 0);
+    assert(fabs(ev.start_seconds - 2.0) < 1e-9);
+    assert(fari_status_parse_line("{\"event\":\"text\",\"index\":2,\"start_sample\":0,\"sample_rate\":24000,"
+                                  "\"text\":\"second\",\"title\":null}",
+                                  &ev));
+    assert(ev.kind == FARI_STATUS_TEXT && strcmp(ev.text, "second") == 0 && ev.title[0] == '\0');
 
     assert(fari_status_parse_line("{\"event\":\"synthesizing\",\"route\":\"local:kokoro\"}", &ev));
     assert(ev.kind == FARI_STATUS_SYNTHESIZING);
@@ -1385,6 +1462,55 @@ static void test_liquid_glass_frame_with_and_without_backdrop(void) {
     umber_cpu_close(cpu);
 }
 
+static void test_widgets_render_and_settle(void) {
+    fari_signal sig = {0};
+    float bands[3] = {0.6f, 0.4f, 0.2f};
+    for (int i = 0; i < 30; ++i) {
+        fari_signal_step(&sig, 0.7f, bands, true, (double)i / 60.0, 1.0f / 60.0f);
+    }
+    assert(sig.level > 0.2f && sig.level <= 1.0f);
+    assert(fari_signal_moving(&sig));
+    float silent[3] = {0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 600; ++i) {
+        fari_signal_step(&sig, 0.0f, silent, false, 1.0 + (double)i / 60.0, 1.0f / 60.0f);
+    }
+    assert(!fari_signal_moving(&sig));
+
+    for (int i = 0; i < 30; ++i) {
+        fari_signal_step(&sig, 0.8f, bands, true, 20.0 + (double)i / 60.0, 1.0f / 60.0f);
+    }
+    fari_widget_scratch scratch = {0};
+    enum { WW = 73, WH = 50 };
+    static uint8_t px[WW * WH * 4];
+    for (int dark = 0; dark < 2; ++dark) {
+        fari_widget_style st = {
+            .accent = fari_rgba(0x0A84FFFFU),
+            .text = dark ? fari_rgba(0xF5F5F7FFU) : fari_rgba(0x1D1D1FFFU),
+            .muted = fari_rgba(0x8E8E93FFU),
+            .alert = fari_rgba(0xFF453AFFU),
+            .dark = dark != 0,
+        };
+        for (int k = FARI_WIDGET_SPECTRAL; k <= FARI_WIDGET_BLOCKS; ++k) {
+            memset(px, 0, sizeof px);
+            assert(fari_widget_render((fari_widget_kind)k, &st, &sig, 20.5, WW, WH, &scratch, px));
+            size_t lit = 0U;
+            for (size_t i = 0U; i < (size_t)WW * WH; ++i) {
+                if (px[i * 4U + 3U] > 8U) {
+                    ++lit;
+                }
+            }
+            /* Something is drawn, and no widget paints a background over its whole rect. */
+            assert(lit > 20U);
+            assert(lit < (size_t)WW * WH * 9U / 10U);
+            assert(px[3] < 8U);
+        }
+    }
+    fari_widget_style none = {0};
+    assert(!fari_widget_render(FARI_WIDGET_SPECTRAL, NULL, &sig, 0.0, WW, WH, &scratch, px));
+    assert(!fari_widget_render(FARI_WIDGET_VU, &none, &sig, 0.0, 0, 0, &scratch, px));
+    fari_widget_scratch_free(&scratch);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
@@ -1400,6 +1526,7 @@ int main(void) {
     test_resident_hidden_startup_does_not_wake_existing();
     test_resident_socket_guard_overlong_and_dead_lock();
     test_liquid_glass_frame_with_and_without_backdrop();
+    test_widgets_render_and_settle();
     puts("test_gui: OK");
     return 0;
 }

@@ -97,8 +97,13 @@ def test_status_channel_and_pcm_fd_on_fixture_tone(tmp_path):
     assert proc.returncode == 0, stderr.decode("utf-8", errors="replace")
     assert stdout.strip()  # run path printed normally
 
-    names = [ev["event"] for ev in events]
+    names = [ev["event"] for ev in events if ev["event"] != "text"]
     assert names == ["accepted", "synthesizing", "first_audio", "playing", "complete"]
+    texts = [ev for ev in events if ev["event"] == "text"]
+    assert [ev["text"] for ev in texts] == ["hello fixture tone"]
+    assert texts[0]["index"] == 1 and texts[0]["start_sample"] == 0
+    assert texts[0]["sample_rate"] > 0
+    assert texts[0].get("title") is None
     assert all(ev["schema"] == status.STATUS_SCHEMA for ev in events)
     assert events[0]["route"] == "fixture:tone"
     assert events[0]["surface"] == "overlay"
@@ -265,6 +270,7 @@ def test_status_channel_emits_prepping_event(monkeypatch):
                 applied_backend="groq",
                 model="test-model",
                 accepted=True,
+                title="A tidy title",
             )
 
         def close(self):
@@ -276,9 +282,13 @@ def test_status_channel_emits_prepping_event(monkeypatch):
     emitter = status.StatusEmitter(sink=captured.append)
     pipeline.speak("raw text", cfg, status=emitter, surface="cli")
 
-    names = [ev["event"] for ev in captured]
+    names = [ev["event"] for ev in captured if ev["event"] != "text"]
     assert names == ["accepted", "prepping", "synthesizing", "first_audio", "complete"]
     assert captured[1]["prep_backend"] == "groq"
+    texts = [ev for ev in captured if ev["event"] == "text"]
+    assert len(texts) == 1
+    assert texts[0]["text"] == "cleaned text"
+    assert texts[0]["title"] == "A tidy title"
 
 
 def test_http_error_one_line_and_debug_traceback(monkeypatch, capsys, tmp_path):

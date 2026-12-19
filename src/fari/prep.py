@@ -40,6 +40,14 @@ INSTRUCTION = (
     "paragraph boundaries. Return only the result."
 )
 
+# JSON-mode backends also name the passage, so a player can show a title instead of the
+# opening words. Harness backends and Codex's strict schema return the text alone.
+TITLE_INSTRUCTION = (
+    " Also give the passage a short title of two to six words, in the passage's own "
+    "language, as \"title\"."
+)
+JSON_SHAPE = f'{INSTRUCTION}{TITLE_INSTRUCTION} Return JSON of the form {{"text": ..., "title": ...}}.'
+
 TEXT_SCHEMA = {
     "type": "object",
     "properties": {"text": {"type": "string"}},
@@ -165,6 +173,7 @@ class PrepOutput:
     text: str
     session_ref: str | None = None
     usage_units: dict[str, int] = field(default_factory=dict)
+    title: str | None = None
 
 
 @dataclass(frozen=True)
@@ -179,6 +188,7 @@ class Preparation:
     model: str = ""
     usage_units: dict[str, int] = field(default_factory=dict)
     session_ref: str | None = None
+    title: str | None = None
 
 
 @dataclass(frozen=True)
@@ -669,17 +679,21 @@ def _post(url: str, body: dict, headers: dict[str, str], timeout: float) -> dict
         raise ValueError(f"request failed ({error.code}): {detail}") from error
 
 
-def _extract_json_text(content: str, label: str) -> str:
+def _extract_json_text(content: str, label: str) -> str | PrepOutput:
     try:
         parsed = json.loads(content)
     except json.JSONDecodeError as error:
         raise ValueError(f"{label} returned invalid JSON") from error
     if not isinstance(parsed, dict) or not isinstance(parsed.get("text"), str):
         raise ValueError(f"{label} returned an unexpected response")
-    return clean(parsed["text"])
+    text = clean(parsed["text"])
+    title = parsed.get("title")
+    if isinstance(title, str) and " ".join(title.split()):
+        return PrepOutput(text=text, title=" ".join(title.split())[:120])
+    return text
 
 
-def groq(text: str, model: str, timeout: float, *, api_key: str | None = None) -> str:
+def groq(text: str, model: str, timeout: float, *, api_key: str | None = None) -> str | PrepOutput:
     key = _resolve_http_key("groq", api_key)
     payload = _post(
         GROQ_ENDPOINT,
@@ -699,7 +713,7 @@ def groq(text: str, model: str, timeout: float, *, api_key: str | None = None) -
                 # names JSON, so the instruction says the word literally.
                 {
                     "role": "system",
-                    "content": f'{INSTRUCTION} Return JSON of the form {{"text": ...}}.',
+                    "content": JSON_SHAPE,
                 },
                 {"role": "user", "content": text},
             ],
@@ -714,12 +728,12 @@ def groq(text: str, model: str, timeout: float, *, api_key: str | None = None) -
     return _extract_json_text(content, "Groq")
 
 
-def gemini(text: str, model: str, timeout: float, *, api_key: str | None = None) -> str:
+def gemini(text: str, model: str, timeout: float, *, api_key: str | None = None) -> str | PrepOutput:
     key = _resolve_http_key("gemini", api_key)
     payload = _post(
         f"https://{GEMINI_HOST}/v1beta/models/{model}:generateContent?key={key}",
         {
-            "systemInstruction": {"parts": [{"text": INSTRUCTION}]},
+            "systemInstruction": {"parts": [{"text": INSTRUCTION + TITLE_INSTRUCTION}]},
             "contents": [{"role": "user", "parts": [{"text": text}]}],
             "generationConfig": {
                 "temperature": 0,
@@ -728,7 +742,7 @@ def gemini(text: str, model: str, timeout: float, *, api_key: str | None = None)
                 # additionalProperties, so it cannot reuse TEXT_SCHEMA verbatim.
                 "responseSchema": {
                     "type": "object",
-                    "properties": {"text": {"type": "string"}},
+                    "properties": {"text": {"type": "string"}, "title": {"type": "string"}},
                     "required": ["text"],
                 },
                 "thinkingConfig": {"thinkingLevel": "low"},
@@ -744,7 +758,7 @@ def gemini(text: str, model: str, timeout: float, *, api_key: str | None = None)
     return _extract_json_text(content, "Gemini")
 
 
-def openrouter(text: str, model: str, timeout: float, *, api_key: str | None = None) -> str:
+def openrouter(text: str, model: str, timeout: float, *, api_key: str | None = None) -> str | PrepOutput:
     key = _resolve_http_key("openrouter", api_key)
     payload = _post(
         OPENROUTER_ENDPOINT,
@@ -757,7 +771,7 @@ def openrouter(text: str, model: str, timeout: float, *, api_key: str | None = N
             "messages": [
                 {
                     "role": "system",
-                    "content": f'{INSTRUCTION} Return JSON of the form {{"text": ...}}.',
+                    "content": JSON_SHAPE,
                 },
                 {"role": "user", "content": text},
             ],
@@ -772,7 +786,7 @@ def openrouter(text: str, model: str, timeout: float, *, api_key: str | None = N
     return _extract_json_text(content, "OpenRouter")
 
 
-def openai(text: str, model: str, timeout: float, *, api_key: str | None = None) -> str:
+def openai(text: str, model: str, timeout: float, *, api_key: str | None = None) -> str | PrepOutput:
     key = _resolve_http_key("openai", api_key)
     payload = _post(
         OPENAI_ENDPOINT,
@@ -784,7 +798,7 @@ def openai(text: str, model: str, timeout: float, *, api_key: str | None = None)
             "messages": [
                 {
                     "role": "system",
-                    "content": f'{INSTRUCTION} Return JSON of the form {{"text": ...}}.',
+                    "content": JSON_SHAPE,
                 },
                 {"role": "user", "content": text},
             ],
@@ -887,6 +901,7 @@ def _correct(
         model=resolved_model,
         usage_units=units,
         session_ref=output.session_ref,
+        title=output.title,
     )
 
 

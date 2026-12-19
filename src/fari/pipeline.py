@@ -46,6 +46,9 @@ from .adapters.http_transport import (
 )
 from .protocol import SAMPLE_RATE, SAMPLE_WIDTH
 
+# A status line must fit the overlay's 16 KiB line buffer after JSON escaping.
+TEXT_EVENT_CHARS = 3000
+
 
 @dataclass
 class Timings:
@@ -1014,6 +1017,17 @@ def _speak(
                         script.write_script(script_path, segments)
 
                     start_sample = frames_written // SAMPLE_WIDTH
+                    if status is not None and text:
+                        # The player shows what is actually spoken (post-prep) and lights the
+                        # passage under the playhead, so each chunk carries its first sample.
+                        status.emit(
+                            "text",
+                            index=index,
+                            start_sample=start_sample,
+                            sample_rate=sample_rate,
+                            text=text[:TEXT_EVENT_CHARS],
+                            title=prepared.title if index == 1 else None,
+                        )
                     chunk_cost: float | None = None
                     chunk_cost_recorded = False
                     if future is not None:
