@@ -11,7 +11,6 @@
 enum {
     FARI_SIGNAL_BANDS = 3,
     FARI_SIGNAL_SPECTRUM = 8,
-    FARI_SIGNAL_LOBES = 6,
 };
 
 typedef enum fari_widget_kind {
@@ -27,9 +26,12 @@ typedef struct fari_signal {
     float level;                           /* 0..1 after gain riding and sqrt shaping */
     float bands[FARI_SIGNAL_BANDS];        /* low, mid, high, 0..1 */
     float spectrum[FARI_SIGNAL_SPECTRUM];  /* derived eight-band view for block meters */
-    float lobes[FARI_SIGNAL_LOBES];        /* upper L/M/R and lower L/M/R fixed-lobe drives, 0..1 */
-    float band_slow[FARI_SIGNAL_BANDS];    /* slow per-band baseline for onset extraction */
-    bool lobes_ready;                      /* true when lobes[] has been stepped by fari_signal_step */
+    float band_open_hi;                    /* smoothed upper (warm) opening amplitude, 0..1 */
+    float band_open_lo;                    /* smoothed lower (cool) opening amplitude, 0..1 */
+    float band_square;                     /* smoothed superellipse fullness, 0..1 */
+    float band_shift_hi;                   /* smoothed upper centre lean, -1..1 */
+    float band_shift_lo;                   /* smoothed lower centre lean, -1..1 */
+    bool band_ready;                       /* true when band_* fields have been stepped by fari_signal_step */
     float vu;                              /* VU ballistics (300 ms) */
     float peak_hold;                       /* seconds the peak LED stays lit */
     float gain_ref;                        /* slowly decaying reference peak for gain riding */

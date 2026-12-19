@@ -1898,7 +1898,7 @@ static void test_light_band_fixed_seam_and_independent_halves(void) {
     }
     assert(lower_hi > upper_hi * 1.5);
 
-    /* 4. Asymmetric low vs mid drive shifts upper opening between left and right (not mirror-symmetric). */
+    /* 4. Asymmetric low vs mid drive leans upper mass gently left vs right without splitting the lobe. */
     fari_signal sig_left = {.level = 0.95f, .bands = {0.95f, 0.0f, 0.0f}};
     fari_signal sig_right = {.level = 0.95f, .bands = {0.0f, 0.95f, 0.0f}};
     assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_left, 0.0, WW, WH, &scratch, px_a));
@@ -1914,10 +1914,12 @@ static void test_light_band_fixed_seam_and_independent_halves(void) {
             right_b += (double)px_b[((size_t)y * WW + (size_t)x) * 4U + 3U];
         }
     }
-    assert(left_a > right_a * 1.25);
-    assert(right_b > left_b * 1.25);
+    assert(left_a > right_a * 1.05);
+    assert(right_b > left_b * 1.05);
 
-    /* 5. Peak reactive band expands substantially relative to idle without clipping box edges, and stays < 2 ms. */
+    /* 5. Peak reactive band expands substantially relative to idle without clipping box edges,
+     * stays a single convex opening with no middle dip, separates five spectral bands (red, amber,
+     * white, cyan/blue, violet), collapses back to idle in silence, and renders in < 2 ms. */
     fari_signal sig_idle = {0};
     fari_signal sig_peak = {.level = 1.0f, .bands = {1.0f, 1.0f, 1.0f}};
     assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_idle, 0.0, WW, WH, &scratch, px_a));
@@ -1935,11 +1937,80 @@ static void test_light_band_fixed_seam_and_independent_halves(void) {
         if (mb > 24U) ++peak_rows;
     }
     assert(peak_rows >= idle_rows * 2);
+
+    /* Single continuous opening: center column height equals or exceeds flank columns (no pinch). */
+    double col_up[WW], col_dn[WW];
+    for (int x = 0; x < WW; ++x) {
+        col_up[x] = 0.0;
+        col_dn[x] = 0.0;
+        for (int y = 0; y < WH; ++y) {
+            double a = (double)px_b[((size_t)y * WW + (size_t)x) * 4U + 3U];
+            if (y < WH / 2) {
+                col_up[x] += a;
+            } else {
+                col_dn[x] += a;
+            }
+        }
+    }
+    assert(col_up[WW / 2] >= col_up[WW / 4] && col_up[WW / 2] >= col_up[(WW * 3) / 4]);
+    assert(col_dn[WW / 2] >= col_dn[WW / 4] && col_dn[WW / 2] >= col_dn[(WW * 3) / 4]);
+
+    /* Superellipse fullness: higher squareness produces fuller shoulders relative to center. */
+    fari_signal sig_round = {.level = 0.8f, .band_open_hi = 0.7f, .band_open_lo = 0.7f, .band_square = 0.0f, .band_ready = true};
+    fari_signal sig_sq = {.level = 0.8f, .band_open_hi = 0.7f, .band_open_lo = 0.7f, .band_square = 1.0f, .band_ready = true};
+    static uint8_t px_r[WW * WH * 4];
+    static uint8_t px_s[WW * WH * 4];
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_round, 0.0, WW, WH, &scratch, px_r));
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_sq, 0.0, WW, WH, &scratch, px_s));
+    double r_sh = 0.0, r_mid = 0.0, s_sh = 0.0, s_mid = 0.0;
+    for (int y = 0; y < WH; ++y) {
+        r_sh += (double)px_r[((size_t)y * WW + (size_t)10) * 4U + 3U];
+        r_mid += (double)px_r[((size_t)y * WW + (size_t)(WW / 2)) * 4U + 3U];
+        s_sh += (double)px_s[((size_t)y * WW + (size_t)10) * 4U + 3U];
+        s_mid += (double)px_s[((size_t)y * WW + (size_t)(WW / 2)) * 4U + 3U];
+    }
+    assert((s_sh / s_mid) > (r_sh / r_mid) * 1.15);
+
+    /* Five-band spectral separation along the center column in Dark Liquid:
+     * outer red -> warm amber/coral -> white core -> cyan/blue -> outer violet. */
+    bool has_red = false, has_amber = false, has_white = false, has_cyan = false, has_violet = false;
+    for (int y = 0; y < WH; ++y) {
+        const uint8_t *p = px_b + ((size_t)y * WW + (size_t)(WW / 2)) * 4U;
+        uint8_t r = p[0], g = p[1], b = p[2], a = p[3];
+        if (a < 64U) {
+            continue;
+        }
+        if (y < WH / 2) {
+            if (r > 220U && g < 110U && b < 110U) has_red = true;
+            if (r > 220U && g > 140U && (int)g - (int)b > 35) has_amber = true;
+        } else {
+            if (b > 220U && g > 180U && (int)g - (int)r > 20) has_cyan = true;
+            if (b > 220U && r > g && (int)b - (int)g > 80) has_violet = true;
+        }
+        if (abs(y - WH / 2) <= 2 && r > 200U && g > 200U && b > 200U) has_white = true;
+    }
+    assert(has_red && has_amber && has_white && has_cyan && has_violet);
+
     /* Top and bottom border rows remain unclipped (no hard bright edge). */
     for (int x = 0; x < WW; ++x) {
         assert(px_b[(size_t)x * 4U + 3U] < 96U);
         assert(px_b[((size_t)(WH - 1) * WW + (size_t)x) * 4U + 3U] < 96U);
     }
+
+    /* Silence collapse returns stepped signal to the idle seam. */
+    fari_signal stepped = {0};
+    float loud_bands[3] = {0.8f, 0.7f, 0.6f};
+    float zero_bands[3] = {0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 45; ++i) {
+        fari_signal_step(&stepped, 0.9f, loud_bands, true, (double)i / 60.0, 1.0f / 60.0f);
+    }
+    assert(stepped.band_open_hi > 0.5f && stepped.band_open_lo > 0.4f);
+    for (int i = 0; i < 180; ++i) {
+        fari_signal_step(&stepped, 0.0f, zero_bands, false, 1.0 + (double)i / 60.0, 1.0f / 60.0f);
+    }
+    assert(stepped.band_open_hi == 0.0f && stepped.band_open_lo == 0.0f);
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &stepped, 0.0, WW, WH, &scratch, px_r));
+    assert(memcmp(px_a, px_r, sizeof px_a) == 0);
 
     struct timespec t0 = {0}, t1 = {0};
     clock_gettime(CLOCK_MONOTONIC, &t0);
