@@ -10,9 +10,13 @@ static float clamp01(float v) {
     return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
 }
 
-static float approach(float cur, float target, float dt) {
-    float tau = target > cur ? 0.045f : 0.14f;
+static float approach_ar(float cur, float target, float dt, float tau_atk, float tau_rel) {
+    float tau = target > cur ? tau_atk : tau_rel;
     return cur + (target - cur) * (1.0f - expf(-dt / tau));
+}
+
+static float approach(float cur, float target, float dt) {
+    return approach_ar(cur, target, dt, 0.045f, 0.14f);
 }
 
 void fari_signal_step(fari_signal *sig, float raw_level, const float raw_bands[FARI_SIGNAL_BANDS], bool active,
@@ -27,14 +31,49 @@ void fari_signal_step(fari_signal *sig, float raw_level, const float raw_bands[F
     /* Gain riding: speech peaks vary by voice and route, so drive is relative to a reference peak
      * that follows rises at once and decays over a few seconds. */
     sig->gain_ref = fmaxf(fmaxf(lv, 0.08f), sig->gain_ref * expf(-dt / 3.0f));
-    float target = active ? sqrtf(clamp01(lv / sig->gain_ref)) : 0.0f;
+    float lv_norm = active ? clamp01(lv / sig->gain_ref) : 0.0f;
+    float target = active ? sqrtf(lv_norm) : 0.0f;
     sig->level = approach(sig->level, target, dt);
+    float bn[FARI_SIGNAL_BANDS] = {0.0f, 0.0f, 0.0f};
+    float braw[FARI_SIGNAL_BANDS] = {0.0f, 0.0f, 0.0f};
+    float tr[FARI_SIGNAL_BANDS] = {0.0f, 0.0f, 0.0f};
+    float bsum = 1e-5f;
     for (int k = 0; k < FARI_SIGNAL_BANDS; ++k) {
         float b = (active && raw_bands != NULL) ? fmaxf(0.0f, raw_bands[k]) : 0.0f;
+        braw[k] = b;
+        bsum += b;
         sig->band_ref[k] = fmaxf(fmaxf(b, 0.04f), sig->band_ref[k] * expf(-dt / 3.0f));
-        float bt = active ? sqrtf(clamp01(b / sig->band_ref[k])) * target : 0.0f;
+        bn[k] = active ? clamp01(b / sig->band_ref[k]) : 0.0f;
+        float bt = active ? sqrtf(bn[k]) * target : 0.0f;
         sig->bands[k] = approach(sig->bands[k], bt, dt);
+        tr[k] = active ? clamp01((bn[k] - sig->band_slow[k]) * 2.4f) : 0.0f;
+        sig->band_slow[k] = approach_ar(sig->band_slow[k], bn[k], dt, 0.14f, 0.22f);
     }
+    /* Spectral share keeps dominant frequency bands distinct instead of flattening all lobes together. */
+    float sh[FARI_SIGNAL_BANDS];
+    for (int k = 0; k < FARI_SIGNAL_BANDS; ++k) {
+        sh[k] = active ? clamp01((braw[k] / bsum) * 2.2f) : 0.0f;
+    }
+    /* Six fixed light-band lobes (upper L/M/R, lower L/M/R), each with its own band/sub-band
+     * mix and smoothing so openings shift organically across positions without mirror symmetry. */
+    float dyn = active ? powf(clamp01((lv_norm - 0.03f) / 0.97f), 0.70f) : 0.0f;
+    float dom0 = bn[0] * (0.18f + 0.82f * sh[0]);
+    float dom1 = bn[1] * (0.18f + 0.82f * sh[1]);
+    float dom2 = bn[2] * (0.18f + 0.82f * sh[2]);
+    const float lobe_targets[FARI_SIGNAL_LOBES] = {
+        dyn * clamp01(1.30f * dom0),
+        dyn * clamp01(0.06f + 0.95f * (0.55f * bn[0] + 0.45f * bn[1]) * (0.35f + 0.65f * fmaxf(sh[0], sh[1]))),
+        dyn * clamp01(1.25f * dom1 + 0.45f * tr[1] * sh[1]),
+        dyn * clamp01(1.15f * bn[2] * (0.30f + 0.70f * fmaxf(sh[1], 0.5f * sh[2]))),
+        dyn * clamp01(0.06f + 0.90f * dom2),
+        dyn * clamp01(1.25f * dom2 + 0.65f * tr[2]),
+    };
+    static const float lobe_atk[FARI_SIGNAL_LOBES] = {0.026f, 0.022f, 0.014f, 0.042f, 0.022f, 0.010f};
+    static const float lobe_rel[FARI_SIGNAL_LOBES] = {0.190f, 0.135f, 0.095f, 0.215f, 0.130f, 0.075f};
+    for (int i = 0; i < FARI_SIGNAL_LOBES; ++i) {
+        sig->lobes[i] = approach_ar(sig->lobes[i], lobe_targets[i], dt, lobe_atk[i], lobe_rel[i]);
+    }
+    sig->lobes_ready = true;
     for (int i = 0; i < FARI_SIGNAL_SPECTRUM; ++i) {
         float pos = (float)i / (float)(FARI_SIGNAL_SPECTRUM - 1) * 2.0f;
         int lo = (int)pos;
@@ -59,6 +98,14 @@ void fari_signal_step(fari_signal *sig, float raw_level, const float raw_bands[F
             if (sig->bands[k] < 0.003f) {
                 sig->bands[k] = 0.0f;
             }
+            if (sig->band_slow[k] < 0.003f) {
+                sig->band_slow[k] = 0.0f;
+            }
+        }
+        for (int i = 0; i < FARI_SIGNAL_LOBES; ++i) {
+            if (sig->lobes[i] < 0.003f) {
+                sig->lobes[i] = 0.0f;
+            }
         }
         for (int i = 0; i < FARI_SIGNAL_SPECTRUM; ++i) {
             if (sig->spectrum[i] < 0.003f) {
@@ -78,6 +125,9 @@ bool fari_signal_moving(const fari_signal *sig) {
     float mx = fmaxf(sig->level, fmaxf(sig->vu, sig->peak_hold));
     for (int k = 0; k < FARI_SIGNAL_BANDS; ++k) {
         mx = fmaxf(mx, sig->bands[k]);
+    }
+    for (int i = 0; i < FARI_SIGNAL_LOBES; ++i) {
+        mx = fmaxf(mx, sig->lobes[i]);
     }
     for (int i = 0; i < FARI_SIGNAL_SPECTRUM; ++i) {
         mx = fmaxf(mx, sig->spectrum[i]);
@@ -335,6 +385,16 @@ float fari_widget_band_inset = 0.12f;
 float fari_widget_band_exposure = -0.6f;
 float fari_widget_band_magnify = 0.5f;
 
+static float gauss_lobe(float u, float center, float sigma) {
+    float d = (u - center) / sigma;
+    return expf(-0.5f * d * d);
+}
+
+static float smooth01(float x) {
+    float t = clamp01(x);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 static bool render_light_band(bool vibrancy, const fari_widget_style *style, const fari_signal *sig, double t, int w,
                               int h, fari_widget_scratch *scratch, uint8_t *out) {
     (void)t;
@@ -354,16 +414,40 @@ static bool render_light_band(bool vibrancy, const fari_widget_style *style, con
     const float strength = vibrancy ? 1.6f : 9.0f;
     const float margin = 0.05f * (float)w;
     const float len = (float)w - 2.0f * margin;
-    const float R = fari_widget_band_thickness * len; /* C5 thickness at the widget's framing */
-    const float G = fari_widget_band_reach * R;       /* dispersion reach at full drive */
+    const float R = fari_widget_band_thickness * len; /* idle thickness at the widget's framing */
+    const float magnify = fari_widget_band_magnify + 0.90f;
+    /* Keep peak reactive bloom (white core + coloured fringes) inside the widget box without clipping. */
+    const float max_reach = fmaxf(R, 0.43f * (float)h - (1.0f + magnify) * R);
+    const float G = fminf(fari_widget_band_reach * R * 1.15f, max_reach);
     const float cy = 0.5f * (float)h;
-    float lv = sig != NULL ? sig->level : 0.0f;
-    float low_mid = sig != NULL ? (0.55f * sig->bands[0] + 0.45f * sig->bands[1]) : 0.0f;
-    float high = sig != NULL ? sig->bands[2] : 0.0f;
-    /* Fixed seam anchored at both ends: red (upper) opening follows low/mid energy and violet
-     * (lower) opening follows high-band energy, both scaled by overall loudness. */
-    float open_red = lv * clamp01(0.10f + 1.05f * low_mid);
-    float open_vio = lv * clamp01(0.10f + 1.05f * high);
+
+    float uL = 0.0f;
+    float uM = 0.0f;
+    float uR = 0.0f;
+    float lL = 0.0f;
+    float lM = 0.0f;
+    float lR = 0.0f;
+    if (sig != NULL) {
+        if (sig->lobes_ready) {
+            uL = sig->lobes[0];
+            uM = sig->lobes[1];
+            uR = sig->lobes[2];
+            lL = sig->lobes[3];
+            lM = sig->lobes[4];
+            lR = sig->lobes[5];
+        } else {
+            float lv = sig->level;
+            float b0 = sig->bands[0];
+            float b1 = sig->bands[1];
+            float b2 = sig->bands[2];
+            uL = lv * clamp01(0.12f + 1.10f * b0);
+            uM = lv * clamp01(0.10f + 1.05f * (0.55f * b0 + 0.45f * b1));
+            uR = lv * clamp01(0.08f + 1.10f * b1);
+            lL = lv * clamp01(0.08f + 1.05f * b2);
+            lM = lv * clamp01(0.10f + 1.05f * b2);
+            lR = lv * clamp01(0.06f + 1.15f * b2);
+        }
+    }
 
     for (int x = 0; x < w; ++x) {
         float u = ((float)x + 0.5f - margin) / len;
@@ -376,15 +460,24 @@ static bool render_light_band(bool vibrancy, const fari_widget_style *style, con
         if (u < 0.0f || u > 1.0f) {
             r_base *= 0.6f;
         }
-        float sa_red = env * open_red;
-        float sa_vio = env * open_vio;
+        /* Fixed asymmetric lobes anchored at both ends: flat-topped end taper lets side lobes
+         * bloom cleanly without forcing a single symmetric middle bulge; silence returns to the seam. */
+        float end_taper = smooth01(uc / 0.15f) * smooth01((1.0f - uc) / 0.15f);
+        float raw_red = 0.95f * uL * gauss_lobe(uc, 0.23f, 0.125f) + 0.65f * uM * gauss_lobe(uc, 0.50f, 0.145f) +
+                        0.95f * uR * gauss_lobe(uc, 0.77f, 0.125f);
+        float raw_vio = 0.92f * lL * gauss_lobe(uc, 0.28f, 0.130f) + 0.62f * lM * gauss_lobe(uc, 0.50f, 0.145f) +
+                        0.95f * lR * gauss_lobe(uc, 0.74f, 0.125f);
+        float sa_red = end_taper * (raw_red / (0.85f + 0.35f * raw_red));
+        float sa_vio = end_taper * (raw_vio / (0.85f + 0.35f * raw_vio));
+        float sa_core = 0.5f * (sa_red + sa_vio);
         float(*cols)[3] = vibrancy ? g_tables.vib_rgb : g_tables.rgb;
         for (int b = 0; b < SPEC_BINS; ++b) {
             float dn = g_tables.dn[b];
             float sa = (dn < 0.0f) ? sa_red : sa_vio;
+            float sa_thick = 0.65f * sa + 0.35f * sa_core;
             /* A steep wedge stretches the image of the tube (anamorphic prism magnification); radiance is
              * conserved, so the stretched band stays as bright. */
-            float r = r_base * (1.0f + fari_widget_band_magnify * sa);
+            float r = r_base * (1.0f + magnify * sa_thick);
             float y0 = cy + G * sa * dn;
             splat_profile(T, w, h, x, y0, r, cols[b], strength);
             if (g_tables.extreme[b]) {
@@ -395,7 +488,8 @@ static bool render_light_band(bool vibrancy, const fari_widget_style *style, con
             for (int b = 0; b < DEEP_BINS; ++b) {
                 float dn = g_tables.deep_dn[b];
                 float sa = (dn < 0.0f) ? sa_red : sa_vio;
-                float r = r_base * (1.0f + fari_widget_band_magnify * sa);
+                float sa_thick = 0.65f * sa + 0.35f * sa_core;
+                float r = r_base * (1.0f + magnify * sa_thick);
                 splat_profile(Q, w, h, x, cy + G * sa * dn, r, g_tables.deep_rgb[b], strength);
             }
         }

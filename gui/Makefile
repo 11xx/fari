@@ -1,7 +1,7 @@
 CC ?= gcc
 CLANG ?= clang
 PREFIX ?= $(HOME)/.local
-CFLAGS_BASE = -std=c11 -O2 -g -I. -isystem $(PREFIX)/include \
+CFLAGS_BASE = -std=c11 -O2 -g -I. -I$(PREFIX)/include \
     -Wall -Wextra -Wpedantic -Wshadow -Wconversion \
     -Wstrict-prototypes -Wmissing-prototypes -Wmissing-variable-declarations \
     -Wvla -Wundef -Wcast-qual -Wwrite-strings -Wformat=2 -Wimplicit-fallthrough

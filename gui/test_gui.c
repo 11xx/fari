@@ -168,6 +168,43 @@ static void test_viewport_clamping_and_taste_bounds(void) {
         assert((uint32_t)s.margin_top + s.height <= 1080U - FARI_VIEWPORT_MARGIN);
     }
     assert(!m.active);
+
+    /* 6. Drawer toggle (PLAYBACK <-> NOWPLAYING) keeps title row (margin_top) fixed in both directions,
+     * shifting up by the minimum needed near the bottom edge and restoring on collapse. */
+    bool shifted = false;
+    int32_t saved_top = 0;
+    fari_geom mid_pill = {.margin_left = 700, .margin_top = 400, .width = 470U, .height = 66U};
+    fari_geom mid_exp =
+        fari_drawer_toggle_geometry(mid_pill, FARI_MODE_NOWPLAYING, 470U, 300U, 2560U, 1440U, &shifted, &saved_top);
+    assert(mid_exp.margin_top == 400 && mid_exp.height == 300U && !shifted);
+    fari_geom mid_back =
+        fari_drawer_toggle_geometry(mid_exp, FARI_MODE_PLAYBACK, 470U, 66U, 2560U, 1440U, &shifted, &saved_top);
+    assert(mid_back.margin_top == 400 && mid_back.height == 66U && !shifted);
+
+    /* Near bottom edge of 2560x1440: pill at y=1338 (bottom=1404) shifts up to 1440-12-300=1128, then restores. */
+    fari_geom bot_pill = {.margin_left = 1045, .margin_top = 1338, .width = 470U, .height = 66U};
+    fari_geom bot_exp =
+        fari_drawer_toggle_geometry(bot_pill, FARI_MODE_NOWPLAYING, 470U, 300U, 2560U, 1440U, &shifted, &saved_top);
+    assert(bot_exp.margin_top == 1440 - FARI_VIEWPORT_MARGIN - 300);
+    assert(bot_exp.height == 300U && shifted && saved_top == 1338);
+    fari_geom bot_back =
+        fari_drawer_toggle_geometry(bot_exp, FARI_MODE_PLAYBACK, 470U, 66U, 2560U, 1440U, &shifted, &saved_top);
+    assert(bot_back.margin_top == 1338 && bot_back.height == 66U && !shifted);
+
+    /* If the expanded drawer was moved after shifting (shifted cleared), collapse keeps its new top edge. */
+    bot_exp =
+        fari_drawer_toggle_geometry(bot_pill, FARI_MODE_NOWPLAYING, 470U, 300U, 2560U, 1440U, &shifted, &saved_top);
+    assert(shifted);
+    bot_exp.margin_top = 520;
+    shifted = false;
+    bot_back = fari_drawer_toggle_geometry(bot_exp, FARI_MODE_PLAYBACK, 470U, 66U, 2560U, 1440U, &shifted, &saved_top);
+    assert(bot_back.margin_top == 520 && bot_back.height == 66U);
+
+    /* Compose retains its own bottom-anchored upward-growth rule. */
+    fari_geom comp_base = {.margin_left = 700, .margin_top = 500, .width = 460U, .height = 240U};
+    fari_geom comp_grown = fari_morph_target_geometry(comp_base, FARI_MODE_COMPOSE, 460U, 320U, 2560U, 1440U);
+    assert(comp_grown.margin_top + (int32_t)comp_grown.height == comp_base.margin_top + (int32_t)comp_base.height);
+    assert(comp_grown.margin_top == 420);
 }
 
 static void test_hit_testing_and_cursor_routing(void) {
@@ -1848,6 +1885,58 @@ static void test_light_band_fixed_seam_and_independent_halves(void) {
     }
     assert(lower_hi > upper_hi * 1.5);
 
+    /* 4. Asymmetric low vs mid drive shifts upper opening between left and right (not mirror-symmetric). */
+    fari_signal sig_left = {.level = 0.95f, .bands = {0.95f, 0.0f, 0.0f}};
+    fari_signal sig_right = {.level = 0.95f, .bands = {0.0f, 0.95f, 0.0f}};
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_left, 0.0, WW, WH, &scratch, px_a));
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_right, 0.0, WW, WH, &scratch, px_b));
+    double left_a = 0.0, right_a = 0.0, left_b = 0.0, right_b = 0.0;
+    for (int y = 0; y < WH / 2 - 3; ++y) {
+        for (int x = 4; x < WW / 2 - 2; ++x) {
+            left_a += (double)px_a[((size_t)y * WW + (size_t)x) * 4U + 3U];
+            left_b += (double)px_b[((size_t)y * WW + (size_t)x) * 4U + 3U];
+        }
+        for (int x = WW / 2 + 2; x < WW - 4; ++x) {
+            right_a += (double)px_a[((size_t)y * WW + (size_t)x) * 4U + 3U];
+            right_b += (double)px_b[((size_t)y * WW + (size_t)x) * 4U + 3U];
+        }
+    }
+    assert(left_a > right_a * 1.25);
+    assert(right_b > left_b * 1.25);
+
+    /* 5. Peak reactive band expands substantially relative to idle without clipping box edges, and stays < 2 ms. */
+    fari_signal sig_idle = {0};
+    fari_signal sig_peak = {.level = 1.0f, .bands = {1.0f, 1.0f, 1.0f}};
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_idle, 0.0, WW, WH, &scratch, px_a));
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_peak, 0.0, WW, WH, &scratch, px_b));
+    int idle_rows = 0, peak_rows = 0;
+    for (int y = 0; y < WH; ++y) {
+        uint8_t ma = 0U, mb = 0U;
+        for (int x = 0; x < WW; ++x) {
+            uint8_t aa = px_a[((size_t)y * WW + (size_t)x) * 4U + 3U];
+            uint8_t ab = px_b[((size_t)y * WW + (size_t)x) * 4U + 3U];
+            if (aa > ma) ma = aa;
+            if (ab > mb) mb = ab;
+        }
+        if (ma > 24U) ++idle_rows;
+        if (mb > 24U) ++peak_rows;
+    }
+    assert(peak_rows >= idle_rows * 2);
+    /* Top and bottom border rows remain unclipped (no hard bright edge). */
+    for (int x = 0; x < WW; ++x) {
+        assert(px_b[(size_t)x * 4U + 3U] < 96U);
+        assert(px_b[((size_t)(WH - 1) * WW + (size_t)x) * 4U + 3U] < 96U);
+    }
+
+    struct timespec t0 = {0}, t1 = {0};
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int it = 0; it < 20; ++it) {
+        assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_peak, 0.0, WW, WH, &scratch, px_b));
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double avg_ms = ((double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6) / 20.0;
+    assert(avg_ms < 2.0);
+
     fari_widget_scratch_free(&scratch);
 }
 
@@ -1906,6 +1995,191 @@ static void test_cross_monitor_drag_transfer(void) {
     assert(t5.switched && t5.target_index == 0U);
     assert(t5.new_geom.margin_left == 700);
     assert(t5.new_geom.margin_top == (int32_t)(1080U - 66U) - FARI_VIEWPORT_MARGIN);
+
+    /* 7. Release hand-off after dragging far into DP-2 preserves the grab offset at the pointer. */
+    /* Pill clamped at DP-1 left edge (margin_left=12), grabbed at card_x=100, pointer dragged 900 px left
+     * to ptr_card_x=-800 (global x = 2048 + 12 - 800 = 1260 on DP-2) -> card left lands at 1260 - 100 = 1160. */
+    fari_drag_transfer t6 =
+        fari_drag_check_output_transfer(outs, 2U, 1U, FARI_MODE_PLAYBACK, pill, -900, 0, -800.0, 30.0);
+    assert(t6.switched && t6.target_index == 0U);
+    assert(t6.new_geom.margin_left == 1160);
+    assert(t6.new_geom.margin_top == 400);
+}
+
+static bool extract_json_num_field(const char *json, const char *key, double *out) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\":", key);
+    const char *p = strstr(json, pat);
+    if (p == NULL) {
+        return false;
+    }
+    p += strlen(pat);
+    while (*p == ' ') {
+        ++p;
+    }
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (end == p) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static void test_live_fast_scroll_seek_burst_highlight(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char sock_path[128];
+    snprintf(sock_path, sizeof sock_path, "/tmp/fari-ui-seekburst-%d.sock", (int)getpid());
+    unlink(sock_path);
+
+    int pipefd[2];
+    int statusfd[2];
+    assert(pipe(pipefd) == 0);
+    assert(pipe(statusfd) == 0);
+    char sfd_str[16];
+    snprintf(sfd_str, sizeof sfd_str, "%d", statusfd[0]);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        dup2(pipefd[0], STDIN_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        close(statusfd[1]);
+        execl(bin, bin, "--mode", "playback", "--no-window", "--audio-device", "null", "--linger", "20",
+              "--control-socket", sock_path, "--route", "fixture:tone", "--status-fd", sfd_str, (char *)NULL);
+        _exit(127);
+    }
+    close(pipefd[0]);
+    close(statusfd[0]);
+
+    /* Five sentences over 20.0s: each 3.6s voiced + 0.4s silent gap (boundaries at 3.8, 7.8, 11.8, 15.8s). */
+    const char *text = "Sentence one starts here. Sentence two comes next. Sentence three sits middle. "
+                       "Sentence four moves along. Sentence five ends cleanly.";
+    char st_line[1024];
+    snprintf(st_line, sizeof st_line,
+             "{\"event\":\"text\",\"index\":1,\"start_sample\":0,\"sample_rate\":24000,"
+             "\"text\":\"%s\",\"title\":\"Burst Test\"}\n",
+             text);
+    assert(write(statusfd[1], st_line, strlen(st_line)) == (ssize_t)strlen(st_line));
+    close(statusfd[1]);
+
+    const uint32_t rate = 24000U;
+    uint8_t hdr[20] = {0};
+    memcpy(hdr, FARI_PCM_MAGIC, 8U);
+    write_u32_le(hdr + 8, rate);
+    write_u16_le(hdr + 12, 1U);
+    write_u16_le(hdr + 14, 2U);
+    write_u32_le(hdr + 16, 0U);
+    assert(write(pipefd[1], hdr, sizeof hdr) == (ssize_t)sizeof hdr);
+
+    const size_t total_samples = (size_t)rate * 20U;
+    int16_t *samples = calloc(total_samples, sizeof *samples);
+    assert(samples != NULL);
+    for (size_t s = 0U; s < 5U; ++s) {
+        size_t base = s * (size_t)rate * 4U;
+        size_t voiced = (size_t)rate * 36U / 10U;
+        for (size_t i = 0U; i < voiced; ++i) {
+            samples[base + i] = ((i / 20U) % 2U == 0U) ? 14000 : -14000;
+        }
+    }
+    uint8_t flen[4];
+    uint32_t pcm_bytes = (uint32_t)(total_samples * 2U);
+    write_u32_le(flen, pcm_bytes);
+    assert(write(pipefd[1], flen, 4U) == 4);
+    size_t sent = 0U;
+    while (sent < pcm_bytes) {
+        ssize_t w = write(pipefd[1], (const uint8_t *)samples + sent, pcm_bytes - sent);
+        assert(w > 0);
+        sent += (size_t)w;
+    }
+    free(samples);
+    write_u32_le(flen, 0U);
+    assert(write(pipefd[1], flen, 4U) == 4);
+    close(pipefd[1]);
+
+    char want_chars[64];
+    snprintf(want_chars, sizeof want_chars, "\"spoken_chars\": %zu", strlen(text));
+    char resp[4096] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"buffered_seconds\": 20.") != NULL && strstr(resp, want_chars) != NULL) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+
+    /* Expected sentence byte offsets inside TEXT. */
+    fari_sentence_timing sents[8];
+    size_t scount = fari_split_sentences(text, strlen(text), sents, 8U);
+    assert(scount == 5U);
+
+    /* Pause so audible position is deterministic, then send a rapid back-and-forth burst of relative seeks
+     * (+2 x5 = +10, -2 x2 = +6, +2 x4 = +14, -2 x2 = +10s net from ~0.2s -> sentence 2 [7.8..11.8s]). */
+    assert(send_ipc(sock_path, "{\"verb\": \"pause\"}\n", resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\": \"seek\", \"arg\": \"0.2\"}\n", resp, sizeof resp));
+    sleep_ms(80);
+    const char *burst[] = {"+2", "+2", "+2", "+2", "+2", "-2", "-2", "+2", "+2", "+2", "+2", "-2", "-2"};
+    for (size_t i = 0U; i < sizeof burst / sizeof burst[0]; ++i) {
+        char req[64];
+        snprintf(req, sizeof req, "{\"verb\": \"seek\", \"arg\": \"%s\"}\n", burst[i]);
+        assert(send_ipc(sock_path, req, resp, sizeof resp));
+    }
+    sleep_ms(120);
+    assert(send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp));
+    double tp = 0.0, lit_s = -1.0, lit_e = -1.0;
+    assert(extract_json_num_field(resp, "time_pos", &tp));
+    assert(extract_json_num_field(resp, "lit_start", &lit_s));
+    assert(extract_json_num_field(resp, "lit_end", &lit_e));
+    /* Net +10.0s burst stacks cleanly even while seeks are in flight (accounting for rawaudio
+     * packet-boundary snapping ~0.18s per settled step), and the lit sentence matches settled time_pos. */
+    assert(tp >= 7.8 && tp <= 11.5);
+    assert((size_t)llround(lit_s) == sents[2].off);
+    assert((size_t)llround(lit_e) == sents[2].off + sents[2].len);
+
+    /* Burst to EOF (20s), settle, then burst backward 4 steps (-8s), and verify lit sentence matches settled time_pos. */
+    for (int i = 0; i < 6; ++i) {
+        assert(send_ipc(sock_path, "{\"verb\": \"seek\", \"arg\": \"+2\"}\n", resp, sizeof resp));
+    }
+    sleep_ms(120);
+    for (int i = 0; i < 4; ++i) {
+        assert(send_ipc(sock_path, "{\"verb\": \"seek\", \"arg\": \"-2\"}\n", resp, sizeof resp));
+    }
+    sleep_ms(120);
+    assert(send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp));
+    assert(extract_json_num_field(resp, "time_pos", &tp));
+    assert(extract_json_num_field(resp, "lit_start", &lit_s));
+    assert(extract_json_num_field(resp, "lit_end", &lit_e));
+    /* Must move back well before EOF into sentence 2 or 3, and lit range must match the exact sentence at tp. */
+    assert(tp >= 9.0 && tp <= 14.5);
+    size_t want_idx = (tp < 11.8) ? 2U : 3U;
+    assert((size_t)llround(lit_s) == sents[want_idx].off);
+    assert((size_t)llround(lit_e) == sents[want_idx].off + sents[want_idx].len);
+
+    /* Resume playback, burst back to sentence 0, settle, and confirm highlight matches sentence 0. */
+    assert(send_ipc(sock_path, "{\"verb\": \"resume\"}\n", resp, sizeof resp));
+    for (int i = 0; i < 8; ++i) {
+        assert(send_ipc(sock_path, "{\"verb\": \"seek\", \"arg\": \"-2\"}\n", resp, sizeof resp));
+    }
+    sleep_ms(120);
+    assert(send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp));
+    assert(extract_json_num_field(resp, "time_pos", &tp));
+    assert(extract_json_num_field(resp, "lit_start", &lit_s));
+    assert(extract_json_num_field(resp, "lit_end", &lit_e));
+    assert(tp >= 0.0 && tp < 3.6);
+    assert((size_t)llround(lit_s) == sents[0].off);
+    assert((size_t)llround(lit_e) == sents[0].off + sents[0].len);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    unlink(sock_path);
 }
 
 int main(void) {
@@ -1920,6 +2194,7 @@ int main(void) {
     test_mode_state_catalog_and_persistence();
     test_status_parser_and_job_layout_hits();
     test_live_libmpv_fari_ui_ipc_roundtrip();
+    test_live_fast_scroll_seek_burst_highlight();
     test_live_compose_mode_lazy_mpv_and_ipc_morph();
     test_live_supervised_job_failure_and_back_restore();
     test_catalog_cache_load_without_python();

@@ -238,6 +238,7 @@ typedef struct spoken_chunk {
     size_t off;
     size_t len;
     double start;
+    double aligned_end;
     bool aligned_final;
     size_t aligned_bins;
     size_t sentence_count;
@@ -329,6 +330,10 @@ typedef struct player_app {
     bool quit;
     bool paused;
     bool eof_reached;
+    bool mpv_seeking;
+    bool seek_pending;
+    double seek_target;
+    double seek_sent_mono;
     double time_pos;
     double time_pos_anchor;
     double time_pos_anchor_mono;
@@ -366,6 +371,8 @@ typedef struct player_app {
     uint32_t saved_nowplaying_w;
     uint32_t saved_nowplaying_h;
     uint32_t compose_floor_h;
+    bool drawer_shifted;
+    int32_t drawer_saved_top;
     bool state_restored;
     float text_scale;
 
@@ -381,7 +388,7 @@ typedef struct player_app {
     double grab_local_x;
     double grab_local_y;
     bool drag_dirty;
-    bool drag_reanchor_on_enter;
+    bool left_button_held;
     uint32_t resize_start_w;
     uint32_t resize_start_h;
     double resize_start_x;
@@ -1412,6 +1419,7 @@ static void restore_ui_state_for_output(player_app *app) {
 }
 
 static void apply_surface_geometry(player_app *app, bool commit_now) {
+    (void)commit_now;
     int32_t sleft = app->geom.margin_left;
     int32_t stop = app->geom.margin_top;
     uint32_t sw = app->geom.width;
@@ -1424,19 +1432,8 @@ static void apply_surface_geometry(player_app *app, bool commit_now) {
     if (app->surface == NULL) {
         return;
     }
-    ush_layer_margins m = {
-        .top = stop,
-        .left = sleft,
-        .right = 0,
-        .bottom = 0,
-    };
-    (void)ush_layer_surface_set_anchor(app->surface, USH_LAYER_ANCHOR_TOP | USH_LAYER_ANCHOR_LEFT);
-    (void)ush_layer_surface_set_size(app->surface, sw, sh);
-    (void)ush_layer_surface_set_margin(app->surface, m);
-    if (commit_now) {
-        (void)ush_layer_surface_commit(app->surface);
-        (void)ush_layer_flush(app->layer);
-    }
+    (void)ush_layer_surface_request_geometry(app->surface, sleft, stop, sw, sh);
+    (void)ush_layer_flush(app->layer);
 }
 
 static void apply_surface_keyboard_mode(player_app *app) {
@@ -1471,13 +1468,15 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
         app->saved_nowplaying_w = app->geom.width;
         app->saved_nowplaying_h = app->geom.height;
     }
-    app->prev_mode = app->mode;
+    fari_ui_mode old_mode = app->mode;
+    app->prev_mode = old_mode;
     app->has_prev_mode = true;
     app->mode = next_mode;
     app->picker_open = false;
     app->picker_filter[0] = '\0';
     app->picker_layout = (fari_picker_layout){0};
     app->active_action = ACTION_NONE;
+    app->left_button_held = false;
 
     refresh_output_metrics(app);
     sync_skin_state(app);
@@ -1502,7 +1501,15 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
     if (tw == 0U || th == 0U) {
         preferred_mode_size(app, next_mode, &tw, &th);
     }
-    fari_geom target = fari_morph_target_geometry(app->geom, next_mode, tw, th, app->output_w, app->output_h);
+    fari_geom target = {0};
+    if ((old_mode == FARI_MODE_PLAYBACK && next_mode == FARI_MODE_NOWPLAYING) ||
+        (old_mode == FARI_MODE_NOWPLAYING && next_mode == FARI_MODE_PLAYBACK)) {
+        target = fari_drawer_toggle_geometry(app->geom, next_mode, tw, th, app->output_w, app->output_h,
+                                             &app->drawer_shifted, &app->drawer_saved_top);
+    } else {
+        app->drawer_shifted = false;
+        target = fari_morph_target_geometry(app->geom, next_mode, tw, th, app->output_w, app->output_h);
+    }
     fari_morph_start(&app->morph, app->geom, target, mono_ms(), app->theme.reduced_motion);
     if (!app->morph.active) {
         app->geom = target;
@@ -1535,17 +1542,36 @@ static void refresh_mpv_state(player_app *app) {
     if (app->mpv_lib.get_property(app->mpv, "eof-reached", MPV_FORMAT_FLAG, &eof) == 0) {
         app->eof_reached = eof != 0;
     }
+    int seeking = 0;
+    if (app->mpv_lib.get_property(app->mpv, "seeking", MPV_FORMAT_FLAG, &seeking) == 0) {
+        app->mpv_seeking = seeking != 0;
+    }
     double pos = 0.0;
-    if (app->mpv_lib.get_property(app->mpv, "time-pos", MPV_FORMAT_DOUBLE, &pos) == 0) {
+    bool got_pos = (app->mpv_lib.get_property(app->mpv, "time-pos", MPV_FORMAT_DOUBLE, &pos) == 0);
+    double now = mono_now();
+    if (app->seek_pending) {
+        double buffered = pcm_stream_buffered_seconds(&app->stream);
+        bool eof_settle = app->eof_reached && (buffered <= 0.0 || app->seek_target >= buffered - 0.5);
+        bool close_to_target = got_pos && fabs(pos - app->seek_target) <= 0.5;
+        bool timed_out = (now - app->seek_sent_mono) >= 0.35;
+        if (!app->mpv_seeking && (eof_settle || close_to_target || timed_out)) {
+            app->seek_pending = false;
+            if (got_pos) {
+                app->time_pos = pos;
+                app->time_pos_anchor = pos;
+                app->time_pos_anchor_mono = now;
+            }
+        }
+    } else if (got_pos) {
         if (fabs(pos - app->time_pos) > 1e-4 || app->time_pos_anchor_mono <= 0.0) {
             app->time_pos_anchor = pos;
-            app->time_pos_anchor_mono = mono_now();
+            app->time_pos_anchor_mono = now;
         }
         app->time_pos = pos;
     }
-    if (app->paused || app->eof_reached) {
+    if (!app->seek_pending && (app->paused || app->eof_reached || app->mpv_seeking)) {
         app->time_pos_anchor = app->time_pos;
-        app->time_pos_anchor_mono = mono_now();
+        app->time_pos_anchor_mono = now;
     }
     double sp = 1.0;
     if (app->mpv_lib.get_property(app->mpv, "speed", MPV_FORMAT_DOUBLE, &sp) == 0) {
@@ -1553,9 +1579,24 @@ static void refresh_mpv_state(player_app *app) {
     }
 }
 
-/* Smooth playhead between libmpv's quantized time-pos updates (~80-120 ms on PipeWire). */
+/* Smooth playhead between libmpv's quantized time-pos updates (~80-120 ms on PipeWire).
+ * Never extrapolates while a seek is in flight or playback is paused. */
 static double effective_playhead(player_app *app) {
-    if (!app->has_audio || app->paused || app->eof_reached || app->time_pos_anchor_mono <= 0.0) {
+    if (!app->has_audio) {
+        return 0.0;
+    }
+    double buffered = pcm_stream_buffered_seconds(&app->stream);
+    if (app->seek_pending) {
+        double est = app->seek_target;
+        if (est < 0.0) {
+            est = 0.0;
+        }
+        if (buffered > 0.0 && est > buffered) {
+            est = buffered;
+        }
+        return est;
+    }
+    if (app->mpv_seeking || app->paused || app->eof_reached || app->time_pos_anchor_mono <= 0.0) {
         return app->time_pos;
     }
     double dt = mono_now() - app->time_pos_anchor_mono;
@@ -1565,7 +1606,6 @@ static double effective_playhead(player_app *app) {
         dt = 0.14;
     }
     double est = app->time_pos_anchor + dt * app->speed;
-    double buffered = pcm_stream_buffered_seconds(&app->stream);
     if (buffered > 0.0 && est > buffered) {
         est = buffered;
     }
@@ -1594,12 +1634,25 @@ static void apply_seek_abs(player_app *app, double target_secs) {
     } else if (target_secs > buffered) {
         target_secs = buffered;
     }
+    double now = mono_now();
+    app->seek_pending = true;
+    app->seek_target = target_secs;
+    app->seek_sent_mono = now;
+    app->time_pos_anchor = target_secs;
+    app->time_pos_anchor_mono = now;
     char pos_str[64];
     snprintf(pos_str, sizeof pos_str, "%.3f", target_secs);
-    const char *cmd[] = {"seek", pos_str, "absolute", NULL};
+    const char *cmd[] = {"seek", pos_str, "absolute+exact", NULL};
     app->mpv_lib.command(app->mpv, cmd);
-    refresh_mpv_state(app);
     app->needs_redraw = true;
+}
+
+static void apply_seek_rel(player_app *app, double delta_secs) {
+    if (!app->has_audio) {
+        return;
+    }
+    double base = app->seek_pending ? app->seek_target : effective_playhead(app);
+    apply_seek_abs(app, base + delta_secs);
 }
 
 static void apply_portal_appearance(player_app *app, const ush_portal_appearance *pa) {
@@ -1649,6 +1702,7 @@ static void reset_overlay_defaults(player_app *app) {
     app->saved_customize_h = 0U;
     app->saved_playback_w = 0U;
     app->saved_playback_h = 0U;
+    app->drawer_shifted = false;
 
     if (app->surface != NULL) {
         refresh_output_metrics(app);
@@ -2543,6 +2597,8 @@ static void handle_open_or_customize_ipc(player_app *app, const char *req, fari_
     app->needs_redraw = true;
 }
 
+static void spoken_lit_range(player_app *app, size_t *out_a, size_t *out_b);
+
 static void handle_ipc_client(player_app *app, int fd) {
     char req[4096] = "";
     ssize_t n = read(fd, req, sizeof req - 1U);
@@ -2590,7 +2646,7 @@ static void handle_ipc_client(player_app *app, int fd) {
     } else if (strcmp(verb, "seek") == 0 && has_arg) {
         double val = strtod(arg, NULL);
         if (arg[0] == '+' || arg[0] == '-') {
-            apply_seek_abs(app, app->time_pos + val);
+            apply_seek_rel(app, val);
         } else {
             apply_seek_abs(app, val);
         }
@@ -2705,6 +2761,10 @@ static void handle_ipc_client(player_app *app, int fd) {
     escape_json_str(raw_title, esc_title, sizeof esc_title);
     escape_json_str(app->spoken.title, esc_spoken_title, sizeof esc_spoken_title);
     escape_json_str(app->output_name, esc_output, sizeof esc_output);
+    size_t lit_a = 0U;
+    size_t lit_b = 0U;
+    spoken_lit_range(app, &lit_a, &lit_b);
+    double playhead = effective_playhead(app);
     char resp[3584];
     int m = snprintf(resp, sizeof resp,
                      "{\"ok\": true, \"mode\": \"%s\", \"skin\": \"%s\", \"picker_open\": %s, "
@@ -2718,6 +2778,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"surface_left\": %d, \"surface_top\": %d, \"surface_w\": %u, \"surface_h\": %u, "
                      "\"last_frame_ms\": %.3f, \"frames_drawn\": %llu, "
                      "\"title\": \"%s\", \"spoken_title\": \"%s\", \"spoken_chars\": %zu, "
+                     "\"lit_start\": %zu, \"lit_end\": %zu, \"playhead\": %.3f, "
                      "\"compose_len\": %zu, \"time_pos\": %.3f, \"duration\": %.3f, "
                      "\"buffered_seconds\": %.3f, \"paused\": %s, \"speed\": %.3f, \"eof_reached\": %s, "
                      "\"seekable_ranges\": [{\"start\": 0.0, \"end\": %.3f}]}\n",
@@ -2729,9 +2790,9 @@ static void handle_ipc_client(player_app *app, int fd) {
                      app->theme.dark_theme ? "true" : "false", scale_num, tpw, tph, app->geom.margin_left,
                      app->geom.margin_top, app->geom.width, app->geom.height, esc_output, app->surface_left,
                      app->surface_top, app->surface_w, app->surface_h, app->last_frame_ms,
-                     (unsigned long long)cstats.frames_drawn, esc_title, esc_spoken_title, app->spoken.len,
-                     compose_len, app->time_pos, buffered, buffered, app->paused ? "true" : "false", app->speed,
-                     app->eof_reached ? "true" : "false", buffered);
+                     (unsigned long long)cstats.frames_drawn, esc_title, esc_spoken_title, app->spoken.len, lit_a,
+                     lit_b, playhead, compose_len, app->time_pos, buffered, buffered, app->paused ? "true" : "false",
+                     app->speed, app->eof_reached ? "true" : "false", buffered);
     if (m > 0) {
         (void)write(fd, resp, (size_t)m);
     }
@@ -3123,6 +3184,23 @@ static fari_hit_result hit_test_app(const player_app *app, float w, float h, flo
 
 /* --- Pointer & keyboard callbacks --- */
 
+static bool try_retarget_on_drag_release(player_app *app);
+
+static void end_drag_safety(player_app *app) {
+    if (app->active_action != ACTION_DRAG_SURFACE && app->active_action != ACTION_PENDING_CLICK_OR_DRAG) {
+        return;
+    }
+    bool was_dragging = (app->active_action == ACTION_DRAG_SURFACE);
+    app->active_action = ACTION_NONE;
+    app->pending_click_hit = (fari_hit_result){.kind = FARI_HIT_NONE, .item_index = -1};
+    app->drag_dirty = false;
+    app->left_button_held = false;
+    if (was_dragging) {
+        persist_ui_state(app);
+    }
+    update_cursor_shape(app, USH_LAYER_CURSOR_DEFAULT);
+}
+
 static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *ev) {
     player_app *app = user_data;
     if (ev->kind == USH_LAYER_POINTER_ENTER) {
@@ -3130,11 +3208,10 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
         app->pointer_x = ev->x;
         app->pointer_y = ev->y;
         app->has_last_cursor = false;
-        if (app->active_action == ACTION_DRAG_SURFACE && app->drag_reanchor_on_enter) {
-            app->grab_local_x = ev->x;
-            app->grab_local_y = ev->y;
-            app->drag_reanchor_on_enter = false;
-            update_cursor_shape(app, USH_LAYER_CURSOR_GRABBING);
+        /* During an active implicit pointer grab on a single surface, enter does not fire;
+         * seeing enter while a drag is marked active means the grab already ended. */
+        if (app->active_action == ACTION_DRAG_SURFACE || app->active_action == ACTION_PENDING_CLICK_OR_DRAG) {
+            end_drag_safety(app);
         }
     } else if (ev->kind == USH_LAYER_POINTER_LEAVE) {
         app->hover_hit = (fari_hit_result){.kind = FARI_HIT_NONE, .item_index = -1};
@@ -3170,6 +3247,9 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             }
         } else if ((app->mode == FARI_MODE_PLAYBACK && !playback_showing_job_status(app)) ||
                    app->mode == FARI_MODE_NOWPLAYING) {
+            if (ev->axis != 0U) {
+                return;
+            }
             bool over_speed = fari_rect_contains(player_speed_rect(app), px, py);
             bool over_body = false;
             if (app->mode == FARI_MODE_NOWPLAYING) {
@@ -3181,7 +3261,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 if (over_speed) {
                     apply_speed(app, fari_speed_step(app->speed, steps), true);
                 } else if (app->has_audio) {
-                    apply_seek_abs(app, app->time_pos + (double)steps * 2.0);
+                    apply_seek_rel(app, (double)steps * 2.0);
                 }
             }
         }
@@ -3222,6 +3302,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             };
             app->geom = fari_clamp_geometry(app->mode, req, app->output_w, app->output_h);
             app->morph.active = false;
+            app->drawer_shifted = false;
             if (app->picker_open) {
                 picker_rebuild(app, false);
             }
@@ -3263,8 +3344,17 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
         return;
     }
 
+    if (ev->kind == USH_LAYER_POINTER_BUTTON && ev->pressed && ev->button != BTN_LEFT &&
+        (app->active_action == ACTION_DRAG_SURFACE || app->active_action == ACTION_PENDING_CLICK_OR_DRAG)) {
+        end_drag_safety(app);
+        return;
+    }
+
     if (ev->kind == USH_LAYER_POINTER_BUTTON && ev->button == BTN_LEFT) {
         if (!ev->pressed) {
+            app->left_button_held = false;
+            app->pointer_x = ev->x;
+            app->pointer_y = ev->y;
             pointer_action prev_act = app->active_action;
             fari_hit_result pending_hit = app->pending_click_hit;
             app->active_action = ACTION_NONE;
@@ -3290,8 +3380,11 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                         compose_fit_height(app, true);
                     }
                 }
-                if (prev_act == ACTION_DRAG_SURFACE || prev_act == ACTION_RESIZE_RIGHT ||
-                    prev_act == ACTION_RESIZE_BOTTOM || prev_act == ACTION_RESIZE_CORNER) {
+                if (prev_act == ACTION_DRAG_SURFACE) {
+                    (void)try_retarget_on_drag_release(app);
+                    persist_ui_state(app);
+                } else if (prev_act == ACTION_RESIZE_RIGHT || prev_act == ACTION_RESIZE_BOTTOM ||
+                           prev_act == ACTION_RESIZE_CORNER) {
                     persist_ui_state(app);
                 }
             }
@@ -3302,6 +3395,12 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             }
             return;
         }
+
+        if (app->active_action == ACTION_DRAG_SURFACE || app->active_action == ACTION_PENDING_CLICK_OR_DRAG) {
+            end_drag_safety(app);
+            return;
+        }
+        app->left_button_held = true;
 
         fari_hit_result hit = hit_test_app(app, w, h, px, py);
         if (app->picker_open && hit.kind != FARI_HIT_ROUTE_ITEM && hit.kind != FARI_HIT_ROUTE_PICKER &&
@@ -3403,10 +3502,10 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             apply_speed(app, fari_speed_cycle(app->speed), true);
             break;
         case FARI_HIT_SEEK_BACK:
-            apply_seek_abs(app, app->time_pos - 5.0);
+            apply_seek_rel(app, -5.0);
             break;
         case FARI_HIT_SEEK_FWD:
-            apply_seek_abs(app, app->time_pos + 5.0);
+            apply_seek_rel(app, 5.0);
             break;
         case FARI_HIT_BTN_REPLAY:
             apply_replay(app);
@@ -3536,9 +3635,9 @@ static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
         if (ev->key == USH_KEY_SPACE) {
             apply_toggle_pause(app);
         } else if (ev->key == USH_KEY_LEFT && app->has_audio) {
-            apply_seek_abs(app, app->time_pos - 5.0);
+            apply_seek_rel(app, -5.0);
         } else if (ev->key == USH_KEY_RIGHT && app->has_audio) {
-            apply_seek_abs(app, app->time_pos + 5.0);
+            apply_seek_rel(app, 5.0);
         } else if (ev->utf8_len == 1U && ev->utf8[0] == '[') {
             apply_speed(app, fari_speed_step(app->speed, -1), true);
         } else if (ev->utf8_len == 1U && ev->utf8[0] == ']') {
@@ -5204,8 +5303,28 @@ static float draw_spoken_segment(const player_app *app, draw_ctx *d, float x, fl
     return sw;
 }
 
-/* The sentence being heard: aligns sentences in the active passage to silent pauses in its
- * 20 ms peak envelope (with voiced-time fallback) and caches boundaries once passage audio finishes. */
+static double spoken_empirical_chars_per_sec(const spoken_text *sp, size_t up_to) {
+    size_t total_chars = 0U;
+    double total_secs = 0.0;
+    for (size_t i = 0U; i < up_to && i + 1U < sp->count; ++i) {
+        double dur = sp->chunks[i + 1U].start - sp->chunks[i].start;
+        if (dur > 0.25 && sp->chunks[i].len > 0U) {
+            total_chars += sp->chunks[i].len;
+            total_secs += dur;
+        }
+    }
+    if (total_secs >= 1.0 && total_chars > 0U) {
+        double rate = (double)total_chars / total_secs;
+        if (rate >= 6.0 && rate <= 30.0) {
+            return rate;
+        }
+    }
+    return 15.0;
+}
+
+/* The sentence being heard: a pure function of the audible position and audio envelope.
+ * Completed passages cache gap-aligned boundaries; streaming passages use an estimated span
+ * until their full audio arrives so incoming frames never shift earlier highlights backward. */
 static void spoken_lit_range(player_app *app, size_t *out_a, size_t *out_b) {
     spoken_text *sp = &app->spoken;
     double playhead = effective_playhead(app);
@@ -5225,22 +5344,32 @@ static void spoken_lit_range(player_app *app, size_t *out_a, size_t *out_b) {
     bool stream_done = app->has_audio && pcm_stream_is_complete(&app->stream);
     bool complete = has_next ? (buffered + 1e-4 >= end) : stream_done;
 
+    if (ch->aligned_final && fabs(end - ch->aligned_end) > 0.01) {
+        ch->aligned_final = false;
+    }
+
     if (!ch->aligned_final) {
         double bin_s = 0.02;
         (void)pcm_stream_copy_peaks_range(&app->stream, 0U, NULL, 0U, &bin_s);
         size_t start_bin = (ch->start > 0.0 && bin_s > 0.0) ? (size_t)floor(ch->start / bin_s) : 0U;
         size_t total_peaks = app->has_audio ? pcm_stream_peak_count(&app->stream) : 0U;
         size_t end_bin = (end > ch->start && bin_s > 0.0) ? (size_t)ceil(end / bin_s) : start_bin;
-        if (end_bin > total_peaks) {
-            end_bin = total_peaks;
-        }
-        size_t avail_bins = (end_bin > start_bin) ? (end_bin - start_bin) : 0U;
-        if (ch->sentences == NULL || complete || avail_bins >= ch->aligned_bins + 5U) {
-            float *peaks = (avail_bins > 0U) ? malloc(avail_bins * sizeof *peaks) : NULL;
+        bool peaks_cover_end = (end_bin <= total_peaks);
+        size_t clamped_end_bin = peaks_cover_end ? end_bin : total_peaks;
+        size_t avail_bins = (clamped_end_bin > start_bin) ? (clamped_end_bin - start_bin) : 0U;
+        double span = end - ch->start;
+        bool partial_tail = !complete && !has_next;
+        double est_span = (double)ch->len / spoken_empirical_chars_per_sec(sp, cur);
+        bool use_estimated_span = partial_tail && (est_span > span + 0.5);
+        double align_span = use_estimated_span ? est_span : span;
+
+        if (ch->sentences == NULL || complete || fabs(align_span - (ch->aligned_end - ch->start)) > 0.2 ||
+            (!use_estimated_span && avail_bins >= ch->aligned_bins + 5U)) {
+            float *peaks = (!use_estimated_span && avail_bins > 0U) ? malloc(avail_bins * sizeof *peaks) : NULL;
             size_t got = (peaks != NULL) ? pcm_stream_copy_peaks_range(&app->stream, start_bin, peaks, avail_bins, &bin_s)
                                          : 0U;
             fari_sentence_timing tmp[FARI_MAX_SENTENCES_PER_CHUNK];
-            size_t n = fari_align_passage_sentences(sp->buf + ch->off, ch->len, ch->start, end - ch->start, peaks, got,
+            size_t n = fari_align_passage_sentences(sp->buf + ch->off, ch->len, ch->start, align_span, peaks, got,
                                                     bin_s, tmp, (size_t)FARI_MAX_SENTENCES_PER_CHUNK, NULL);
             free(peaks);
             if (n > 0U) {
@@ -5250,7 +5379,8 @@ static void spoken_lit_range(player_app *app, size_t *out_a, size_t *out_b) {
                     ch->sentences = copy;
                     ch->sentence_count = n;
                     ch->aligned_bins = got;
-                    ch->aligned_final = complete;
+                    ch->aligned_end = ch->start + align_span;
+                    ch->aligned_final = complete && peaks_cover_end && (span <= 0.0 || got > 0U);
                 }
             }
         }
@@ -5995,6 +6125,8 @@ static void hide_overlay_surface(player_app *app) {
     app->picker_layout = (fari_picker_layout){0};
     app->active_action = ACTION_NONE;
     app->drag_dirty = false;
+    app->left_button_held = false;
+    app->drawer_shifted = false;
     app->hover_hit = (fari_hit_result){.kind = FARI_HIT_NONE, .item_index = -1};
     app->has_last_cursor = false;
     app->pointer_enter_serial = 0U;
@@ -6091,7 +6223,7 @@ static bool retarget_overlay_output(player_app *app, const fari_output_rect *dst
     app->surface_w = sw;
     app->surface_h = sh;
     app->drawn_scale = 0U;
-    app->drag_reanchor_on_enter = true;
+    app->drawer_shifted = false;
 
     const fari_output_state *saved = fari_ui_state_find(&app->state_store, dst->name);
     if (saved != NULL) {
@@ -6110,6 +6242,49 @@ static bool retarget_overlay_output(player_app *app, const fari_output_rect *dst
     return true;
 }
 
+static bool try_retarget_on_drag_release(player_app *app) {
+    if (app->layer == NULL || app->surface == NULL) {
+        return false;
+    }
+    refresh_output_metrics(app);
+    size_t n_out = ush_layer_output_count(app->layer);
+    if (n_out < 2U) {
+        return false;
+    }
+    fari_output_rect outputs[FARI_MAX_SAVED_OUTPUTS];
+    size_t cap = (n_out < (size_t)FARI_MAX_SAVED_OUTPUTS) ? n_out : (size_t)FARI_MAX_SAVED_OUTPUTS;
+    size_t got = 0U;
+    size_t cur_idx = cap;
+    for (size_t i = 0U; i < cap; ++i) {
+        ush_layer_output_info oi = {0};
+        if (ush_layer_output_info_at(app->layer, i, &oi) && oi.logical_w > 0U && oi.logical_h > 0U) {
+            outputs[got] = (fari_output_rect){
+                .x = oi.logical_x,
+                .y = oi.logical_y,
+                .w = oi.logical_w,
+                .h = oi.logical_h,
+            };
+            snprintf(outputs[got].name, sizeof outputs[got].name, "%s", oi.name);
+            if (strcmp(oi.name, app->output_name) == 0) {
+                cur_idx = got;
+            }
+            ++got;
+        }
+    }
+    if (cur_idx >= got || got < 2U) {
+        return false;
+    }
+    int32_t dx = (int32_t)llround(app->pointer_x - app->grab_local_x);
+    int32_t dy = (int32_t)llround(app->pointer_y - app->grab_local_y);
+    fari_drag_transfer tr = fari_drag_check_output_transfer(
+        outputs, got, cur_idx, app->mode, app->geom, dx, dy, app->pointer_x - app->card_ox,
+        app->pointer_y - app->card_oy);
+    if (!tr.switched) {
+        return false;
+    }
+    return retarget_overlay_output(app, &outputs[tr.target_index], tr.new_geom);
+}
+
 static void apply_drag_move(player_app *app) {
     if (app->surface == NULL || !ush_layer_surface_is_configured(app->surface)) {
         return;
@@ -6122,38 +6297,7 @@ static void apply_drag_move(player_app *app) {
     int32_t dx = (int32_t)llround(app->pointer_x - app->grab_local_x);
     int32_t dy = (int32_t)llround(app->pointer_y - app->grab_local_y);
     if (dx != 0 || dy != 0) {
-        size_t n_out = ush_layer_output_count(app->layer);
-        if (n_out >= 2U) {
-            fari_output_rect outputs[FARI_MAX_SAVED_OUTPUTS];
-            size_t cap = (n_out < (size_t)FARI_MAX_SAVED_OUTPUTS) ? n_out : (size_t)FARI_MAX_SAVED_OUTPUTS;
-            size_t got = 0U;
-            size_t cur_idx = cap;
-            for (size_t i = 0U; i < cap; ++i) {
-                ush_layer_output_info oi = {0};
-                if (ush_layer_output_info_at(app->layer, i, &oi) && oi.logical_w > 0U && oi.logical_h > 0U) {
-                    outputs[got] = (fari_output_rect){
-                        .x = oi.logical_x,
-                        .y = oi.logical_y,
-                        .w = oi.logical_w,
-                        .h = oi.logical_h,
-                    };
-                    snprintf(outputs[got].name, sizeof outputs[got].name, "%s", oi.name);
-                    if (strcmp(oi.name, app->output_name) == 0) {
-                        cur_idx = got;
-                    }
-                    ++got;
-                }
-            }
-            if (cur_idx < got && got >= 2U) {
-                fari_drag_transfer tr = fari_drag_check_output_transfer(
-                    outputs, got, cur_idx, app->mode, app->geom, dx, dy, app->pointer_x - app->card_ox,
-                    app->pointer_y - app->card_oy);
-                if (tr.switched && retarget_overlay_output(app, &outputs[tr.target_index], tr.new_geom)) {
-                    app->drag_dirty = false;
-                    return;
-                }
-            }
-        }
+        /* Keep the grabbed surface alive until button release so the implicit pointer grab stays intact. */
         fari_geom next = app->geom;
         next.margin_left += dx;
         next.margin_top += dy;
@@ -6161,6 +6305,7 @@ static void apply_drag_move(player_app *app) {
         if (next.margin_left != app->geom.margin_left || next.margin_top != app->geom.margin_top) {
             app->geom.margin_left = next.margin_left;
             app->geom.margin_top = next.margin_top;
+            app->drawer_shifted = false;
             int32_t sleft = 0;
             int32_t stop = 0;
             uint32_t sw = 0U;
@@ -6170,15 +6315,8 @@ static void apply_drag_move(player_app *app) {
             app->surface_top = stop;
             app->surface_w = sw;
             app->surface_h = sh;
-            ush_layer_margins m = {
-                .top = stop,
-                .left = sleft,
-                .right = 0,
-                .bottom = 0,
-            };
             (void)ush_layer_surface_request_frame(app->surface);
-            (void)ush_layer_surface_set_margin(app->surface, m);
-            (void)ush_layer_surface_commit(app->surface);
+            (void)ush_layer_surface_request_geometry(app->surface, sleft, stop, sw, sh);
             (void)ush_layer_flush(app->layer);
             ush_layer_surface_clear_dirty(app->surface);
         }
@@ -6190,6 +6328,9 @@ static bool surface_needs_geometry_sync(player_app *app) {
     if (app->surface == NULL || !ush_layer_surface_is_configured(app->surface)) {
         return false;
     }
+    if (ush_layer_surface_geometry_pending(app->surface)) {
+        return false;
+    }
     if (app->active_action == ACTION_NONE) {
         uint32_t prev_ow = app->output_w;
         uint32_t prev_oh = app->output_h;
@@ -6199,15 +6340,14 @@ static bool surface_needs_geometry_sync(player_app *app) {
             restore_ui_state_for_output(app);
             apply_surface_geometry(app, true);
             app->needs_redraw = true;
-            return true;
+            return !ush_layer_surface_geometry_pending(app->surface);
         }
     }
     uint32_t scale = ush_layer_surface_scale_num(app->surface);
-    uint32_t srv_w = 0U;
-    uint32_t srv_h = 0U;
-    ush_layer_surface_logical_size(app->surface, &srv_w, &srv_h);
-    uint32_t log_w = (srv_w > 0U) ? srv_w : app->geom.width;
-    uint32_t log_h = (srv_h > 0U) ? srv_h : app->geom.height;
+    ush_layer_geometry applied = {0};
+    (void)ush_layer_surface_applied_geometry(app->surface, &applied);
+    uint32_t log_w = (applied.width > 0U) ? applied.width : app->geom.width;
+    uint32_t log_h = (applied.height > 0U) ? applied.height : app->geom.height;
     return app->cpu_target == NULL || ush_layer_cpu_target_is_shed(app->cpu_target) || scale != app->drawn_scale ||
            log_w != app->drawn_w || log_h != app->drawn_h;
 }
@@ -6246,7 +6386,7 @@ static bool playback_visual_changed(player_app *app) {
     if (app->paused != app->last_drawn_paused || peaks != app->last_drawn_peaks) {
         return true;
     }
-    if (!app->paused && fabs(app->time_pos - app->last_drawn_time_pos) >= 0.04) {
+    if (fabs(effective_playhead(app) - app->last_drawn_time_pos) >= 0.04) {
         return true;
     }
     return false;
@@ -6256,19 +6396,31 @@ static void draw_overlay_frame(player_app *app) {
     if (app->surface == NULL || !ush_layer_surface_is_configured(app->surface)) {
         return;
     }
+    if (ush_layer_surface_geometry_pending(app->surface)) {
+        return;
+    }
 
-    if (app->has_audio && !app->paused && !app->eof_reached) {
+    if (app->has_audio && (app->seek_pending || app->mpv_seeking || (!app->paused && !app->eof_reached))) {
         refresh_mpv_state(app);
     }
 
-    /* Advance eased morph animation with strict per-frame viewport clamping. */
-    if (app->morph.active) {
+    ush_layer_geometry applied = {0};
+    (void)ush_layer_surface_applied_geometry(app->surface, &applied);
+
+    /* Advance eased morph only once the previously configured morph frame has been presented. */
+    bool awaiting_morph_present = (applied.width != app->drawn_w || applied.height != app->drawn_h);
+    if (app->morph.active && !awaiting_morph_present) {
         refresh_output_metrics(app);
         fari_geom sampled = fari_morph_sample(&app->morph, app->mode, mono_ms(), app->output_w, app->output_h);
         if (sampled.margin_left != app->geom.margin_left || sampled.margin_top != app->geom.margin_top ||
             sampled.width != app->geom.width || sampled.height != app->geom.height) {
             app->geom = sampled;
             apply_surface_geometry(app, true);
+            if (ush_layer_surface_geometry_pending(app->surface)) {
+                app->needs_redraw = true;
+                return;
+            }
+            (void)ush_layer_surface_applied_geometry(app->surface, &applied);
         }
         app->needs_redraw = true;
     }
@@ -6279,15 +6431,8 @@ static void draw_overlay_frame(player_app *app) {
     }
 
     uint32_t scale = ush_layer_surface_scale_num(app->surface);
-    uint32_t log_w = (app->surface_w > 0U) ? app->surface_w : app->geom.width;
-    uint32_t log_h = (app->surface_h > 0U) ? app->surface_h : app->geom.height;
-    uint32_t srv_w = 0U;
-    uint32_t srv_h = 0U;
-    ush_layer_surface_logical_size(app->surface, &srv_w, &srv_h);
-    if (srv_w > 0U && srv_h > 0U) {
-        log_w = srv_w;
-        log_h = srv_h;
-    }
+    uint32_t log_w = (applied.width > 0U) ? applied.width : app->geom.width;
+    uint32_t log_h = (applied.height > 0U) ? applied.height : app->geom.height;
 
     uint32_t target_pw_u = ush_layer_scale_pixels(log_w, scale);
     uint32_t target_ph_u = ush_layer_scale_pixels(log_h, scale);
@@ -6314,18 +6459,34 @@ static void draw_overlay_frame(player_app *app) {
     }
     app->text_scale = snapped_ts;
 
+    /* Derive the card origin and dimensions for the applied geometry so content never pairs with a stale size. */
+    float draw_ox = (float)(app->geom.margin_left - applied.margins.left);
+    float draw_oy = (float)(app->geom.margin_top - applied.margins.top);
+    float w = (float)app->geom.width;
+    float h = (float)app->geom.height;
+    if (draw_ox < 0.0f) {
+        draw_ox = 0.0f;
+    }
+    if (draw_oy < 0.0f) {
+        draw_oy = 0.0f;
+    }
+    if (draw_ox + w > (float)log_w) {
+        w = fmaxf(1.0f, (float)log_w - draw_ox);
+    }
+    if (draw_oy + h > (float)log_h) {
+        h = fmaxf(1.0f, (float)log_h - draw_oy);
+    }
+
     uint64_t draw_start_ns = mono_ns();
 
     draw_ctx d = {
         .scale_x = scale_x,
         .scale_y = scale_y,
         .text_scale = snapped_ts,
-        .ox = app->card_ox,
-        .oy = app->card_oy,
+        .ox = draw_ox,
+        .oy = draw_oy,
         .g = app_measure_core(app),
     };
-    float w = (float)app->geom.width;
-    float h = (float)app->geom.height;
     bool is_pill = (app->mode == FARI_MODE_PLAYBACK);
     float rad = effective_card_radius(app, h, is_pill);
 
@@ -6422,7 +6583,7 @@ static void draw_overlay_frame(player_app *app) {
     }
     ush_layer_surface_clear_dirty(app->surface);
     app->needs_redraw = !presented;
-    app->last_drawn_time_pos = app->time_pos;
+    app->last_drawn_time_pos = effective_playhead(app);
     app->last_drawn_paused = app->paused;
     app->last_drawn_peaks = app->has_audio ? pcm_stream_peak_count(&app->stream) : 0U;
 }
@@ -6544,6 +6705,10 @@ static void teardown_playback_pipeline(player_app *app) {
         app->has_audio = false;
         app->paused = false;
         app->eof_reached = false;
+        app->mpv_seeking = false;
+        app->seek_pending = false;
+        app->seek_target = 0.0;
+        app->seek_sent_mono = 0.0;
         app->time_pos = 0.0;
         app->time_pos_anchor = 0.0;
         app->time_pos_anchor_mono = 0.0;
@@ -6647,6 +6812,7 @@ static bool init_playback_from_fd(player_app *app, int fd, bool close_fd) {
     (void)app->mpv_lib.observe_property(app->mpv, 1U, "eof-reached", MPV_FORMAT_FLAG);
     (void)app->mpv_lib.observe_property(app->mpv, 2U, "pause", MPV_FORMAT_FLAG);
     (void)app->mpv_lib.observe_property(app->mpv, 3U, "speed", MPV_FORMAT_DOUBLE);
+    (void)app->mpv_lib.observe_property(app->mpv, 4U, "seeking", MPV_FORMAT_FLAG);
 
     const char *load_cmd[] = {"loadfile", "faripcm://live", NULL};
     app->mpv_lib.command(app->mpv, load_cmd);
@@ -6961,15 +7127,18 @@ int main(int argc, char **argv) {
         }
 
         bool frame_busy = (app.surface != NULL && ush_layer_surface_frame_pending(app.surface));
+        bool geom_pending = (app.surface != NULL && ush_layer_surface_geometry_pending(app.surface));
         bool animating = overlay_is_animating(&app);
         bool want_draw =
-            app.mapped && (app.needs_redraw || animating || surface_needs_geometry_sync(&app) ||
-                           playback_visual_changed(&app));
+            app.mapped && !geom_pending &&
+            (app.needs_redraw || animating || surface_needs_geometry_sync(&app) || playback_visual_changed(&app));
 
         int timeout_ms = -1;
         if (app.mapped) {
             if ((want_draw || app.drag_dirty) && !frame_busy) {
                 timeout_ms = 0;
+            } else if (geom_pending) {
+                timeout_ms = 100;
             } else if (frame_busy) {
                 /* Wait on the compositor's wl_surface frame callback; 250 ms guards against occlusion stalls. */
                 timeout_ms = 250;
@@ -7067,22 +7236,24 @@ int main(int argc, char **argv) {
         }
 
         frame_busy = (app.surface != NULL && ush_layer_surface_frame_pending(app.surface));
+        geom_pending = (app.surface != NULL && ush_layer_surface_geometry_pending(app.surface));
         if (frame_busy) {
             uint64_t now_f = mono_ms();
-            if (app.morph.active && now_f >= app.morph.start_ms + (uint64_t)app.morph.duration_ms) {
+            if (!geom_pending && app.morph.active && now_f >= app.morph.start_ms + (uint64_t)app.morph.duration_ms) {
                 refresh_output_metrics(&app);
                 app.geom = fari_morph_sample(&app.morph, app.mode, now_f, app.output_w, app.output_h);
                 apply_surface_geometry(&app, true);
+                geom_pending = ush_layer_surface_geometry_pending(app.surface);
                 app.needs_redraw = true;
             }
-            if (app.needs_redraw && app.frame_req_ms > 0U && now_f >= app.frame_req_ms + 200U) {
+            if (app.needs_redraw && !geom_pending && app.frame_req_ms > 0U && now_f >= app.frame_req_ms + 200U) {
                 /* Compositor throttled frame callbacks (e.g. DPMS off / occluded); allow explicit redraws to commit. */
                 ush_layer_surface_cancel_frame(app.surface);
                 app.frame_req_ms = 0U;
                 frame_busy = false;
             }
         }
-        if (app.layer != NULL && app.mapped && !frame_busy &&
+        if (app.layer != NULL && app.mapped && !frame_busy && !geom_pending &&
             (app.needs_redraw || overlay_is_animating(&app) || surface_needs_geometry_sync(&app) ||
              playback_visual_changed(&app))) {
             draw_overlay_frame(&app);

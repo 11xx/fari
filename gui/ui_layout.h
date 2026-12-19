@@ -345,6 +345,11 @@ fari_geom fari_clamp_geometry(fari_ui_mode mode, fari_geom geom, uint32_t output
 fari_geom fari_default_geometry(fari_ui_mode mode, uint32_t output_w, uint32_t output_h);
 fari_geom fari_morph_target_geometry(fari_geom current, fari_ui_mode target_mode, uint32_t target_w, uint32_t target_h,
                                      uint32_t output_w, uint32_t output_h);
+/* Toggles between playback pill and expanded drawer keeping the top edge (title row) fixed.
+ * Shifts up by the minimum needed when opening near the bottom edge, and restores on collapse. */
+fari_geom fari_drawer_toggle_geometry(fari_geom current, fari_ui_mode target_mode, uint32_t target_w,
+                                      uint32_t target_h, uint32_t output_w, uint32_t output_h, bool *in_out_shifted,
+                                      int32_t *in_out_saved_top);
 
 /* Smooth cubic ease-out morph interpolation with per-frame viewport clamping */
 void fari_morph_start(fari_morph *m, fari_geom from, fari_geom to, uint64_t now_ms, bool reduced_motion);

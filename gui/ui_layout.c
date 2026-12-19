@@ -230,6 +230,42 @@ fari_geom fari_morph_target_geometry(fari_geom current, fari_ui_mode target_mode
     return fari_clamp_geometry(target_mode, next, output_w, output_h);
 }
 
+fari_geom fari_drawer_toggle_geometry(fari_geom current, fari_ui_mode target_mode, uint32_t target_w,
+                                      uint32_t target_h, uint32_t output_w, uint32_t output_h, bool *in_out_shifted,
+                                      int32_t *in_out_saved_top) {
+    resolve_output_dims(&output_w, &output_h);
+    fari_size_bounds b = fari_mode_bounds(target_mode, output_w, output_h);
+    uint32_t w = (target_w > 0U) ? u32_clamp(target_w, b.min_w, b.max_w) : b.default_w;
+    uint32_t h = (target_h > 0U) ? u32_clamp(target_h, b.min_h, b.max_h) : b.default_h;
+
+    int32_t center_x = current.margin_left + (int32_t)(current.width / 2U);
+    int32_t want_top = current.margin_top;
+    if (target_mode == FARI_MODE_PLAYBACK) {
+        if (in_out_shifted != NULL && *in_out_shifted && in_out_saved_top != NULL) {
+            want_top = *in_out_saved_top;
+        }
+        if (in_out_shifted != NULL) {
+            *in_out_shifted = false;
+        }
+    }
+    fari_geom next = {
+        .margin_left = center_x - (int32_t)(w / 2U),
+        .margin_top = want_top,
+        .width = w,
+        .height = h,
+    };
+    fari_geom clamped = fari_clamp_geometry(target_mode, next, output_w, output_h);
+    if (target_mode == FARI_MODE_NOWPLAYING && in_out_shifted != NULL && in_out_saved_top != NULL) {
+        if (clamped.margin_top != current.margin_top) {
+            *in_out_shifted = true;
+            *in_out_saved_top = current.margin_top;
+        } else {
+            *in_out_shifted = false;
+        }
+    }
+    return clamped;
+}
+
 void fari_morph_start(fari_morph *m, fari_geom from, fari_geom to, uint64_t now_ms, bool reduced_motion) {
     if (m == NULL) {
         return;
@@ -1417,12 +1453,12 @@ fari_drag_transfer fari_drag_check_output_transfer(const fari_output_rect *outpu
     double mid_gy = (double)cur->y + (double)prop_top + 0.5 * (double)geom.height;
 
     size_t target = count;
-    /* Prefer an output that the pointer has stepped cleanly into (2 px hysteresis avoids seam oscillation). */
+    /* Check if the pointer lies on another output (evaluated on drag release, so no seam hysteresis). */
     for (size_t i = 0U; i < count; ++i) {
         if (i == cur_idx) {
             continue;
         }
-        if (point_in_output(&outputs[i], ptr_gx, ptr_gy, 2.0)) {
+        if (point_in_output(&outputs[i], ptr_gx, ptr_gy, 0.0)) {
             target = i;
             break;
         }
