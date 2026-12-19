@@ -98,8 +98,7 @@ typedef enum fari_hit_kind {
     FARI_HIT_BTN_COMPOSE,
     FARI_HIT_BTN_RETRY,
     FARI_HIT_BTN_BACK_COMPOSE,
-    FARI_HIT_TITLE,         /* pill title: opens the expanded player */
-    FARI_HIT_BTN_COLLAPSE,  /* expanded player back to the pill */
+    FARI_HIT_TITLE,         /* pill or expanded player title: toggles expanded view */
     FARI_HIT_BTN_NEW,       /* expanded player to compose */
     /* Customize controls */
     FARI_HIT_SKIN,
@@ -233,7 +232,7 @@ typedef struct fari_nowplaying_layout {
     fari_rect title;
     fari_rect subtitle;
     fari_rect btn_new;
-    fari_rect btn_collapse;
+    fari_rect btn_play_pause;
     fari_rect btn_close;
     fari_rect body;
     fari_rect progress;
@@ -242,7 +241,6 @@ typedef struct fari_nowplaying_layout {
     fari_rect btn_speed_dec;
     fari_rect btn_speed_mid;
     fari_rect btn_speed_inc;
-    fari_rect btn_play_pause;
 } fari_nowplaying_layout;
 
 typedef struct fari_job_layout {
@@ -369,14 +367,25 @@ fari_job_layout fari_layout_job_status(const fari_skin *skin, float s, float wid
 fari_customize_layout fari_layout_customize(const fari_skin *skin, float s, float width, float height, bool has_back);
 /* Preferred playback pill size for SKIN at scale S. */
 void fari_playback_size(const fari_skin *skin, float s, uint32_t *w, uint32_t *h);
+/* Target compose card height from editor content height (logical px), clamped to [2, 7] lines plus
+ * chrome, never shrinking below manual_floor_h when > 0. */
+uint32_t fari_compose_auto_height(const fari_skin *skin, float s, float content_h_logical, float line_h_logical,
+                                  uint32_t manual_floor_h, uint32_t output_h);
+/* Pointer travel past the click-vs-drag threshold (4 logical px). */
+bool fari_drag_exceeds_threshold(double x0, double y0, double x1, double y1);
+/* Wheel step delta (+ forward/faster, - backward/slower) from Wayland axis sign (+ = down). */
+int fari_player_wheel_steps(fari_ui_mode mode, bool over_speed, bool over_body, double axis_value,
+                            int32_t axis_discrete);
 
 fari_hit_result fari_hit_test(const fari_hit_ctx *ctx, float px, float py);
 fari_cursor_hint fari_cursor_for_hit(fari_hit_kind kind, bool dragging);
 float fari_slider_value_from_x(fari_rect track, float px, float min_val, float max_val);
 double fari_speed_clamp(double speed);
+double fari_speed_snap(double speed);
 double fari_speed_step(double speed, int delta_tenths);
 /* Next preset in the 1.0, 1.25, 1.5, 2.0, 0.75 speed cycle. */
 double fari_speed_cycle(double speed);
+void fari_format_speed(double speed, char *out, size_t cap);
 
 /* Status channel NDJSON line parser */
 bool fari_status_parse_line(const char *line, fari_status_event *out);

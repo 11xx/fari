@@ -320,22 +320,28 @@ static void test_hit_testing_and_cursor_routing(void) {
         assert(q.btn_close.x + q.btn_close.w <= (float)sw);
     }
 
-    /* Expanded player: header buttons, body drag, footer controls. */
+    /* Expanded player: header play/pause aligned with pill top-right, title toggles, footer seek + speed. */
     fari_nowplaying_layout np = fari_layout_nowplaying(studio, 1.0f, 470.0f, 300.0f);
+    assert(fabsf((470.0f - np.btn_play_pause.x) - ((float)pw - pl.btn_play_pause.x)) < 0.01f);
+    assert(fabsf(np.btn_play_pause.y - pl.btn_play_pause.y) < 0.01f);
+    assert(fabsf((470.0f - np.btn_close.x) - ((float)pw - pl.btn_close.x)) < 0.01f);
+    assert(fabsf(np.btn_close.y - pl.btn_close.y) < 0.01f);
+    assert(np.btn_speed.x > np.time_label.x + np.time_label.w);
+    assert(np.time_label.x > np.progress.x + np.progress.w);
     fari_hit_ctx nctx = pctx;
     nctx.mode = FARI_MODE_NOWPLAYING;
     nctx.width = 470.0f;
     nctx.height = 300.0f;
     h = fari_hit_test(&nctx, np.btn_new.x + 5.0f, np.btn_new.y + 5.0f);
     assert(h.kind == FARI_HIT_BTN_NEW);
-    h = fari_hit_test(&nctx, np.btn_collapse.x + 5.0f, np.btn_collapse.y + 5.0f);
-    assert(h.kind == FARI_HIT_BTN_COLLAPSE);
+    h = fari_hit_test(&nctx, np.btn_play_pause.x + 5.0f, np.btn_play_pause.y + 5.0f);
+    assert(h.kind == FARI_HIT_BTN_PLAY_PAUSE);
+    h = fari_hit_test(&nctx, np.title.x + 5.0f, np.title.y + 5.0f);
+    assert(h.kind == FARI_HIT_TITLE);
     h = fari_hit_test(&nctx, np.btn_close.x + 5.0f, np.btn_close.y + 5.0f);
     assert(h.kind == FARI_HIT_BTN_CLOSE);
     h = fari_hit_test(&nctx, np.progress.x + 10.0f, np.progress.y + 6.0f);
     assert(h.kind == FARI_HIT_WAVEFORM);
-    h = fari_hit_test(&nctx, np.btn_play_pause.x + 5.0f, np.btn_play_pause.y + 5.0f);
-    assert(h.kind == FARI_HIT_BTN_PLAY_PAUSE);
     h = fari_hit_test(&nctx, np.btn_speed_mid.x + np.btn_speed_mid.w * 0.5f, np.btn_speed_mid.y + 5.0f);
     assert(h.kind == FARI_HIT_BTN_SPEED_RESET);
     h = fari_hit_test(&nctx, np.body.x + 30.0f, np.body.y + 20.0f);
@@ -343,6 +349,39 @@ static void test_hit_testing_and_cursor_routing(void) {
     assert(np.body.y > np.title.y + np.title.h && np.body.y + np.body.h < np.progress.y);
     h = fari_hit_test(&pctx, pl.btn_close.x + 5.0f, pl.btn_close.y + 5.0f);
     assert(h.kind == FARI_HIT_BTN_CLOSE);
+
+    /* Click-vs-drag threshold and expanded text wheel direction */
+    assert(!fari_drag_exceeds_threshold(10.0, 10.0, 12.0, 12.0));
+    assert(fari_drag_exceeds_threshold(10.0, 10.0, 14.1, 10.0));
+    /* Wheel down (axis_value > 0): pill seeks backward (-1), speed slows (-1), expanded body seeks forward (+1). */
+    assert(fari_player_wheel_steps(FARI_MODE_PLAYBACK, false, false, 15.0, 1) == -1);
+    assert(fari_player_wheel_steps(FARI_MODE_PLAYBACK, true, false, 15.0, 1) == -1);
+    assert(fari_player_wheel_steps(FARI_MODE_NOWPLAYING, true, false, 15.0, 1) == -1);
+    assert(fari_player_wheel_steps(FARI_MODE_NOWPLAYING, false, true, 15.0, 1) == 1);
+    assert(fari_player_wheel_steps(FARI_MODE_NOWPLAYING, false, true, -15.0, -1) == -1);
+    assert(fari_player_wheel_steps(FARI_MODE_NOWPLAYING, false, false, 15.0, 1) == -1);
+
+    /* Compose auto-grow: clamps to [2, 7] lines + chrome and respects manual resize floor. */
+    uint32_t h_empty = fari_compose_auto_height(studio, 1.0f, 0.0f, 20.0f, 0U, 1080U);
+    uint32_t h_2lines = fari_compose_auto_height(studio, 1.0f, 40.0f, 20.0f, 0U, 1080U);
+    uint32_t h_5lines = fari_compose_auto_height(studio, 1.0f, 100.0f, 20.0f, 0U, 1080U);
+    uint32_t h_7lines = fari_compose_auto_height(studio, 1.0f, 140.0f, 20.0f, 0U, 1080U);
+    uint32_t h_12lines = fari_compose_auto_height(studio, 1.0f, 240.0f, 20.0f, 0U, 1080U);
+    assert(h_empty == h_2lines);
+    assert(h_5lines > h_2lines && h_7lines > h_5lines);
+    assert(h_12lines == h_7lines);
+    assert(fari_compose_auto_height(studio, 1.0f, 40.0f, 20.0f, 340U, 1080U) == 340U);
+
+    /* Speed grid snap & formatting */
+    assert(fabs(fari_speed_snap(2.03) - 2.05) < 1e-6);
+    assert(fabs(fari_speed_snap(2.02) - 2.0) < 1e-6);
+    char sfmt[16];
+    fari_format_speed(2.0, sfmt, sizeof sfmt);
+    assert(strcmp(sfmt, "2.0\xC3\x97") == 0);
+    fari_format_speed(2.25, sfmt, sizeof sfmt);
+    assert(strcmp(sfmt, "2.25\xC3\x97") == 0);
+    fari_format_speed(2.05, sfmt, sizeof sfmt);
+    assert(strcmp(sfmt, "2.05\xC3\x97") == 0);
 
     float sy = pl.btn_speed.y + pl.btn_speed.h * 0.5f;
     h = fari_hit_test(&pctx, pl.btn_speed_dec.x + 4.0f, sy);
@@ -1538,11 +1577,149 @@ static void test_widgets_render_and_settle(void) {
     fari_widget_scratch_free(&scratch);
 }
 
+static void check_slot_fits(umber *g, const fari_skin *sk, float s, const char *slot_name, const char *text,
+                            fari_font font, float avail_w, int *failures) {
+    float px_size = roundf(font.size * s);
+    if (px_size < 1.0f) {
+        px_size = 1.0f;
+    }
+    uint32_t fam = (uint32_t)(FARI_FAMILY_BASE + (int)font.role);
+    umber_extent ext = umber_measure(g, text, (uint32_t)strlen(text), px_size, (int)font.weight, fam, 0.0f, NULL, 0U);
+    if (ext.width > avail_w) {
+        fprintf(stderr, "TRUNCATION: skin=%s scale=%.2f slot=%s text=\"%s\" measured=%.2f > avail=%.2f\n", sk->id,
+                (double)s, slot_name, text, (double)ext.width, (double)avail_w);
+        *failures += 1;
+    }
+}
+
+static void test_truncation_sweep_all_skins(void) {
+    const float scales[2] = {1.0f, 1.2f};
+    int failures = 0;
+    for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+        umber_face faces[FARI_SKIN_MAX_FACES];
+        char paths[FARI_SKIN_MAX_FACES][256];
+        int fcount = 0;
+        for (int i = 0; i < FARI_SKIN_MAX_FACES; ++i) {
+            if (sk->faces[i].file == NULL || sk->faces[i].file[0] == '\0') {
+                break;
+            }
+            snprintf(paths[fcount], sizeof paths[fcount], "fonts/%s", sk->faces[i].file);
+            if (access(paths[fcount], R_OK) != 0) {
+                snprintf(paths[fcount], sizeof paths[fcount], "gui/fonts/%s", sk->faces[i].file);
+            }
+            assert(access(paths[fcount], R_OK) == 0);
+            faces[fcount] = (umber_face){
+                .path = paths[fcount],
+                .index = 0L,
+                .weight = (int)sk->faces[i].weight,
+                .family = FARI_FAMILY_BASE + (int)sk->faces[i].role,
+                .group = 0,
+            };
+            ++fcount;
+        }
+        char why[256] = "";
+        umber *g = umber_open(NULL, faces, fcount, why, sizeof why);
+        assert(g != NULL);
+        for (int k = 0; k < 2; ++k) {
+            float s = scales[k];
+            uint32_t pw = 0U, ph = 0U;
+            fari_playback_size(sk, s, &pw, &ph);
+            fari_playback_layout pl = fari_layout_playback(sk, s, (float)pw, (float)ph);
+            check_slot_fits(g, sk, s, "pill.speed_dec", "\xE2\x88\x92", sk->type.pill_small, pl.btn_speed_dec.w,
+                            &failures);
+            check_slot_fits(g, sk, s, "pill.speed_mid", "2.25\xC3\x97", sk->type.pill_small, pl.btn_speed_mid.w,
+                            &failures);
+            check_slot_fits(g, sk, s, "pill.speed_inc", "+", sk->type.pill_small, pl.btn_speed_inc.w, &failures);
+            check_slot_fits(g, sk, s, "pill.time", "12:34 / 12:34", sk->type.pill_time, pl.time_label.w, &failures);
+
+            fari_nowplaying_layout np = fari_layout_nowplaying(sk, s, 470.0f * s, 300.0f * s);
+            check_slot_fits(g, sk, s, "np.btn_new", sk->metrics.lowercase ? "new" : "New", sk->type.hbtn,
+                            np.btn_new.w - 6.0f * s, &failures);
+            check_slot_fits(g, sk, s, "np.speed_mid", "2.25\xC3\x97", sk->type.pill_small, np.btn_speed_mid.w,
+                            &failures);
+            check_slot_fits(g, sk, s, "np.time", "12:34 / 12:34", sk->type.pill_time, np.time_label.w, &failures);
+
+            fari_compose_layout cl = fari_layout_compose(sk, s, 460.0f * s, 240.0f * s, true);
+            if (sk->metrics.header != FARI_HEADER_SHEET) {
+                bool prompt = (sk->metrics.header == FARI_HEADER_PROMPT);
+                check_slot_fits(g, sk, s, "compose.title", prompt ? "fari ~ compose" : sk->title,
+                                prompt ? sk->type.hbtn : sk->type.wordmark, cl.title.w, &failures);
+                check_slot_fits(g, sk, s, "compose.btn_customize", prompt ? "skin" : "Appearance", sk->type.hbtn,
+                                cl.btn_customize.w - 6.0f * s, &failures);
+                check_slot_fits(g, sk, s, "compose.btn_back_playback", prompt ? "player" : "Player", sk->type.hbtn,
+                                cl.btn_back_playback.w - 6.0f * s, &failures);
+            } else {
+                check_slot_fits(g, sk, s, "compose.title", sk->title, sk->type.wordmark, cl.title.w, &failures);
+            }
+            check_slot_fits(g, sk, s, "compose.btn_region", sk->metrics.lowercase ? "region" : "Region",
+                            sk->type.button, cl.btn_region.w - 10.0f * s, &failures);
+            check_slot_fits(g, sk, s, "compose.btn_scroll", sk->metrics.lowercase ? "scroll" : "Scroll",
+                            sk->type.button, cl.btn_scroll.w - 10.0f * s, &failures);
+            check_slot_fits(g, sk, s, "compose.btn_speak", sk->speak_label, sk->type.button_pri,
+                            cl.btn_speak.w - 10.0f * s, &failures);
+            if (sk->metrics.toggle == FARI_SWITCH_IOS) {
+                check_slot_fits(g, sk, s, "compose.prep_ios", "Prep", sk->type.chip_name,
+                                cl.prep_toggle.w - (16.0f + 46.0f + 12.0f) * s, &failures);
+            } else {
+                float sw_w = (sk->metrics.toggle == FARI_SWITCH_BOX) ? 10.0f * s : 24.0f * s;
+                float avail = cl.prep_toggle.w - 2.0f * sk->metrics.chip_pad_x * s - sw_w - 12.0f * s;
+                check_slot_fits(g, sk, s, "compose.prep", sk->metrics.lowercase ? "prep gemini" : "Prep gemini",
+                                sk->type.chip_name, avail, &failures);
+            }
+
+            fari_size_bounds cub = fari_mode_bounds(FARI_MODE_CUSTOMIZE, 1920U, 1080U);
+            float cu_w = fminf(420.0f * s, (float)cub.max_w);
+            float cu_h = fminf(340.0f * s, (float)cub.max_h);
+            fari_customize_layout cu = fari_layout_customize(sk, s, cu_w, cu_h, true);
+            if (sk->metrics.header != FARI_HEADER_SHEET) {
+                bool prompt = (sk->metrics.header == FARI_HEADER_PROMPT);
+                check_slot_fits(g, sk, s, "customize.title", prompt ? "fari ~ skin" : "Appearance", sk->type.title,
+                                cu.title.w, &failures);
+                check_slot_fits(g, sk, s, "customize.btn_back", prompt ? "back" : "Back", sk->type.hbtn,
+                                cu.btn_back.w - 6.0f * s, &failures);
+            } else {
+                check_slot_fits(g, sk, s, "customize.title", "Appearance", sk->type.title, cu.title.w, &failures);
+            }
+            for (int i = 0; i < (int)FARI_SKIN_COUNT; ++i) {
+                check_slot_fits(g, sk, s, "customize.skin_tile", fari_skin_get((fari_skin_id)i)->short_name,
+                                sk->type.tag, cu.skins[i].w - 4.0f * s, &failures);
+            }
+            for (int i = 0; i < (int)FARI_THEME_MODE_COUNT; ++i) {
+                check_slot_fits(g, sk, s, "customize.theme_mode", player_theme_mode_label((fari_theme_mode)i),
+                                sk->type.chip_name, cu.theme_modes[i].w - 10.0f * s, &failures);
+            }
+            check_slot_fits(g, sk, s, "customize.slider_label", "Opacity", sk->type.label, 68.0f * s, &failures);
+            check_slot_fits(g, sk, s, "customize.slider_val", "1.20\xC3\x97", sk->type.label, 44.0f * s, &failures);
+            check_slot_fits(g, sk, s, "customize.reset",
+                            sk->metrics.lowercase ? "reset to defaults" : "Reset to defaults", sk->type.button,
+                            cu.btn_reset_defaults.w - 10.0f * s, &failures);
+
+            fari_job_layout jl_load = fari_layout_job_status(sk, s, (float)pw, (float)ph, false);
+            check_slot_fits(g, sk, s, "job.load.back", sk->metrics.lowercase ? "back" : "Back", sk->type.pill_small,
+                            jl_load.btn_back.w - 10.0f * s, &failures);
+            fari_job_layout jl_err = fari_layout_job_status(sk, s, 460.0f * s, 88.0f * s, true);
+            check_slot_fits(g, sk, s, "job.err.retry", sk->metrics.lowercase ? "retry" : "Retry", sk->type.pill_small,
+                            jl_err.btn_retry.w - 10.0f * s, &failures);
+            check_slot_fits(g, sk, s, "job.err.back", sk->metrics.lowercase ? "back" : "Back", sk->type.pill_small,
+                            jl_err.btn_back.w - 10.0f * s, &failures);
+            /* Loading widget sits at the exact playback pill widget rect. */
+            assert(fabsf(jl_load.status_bar.x - pl.widget.x) < 0.01f);
+            assert(fabsf(jl_load.status_bar.y - pl.widget.y) < 0.01f);
+            assert(fabsf(jl_load.status_bar.w - pl.widget.w) < 0.01f);
+            assert(fabsf(jl_load.status_bar.h - pl.widget.h) < 0.01f);
+        }
+        umber_close(g);
+    }
+    assert(failures == 0);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
     test_viewport_clamping_and_taste_bounds();
     test_hit_testing_and_cursor_routing();
+    test_truncation_sweep_all_skins();
     test_mode_state_catalog_and_persistence();
     test_status_parser_and_job_layout_hits();
     test_live_libmpv_fari_ui_ipc_roundtrip();
