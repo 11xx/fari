@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <umber.h>
 
 /* Sound-reactive player widgets, rendered on the CPU into a small straight-alpha RGBA8 image that the
  * overlay hands to umber as an image command. Each skin draws its own widget with no container. */
@@ -75,5 +76,20 @@ extern float fari_widget_band_exposure;
 /* Renders KIND into OUT (W*H straight RGBA8, tightly packed). T is seconds for idle motion. */
 bool fari_widget_render(fari_widget_kind kind, const fari_widget_style *style, const fari_signal *sig, double t,
                         int w, int h, fari_widget_scratch *scratch, uint8_t *out);
+
+typedef enum fari_play_glyph {
+    FARI_PLAY_GLYPH_PLAY = 0,
+    FARI_PLAY_GLYPH_PAUSE,
+    FARI_PLAY_GLYPH_REPLAY,
+} fari_play_glyph;
+
+/* Selects the play button glyph from playback state. Replay appears only once audio has reached
+ * EOF and the stream has finished; while streaming, play/pause behaves normally. */
+fari_play_glyph fari_play_button_glyph(bool has_audio, bool paused, bool eof_reached, bool stream_complete);
+
+/* Emits antialiased UMBER_FILL device-pixel spans for a clockwise circular replay arrow centred
+ * at logical (cx, cy) with logical icon scale S. Returns the updated command count. */
+uint32_t fari_emit_replay_glyph(umber_command *cmds, uint32_t count, uint32_t cap, float cx, float cy,
+                                float scale_x, float scale_y, float s, uint32_t colour, uint16_t clip);
 
 #endif

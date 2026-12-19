@@ -350,6 +350,7 @@ typedef struct player_app {
     double last_drawn_time_pos;
     size_t last_drawn_peaks;
     bool last_drawn_paused;
+    bool last_drawn_eof;
     spoken_text spoken;
     widget_state widget;
     bool hover_seek;
@@ -1675,6 +1676,11 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
     app->needs_redraw = true;
 }
 
+/* True once the stream has finished delivering audio and mpv has reached the end. */
+static bool playback_at_end(player_app *app) {
+    return app->has_audio && app->eof_reached && pcm_stream_is_complete(&app->stream);
+}
+
 static void refresh_mpv_state(player_app *app) {
     if (app->mpv == NULL || app->mpv_lib.get_property == NULL) {
         return;
@@ -1684,9 +1690,7 @@ static void refresh_mpv_state(player_app *app) {
         app->paused = p != 0;
     }
     int eof = 0;
-    if (app->mpv_lib.get_property(app->mpv, "eof-reached", MPV_FORMAT_FLAG, &eof) == 0) {
-        app->eof_reached = eof != 0;
-    }
+    bool got_eof = (app->mpv_lib.get_property(app->mpv, "eof-reached", MPV_FORMAT_FLAG, &eof) == 0);
     int seeking = 0;
     if (app->mpv_lib.get_property(app->mpv, "seeking", MPV_FORMAT_FLAG, &seeking) == 0) {
         app->mpv_seeking = seeking != 0;
@@ -1696,23 +1700,36 @@ static void refresh_mpv_state(player_app *app) {
     double now = mono_now();
     if (app->seek_pending) {
         double buffered = pcm_stream_buffered_seconds(&app->stream);
-        bool eof_settle = app->eof_reached && (buffered <= 0.0 || app->seek_target >= buffered - 0.5);
-        bool close_to_target = got_pos && fabs(pos - app->seek_target) <= 0.5;
+        bool away_from_eof = (buffered > 0.0 && app->seek_target < buffered - 0.05);
+        bool eof_settle =
+            got_eof && (eof != 0) && !away_from_eof && (buffered <= 0.0 || app->seek_target >= buffered - 0.5);
+        bool close_to_target =
+            got_pos && fabs(pos - app->seek_target) <= 0.5 && !(away_from_eof && got_eof && eof != 0);
         bool timed_out = (now - app->seek_sent_mono) >= 0.35;
         if (!app->mpv_seeking && (eof_settle || close_to_target || timed_out)) {
             app->seek_pending = false;
+            if (got_eof) {
+                app->eof_reached = eof != 0;
+            }
             if (got_pos) {
                 app->time_pos = pos;
                 app->time_pos_anchor = pos;
                 app->time_pos_anchor_mono = now;
             }
+        } else if (got_eof && !away_from_eof) {
+            app->eof_reached = eof != 0;
         }
-    } else if (got_pos) {
-        if (fabs(pos - app->time_pos) > 1e-4 || app->time_pos_anchor_mono <= 0.0) {
-            app->time_pos_anchor = pos;
-            app->time_pos_anchor_mono = now;
+    } else {
+        if (got_eof) {
+            app->eof_reached = eof != 0;
         }
-        app->time_pos = pos;
+        if (got_pos) {
+            if (fabs(pos - app->time_pos) > 1e-4 || app->time_pos_anchor_mono <= 0.0) {
+                app->time_pos_anchor = pos;
+                app->time_pos_anchor_mono = now;
+            }
+            app->time_pos = pos;
+        }
     }
     if (!app->seek_pending && (app->paused || app->eof_reached || app->mpv_seeking)) {
         app->time_pos_anchor = app->time_pos;
@@ -1785,6 +1802,10 @@ static void apply_seek_abs(player_app *app, double target_secs) {
     app->seek_sent_mono = now;
     app->time_pos_anchor = target_secs;
     app->time_pos_anchor_mono = now;
+    if (buffered > 0.0 && target_secs < buffered - 0.05) {
+        app->eof_reached = false;
+        app->eof_since = 0.0;
+    }
     char pos_str[64];
     snprintf(pos_str, sizeof pos_str, "%.3f", target_secs);
     const char *cmd[] = {"seek", pos_str, "absolute+exact", NULL};
@@ -1878,11 +1899,17 @@ static void apply_replay(player_app *app) {
     app->paused = false;
     app->eof_reached = false;
     app->eof_since = 0.0;
+    app->time_pos = 0.0;
     app->needs_redraw = true;
 }
 
 static void apply_toggle_pause(player_app *app) {
     if (app->mpv == NULL || app->mpv_lib.set_property == NULL || !app->has_audio) {
+        return;
+    }
+    refresh_mpv_state(app);
+    if (playback_at_end(app)) {
+        apply_replay(app);
         return;
     }
     int flag = app->paused ? 0 : 1;
@@ -2770,12 +2797,16 @@ static void handle_ipc_client(player_app *app, int fd) {
         app->paused = true;
         app->needs_redraw = true;
     } else if (strcmp(verb, "resume") == 0) {
-        if (app->mpv != NULL && app->mpv_lib.set_property != NULL) {
-            int f = 0;
-            app->mpv_lib.set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &f);
+        if (playback_at_end(app)) {
+            apply_replay(app);
+        } else {
+            if (app->mpv != NULL && app->mpv_lib.set_property != NULL) {
+                int f = 0;
+                app->mpv_lib.set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &f);
+            }
+            app->paused = false;
+            app->needs_redraw = true;
         }
-        app->paused = false;
-        app->needs_redraw = true;
     } else if (strcmp(verb, "toggle") == 0) {
         apply_toggle_pause(app);
     } else if (strcmp(verb, "expand") == 0) {
@@ -4373,6 +4404,13 @@ static void draw_icon_play(draw_ctx *d, fari_rect r, float s, uint32_t col, uint
     }
 }
 
+static void draw_icon_replay(draw_ctx *d, fari_rect r, float s, uint32_t col, uint16_t clip) {
+    float cx = r.x + r.w * 0.5f + d->ox;
+    float cy = r.y + r.h * 0.5f + d->oy;
+    d->count = fari_emit_replay_glyph(d->cmds, d->count, (uint32_t)MAX_DRAW_CMDS, cx, cy, d->scale_x, d->scale_y, s,
+                                      col, clip);
+}
+
 static void draw_icon_chevron_left(draw_ctx *d, fari_rect r, float s, uint32_t col, uint16_t clip) {
     float cx = r.x + r.w * 0.5f - 0.8f * s;
     float cy = r.y + r.h * 0.5f;
@@ -5317,9 +5355,13 @@ static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r) {
     };
 }
 
-static double player_progress(player_app *app, double *out_buffered) {
+static double player_progress(player_app *app, double *out_playhead, double *out_buffered) {
     double buffered = app->has_audio ? pcm_stream_buffered_seconds(&app->stream) : 0.0;
-    double progress = (buffered > 0.0) ? (app->time_pos / buffered) : 0.0;
+    double playhead = effective_playhead(app);
+    double progress = (buffered > 0.0) ? (playhead / buffered) : 0.0;
+    if (out_playhead != NULL) {
+        *out_playhead = playhead;
+    }
     if (out_buffered != NULL) {
         *out_buffered = buffered;
     }
@@ -5394,8 +5436,8 @@ static void draw_seek_bar(const player_app *app, draw_ctx *d, fari_rect hit, dou
     }
 }
 
-/* Plain play/pause glyph in a neutral circle (a square for the terminal skin). */
-static void draw_play_button(const player_app *app, draw_ctx *d, fari_rect r) {
+/* Plain play/pause/replay glyph in a neutral circle (a square for the terminal skin). */
+static void draw_play_button(player_app *app, draw_ctx *d, fari_rect r) {
     const fari_palette *p = &app->pal;
     float s = app->ui_scale;
     bool hov = app->hover_hit.kind == FARI_HIT_BTN_PLAY_PAUSE;
@@ -5406,7 +5448,11 @@ static void draw_play_button(const player_app *app, draw_ctx *d, fari_rect r) {
     if ((p->btn_border >> 24U) > 0U) {
         push_border(d, r, rad, 1.0f, p->btn_border, 0U);
     }
-    if (app->paused || !app->has_audio) {
+    bool stream_done = app->has_audio && pcm_stream_is_complete(&app->stream);
+    fari_play_glyph glyph = fari_play_button_glyph(app->has_audio, app->paused, app->eof_reached, stream_done);
+    if (glyph == FARI_PLAY_GLYPH_REPLAY) {
+        draw_icon_replay(d, r, s * 0.9f, p->text, 0U);
+    } else if (glyph == FARI_PLAY_GLYPH_PLAY) {
         draw_icon_play(d, r, s * 0.9f, p->text, 0U);
     } else {
         draw_icon_pause(d, r, s * 0.9f, p->text, 0U);
@@ -5453,11 +5499,11 @@ static void draw_speed_split(const player_app *app, draw_ctx *d, fari_rect all, 
 
 /* Right-aligns "elapsed / duration" to R's right edge, widening leftward rather than truncating.
  * Returns the left edge of the drawn text. */
-static float draw_time_text(const player_app *app, draw_ctx *d, fari_rect r, double buffered) {
+static float draw_time_text(const player_app *app, draw_ctx *d, fari_rect r, double playhead, double buffered) {
     char pos_s[24];
     char dur_s[24];
     char tc[64];
-    format_timecode(app->time_pos, pos_s, sizeof pos_s);
+    format_timecode(playhead, pos_s, sizeof pos_s);
     format_timecode(buffered, dur_s, sizeof dur_s);
     snprintf(tc, sizeof tc, "%s / %s", pos_s, dur_s);
     float tw = measure_text_logical_w(app, d, tc, app->skin->type.pill_time) + 2.0f;
@@ -5470,8 +5516,8 @@ static float draw_time_text(const player_app *app, draw_ctx *d, fari_rect r, dou
 
 /* The seek bar ends a gap before the time text even when the text outgrows its slot. */
 static void draw_seek_row(const player_app *app, draw_ctx *d, fari_rect bar, fari_rect time_r, double progress,
-                          double buffered) {
-    float text_x = draw_time_text(app, d, time_r, buffered);
+                          double playhead, double buffered) {
+    float text_x = draw_time_text(app, d, time_r, playhead, buffered);
     float end = fminf(bar.x + bar.w, text_x - 8.0f * app->ui_scale);
     bar.w = fmaxf(10.0f * app->ui_scale, end - bar.x);
     draw_seek_bar(app, d, bar, progress);
@@ -5489,8 +5535,9 @@ static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
     const fari_palette *p = &app->pal;
     float s = app->ui_scale;
     fari_playback_layout L = fari_layout_playback(app->skin, s, w, h);
+    double playhead = 0.0;
     double buffered = 0.0;
-    double progress = player_progress(app, &buffered);
+    double progress = player_progress(app, &playhead, &buffered);
 
     draw_player_widget(app, d, L.widget);
 
@@ -5505,7 +5552,7 @@ static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
                           s * 0.85f, true, p->text2, 0U);
     }
 
-    draw_seek_row(app, d, L.progress, L.time_label, progress, buffered);
+    draw_seek_row(app, d, L.progress, L.time_label, progress, playhead, buffered);
     draw_speed_split(app, d, L.btn_speed, L.btn_speed_dec, L.btn_speed_mid, L.btn_speed_inc);
     draw_play_button(app, d, L.btn_play_pause);
     draw_close_glyph(app, d, L.btn_close);
@@ -5742,8 +5789,9 @@ static void draw_nowplaying_ui(player_app *app, draw_ctx *d, float w, float h) {
     const fari_palette *p = &app->pal;
     float s = app->ui_scale;
     fari_nowplaying_layout L = fari_layout_nowplaying(app->skin, s, w, h);
+    double playhead = 0.0;
     double buffered = 0.0;
-    double progress = player_progress(app, &buffered);
+    double progress = player_progress(app, &playhead, &buffered);
 
     draw_player_widget(app, d, L.widget);
 
@@ -5777,7 +5825,7 @@ static void draw_nowplaying_ui(player_app *app, draw_ctx *d, float w, float h) {
 
     draw_spoken_body(app, d, L.body);
 
-    draw_seek_row(app, d, L.progress, L.time_label, progress, buffered);
+    draw_seek_row(app, d, L.progress, L.time_label, progress, playhead, buffered);
     draw_speed_split(app, d, L.btn_speed, L.btn_speed_dec, L.btn_speed_mid, L.btn_speed_inc);
 }
 
@@ -6813,7 +6861,8 @@ static bool playback_visual_changed(player_app *app) {
         return true;
     }
     size_t peaks = pcm_stream_peak_count(&app->stream);
-    if (app->paused != app->last_drawn_paused || peaks != app->last_drawn_peaks) {
+    bool eof_now = playback_at_end(app);
+    if (app->paused != app->last_drawn_paused || eof_now != app->last_drawn_eof || peaks != app->last_drawn_peaks) {
         return true;
     }
     if (fabs(effective_playhead(app) - app->last_drawn_time_pos) >= 0.04) {
@@ -7014,6 +7063,7 @@ static void draw_overlay_frame(player_app *app) {
     app->needs_redraw = !presented;
     app->last_drawn_time_pos = effective_playhead(app);
     app->last_drawn_paused = app->paused;
+    app->last_drawn_eof = playback_at_end(app);
     app->last_drawn_peaks = app->has_audio ? pcm_stream_peak_count(&app->stream) : 0U;
 }
 

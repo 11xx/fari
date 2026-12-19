@@ -863,3 +863,203 @@ bool fari_widget_render(fari_widget_kind kind, const fari_widget_style *style, c
     }
     return true;
 }
+
+/* ---------- transport replay glyph ---------- */
+
+fari_play_glyph fari_play_button_glyph(bool has_audio, bool paused, bool eof_reached, bool stream_complete) {
+    if (!has_audio) {
+        return FARI_PLAY_GLYPH_PLAY;
+    }
+    if (eof_reached && stream_complete) {
+        return FARI_PLAY_GLYPH_REPLAY;
+    }
+    return paused ? FARI_PLAY_GLYPH_PLAY : FARI_PLAY_GLYPH_PAUSE;
+}
+
+typedef struct replay_geom {
+    float radius;
+    float half_thick;
+    float a_mid;
+    float half_span;
+    float e0x, e0y;
+    float e1x, e1y;
+    float v0x, v0y;
+    float v1x, v1y;
+    float v2x, v2y;
+    float e01x, e01y, e01_inv;
+    float e12x, e12y, e12_inv;
+    float e20x, e20y, e20_inv;
+    float tri_sign;
+} replay_geom;
+
+static float sd_replay_shape(const replay_geom *g, float x, float y) {
+    static const float k_pi = 3.14159265358979323846f;
+    static const float k_tau = 6.28318530717958647692f;
+
+    /* Signed distance to circular arc with round end caps. */
+    float ang = atan2f(y, x);
+    float da = ang - g->a_mid;
+    while (da > k_pi) {
+        da -= k_tau;
+    }
+    while (da < -k_pi) {
+        da += k_tau;
+    }
+    float d_arc = 0.0f;
+    if (fabsf(da) <= g->half_span) {
+        d_arc = fabsf(hypotf(x, y) - g->radius) - g->half_thick;
+    } else {
+        float d0 = hypotf(x - g->e0x, y - g->e0y);
+        float d1 = hypotf(x - g->e1x, y - g->e1y);
+        d_arc = fminf(d0, d1) - g->half_thick;
+    }
+
+    /* Exact signed distance to the clockwise arrowhead triangle. */
+    float p0x = x - g->v0x;
+    float p0y = y - g->v0y;
+    float p1x = x - g->v1x;
+    float p1y = y - g->v1y;
+    float p2x = x - g->v2x;
+    float p2y = y - g->v2y;
+
+    float t0 = clamp01((p0x * g->e01x + p0y * g->e01y) * g->e01_inv);
+    float t1 = clamp01((p1x * g->e12x + p1y * g->e12y) * g->e12_inv);
+    float t2 = clamp01((p2x * g->e20x + p2y * g->e20y) * g->e20_inv);
+
+    float q0x = p0x - g->e01x * t0;
+    float q0y = p0y - g->e01y * t0;
+    float q1x = p1x - g->e12x * t1;
+    float q1y = p1y - g->e12y * t1;
+    float q2x = p2x - g->e20x * t2;
+    float q2y = p2y - g->e20y * t2;
+
+    float dist_sq = fminf(q0x * q0x + q0y * q0y, fminf(q1x * q1x + q1y * q1y, q2x * q2x + q2y * q2y));
+    float s0 = g->tri_sign * (p0x * g->e01y - p0y * g->e01x);
+    float s1 = g->tri_sign * (p1x * g->e12y - p1y * g->e12x);
+    float s2 = g->tri_sign * (p2x * g->e20y - p2y * g->e20x);
+    float d_tri = (fminf(s0, fminf(s1, s2)) >= 0.0f) ? -sqrtf(dist_sq) : sqrtf(dist_sq);
+
+    return fminf(d_arc, d_tri);
+}
+
+uint32_t fari_emit_replay_glyph(umber_command *cmds, uint32_t count, uint32_t cap, float cx, float cy,
+                                float scale_x, float scale_y, float s, uint32_t colour, uint16_t clip) {
+    static const float k_deg = 0.01745329251994329577f;
+    static const float k_sub[4] = {-0.375f, -0.125f, 0.125f, 0.375f};
+
+    uint8_t base_a = (uint8_t)((colour >> 24U) & 0xFFU);
+    if (cmds == NULL || count >= cap || base_a == 0U || s <= 0.0f || scale_x <= 0.0f || scale_y <= 0.0f) {
+        return count;
+    }
+
+    float dcx = cx * scale_x;
+    float dcy = cy * scale_y;
+    float px = 0.5f * (scale_x + scale_y) * s;
+
+    /* Clockwise ~300-degree open circle (tail at +24 deg, head at +315 deg = -45 deg) with an
+     * axis-aligned right-isosceles arrowhead pointing down-right (+45 deg) into the gap. */
+    float a0 = 24.0f * k_deg;
+    float a1 = 315.0f * k_deg;
+    float r = 5.65f * px;
+    float hw = 0.875f * px;
+
+    float ax = r * cosf(a1);
+    float ay = r * sinf(a1);
+    float leg = 4.6f * px;
+    /* Anchor the hypotenuse midpoint slightly back along the arc end so arc and head join seamlessly. */
+    float mx = ax - 0.35f * px;
+    float my = ay - 0.35f * px;
+
+    replay_geom g = {0};
+    g.radius = r;
+    g.half_thick = hw;
+    g.a_mid = 0.5f * (a0 + a1);
+    g.half_span = 0.5f * (a1 - a0);
+    g.e0x = r * cosf(a0);
+    g.e0y = r * sinf(a0);
+    g.e1x = ax;
+    g.e1y = ay;
+
+    /* Tip points down-right; vertical outer edge up and horizontal inner edge left stay razor-sharp. */
+    g.v0x = mx + 0.5f * leg;
+    g.v0y = my + 0.5f * leg;
+    g.v1x = g.v0x;
+    g.v1y = g.v0y - leg;
+    g.v2x = g.v0x - leg;
+    g.v2y = g.v0y;
+
+    g.e01x = g.v1x - g.v0x;
+    g.e01y = g.v1y - g.v0y;
+    g.e12x = g.v2x - g.v1x;
+    g.e12y = g.v2y - g.v1y;
+    g.e20x = g.v0x - g.v2x;
+    g.e20y = g.v0y - g.v2y;
+    float d01 = g.e01x * g.e01x + g.e01y * g.e01y;
+    float d12 = g.e12x * g.e12x + g.e12y * g.e12y;
+    float d20 = g.e20x * g.e20x + g.e20y * g.e20y;
+    g.e01_inv = (d01 > 1e-6f) ? (1.0f / d01) : 0.0f;
+    g.e12_inv = (d12 > 1e-6f) ? (1.0f / d12) : 0.0f;
+    g.e20_inv = (d20 > 1e-6f) ? (1.0f / d20) : 0.0f;
+    g.tri_sign = ((g.e01x * g.e20y - g.e01y * g.e20x) >= 0.0f) ? 1.0f : -1.0f;
+
+    float min_x = fminf(-(r + hw), fminf(g.v0x, fminf(g.v1x, g.v2x)));
+    float max_x = fmaxf(r + hw, fmaxf(g.v0x, fmaxf(g.v1x, g.v2x)));
+    float min_y = fminf(-(r + hw), fminf(g.v0y, fminf(g.v1y, g.v2y)));
+    float max_y = fmaxf(r + hw, fmaxf(g.v0y, fmaxf(g.v1y, g.v2y)));
+
+    int ix0 = (int)floorf(dcx + min_x - 1.0f);
+    int ix1 = (int)ceilf(dcx + max_x + 1.0f);
+    int iy0 = (int)floorf(dcy + min_y - 1.0f);
+    int iy1 = (int)ceilf(dcy + max_y + 1.0f);
+
+    uint32_t rgb = colour & 0x00FFFFFFU;
+    for (int iy = iy0; iy < iy1 && count < cap; ++iy) {
+        float py_c = (float)iy + 0.5f - dcy;
+        int run_start = ix0;
+        uint8_t run_alpha = 0U;
+
+        for (int ix = ix0; ix <= ix1; ++ix) {
+            uint8_t alpha = 0U;
+            if (ix < ix1) {
+                float px_c = (float)ix + 0.5f - dcx;
+                float dc = sd_replay_shape(&g, px_c, py_c);
+                float cov = 0.0f;
+                if (dc <= -0.85f) {
+                    cov = 1.0f;
+                } else if (dc < 0.85f) {
+                    float sum = 0.0f;
+                    for (int sy = 0; sy < 4; ++sy) {
+                        float yy = py_c + k_sub[sy];
+                        for (int sx = 0; sx < 4; ++sx) {
+                            float ds = sd_replay_shape(&g, px_c + k_sub[sx], yy);
+                            sum += clamp01(0.5f - ds * 4.0f);
+                        }
+                    }
+                    cov = sum * (1.0f / 16.0f);
+                }
+                long al = lroundf((float)base_a * cov);
+                if (al > 0L) {
+                    alpha = (al >= 255L) ? 255U : (uint8_t)al;
+                }
+            }
+
+            if (alpha != run_alpha) {
+                if (run_alpha > 0U && count < cap) {
+                    cmds[count++] = (umber_command){
+                        .kind = UMBER_FILL,
+                        .clip = clip,
+                        .x = (float)run_start,
+                        .y = (float)iy,
+                        .w = (float)(ix - run_start),
+                        .h = 1.0f,
+                        .radii = {0.0f, 0.0f, 0.0f, 0.0f},
+                        .colour = rgb | ((uint32_t)run_alpha << 24U),
+                    };
+                }
+                run_start = ix;
+                run_alpha = alpha;
+            }
+        }
+    }
+    return count;
+}

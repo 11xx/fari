@@ -2380,6 +2380,256 @@ static void test_live_fast_scroll_seek_burst_highlight(void) {
     unlink(sock_path);
 }
 
+static void test_replay_glyph_choice_and_render(void) {
+    /* Exhaustive state matrix for glyph selection. */
+    for (int paused = 0; paused <= 1; ++paused) {
+        for (int eof = 0; eof <= 1; ++eof) {
+            for (int done = 0; done <= 1; ++done) {
+                /* Without audio, the button always shows play. */
+                assert(fari_play_button_glyph(false, paused != 0, eof != 0, done != 0) == FARI_PLAY_GLYPH_PLAY);
+                /* With audio, replay appears only when both EOF and stream completion hold. */
+                fari_play_glyph want =
+                    (eof && done) ? FARI_PLAY_GLYPH_REPLAY : (paused ? FARI_PLAY_GLYPH_PLAY : FARI_PLAY_GLYPH_PAUSE);
+                assert(fari_play_button_glyph(true, paused != 0, eof != 0, done != 0) == want);
+            }
+        }
+    }
+
+    /* Render the replay glyph via umber_cpu at ui scale 1.0 and 1.25 on an empty transparent buffer. */
+    char why[256] = "";
+    umber_cpu *cpu = umber_cpu_open(NULL, 0, why, sizeof why);
+    assert(cpu != NULL);
+
+    const float scales[2] = {1.0f, 1.25f};
+    for (size_t si = 0U; si < 2U; ++si) {
+        float ui_scale = scales[si];
+        int dim = (int)ceilf(32.0f * ui_scale);
+        umber_command cmds[512];
+        float cx = 16.0f * ui_scale;
+        float cy = 16.0f * ui_scale;
+        uint32_t count = fari_emit_replay_glyph(cmds, 0U, 512U, cx, cy, 1.0f, 1.0f, ui_scale * 0.9f, 0xFFFFFFFFU, 0U);
+        assert(count > 8U && count < 300U);
+
+        uint8_t *px = calloc((size_t)dim * (size_t)dim * 4U, 1U);
+        assert(px != NULL);
+        umber_frame fr = {
+            .commands = cmds,
+            .count = count,
+            .clear = 0x00000000U,
+        };
+        umber_cpu_target tgt = {
+            .pixels = px,
+            .width = dim,
+            .height = dim,
+            .stride = (size_t)dim * 4U,
+            .format = UMBER_CPU_FORMAT_ARGB8888,
+        };
+        assert(umber_cpu_draw_target(cpu, &fr, &tgt));
+
+        /* Hollow centre and clean outer button margin (fits inside square console button too). */
+        int mid = (int)lroundf(cx);
+        assert(px[((size_t)mid * (size_t)dim + (size_t)mid) * 4U + 3U] == 0U);
+        for (int i = 0; i < dim; ++i) {
+            assert(px[(size_t)i * 4U + 3U] == 0U);
+            assert(px[((size_t)(dim - 1) * (size_t)dim + (size_t)i) * 4U + 3U] == 0U);
+            assert(px[((size_t)i * (size_t)dim) * 4U + 3U] == 0U);
+            assert(px[((size_t)i * (size_t)dim + (size_t)(dim - 1)) * 4U + 3U] == 0U);
+        }
+
+        /* Arc coverage on left, bottom, top; open gap at 0 deg on the right; antialiased edges. */
+        float r = 5.65f * ui_scale * 0.9f;
+        int lx = (int)floorf(cx - r);
+        int ly = (int)floorf(cy);
+        int bx = (int)floorf(cx);
+        int by = (int)floorf(cy + r);
+        int tx = (int)floorf(cx);
+        int ty = (int)floorf(cy - r);
+        int gx = (int)floorf(cx + r);
+        int gy = (int)floorf(cy);
+        assert(px[((size_t)ly * (size_t)dim + (size_t)lx) * 4U + 3U] >= 180U);
+        assert(px[((size_t)by * (size_t)dim + (size_t)bx) * 4U + 3U] >= 180U);
+        assert(px[((size_t)ty * (size_t)dim + (size_t)tx) * 4U + 3U] >= 180U);
+        assert(px[((size_t)gy * (size_t)dim + (size_t)gx) * 4U + 3U] < 32U);
+
+        size_t solid = 0U;
+        size_t aa_edge = 0U;
+        for (int y = 0; y < dim; ++y) {
+            for (int x = 0; x < dim; ++x) {
+                uint8_t a = px[((size_t)y * (size_t)dim + (size_t)x) * 4U + 3U];
+                if (a >= 240U) {
+                    ++solid;
+                } else if (a >= 16U) {
+                    ++aa_edge;
+                }
+            }
+        }
+        assert(solid > 12U && aa_edge > 12U);
+        free(px);
+    }
+    umber_cpu_close(cpu);
+}
+
+static void test_live_replay_at_eof_toggle_and_resume(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char sock_path[128];
+    snprintf(sock_path, sizeof sock_path, "/tmp/fari-ui-replay-eof-%d.sock", (int)getpid());
+    unlink(sock_path);
+
+    int pipefd[2];
+    int statusfd[2];
+    assert(pipe(pipefd) == 0);
+    assert(pipe(statusfd) == 0);
+    char sfd_str[16];
+    snprintf(sfd_str, sizeof sfd_str, "%d", statusfd[0]);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        dup2(pipefd[0], STDIN_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        close(statusfd[1]);
+        execl(bin, bin, "--mode", "playback", "--no-window", "--audio-device", "null", "--linger", "20",
+              "--control-socket", sock_path, "--route", "fixture:tone", "--status-fd", sfd_str, (char *)NULL);
+        _exit(127);
+    }
+    close(pipefd[0]);
+    close(statusfd[0]);
+
+    const char *text = "First sentence plays now. Second sentence ends the clip.";
+    char st_line[512];
+    snprintf(st_line, sizeof st_line,
+             "{\"event\":\"text\",\"index\":1,\"start_sample\":0,\"sample_rate\":24000,"
+             "\"text\":\"%s\",\"title\":\"Replay Test\"}\n",
+             text);
+    assert(write(statusfd[1], st_line, strlen(st_line)) == (ssize_t)strlen(st_line));
+    close(statusfd[1]);
+
+    const uint32_t rate = 24000U;
+    uint8_t hdr[20] = {0};
+    memcpy(hdr, FARI_PCM_MAGIC, 8U);
+    write_u32_le(hdr + 8, rate);
+    write_u16_le(hdr + 12, 1U);
+    write_u16_le(hdr + 14, 2U);
+    write_u32_le(hdr + 16, 0U);
+    assert(write(pipefd[1], hdr, sizeof hdr) == (ssize_t)sizeof hdr);
+
+    /* Write 1.2s of PCM while leaving the stream open (incomplete) first. */
+    const size_t total_samples = (size_t)rate * 12U / 10U;
+    int16_t *samples = calloc(total_samples, sizeof *samples);
+    assert(samples != NULL);
+    for (size_t i = 0U; i < total_samples; ++i) {
+        samples[i] = ((i / 24U) % 2U == 0U) ? 10000 : -10000;
+    }
+    uint8_t flen[4];
+    uint32_t pcm_bytes = (uint32_t)(total_samples * 2U);
+    write_u32_le(flen, pcm_bytes);
+    assert(write(pipefd[1], flen, 4U) == 4);
+    size_t sent = 0U;
+    while (sent < pcm_bytes) {
+        ssize_t w = write(pipefd[1], (const uint8_t *)samples + sent, pcm_bytes - sent);
+        assert(w > 0);
+        sent += (size_t)w;
+    }
+    free(samples);
+
+    /* Wait until buffered and playing past 0.3s while the stream is still open. */
+    char resp[4096] = "";
+    bool streaming_mid = false;
+    for (int i = 0; i < 100; ++i) {
+        double tp = 0.0;
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp) &&
+            extract_json_num_field(resp, "time_pos", &tp) && tp >= 0.30) {
+            streaming_mid = true;
+            break;
+        }
+        sleep_ms(25);
+    }
+    assert(streaming_mid);
+    assert(strstr(resp, "\"eof_reached\": false") != NULL);
+
+    /* Pausing and toggling mid-stream while incomplete keeps position rather than restarting from 0. */
+    assert(send_ipc(sock_path, "{\"verb\": \"pause\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"paused\": true") != NULL);
+    double mid_tp = 0.0;
+    assert(extract_json_num_field(resp, "time_pos", &mid_tp));
+    assert(mid_tp >= 0.30);
+    assert(send_ipc(sock_path, "{\"verb\": \"toggle\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"paused\": false") != NULL);
+    double after_toggle_tp = 0.0;
+    assert(extract_json_num_field(resp, "time_pos", &after_toggle_tp));
+    assert(after_toggle_tp >= mid_tp - 0.15);
+
+    /* Close the PCM stream cleanly and wait for playback to reach EOF. */
+    write_u32_le(flen, 0U);
+    assert(write(pipefd[1], flen, 4U) == 4);
+    close(pipefd[1]);
+
+    bool reached_eof = false;
+    for (int i = 0; i < 160; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"eof_reached\": true") != NULL) {
+            reached_eof = true;
+            break;
+        }
+        sleep_ms(25);
+    }
+    assert(reached_eof);
+
+    /* Toggle at EOF seeks back to 0, clears eof_reached, and unpauses. */
+    assert(send_ipc(sock_path, "{\"verb\": \"toggle\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"paused\": false") != NULL);
+    assert(strstr(resp, "\"eof_reached\": false") != NULL);
+    bool restarted = false;
+    for (int i = 0; i < 40; ++i) {
+        double tp = 99.0;
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"eof_reached\": false") != NULL && strstr(resp, "\"paused\": false") != NULL &&
+            extract_json_num_field(resp, "time_pos", &tp) && tp < 0.6) {
+            restarted = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(restarted);
+
+    /* Let playback reach EOF a second time and verify IPC resume also replays from 0. */
+    reached_eof = false;
+    for (int i = 0; i < 160; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"eof_reached\": true") != NULL) {
+            reached_eof = true;
+            break;
+        }
+        sleep_ms(25);
+    }
+    assert(reached_eof);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"resume\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"paused\": false") != NULL);
+    assert(strstr(resp, "\"eof_reached\": false") != NULL);
+    restarted = false;
+    for (int i = 0; i < 40; ++i) {
+        double tp = 99.0;
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"eof_reached\": false") != NULL && strstr(resp, "\"paused\": false") != NULL &&
+            extract_json_num_field(resp, "time_pos", &tp) && tp < 0.6) {
+            restarted = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(restarted);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    unlink(sock_path);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
@@ -2401,6 +2651,8 @@ int main(void) {
     test_resident_socket_guard_overlong_and_dead_lock();
     test_liquid_glass_frame_with_and_without_backdrop();
     test_widgets_render_and_settle();
+    test_replay_glyph_choice_and_render();
+    test_live_replay_at_eof_toggle_and_resume();
     puts("test_gui: OK");
     return 0;
 }
