@@ -23,6 +23,8 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from . import prep
+
 DEFAULT_IDLE_TIMEOUT = 120.0
 
 DEFAULTS: dict[str, dict[str, Any]] = {
@@ -34,6 +36,10 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "backend": "openrouter",
         # Empty lets the backend resolve its default model; a value overrides it.
         "model": "",
+        # Selected preparation entry id ("<backend>:<model>[#<effort>]"); empty uses backend/model.
+        "entry": "",
+        # Fallback preparation entry id tried once when the selected entry fails.
+        "fallback_entry": "",
         "unwrap": True,
         "chunk_chars": 2400,
         "first_chunk_chars": 600,
@@ -145,6 +151,15 @@ NESTED_SECTIONS: dict[str, dict[str, Any]] = {
         "key_fingerprint": "",
         "known_balance_usd": -1.0,
     },
+    "prep_entries": {
+        "backend": "",
+        "model": "",
+        "effort": "lowest",
+        "label": "",
+        "short": "",
+        "enabled": True,
+        "hidden": False,
+    },
 }
 
 ENVIRONMENT_PREFIX = "FARI_"
@@ -242,12 +257,35 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
     return str(value)
 
 
-def parse_setting_key(dotted_key: str) -> tuple[str, str, str | None]:
-    """Validate and split ``section.key`` (or ``section.table.subkey``) against ``DEFAULTS``."""
+def parse_setting_key(
+    dotted_key: str,
+    *,
+    allow_nested_whole: bool = False,
+) -> tuple[str, str, str | None]:
+    """Validate and split ``section.key``, ``section.table.subkey``, or ``prep_entries.<id>[.<field>]``."""
     raw = dotted_key.strip()
     if "." not in raw:
         raise ValueError(f"setting key must be <section>.<key>, not {dotted_key!r}")
     section, rest = raw.split(".", 1)
+    if section == "prep_entries":
+        schema = NESTED_SECTIONS["prep_entries"]
+        if not rest:
+            raise ValueError(f"missing prep_entries entry id in {dotted_key!r}")
+        if "." in rest:
+            candidate_id, candidate_field = rest.rsplit(".", 1)
+            if candidate_field in schema:
+                prep.parse_entry_id(candidate_id)
+                return section, candidate_id, candidate_field
+            if not allow_nested_whole:
+                raise ValueError(
+                    f"unknown prep_entries field {candidate_field!r} in {dotted_key!r}"
+                )
+        if not allow_nested_whole:
+            raise ValueError(
+                f"prep_entries setting must be prep_entries.<id>.<field>, not {dotted_key!r}"
+            )
+        prep.parse_entry_id(rest)
+        return section, rest, None
     if section not in DEFAULTS:
         raise ValueError(f"unknown configuration section: {section}")
     if rest in DEFAULTS[section]:
@@ -310,11 +348,24 @@ def _format_toml(data: dict[str, Any]) -> str:
         if scalars:
             lines = [f"[{_format_toml_key(section)}]", *scalars]
             blocks.append("\n".join(lines))
-        for subkey, subdict in subtables:
-            sublines = [f"[{_format_toml_key(section)}.{_format_toml_key(subkey)}]"]
-            for k in sorted(subdict):
-                sublines.append(f"{_format_toml_key(k)} = {_format_toml_value(subdict[k])}")
-            blocks.append("\n".join(sublines))
+        if section in NESTED_SECTIONS:
+            schema = NESTED_SECTIONS[section]
+            subtables.sort(key=lambda pair: pair[0])
+            for subkey, subdict in subtables:
+                sublines = [f"[{_format_toml_key(section)}.{_format_toml_key(subkey)}]"]
+                ordered_subkeys = [k for k in schema if k in subdict]
+                for k in sorted(subdict):
+                    if k not in ordered_subkeys:
+                        ordered_subkeys.append(k)
+                for k in ordered_subkeys:
+                    sublines.append(f"{_format_toml_key(k)} = {_format_toml_value(subdict[k])}")
+                blocks.append("\n".join(sublines))
+        else:
+            for subkey, subdict in subtables:
+                sublines = [f"[{_format_toml_key(section)}.{_format_toml_key(subkey)}]"]
+                for k in sorted(subdict):
+                    sublines.append(f"{_format_toml_key(k)} = {_format_toml_value(subdict[k])}")
+                blocks.append("\n".join(sublines))
 
     if not blocks:
         return ""
@@ -475,7 +526,16 @@ def merge_nested(
             raise ValueError(f"unknown {section}.{name} configuration: {names}")
         resolved: dict[str, Any] = dict(target.get(name, {}))
         for key, value in table.items():
-            resolved[key] = coerce(f"{section}.{name}", key, value, schema[key])
+            coerced = coerce(f"{section}.{name}", key, value, schema[key])
+            if section == "prep_entries":
+                if key == "effort":
+                    coerced = prep.validate_effort(coerced)
+                elif key == "backend" and coerced:
+                    canonical = prep.resolve_backend(coerced)
+                    if not canonical or canonical not in prep.BACKEND_SPECS:
+                        raise ValueError(f"{section}.{name}.backend: unknown preparation backend: {value}")
+                    coerced = canonical
+            resolved[key] = coerced
         target[name] = resolved
 
 
@@ -501,6 +561,39 @@ def from_settings_file(config: dict[str, Any], path: Path) -> set[tuple[str, str
     applied: set[tuple[str, str]] = set()
     for section, values in incoming.items():
         if section == SETTINGS_META_SECTION:
+            continue
+        if section in NESTED_SECTIONS:
+            if not isinstance(values, dict):
+                warnings.warn(
+                    f"ignoring unknown settings section {section!r} in {path}",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                continue
+            schema = NESTED_SECTIONS[section]
+            valid_entries: dict[str, dict[str, Any]] = {}
+            for entry_name, entry_table in values.items():
+                if not isinstance(entry_table, dict):
+                    warnings.warn(
+                        f"ignoring invalid setting {section}.{entry_name} in {path}",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    continue
+                valid_fields: dict[str, Any] = {}
+                for field_name, field_val in entry_table.items():
+                    if field_name not in schema:
+                        warnings.warn(
+                            f"ignoring unknown setting {section}.{entry_name}.{field_name} in {path}",
+                            UserWarning,
+                            stacklevel=2,
+                        )
+                        continue
+                    valid_fields[field_name] = field_val
+                if valid_fields:
+                    valid_entries[entry_name] = valid_fields
+            if valid_entries:
+                merge_nested(config, section, valid_entries)
             continue
         if section not in DEFAULTS or not isinstance(values, dict):
             warnings.warn(
@@ -542,23 +635,62 @@ def from_environment(config: dict[str, Any], environ: dict[str, str]) -> set[tup
     return applied
 
 
+def _read_config_prep_entry(config_path: Path | None, entry_id: str) -> dict[str, Any]:
+    """Read any ``[prep_entries."<id>"]`` table from an explicit ``config.toml``."""
+    if config_path is None or not config_path.exists():
+        return {}
+    try:
+        parsed = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    entries = parsed.get("prep_entries")
+    if isinstance(entries, dict) and isinstance(entries.get(entry_id), dict):
+        return dict(entries[entry_id])
+    return {}
+
+
 def set_setting(
     dotted_key: str,
     value: Any,
     *,
     path: Path | None = None,
     environ: dict[str, str] | None = None,
+    config_path: Path | None = None,
 ) -> tuple[str, Any, Path]:
     """Validate, coerce, and atomically persist one setting in ``settings.toml``."""
     section, key, subkey = parse_setting_key(dotted_key)
-    default = DEFAULTS[section][key]
-    if subkey is None:
-        coerced = coerce(section, key, value, default)
-        canonical_key = f"{section}.{key}"
-    else:
-        coerced_map = coerce(section, key, {subkey: value}, default)
-        coerced = coerced_map[subkey]
+    if section == "prep_entries":
+        assert subkey is not None
+        schema = NESTED_SECTIONS["prep_entries"]
+        coerced = coerce(f"{section}.{key}", subkey, value, schema[subkey])
+        if subkey == "effort":
+            coerced = prep.validate_effort(coerced)
+        elif subkey == "backend":
+            canonical = prep.resolve_backend(coerced)
+            if not canonical or canonical not in prep.BACKEND_SPECS:
+                raise ValueError(f"unknown preparation backend: {value}")
+            coerced = canonical
+        is_curated = prep.is_curated_entry_id(key)
+        if is_curated and subkey not in {"enabled", "hidden"}:
+            raise ValueError(
+                f"curated prep entry {key!r} cannot change {subkey!r}; "
+                "only enabled and hidden may be changed"
+            )
         canonical_key = f"{section}.{key}.{subkey}"
+    else:
+        default = DEFAULTS[section][key]
+        if subkey is None:
+            coerced = coerce(section, key, value, default)
+            if section == "prep" and key in {"entry", "fallback_entry"}:
+                coerced = coerced.strip()
+                if coerced:
+                    prep.parse_entry_id(coerced)
+            canonical_key = f"{section}.{key}"
+        else:
+            coerced_map = coerce(section, key, {subkey: value}, default)
+            coerced = coerced_map[subkey]
+            canonical_key = f"{section}.{key}.{subkey}"
+        is_curated = False
 
     target = settings_path(path, environ)
     ui_choices = _extract_ui_state_prep_choices(ui_state_path(environ))
@@ -583,7 +715,43 @@ def set_setting(
         if not isinstance(sec_table, dict):
             sec_table = {}
             raw[section] = sec_table
-        if subkey is None:
+
+        if section == "prep_entries":
+            assert subkey is not None
+            entry_table = sec_table.get(key)
+            if not isinstance(entry_table, dict):
+                entry_table = {}
+            if is_curated:
+                curated_default = NESTED_SECTIONS["prep_entries"][subkey]
+                cfg_entry = _read_config_prep_entry(config_path, key)
+                cfg_differs = subkey in cfg_entry and bool(cfg_entry[subkey]) != curated_default
+                if coerced == curated_default and not cfg_differs:
+                    entry_table.pop(subkey, None)
+                else:
+                    entry_table[subkey] = coerced
+                if entry_table:
+                    sec_table[key] = entry_table
+                else:
+                    sec_table.pop(key, None)
+                    if not sec_table:
+                        raw.pop(section, None)
+            else:
+                seeded = prep.default_custom_entry_fields(key)
+                cfg_entry = _read_config_prep_entry(config_path, key)
+                for fk, fv in cfg_entry.items():
+                    if fk in NESTED_SECTIONS["prep_entries"]:
+                        seeded[fk] = coerce(
+                            f"prep_entries.{key}",
+                            fk,
+                            fv,
+                            NESTED_SECTIONS["prep_entries"][fk],
+                        )
+                for fk, fv in entry_table.items():
+                    if fk in NESTED_SECTIONS["prep_entries"]:
+                        seeded[fk] = fv
+                seeded[subkey] = coerced
+                sec_table[key] = seeded
+        elif subkey is None:
             sec_table[key] = coerced
         else:
             sub_table = sec_table.get(key)
@@ -603,7 +771,7 @@ def unset_setting(
     environ: dict[str, str] | None = None,
 ) -> tuple[str, bool, Path]:
     """Remove one setting from ``settings.toml`` so the lower layer shows through."""
-    section, key, subkey = parse_setting_key(dotted_key)
+    section, key, subkey = parse_setting_key(dotted_key, allow_nested_whole=True)
     canonical_key = f"{section}.{key}" if subkey is None else f"{section}.{key}.{subkey}"
     target = settings_path(path, environ)
     ui_choices = _extract_ui_state_prep_choices(ui_state_path(environ))
@@ -692,6 +860,7 @@ def apply_setup(config: dict[str, Any], setup_name: str) -> None:
         speech["speed"] = float(entry["speed"])
     if entry.get("prep_backend"):
         new_backend = str(entry["prep_backend"]).strip()
+        prep_cfg["entry"] = ""
         if new_backend == "none":
             prep_cfg["enabled"] = False
             prep_cfg["backend"] = "none"
@@ -705,6 +874,7 @@ def apply_setup(config: dict[str, Any], setup_name: str) -> None:
     if "prep_enabled" in entry:
         prep_cfg["enabled"] = bool(entry["prep_enabled"])
     if entry.get("prep_model"):
+        prep_cfg["entry"] = ""
         prep_cfg["model"] = str(entry["prep_model"])
     if "zdr" in entry:
         routing["zdr"] = bool(entry["zdr"])

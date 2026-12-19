@@ -97,6 +97,8 @@ class TelemetryEvent:
     stage_timings: dict[str, float | None] = field(default_factory=dict)
     error_class: str | None = None
     error_message: str | None = None
+    prep_entry: str = ""
+    prep_fallback_used: bool = False
     timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
     def to_dict(self, *, extra_secrets: Iterable[str] = ()) -> dict[str, Any]:
@@ -112,6 +114,8 @@ class TelemetryEvent:
             "surface": self.surface if self.surface in VALID_SURFACES else "cli",
             "route": self.route or "unknown",
             "prep_backend": self.prep_backend or "none",
+            "prep_entry": self.prep_entry or "",
+            "prep_fallback_used": bool(self.prep_fallback_used),
             "stage_timings": timings,
             "outcome": self.outcome,
             "error_class": self.error_class,

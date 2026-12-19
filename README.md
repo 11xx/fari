@@ -74,10 +74,16 @@ false`). Toggle it with `--prep` / `--no-prep`, choose the provider with
 `--prep-backend NAME` (or the shorthand `--prep NAME`, with `--prep none` to
 disable), and override its model with `--prep-model NAME`. The default backend
 is `openrouter` with DeepSeek V4.1 Flash, routed to the lowest-latency
-zero-retention endpoint. Every backend runs at the lowest effort it supports.
-The overlay's prep chip lists a curated model set per backend. When a preparation
-request fails, the chunk continues with the deterministically cleaned text and
-prints a one-line notice to stderr.
+zero-retention endpoint. Curated entries run at the lowest effort each backend
+supports; custom entries under `[prep_entries."<id>"]` may choose `lowest`,
+`low`, `medium`, or `high` effort where the backend supports it. Set
+`[prep] entry` to choose a curated or custom entry id (`<backend>:<model>`, or
+`<backend>:<model>#<effort>` when matching a curated backend and model at a
+different effort), and `[prep] fallback_entry` to name one fallback entry tried
+once before degrading to deterministic cleanup. Inspect merged entries and
+their state with `fari prep entries [--json]`. When preparation degrades to
+deterministic cleanup, the chunk continues with the cleaned text and prints a
+one-line notice to stderr.
 
 All backends share one contract declaring cost basis, privacy claims, and
 credential source:
@@ -209,8 +215,19 @@ with its default; a short file looks like this:
 ```toml
 [prep]
 enabled = true
+entry = "openrouter:deepseek/deepseek-v4.1-flash-1214"
+fallback_entry = "groq:openai/gpt-oss-20b"
 first_chunk_chars = 600
 chunk_chars = 2400
+
+[prep_entries."claude:claude-opus-5-5"]
+backend = "claude"
+model = "claude-opus-5-5"
+effort = "low"
+label = "Claude Opus 5.5"
+short = "Opus 5.5"
+enabled = true
+hidden = false
 
 [speech]
 gen_voice = "af_heart"

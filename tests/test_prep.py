@@ -419,7 +419,12 @@ def test_codex_and_luna_alias_read_output_schema(tmp_path, monkeypatch):
     args = json.loads(recorded.read_text())
     assert args[0] == "exec"
     assert args[args.index("-m") + 1] == "gpt-6-luna"
-    assert 'model_reasoning_effort="low"' in args
+    assert 'model_reasoning_effort="minimal"' in args
+
+    result_low = prep.prepare(SAMPLE, "codex", "", effort="low")
+    assert result_low.accepted
+    args_low = json.loads(recorded.read_text())
+    assert 'model_reasoning_effort="low"' in args_low
 
     monkeypatch.setenv("FARI_TEST_CODEX_FAIL", "1")
     failed = prep.prepare(SAMPLE, "codex", "")
@@ -571,3 +576,218 @@ def test_prepare_carries_the_title_and_tolerates_its_absence(monkeypatch):
     monkeypatch.setitem(prep.CORRECTORS, "groq", lambda t, m, o: "I went to the harbour.\n")
     result = prep.prepare(SAMPLE, "groq", "model")
     assert result.accepted and result.title is None
+
+
+def test_entry_ids_and_merging_curated_and_custom():
+    assert prep.make_entry_id("openrouter", "deepseek/deepseek-v4.1-flash-1214") == (
+        "openrouter:deepseek/deepseek-v4.1-flash-1214"
+    )
+    assert prep.make_entry_id("pi", "") == "pi:"
+    assert prep.make_entry_id("claude", "claude-haiku-5-5", "medium") == "claude:claude-haiku-5-5#medium"
+    assert prep.make_entry_id("claude", "claude-opus-5-5", "low") == "claude:claude-opus-5-5"
+
+    assert prep.parse_entry_id("pi:") == ("pi", "", None)
+    assert prep.parse_entry_id("openrouter:deepseek/deepseek-v4.1-flash-1214") == (
+        "openrouter",
+        "deepseek/deepseek-v4.1-flash-1214",
+        None,
+    )
+    assert prep.parse_entry_id("claude:claude-haiku-5-5#high") == (
+        "claude",
+        "claude-haiku-5-5",
+        "high",
+    )
+    with pytest.raises(ValueError, match="invalid prep entry id"):
+        prep.parse_entry_id("no-colon")
+    with pytest.raises(ValueError, match="unknown preparation backend"):
+        prep.parse_entry_id("oracle:foo")
+    with pytest.raises(ValueError, match="invalid effort suffix"):
+        prep.parse_entry_id("claude:claude-haiku-5-5#turbo")
+
+    configured = {
+        "prep_entries": {
+            "openrouter:deepseek/deepseek-v4.1-flash-1214": {"hidden": True, "enabled": False},
+            "claude:claude-opus-5-5": {
+                "backend": "claude",
+                "model": "claude-opus-5-5",
+                "effort": "low",
+                "label": "Claude Opus 5.5",
+                "short": "Opus 5.5",
+                "enabled": True,
+                "hidden": False,
+            },
+            "claude:claude-haiku-5-5#medium": {
+                "backend": "claude",
+                "model": "claude-haiku-5-5",
+                "effort": "medium",
+            },
+        }
+    }
+    entries = {e.id: e for e in prep.list_entries(configured)}
+    cur = entries["openrouter:deepseek/deepseek-v4.1-flash-1214"]
+    assert cur.origin == "curated"
+    assert cur.effort == "lowest"
+    assert cur.hidden is True
+    assert cur.enabled is False
+
+    pi_entry = entries["pi:"]
+    assert pi_entry.origin == "curated"
+    assert pi_entry.model == ""
+    assert pi_entry.enabled is True
+    assert pi_entry.hidden is False
+
+    custom = entries["claude:claude-opus-5-5"]
+    assert custom.origin == "custom"
+    assert custom.effort == "low"
+    assert custom.label == "Claude Opus 5.5"
+    assert custom.short == "Opus 5.5"
+
+    haiku_med = entries["claude:claude-haiku-5-5#medium"]
+    assert haiku_med.origin == "custom"
+    assert haiku_med.effort == "medium"
+    assert haiku_med.label == "Claude Haiku 5.5"
+
+
+def test_effort_mapping_builders_across_all_backends():
+    # Claude: --effort <low|medium|high>, lowest -> low
+    for eff, expected in (("lowest", "low"), ("low", "low"), ("medium", "medium"), ("high", "high")):
+        argv = prep.build_claude_argv("/bin/claude", "claude-opus-5-5", effort=eff)
+        assert argv[argv.index("--effort") + 1] == expected
+    assert prep.effort_supported("claude", "claude-opus-5-5") is True
+
+    # Codex: -c model_reasoning_effort="<minimal|low|medium|high>", lowest -> minimal
+    for eff, expected in (("lowest", "minimal"), ("low", "low"), ("medium", "medium"), ("high", "high")):
+        argv = prep.build_codex_argv("/bin/codex", "gpt-6-luna", "s.json", "o.json", effort=eff)
+        assert f'model_reasoning_effort="{expected}"' in argv
+    assert prep.effort_supported("codex", "gpt-6-luna") is True
+
+    # OpenRouter: lowest preserves per-model openrouter_reasoning; custom sets reasoning.effort
+    or_low_ds = prep.build_openrouter_body("hi", "deepseek/deepseek-v4.1-flash-1214", effort="lowest")
+    assert or_low_ds["reasoning"] == {"enabled": False}
+    or_low_oss = prep.build_openrouter_body("hi", "openai/gpt-oss-120b", effort="lowest")
+    assert or_low_oss["reasoning"] == {"effort": "low"}
+    or_low_custom = prep.build_openrouter_body("hi", "acme/custom-model", effort="lowest")
+    assert "reasoning" not in or_low_custom
+    or_med = prep.build_openrouter_body("hi", "deepseek/deepseek-v4.1-flash-1214", effort="medium")
+    assert or_med["reasoning"] == {"effort": "medium"}
+    assert prep.effort_supported("openrouter", "deepseek/deepseek-v4.1-flash-1214") is True
+
+    # Antigravity: model suffix where family supports it, ignored otherwise
+    assert prep.effort_supported("antigravity", "gemini-helium-low") is True
+    assert prep.effort_supported("antigravity", "claude-opus-5-5") is True
+    assert prep.effort_supported("antigravity", "gemini-pro-orchestrator") is False
+    agy_hi = prep.build_antigravity_argv("/bin/agy", "gemini-helium-low", effort="high")
+    assert agy_hi[agy_hi.index("--model") + 1] == "gemini-helium-high"
+    agy_med = prep.build_antigravity_argv("/bin/agy", "claude-opus-5-5", effort="medium")
+    assert agy_med[agy_med.index("--model") + 1] == "claude-opus-5-5-medium"
+    agy_orch = prep.build_antigravity_argv("/bin/agy", "gemini-pro-orchestrator", effort="high")
+    assert agy_orch[agy_orch.index("--model") + 1] == "gemini-pro-orchestrator"
+
+    # Groq: reasoning_effort only on reasoning-capable models
+    assert prep.effort_supported("groq", "openai/gpt-oss-20b") is True
+    assert prep.effort_supported("groq", "llama-3.3-70b-versatile") is False
+    groq_med = prep.build_groq_body("hi", "openai/gpt-oss-20b", effort="medium")
+    assert groq_med["reasoning_effort"] == "medium"
+    groq_llama = prep.build_groq_body("hi", "llama-3.3-70b-versatile", effort="high")
+    assert "reasoning_effort" not in groq_llama
+
+    # Gemini: thinkingConfig only on thinking-capable models
+    assert prep.effort_supported("gemini", "gemini-3.5-flash-lite") is True
+    assert prep.effort_supported("gemini", "gemini-2.0-flash") is False
+    gem_hi = prep.build_gemini_body("hi", "gemini-3.5-flash-lite", effort="high")
+    assert gem_hi["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "high"}
+    gem_20 = prep.build_gemini_body("hi", "gemini-2.0-flash", effort="high")
+    assert "thinkingConfig" not in gem_20["generationConfig"]
+
+    # OpenAI: reasoning_effort only on reasoning models
+    assert prep.effort_supported("openai", "gpt-4o-mini") is False
+    assert prep.effort_supported("openai", "o4-mini") is True
+    oa_4o = prep.build_openai_body("hi", "gpt-4o-mini", effort="high")
+    assert "reasoning_effort" not in oa_4o
+    oa_o4 = prep.build_openai_body("hi", "o4-mini", effort="medium")
+    assert oa_o4["reasoning_effort"] == "medium"
+
+    # Pi: --thinking <off|low|medium|high>
+    for eff, expected in (("lowest", "off"), ("low", "low"), ("medium", "medium"), ("high", "high")):
+        argv = prep.build_pi_argv("provider/model", effort=eff)
+        assert argv[argv.index("--thinking") + 1] == expected
+
+
+def test_prepare_fallback_runs_once_and_degrades_when_both_fail(monkeypatch):
+    calls: list[tuple[str, str, str]] = []
+
+    def fail_primary(text, model, timeout, *, effort="lowest"):
+        calls.append(("groq", model, effort))
+        raise OSError("groq down")
+
+    def ok_fallback(text, model, timeout, *, effort="lowest"):
+        calls.append(("openrouter", model, effort))
+        return prep.PrepOutput(text="Cleaned by fallback.\n", title="Fallback Title")
+
+    monkeypatch.setitem(prep.CORRECTORS, "groq", fail_primary)
+    monkeypatch.setitem(prep.CORRECTORS, "openrouter", ok_fallback)
+
+    fb = prep.PrepTarget(
+        entry_id="openrouter:deepseek/deepseek-v4.1-flash-1214",
+        backend="openrouter",
+        model="deepseek/deepseek-v4.1-flash-1214",
+        effort="lowest",
+    )
+    res = prep.prepare(
+        SAMPLE,
+        "groq",
+        "openai/gpt-oss-20b",
+        entry_id="groq:openai/gpt-oss-20b",
+        fallback=fb,
+    )
+    assert res.accepted is True
+    assert res.error is None
+    assert res.requested_backend == "groq"
+    assert res.applied_backend == "openrouter"
+    assert res.prep_entry == "openrouter:deepseek/deepseek-v4.1-flash-1214"
+    assert res.prep_fallback_used is True
+    assert res.text == "Cleaned by fallback.\n"
+    assert res.title == "Fallback Title"
+    assert calls == [
+        ("groq", "openai/gpt-oss-20b", "lowest"),
+        ("openrouter", "deepseek/deepseek-v4.1-flash-1214", "lowest"),
+    ]
+
+    # When both fail, degrade to deterministic text.
+    monkeypatch.setitem(
+        prep.CORRECTORS,
+        "openrouter",
+        lambda t, m, o, *, effort="lowest": (_ for _ in ()).throw(OSError("openrouter down")),
+    )
+    both_fail = prep.prepare(
+        SAMPLE,
+        "groq",
+        "openai/gpt-oss-20b",
+        entry_id="groq:openai/gpt-oss-20b",
+        fallback=fb,
+    )
+    assert both_fail.accepted is False
+    assert both_fail.applied_backend == "deterministic"
+    assert both_fail.text == prep.unwrap(SAMPLE)
+    assert both_fail.prep_entry == ""
+    assert both_fail.prep_fallback_used is False
+    assert "groq down" in (both_fail.error or "")
+    assert "openrouter down" in (both_fail.error or "")
+
+    # Same fallback as primary is not retried.
+    calls.clear()
+    same_fb = prep.PrepTarget(
+        entry_id="groq:openai/gpt-oss-20b",
+        backend="groq",
+        model="openai/gpt-oss-20b",
+        effort="lowest",
+    )
+    same_res = prep.prepare(
+        SAMPLE,
+        "groq",
+        "openai/gpt-oss-20b",
+        entry_id="groq:openai/gpt-oss-20b",
+        fallback=same_fb,
+    )
+    assert same_res.accepted is False
+    assert len(calls) == 1

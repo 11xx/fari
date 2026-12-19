@@ -123,6 +123,7 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
 
     prep_cfg = configured["prep"]
     if args.prep_backend is not None:
+        prep_cfg["entry"] = ""
         if args.prep_backend == "none":
             prep_cfg["enabled"] = False
             prep_cfg["backend"] = "none"
@@ -132,6 +133,13 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
             prep_cfg["backend"] = args.prep_backend
             if args.prep_enabled is None:
                 prep_cfg["enabled"] = True
+    elif args.prep_model is not None and str(prep_cfg.get("entry", "")).strip():
+        entry_id = str(prep_cfg.get("entry", "")).strip()
+        by_id = {e.id: e for e in prep.list_entries(configured)}
+        entry = by_id.get(entry_id)
+        if entry is not None and entry.enabled and prep.available(entry.backend):
+            prep_cfg["backend"] = entry.backend
+        prep_cfg["entry"] = ""
     if args.prep_enabled is not None:
         prep_cfg["enabled"] = args.prep_enabled
 
@@ -583,6 +591,8 @@ def _collect_cli_overrides(
 
     if args.prep_backend is not None:
         prep_ov = cli_overrides.setdefault("prep", {})
+        if str(configured.get("prep", {}).get("entry", "")).strip():
+            prep_ov["entry"] = ""
         if args.prep_backend == "none":
             prep_ov["enabled"] = False
             prep_ov["backend"] = "none"
@@ -592,6 +602,8 @@ def _collect_cli_overrides(
             prep_ov["backend"] = args.prep_backend
             if args.prep_enabled is None:
                 prep_ov["enabled"] = True
+    elif args.prep_model is not None and str(configured.get("prep", {}).get("entry", "")).strip():
+        cli_overrides.setdefault("prep", {})["entry"] = ""
     if args.prep_enabled is not None:
         cli_overrides.setdefault("prep", {})["enabled"] = args.prep_enabled
 
@@ -608,7 +620,11 @@ def settings_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     """Inspect or edit persistent GUI/user overrides in settings.toml."""
     action = args.settings_action
     if action == "set":
-        canonical_key, coerced, _ = config.set_setting(args.key, args.value)
+        canonical_key, coerced, _ = config.set_setting(
+            args.key,
+            args.value,
+            config_path=args.config_path,
+        )
         reloaded, _ = config.load(args.config_path)
         playback_mod.refresh_ui_snapshot(reloaded)
         print(f"{canonical_key} = {_shown(coerced)}")
@@ -630,6 +646,41 @@ def settings_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
                 print(text)
         return 0
     raise ValueError(f"unknown settings action: {action}")
+
+
+def prep_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
+    """Inspect preparation entries and their effective state."""
+    if args.prep_action != "entries":
+        raise ValueError(f"unknown prep action: {args.prep_action}")
+    rows, effective_entry, fallback_entry = prep.describe_entries(configured)
+    enriched = [
+        {
+            **row,
+            "selected": row["id"] == effective_entry,
+            "fallback": bool(fallback_entry) and row["id"] == fallback_entry,
+        }
+        for row in rows
+    ]
+    if args.json:
+        print(json.dumps(enriched, indent=2, ensure_ascii=False))
+        return 0
+    for row in enriched:
+        states: list[str] = []
+        if row["selected"]:
+            states.append("selected")
+        if row["fallback"]:
+            states.append("fallback")
+        if not row["enabled"]:
+            states.append("disabled")
+        if row["hidden"]:
+            states.append("hidden")
+        if row["available"]:
+            states.append("available")
+        else:
+            reason = row["reason"] or "unavailable"
+            states.append(f"unavailable ({reason})")
+        print(f"{row['id']:<48} {row['origin']:<8} {row['effort']:<7} {', '.join(states)}")
+    return 0
 
 
 def config_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
@@ -707,6 +758,12 @@ def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     prep_config = configured["prep"]
     prep_enabled = bool(prep_config.get("enabled", False))
     backend = prep.resolve_backend(str(prep_config.get("backend", ""))) or "none"
+    configured_entry = str(prep_config.get("entry", "")).strip()
+    if configured_entry:
+        by_id = {e.id: e for e in prep.list_entries(configured)}
+        entry_obj = by_id.get(configured_entry)
+        if entry_obj is not None and entry_obj.enabled and prep.available(entry_obj.backend):
+            backend = entry_obj.backend
     interpreter = synth.interpreter(str(configured["daemon"]["python"]))
     cover = _cover(str(configured["speech"]["cover"]))
     report = runtime.inspect(interpreter, configured["speech"])
@@ -1511,6 +1568,20 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
             help="allow subscription CLI OCR/prep (such as luna)",
         )
         rp.set_defaults(handler=region_cmd, **_speech_defaults())
+
+    prep_parser = subcommands.add_parser(
+        "prep",
+        help="inspect text-preparation entries and state",
+        formatter_class=Help,
+    )
+    prep_sub = prep_parser.add_subparsers(dest="prep_action", required=True)
+    p_entries = prep_sub.add_parser(
+        "entries",
+        help="list curated and custom preparation entries with availability and flags",
+        formatter_class=Help,
+    )
+    p_entries.add_argument("--json", action="store_true", help="emit preparation entries as JSON")
+    p_entries.set_defaults(handler=prep_cmd, **_speech_defaults())
 
     settings_parser = subcommands.add_parser(
         "settings",

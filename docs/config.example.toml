@@ -37,6 +37,15 @@
 # OpenRouter). Any model id the backend accepts works here.
 # model = ""
 
+# Selected preparation entry id ("<backend>:<model>[#<effort>]"). When set to
+# an enabled, available entry, it selects backend, model, and effort over
+# backend/model above; CLI flags and named setups still take precedence.
+# entry = ""
+
+# Fallback preparation entry id tried once if the primary entry fails, before
+# degrading to deterministic cleanup.
+# fallback_entry = ""
+
 # Remove visual line wraps inside paragraphs before speaking.
 # unwrap = true
 
@@ -219,3 +228,15 @@
 # recorded at $0. A fingerprint binds a paid tier to one specific key.
 # [keys."generativelanguage.googleapis.com"]
 # tier = "free"
+
+# Custom preparation entries (and enabled/hidden overrides for curated entries).
+# Entry ids use "<backend>:<model>", adding "#<effort>" when matching a curated
+# backend and model at another effort ("lowest", "low", "medium", "high").
+# [prep_entries."claude:claude-opus-5-5"]
+# backend = "claude"
+# model = "claude-opus-5-5"
+# effort = "low"
+# label = "Claude Opus 5.5"
+# short = "Opus 5.5"
+# enabled = true
+# hidden = false

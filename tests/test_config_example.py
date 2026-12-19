@@ -10,7 +10,7 @@ from pathlib import Path
 from fari import config
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "docs" / "config.example.toml"
-SETTING = re.compile(r'^# ((?:[a-z_]+|"[^"]+") = .*|\[[a-z_."\-.A-Za-z0-9]+\])$')
+SETTING = re.compile(r'^# ((?:[a-z_]+|"[^"]+") = .*|\[[a-z_."\-.A-Za-z0-9:/#]+\])$')
 
 
 def _uncommented() -> str:

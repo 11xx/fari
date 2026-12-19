@@ -111,6 +111,8 @@ def preparation_report(results: list[prep.Preparation]) -> list[dict[str, Any]]:
             "accepted": p.accepted,
             "model": p.model,
             "error": p.error,
+            "prep_entry": p.prep_entry,
+            "prep_fallback_used": p.prep_fallback_used,
         }
         if p.session_ref:
             entry["session_ref"] = p.session_ref
@@ -125,20 +127,24 @@ def _prepared(
     api_keys: dict[str, str] | None = None,
     declared_tiers: dict[str, str] | None = None,
     budget_hook: Any = None,
+    prep_targets: tuple[prep.PrepTarget, prep.PrepTarget | None, str] | None = None,
 ):
     prep_config = configuration["prep"]
-    active_backend = prep.effective_backend(
-        bool(prep_config.get("enabled", False)),
-        str(prep_config.get("backend", "")),
+    primary, fallback, primary_unavail = (
+        prep.resolve_prep_targets(configuration) if prep_targets is None else prep_targets
     )
     return prep.prepare_stream(
         chunks,
-        active_backend or "none",
-        str(prep_config["model"]),
+        primary.backend or "none",
+        primary.model,
         concurrency=int(prep_config["concurrency"]),
         max_in_flight=int(prep_config["max_in_flight"]),
         should_unwrap=bool(prep_config["unwrap"]),
         timeout=float(prep_config["timeout"]),
+        effort=primary.effort,
+        entry_id=primary.entry_id,
+        fallback=fallback,
+        primary_unavailable=primary_unavail,
         api_keys=api_keys,
         declared_tiers=declared_tiers,
         budget_hook=budget_hook,
@@ -362,12 +368,11 @@ def _check_single_prep_backend(
 
 def _requested_prep_label(configured: dict[str, Any]) -> str:
     """The preparation backend a run will use, or ``none`` when preparation is off."""
-    prep_cfg = configured.get("prep", {})
     try:
-        return prep.effective_backend(
-            bool(prep_cfg.get("enabled", False)), str(prep_cfg.get("backend", "") or "")
-        )
+        primary, _, _ = prep.resolve_prep_targets(configured)
+        return primary.backend or "none"
     except ValueError:
+        prep_cfg = configured.get("prep", {})
         return str(prep_cfg.get("backend", "") or "none")
 
 
@@ -376,20 +381,31 @@ def _check_prep_policies(
     priv_policy: policy.PrivacyPolicy,
     text_sample: str,
     today: date,
+    *,
+    prep_targets: tuple[prep.PrepTarget, prep.PrepTarget | None, str] | None = None,
 ) -> dict[str, _PrepBackendPolicy]:
-    """Validate privacy, tier, and credentials for the single active prep backend."""
+    """Validate privacy, tier, and credentials for the primary and optional fallback prep entries."""
     prep_cfg = configuration["prep"]
     if not bool(prep_cfg.get("enabled", False)):
         return {}
-    primary = prep.effective_backend(True, str(prep_cfg.get("backend", "")))
-    if not primary:
+    primary, fallback, primary_unavail = (
+        prep.resolve_prep_targets(configuration) if prep_targets is None else prep_targets
+    )
+    if not primary.backend or primary.backend == "none":
         raise ValueError(
             "preparation is enabled, but no prep.backend is configured; "
             "pass --prep-backend NAME or set [prep] backend"
         )
-    return {
-        primary: _check_single_prep_backend(primary, configuration, priv_policy, text_sample, today)
-    }
+    policies: dict[str, _PrepBackendPolicy] = {}
+    if not primary_unavail:
+        policies[primary.backend] = _check_single_prep_backend(
+            primary.backend, configuration, priv_policy, text_sample, today
+        )
+    if fallback is not None and fallback.backend not in policies:
+        policies[fallback.backend] = _check_single_prep_backend(
+            fallback.backend, configuration, priv_policy, text_sample, today
+        )
+    return policies
 
 
 def _collect_bounded_preview(source: Iterable[str]) -> str:
@@ -473,6 +489,8 @@ def _safe_record_telemetry(
     stage_timings: dict[str, float | None] | None = None,
     error_class: str | None = None,
     error_message: str | None = None,
+    prep_entry: str = "",
+    prep_fallback_used: bool = False,
     extra_secrets: tuple[str, ...] = (),
 ) -> None:
     try:
@@ -487,11 +505,26 @@ def _safe_record_telemetry(
                 stage_timings=stage_timings or {},
                 error_class=error_class,
                 error_message=error_message,
+                prep_entry=prep_entry,
+                prep_fallback_used=prep_fallback_used,
             ),
             extra_secrets=extra_secrets,
         )
     except OSError:
         pass
+
+
+def _summarize_prep_outcome(results: list[prep.Preparation]) -> tuple[str, bool]:
+    """Return ``(prep_entry, prep_fallback_used)`` for a completed run."""
+    fallback_used = any(r.prep_fallback_used for r in results)
+    if fallback_used:
+        for r in results:
+            if r.prep_fallback_used and r.prep_entry:
+                return r.prep_entry, True
+    for r in results:
+        if r.prep_entry:
+            return r.prep_entry, fallback_used
+    return "", fallback_used
 
 
 def speak(
@@ -545,7 +578,11 @@ def speak(
         else:
             opening, stream_source = _peek_stream(source_text)
 
-        prep_policies = _check_prep_policies(resolved_cfg, priv_policy, opening, now_date)
+        prep_targets = prep.resolve_prep_targets(resolved_cfg)
+        requested_prep = prep_targets[0].backend or "none"
+        prep_policies = _check_prep_policies(
+            resolved_cfg, priv_policy, opening, now_date, prep_targets=prep_targets
+        )
 
         daemon = resolved_cfg["daemon"]
         loaded_catalog = catalog.load_catalog() if route_catalog is None else route_catalog
@@ -685,6 +722,7 @@ def speak(
             status=status,
             surface=resolved_surface,
             prep_backend=requested_prep,
+            prep_targets=prep_targets,
             pcm_fd=pcm_fd,
         )
 
@@ -727,6 +765,7 @@ def _speak(
     status: status_mod.StatusEmitter | None = None,
     surface: str = "cli",
     prep_backend: str = "none",
+    prep_targets: tuple[prep.PrepTarget, prep.PrepTarget | None, str] | None = None,
     pcm_fd: int | None = None,
 ) -> Result:
     prep_config = configuration["prep"]
@@ -875,6 +914,7 @@ def _speak(
                 api_keys=prep_api_keys or None,
                 declared_tiers=prep_tiers or None,
                 budget_hook=_prep_budget_hook,
+                prep_targets=prep_targets,
             )
             stack.callback(prepared_stream.close)
             if speech_file is not None:
@@ -1274,6 +1314,9 @@ def _speak(
                     reason=t_msg,
                     message=t_msg,
                 )
+            err_prep_entry, err_prep_fb = _summarize_prep_outcome(results)
+            if not err_prep_entry and prep_targets is not None:
+                err_prep_entry = prep_targets[0].entry_id
             _safe_record_telemetry(
                 surface=surface,
                 route=adapter.route,
@@ -1284,6 +1327,8 @@ def _speak(
                 stage_timings=timings.report(),
                 error_class=t_cls,
                 error_message=t_msg,
+                prep_entry=err_prep_entry,
+                prep_fallback_used=err_prep_fb,
                 extra_secrets=tuple(extra_secrets),
             )
             try:
@@ -1302,6 +1347,7 @@ def _speak(
     run_id = run.manifest.get("id") if isinstance(run, artifacts.Run) else None
     if isinstance(run, artifacts.Run) and run.manifest["settings"].get("chunks") is None:
         run.manifest["settings"]["chunks"] = len(segments)
+    run_prep_entry, run_prep_fallback_used = _summarize_prep_outcome(results)
     run.phase(
         "stopped" if stopped else "complete",
         completed_at=datetime.now(UTC).isoformat(),
@@ -1309,6 +1355,8 @@ def _speak(
         audio_seconds=round(seconds, 3),
         synthesis=adapter.source,
         preparation=preparation_report(results),
+        prep_entry=run_prep_entry,
+        prep_fallback_used=run_prep_fallback_used,
     )
     result = Result(
         speech=speech,
@@ -1344,6 +1392,8 @@ def _speak(
         exit_code=0,
         run_id=run_id,
         stage_timings=timings.report(),
+        prep_entry=run_prep_entry,
+        prep_fallback_used=run_prep_fallback_used,
         extra_secrets=tuple(extra_secrets),
     )
     return result

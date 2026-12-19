@@ -370,7 +370,7 @@ def build_region_speech_config(configured: dict[str, dict[str, Any]]) -> dict[st
     speech_cfg["artifacts"] = deepcopy(configured.get("artifacts", configlib.DEFAULTS["artifacts"]))
     speech_cfg["prep"] = deepcopy(configured.get("prep", configlib.DEFAULTS["prep"]))
     speech_cfg["routing"] = deepcopy(configured.get("routing", configlib.DEFAULTS["routing"]))
-    for nested in ("setups", "cast", "keys"):
+    for nested in ("setups", "cast", "keys", "prep_entries"):
         if nested in configured:
             speech_cfg[nested] = deepcopy(configured[nested])
 
@@ -384,6 +384,7 @@ def build_region_speech_config(configured: dict[str, dict[str, Any]]) -> dict[st
     speech_cfg["routing"]["setup"] = str(region_cfg.get("setup", "")).strip()
     region_prep = str(region_cfg.get("prep", "")).strip()
     if region_prep:
+        speech_cfg["prep"]["entry"] = ""
         if region_prep == "none":
             speech_cfg["prep"]["enabled"] = False
             speech_cfg["prep"]["backend"] = "none"
@@ -395,6 +396,7 @@ def build_region_speech_config(configured: dict[str, dict[str, Any]]) -> dict[st
             speech_cfg["prep"]["backend"] = region_prep
     region_model = str(region_cfg.get("prep_model", "")).strip()
     if region_model:
+        speech_cfg["prep"]["entry"] = ""
         speech_cfg["prep"]["model"] = region_model
     return speech_cfg
 

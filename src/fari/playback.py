@@ -657,16 +657,26 @@ def build_ui_snapshot(
     routing_cfg = configured.get("routing", {})
     prep_cfg = configured.get("prep", {})
     prep_enabled = bool(prep_cfg.get("enabled", False))
-    configured_prep = prep.resolve_backend(str(prep_cfg.get("backend", "")))
-    default_prep = (
-        configured_prep if (prep_enabled and configured_prep not in {"", "none"}) else "none"
-    )
-    prep_on = configured_prep if configured_prep not in {"", "none"} else ""
-    default_backend = prep_on or str(configlib.DEFAULTS["prep"]["backend"])
-    default_entry = prep.curated_backend(default_backend)
-    default_model = str(prep_cfg.get("model", "")).strip() if prep_on else ""
-    if not default_model and default_entry is not None:
-        default_model = default_entry.models[0].id
+    prep_entries, effective_prep_entry, fallback_prep_entry = prep.describe_entries(configured)
+    by_id = {row["id"]: row for row in prep_entries}
+    configured_entry_id = str(prep_cfg.get("entry", "")).strip()
+    selected_entry = by_id.get(configured_entry_id) if configured_entry_id else None
+    if selected_entry is not None and selected_entry["enabled"] and selected_entry["available"]:
+        default_backend = str(selected_entry["backend"])
+        default_model = str(selected_entry["model"])
+        prep_on = default_backend
+        default_prep = default_backend if prep_enabled else "none"
+    else:
+        configured_prep = prep.resolve_backend(str(prep_cfg.get("backend", "")))
+        default_prep = (
+            configured_prep if (prep_enabled and configured_prep not in {"", "none"}) else "none"
+        )
+        prep_on = configured_prep if configured_prep not in {"", "none"} else ""
+        default_backend = prep_on or str(configlib.DEFAULTS["prep"]["backend"])
+        default_entry = prep.curated_backend(default_backend)
+        default_model = str(prep_cfg.get("model", "")).strip() if prep_on else ""
+        if not default_model and default_entry is not None:
+            default_model = default_entry.models[0].id
 
     return {
         "schema": "fari/ui-catalog-1",
@@ -676,18 +686,16 @@ def build_ui_snapshot(
         "prep_on_backend": prep_on or default_backend,
         "prep_default_backend": default_backend,
         "prep_default_model": default_model,
+        "prep_entry": effective_prep_entry,
+        "prep_fallback_entry": fallback_prep_entry,
+        "prep_entries": prep_entries,
         "prep_items": prep_snapshot_items(default_backend),
         "items": items,
     }
 
 
 def _prep_badge(backend: str) -> str:
-    claims = prep.backend_privacy_claims(backend)
-    if claims.get("training") == "none" and claims.get("retention") == "zero":
-        return "ZDR"
-    if claims.get("training") == "none":
-        return "no training"
-    return ""
+    return prep.prep_badge(backend)
 
 
 def prep_snapshot_items(default_backend: str) -> list[dict[str, Any]]:

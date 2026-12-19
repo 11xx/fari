@@ -443,3 +443,141 @@ def test_snapshot_reflects_settings_toml_non_default_model(tmp_path):
     assert snap["prep_on_backend"] == "openrouter"
     assert snap["prep_default_backend"] == "openrouter"
     assert snap["prep_default_model"] == "openai/gpt-oss-20b"
+
+
+def test_prep_entries_roundtrip_cli_verbs_and_fari_prep_entries_json(tmp_path):
+    cfg_path = tmp_path / "config" / "fari" / "config.toml"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text(
+        '[prep_entries."claude:claude-sonnet-5-5"]\n'
+        'backend = "claude"\n'
+        'model = "claude-sonnet-5-5"\n'
+        'effort = "medium"\n'
+        'label = "Claude Sonnet 5.5"\n'
+        'short = "Sonnet 5.5"\n',
+        encoding="utf-8",
+    )
+    settings_file = tmp_path / "state" / "fari" / "settings.toml"
+    env = _isolated_env(tmp_path, OPENROUTER_API_KEY="test-or-key", GROQ_API_KEY="test-groq-key")
+
+    curated_id = "openrouter:deepseek/deepseek-v4.1-flash-1214"
+    custom_id = "claude:claude-opus-5-5"
+
+    # Curated entries reject changing non-flag fields (like effort).
+    bad_cur = _run_fari(["settings", "set", f"prep_entries.{curated_id}.effort", "high"], env=env)
+    assert bad_cur.returncode != 0
+    bad_eff = _run_fari(["settings", "set", f"prep_entries.{custom_id}.effort", "turbo"], env=env)
+    assert bad_eff.returncode != 0
+    bad_entry = _run_fari(["settings", "set", "prep.entry", "not-an-entry"], env=env)
+    assert bad_entry.returncode != 0
+
+    # Curated entry only stores the flags that differ (enabled=false, hidden=true).
+    r1 = _run_fari(["settings", "set", f"prep_entries.{curated_id}.hidden", "true"], env=env)
+    assert r1.returncode == 0, r1.stderr
+    r2 = _run_fari(["settings", "set", f"prep_entries.{curated_id}.enabled", "false"], env=env)
+    assert r2.returncode == 0, r2.stderr
+    r3 = _run_fari(["settings", "set", "prep_entries.pi:.hidden", "true"], env=env)
+    assert r3.returncode == 0, r3.stderr
+
+    raw = tomllib.loads(settings_file.read_text(encoding="utf-8"))
+    assert raw["prep_entries"][curated_id] == {"enabled": False, "hidden": True}
+    assert raw["prep_entries"]["pi:"] == {"hidden": True}
+
+    # Custom entry stores all 7 fields.
+    r4 = _run_fari(["settings", "set", f"prep_entries.{custom_id}.effort", "low"], env=env)
+    assert r4.returncode == 0, r4.stderr
+    r5 = _run_fari(["settings", "set", f"prep_entries.{custom_id}.label", "Claude Opus 5.5"], env=env)
+    assert r5.returncode == 0, r5.stderr
+    r6 = _run_fari(["settings", "set", f"prep_entries.{custom_id}.short", "Opus 5.5"], env=env)
+    assert r6.returncode == 0, r6.stderr
+    r7 = _run_fari(["settings", "set", "prep.entry", "groq:openai/gpt-oss-20b"], env=env)
+    assert r7.returncode == 0, r7.stderr
+    r8 = _run_fari(["settings", "set", "prep.fallback_entry", "openrouter:openai/gpt-oss-20b"], env=env)
+    assert r8.returncode == 0, r8.stderr
+
+    raw2 = tomllib.loads(settings_file.read_text(encoding="utf-8"))
+    assert raw2["prep_entries"][custom_id] == {
+        "backend": "claude",
+        "model": "claude-opus-5-5",
+        "effort": "low",
+        "label": "Claude Opus 5.5",
+        "short": "Opus 5.5",
+        "enabled": True,
+        "hidden": False,
+    }
+
+    # `fari prep entries --json` reflects merged curated + config custom + settings custom and flags.
+    listed = _run_fari(["prep", "entries", "--json"], env=env)
+    assert listed.returncode == 0, listed.stderr
+    rows = {row["id"]: row for row in json.loads(listed.stdout)}
+    assert rows[curated_id]["origin"] == "curated"
+    assert rows[curated_id]["hidden"] is True
+    assert rows[curated_id]["enabled"] is False
+    assert rows[curated_id]["effort"] == "lowest"
+    assert rows["pi:"]["hidden"] is True
+    assert rows[custom_id]["origin"] == "custom"
+    assert rows[custom_id]["effort"] == "low"
+    assert rows[custom_id]["label"] == "Claude Opus 5.5"
+    assert rows["claude:claude-sonnet-5-5"]["origin"] == "custom"
+    assert rows["claude:claude-sonnet-5-5"]["effort"] == "medium"
+    assert rows["groq:openai/gpt-oss-20b"]["selected"] is True
+    assert rows["openrouter:openai/gpt-oss-20b"]["fallback"] is True
+    assert rows["openai:gpt-4o-mini"]["effort_supported"] is False
+    assert rows["groq:openai/gpt-oss-20b"]["effort_supported"] is True
+
+    # Snapshot publishes prep_entries, prep_entry, prep_fallback_entry and compatible prep_items.
+    snap_path = tmp_path / "cache" / "fari" / "ui-catalog.json"
+    snap = json.loads(snap_path.read_text(encoding="utf-8"))
+    assert snap["prep_entry"] == "groq:openai/gpt-oss-20b"
+    assert snap["prep_fallback_entry"] == "openrouter:openai/gpt-oss-20b"
+    assert snap["prep_default_backend"] == "groq"
+    assert snap["prep_default_model"] == "openai/gpt-oss-20b"
+    assert any(e["id"] == custom_id and e["origin"] == "custom" for e in snap["prep_entries"])
+    assert any(e["id"] == curated_id and e["hidden"] is True for e in snap["prep_entries"])
+    assert len(snap["prep_items"]) > 0
+
+    # Unset a single field on a curated entry with dots in id, then unset whole custom entry.
+    u1 = _run_fari(["settings", "unset", f"prep_entries.{curated_id}.hidden"], env=env)
+    assert u1.returncode == 0, u1.stderr
+    raw3 = tomllib.loads(settings_file.read_text(encoding="utf-8"))
+    assert raw3["prep_entries"][curated_id] == {"enabled": False}
+
+    u2 = _run_fari(["settings", "unset", f"prep_entries.{curated_id}"], env=env)
+    assert u2.returncode == 0, u2.stderr
+    u3 = _run_fari(["settings", "unset", f"prep_entries.{custom_id}"], env=env)
+    assert u3.returncode == 0, u3.stderr
+    raw4 = tomllib.loads(settings_file.read_text(encoding="utf-8"))
+    assert curated_id not in raw4.get("prep_entries", {})
+    assert custom_id not in raw4.get("prep_entries", {})
+
+    # Plain-text `fari prep entries` succeeds and prints rows.
+    plain = _run_fari(["prep", "entries"], env=env)
+    assert plain.returncode == 0, plain.stderr
+    assert "groq:openai/gpt-oss-20b" in plain.stdout
+
+
+def test_snapshot_falls_back_to_backend_model_when_prep_entry_disabled_or_unavailable(tmp_path):
+    cfg_path = tmp_path / "config.toml"
+    settings_file = tmp_path / "settings.toml"
+    cfg_path.write_text('[prep]\nenabled = true\nbackend = "openrouter"\nmodel = "openai/gpt-oss-20b"\n', encoding="utf-8")
+    env = _isolated_env(tmp_path, FARI_SETTINGS=str(settings_file), OPENROUTER_API_KEY="or-key")
+    # groq has no key -> unavailable; prep.entry must fall back to prep.backend/prep.model.
+    config.set_setting("prep.entry", "groq:openai/gpt-oss-20b", path=settings_file, environ=env)
+    loaded, _ = config.load(cfg_path, env)
+    snap = playback.build_ui_snapshot(loaded)
+    assert snap["prep_default_backend"] == "openrouter"
+    assert snap["prep_default_model"] == "openai/gpt-oss-20b"
+    assert snap["prep_entry"] == "openrouter:openai/gpt-oss-20b"
+
+    # Disabled entry also falls back even when its backend is available.
+    config.set_setting("prep.entry", "openrouter:deepseek/deepseek-v4.1-flash-1214", path=settings_file, environ=env)
+    config.set_setting(
+        "prep_entries.openrouter:deepseek/deepseek-v4.1-flash-1214.enabled",
+        "false",
+        path=settings_file,
+        environ=env,
+    )
+    loaded2, _ = config.load(cfg_path, env)
+    snap2 = playback.build_ui_snapshot(loaded2)
+    assert snap2["prep_default_backend"] == "openrouter"
+    assert snap2["prep_default_model"] == "openai/gpt-oss-20b"

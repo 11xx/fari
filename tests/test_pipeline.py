@@ -334,3 +334,133 @@ def test_the_listening_pace_reaches_the_player_and_not_the_synthesizer():
     speech["speed"] = 2.0
     assert pipeline.playback(speech)["speed"] == 2.0
     assert speech["gen_speed"] == 1.0
+
+
+def test_prep_entry_selection_precedence_and_fallback_telemetry(setup, tmp_path, monkeypatch):
+    from fari import cli, credentials, telemetry
+
+    configured, _ = setup
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+
+    seen: list[tuple[str, str, str]] = []
+
+    def fake_or(text, model, timeout, api_key=None, *, effort="lowest"):
+        seen.append(("openrouter", model, effort))
+        return f"OR:{text}"
+
+    def fake_groq(text, model, timeout, api_key=None, *, effort="lowest"):
+        seen.append(("groq", model, effort))
+        return f"GROQ:{text}"
+
+    monkeypatch.setitem(prep.CORRECTORS, "openrouter", fake_or)
+    monkeypatch.setitem(prep.CORRECTORS, "groq", fake_groq)
+
+    # 1. prep.entry selects backend, model, and effort over prep.backend/prep.model.
+    cfg1 = copy.deepcopy(configured)
+    cfg1["routing"]["zdr"] = False
+    cfg1["keys"] = {
+        "groq": {"tier": "paid", "key_fingerprint": credentials.fingerprint("test-groq-key")}
+    }
+    cfg1["prep"].update(
+        enabled=True,
+        backend="openrouter",
+        model="deepseek/deepseek-v4.1-flash-1214",
+        entry="groq:openai/gpt-oss-20b#medium",
+    )
+    cfg1["prep_entries"] = {
+        "groq:openai/gpt-oss-20b#medium": {
+            "backend": "groq",
+            "model": "openai/gpt-oss-20b",
+            "effort": "medium",
+            "label": "GPT-OSS 20B Med",
+            "short": "GPT-OSS",
+            "enabled": True,
+            "hidden": False,
+        }
+    }
+    res1 = pipeline.speak("Hello entry.", cfg1)
+    assert seen == [("groq", "openai/gpt-oss-20b", "medium")]
+    assert "GROQ:Hello entry." in res1.speech
+    manifest1 = json.loads((res1.run_path / "manifest.json").read_text())
+    assert manifest1["prep_entry"] == "groq:openai/gpt-oss-20b#medium"
+    assert manifest1["prep_fallback_used"] is False
+    assert manifest1["preparation"][0]["prep_entry"] == "groq:openai/gpt-oss-20b#medium"
+    assert manifest1["preparation"][0]["prep_fallback_used"] is False
+
+    # 2. Disabled prep.entry falls back to prep.backend/prep.model.
+    seen.clear()
+    cfg2 = copy.deepcopy(cfg1)
+    cfg2["prep_entries"]["groq:openai/gpt-oss-20b#medium"]["enabled"] = False
+    res2 = pipeline.speak("Hello disabled.", cfg2)
+    assert seen == [("openrouter", "deepseek/deepseek-v4.1-flash-1214", "lowest")]
+    assert "OR:Hello disabled." in res2.speech
+
+    # 3. CLI --prep-backend takes precedence over prep.entry.
+    seen.clear()
+    cfg3 = copy.deepcopy(cfg1)
+    parser = cli.build_parser(tmp_path / "absent.toml", cfg3)
+    cli.apply_overrides(cfg3, parser.parse_args(["speak", "--prep-backend", "openrouter", "Hi"]))
+    assert cfg3["prep"]["entry"] == ""
+    pipeline.speak("Hello cli.", cfg3)
+    assert seen == [("openrouter", "deepseek/deepseek-v4.1-flash-1214", "lowest")]
+
+    # 4. Failing primary entry runs fallback_entry and records it in manifest and telemetry.
+    seen.clear()
+
+    def failing_groq(text, model, timeout, api_key=None, *, effort="lowest"):
+        seen.append(("groq", model, effort))
+        raise OSError("groq transient failure")
+
+    monkeypatch.setitem(prep.CORRECTORS, "groq", failing_groq)
+    cfg4 = copy.deepcopy(cfg1)
+    cfg4["prep"]["fallback_entry"] = "openrouter:deepseek/deepseek-v4.1-flash-1214"
+    res4 = pipeline.speak("Hello fallback.", cfg4)
+    assert seen == [
+        ("groq", "openai/gpt-oss-20b", "medium"),
+        ("openrouter", "deepseek/deepseek-v4.1-flash-1214", "lowest"),
+    ]
+    assert "OR:Hello fallback." in res4.speech
+    assert res4.fallbacks == []
+    manifest4 = json.loads((res4.run_path / "manifest.json").read_text())
+    assert manifest4["prep_entry"] == "openrouter:deepseek/deepseek-v4.1-flash-1214"
+    assert manifest4["prep_fallback_used"] is True
+    assert manifest4["preparation"][0]["applied_backend"] == "openrouter"
+    assert manifest4["preparation"][0]["prep_entry"] == "openrouter:deepseek/deepseek-v4.1-flash-1214"
+    assert manifest4["preparation"][0]["prep_fallback_used"] is True
+
+    events = telemetry.read_events()
+    assert events[-1]["prep_entry"] == "openrouter:deepseek/deepseek-v4.1-flash-1214"
+    assert events[-1]["prep_fallback_used"] is True
+
+    # 5. Unavailable primary entry with available fallback_entry runs fallback_entry directly.
+    seen.clear()
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setenv("AUTHINFO", str(tmp_path / "missing-authinfo"))
+    cfg5 = copy.deepcopy(configured)
+    cfg5["prep"].update(
+        enabled=True,
+        entry="groq:openai/gpt-oss-20b",
+        fallback_entry="openrouter:deepseek/deepseek-v4.1-flash-1214",
+    )
+    res5 = pipeline.speak("Hello unavailable primary.", cfg5)
+    assert seen == [("openrouter", "deepseek/deepseek-v4.1-flash-1214", "lowest")]
+    assert "OR:Hello unavailable primary." in res5.speech
+    manifest5 = json.loads((res5.run_path / "manifest.json").read_text())
+    assert manifest5["prep_entry"] == "openrouter:deepseek/deepseek-v4.1-flash-1214"
+    assert manifest5["prep_fallback_used"] is True
+
+    # 6. Both primary and fallback failing yields deterministic text.
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    monkeypatch.setitem(
+        prep.CORRECTORS,
+        "openrouter",
+        lambda t, m, o, api_key=None, *, effort="lowest": (_ for _ in ()).throw(OSError("or down")),
+    )
+    res6 = pipeline.speak("Hello deterministic.", cfg4)
+    assert res6.speech.strip() == "Hello deterministic."
+    assert len(res6.fallbacks) == 1
+    manifest6 = json.loads((res6.run_path / "manifest.json").read_text())
+    assert manifest6["preparation"][0]["applied_backend"] == "deterministic"
+    assert manifest6["prep_fallback_used"] is False
