@@ -30,7 +30,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <umber-shell/controls.h>
+#include <umber-shell/host.h>
 #include <umber-shell/layer.h>
+#include <umber-shell/media.h>
 #include <umber-shell/plat.h>
 #include <umber.h>
 #include <umber/cpu.h>
@@ -52,6 +54,7 @@ enum {
     SPOKEN_MAX_BYTES = 1U << 20,
     WIDGET_SLOT_A = 1U,
     WIDGET_SLOT_B = 2U,
+    BACKDROP_SLOT = 3U,
     BTN_LEFT = 272U,
 };
 
@@ -275,6 +278,32 @@ typedef struct widget_state {
     uint64_t last_ns;
 } widget_state;
 
+typedef enum offscreen_backdrop_kind {
+    OFFSCREEN_BG_GRADIENT = 0,
+    OFFSCREEN_BG_SOLID,
+    OFFSCREEN_BG_IMAGE,
+} offscreen_backdrop_kind;
+
+typedef struct offscreen_state {
+    bool enabled;
+    uint32_t width;
+    uint32_t height;
+    float scale;
+    char dump_path[512];
+    offscreen_backdrop_kind bg_kind;
+    uint32_t bg_colour;
+    char bg_image_path[512];
+    uint8_t *bg_rgba;
+    int bg_w;
+    int bg_h;
+    bool bg_uploaded;
+    bool settle_animations;
+    umber_cpu *cpu;
+    umber *measure;
+    int loaded_skin; /* fari_skin_id loaded into cpu/measure, or -1 when empty */
+    uint64_t frames_drawn;
+} offscreen_state;
+
 typedef struct player_app {
     /* Audio / playback state (lazy: only active when PCM stream is loaded) */
     pcm_stream stream;
@@ -438,10 +467,27 @@ typedef struct player_app {
     double last_frame_ms;
 
     open_trace trace;
+    offscreen_state offscreen;
 } player_app;
 
 static umber *app_measure_core(const player_app *app) {
-    return (app != NULL) ? ush_layer_cpu_target_measure_core(app->cpu_target) : NULL;
+    if (app == NULL) {
+        return NULL;
+    }
+    if (app->offscreen.enabled) {
+        return app->offscreen.measure;
+    }
+    return ush_layer_cpu_target_measure_core(app->cpu_target);
+}
+
+static umber_cpu *app_cpu_rasterizer(player_app *app) {
+    if (app == NULL) {
+        return NULL;
+    }
+    if (app->offscreen.enabled) {
+        return app->offscreen.cpu;
+    }
+    return (app->cpu_target != NULL) ? ush_layer_cpu_target_cpu(app->cpu_target) : NULL;
 }
 
 static volatile sig_atomic_t g_stop_signal = 0;
@@ -658,7 +704,7 @@ static bool daemon_warmup_enabled(void) {
 }
 
 static void maybe_warm_kokoro_daemon(player_app *app) {
-    if (app->daemon_warmed || !daemon_warmup_enabled()) {
+    if (app->offscreen.enabled || app->daemon_warmed || !daemon_warmup_enabled()) {
         return;
     }
     const fari_route_item *item = current_route_item(app);
@@ -1946,7 +1992,7 @@ static void apply_speed(player_app *app, double new_speed, bool persist) {
 }
 
 static void apply_seek_abs(player_app *app, double target_secs) {
-    if (app->mpv == NULL || app->mpv_lib.command == NULL || !app->has_audio) {
+    if (!app->has_audio) {
         return;
     }
     double buffered = pcm_stream_buffered_seconds(&app->stream);
@@ -1954,6 +2000,17 @@ static void apply_seek_abs(player_app *app, double target_secs) {
         target_secs = 0.0;
     } else if (target_secs > buffered) {
         target_secs = buffered;
+    }
+    if (app->offscreen.enabled && app->mpv == NULL) {
+        app->time_pos = target_secs;
+        app->seek_pending = false;
+        app->eof_reached = (buffered > 0.0 && target_secs >= buffered - 0.05);
+        app->eof_since = 0.0;
+        app->needs_redraw = true;
+        return;
+    }
+    if (app->mpv == NULL || app->mpv_lib.command == NULL) {
+        return;
     }
     double now = mono_now();
     app->seek_pending = true;
@@ -2950,6 +3007,8 @@ static void handle_open_or_customize_ipc(player_app *app, const char *req, fari_
 }
 
 static void spoken_lit_range(player_app *app, size_t *out_a, size_t *out_b);
+static bool offscreen_render_and_save(player_app *app, const char *path, bool settle, int *out_w, int *out_h,
+                                      char *err, size_t err_cap);
 
 static void handle_ipc_client(player_app *app, int fd) {
     char req[4096] = "";
@@ -2959,7 +3018,7 @@ static void handle_ipc_client(player_app *app, int fd) {
     }
     req[n] = '\0';
     char verb[32] = "";
-    char arg[64] = "";
+    char arg[512] = "";
     if (!extract_json_string(req, "verb", verb, sizeof verb)) {
         const char *err = "{\"ok\": false, \"error\": \"missing verb\"}\n";
         (void)write(fd, err, strlen(err));
@@ -3089,6 +3148,42 @@ static void handle_ipc_client(player_app *app, int fd) {
         }
     } else if (strcmp(verb, "reset") == 0) {
         reset_overlay_defaults(app);
+    } else if (strcmp(verb, "dump") == 0) {
+        char dump_path[512] = "";
+        if (has_arg && arg[0] != '\0') {
+            snprintf(dump_path, sizeof dump_path, "%s", arg);
+        } else {
+            (void)extract_json_string(req, "path", dump_path, sizeof dump_path);
+        }
+        bool settle = true;
+        char settle_str[16] = "";
+        if (extract_json_string(req, "settle", settle_str, sizeof settle_str) &&
+            (strcmp(settle_str, "false") == 0 || strcmp(settle_str, "0") == 0)) {
+            settle = false;
+        }
+        char derr[256] = "";
+        int dw = 0;
+        int dh = 0;
+        char dresp[1400];
+        int dm = 0;
+        if (!app->offscreen.enabled) {
+            dm = snprintf(dresp, sizeof dresp, "{\"ok\":false,\"error\":\"dump requires --offscreen\"}\n");
+        } else if (dump_path[0] == '\0') {
+            dm = snprintf(dresp, sizeof dresp, "{\"ok\":false,\"error\":\"missing dump path\"}\n");
+        } else if (!offscreen_render_and_save(app, dump_path, settle, &dw, &dh, derr, sizeof derr)) {
+            char esc_derr[512] = "";
+            escape_json_str(derr[0] != '\0' ? derr : "offscreen dump failed", esc_derr, sizeof esc_derr);
+            dm = snprintf(dresp, sizeof dresp, "{\"ok\":false,\"error\":\"%s\"}\n", esc_derr);
+        } else {
+            char esc_path[1024] = "";
+            escape_json_str(dump_path, esc_path, sizeof esc_path);
+            dm = snprintf(dresp, sizeof dresp, "{\"ok\":true,\"path\":\"%s\",\"w\":%d,\"h\":%d}\n", esc_path, dw, dh);
+        }
+        if (dm > 0) {
+            size_t dlen = ((size_t)dm < sizeof dresp) ? (size_t)dm : (sizeof dresp - 1U);
+            (void)write(fd, dresp, dlen);
+        }
+        return;
     }
     refresh_mpv_state(app);
     double buffered = app->has_audio ? pcm_stream_buffered_seconds(&app->stream) : 0.0;
@@ -3102,7 +3197,13 @@ static void handle_ipc_client(player_app *app, int fd) {
     ush_layer_cpu_target_stats(app->cpu_target, &cstats);
     int tpw = (int)cstats.pixel_width;
     int tph = (int)cstats.pixel_height;
-    if ((tpw == 0 || tph == 0) && app->surface != NULL) {
+    uint64_t frames_drawn = cstats.frames_drawn;
+    if (app->offscreen.enabled) {
+        scale_num = (uint32_t)lroundf(app->offscreen.scale * (float)USH_LAYER_SCALE_UNIT);
+        tpw = (int)lroundf((float)app->offscreen.width * app->offscreen.scale);
+        tph = (int)lroundf((float)app->offscreen.height * app->offscreen.scale);
+        frames_drawn = app->offscreen.frames_drawn;
+    } else if ((tpw == 0 || tph == 0) && app->surface != NULL) {
         uint32_t spw = 0U;
         uint32_t sph = 0U;
         ush_layer_surface_pixel_size(app->surface, &spw, &sph);
@@ -3161,7 +3262,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      app->theme.dark_theme ? "true" : "false", scale_num, tpw, tph, app->geom.margin_left,
                      app->geom.margin_top, app->geom.width, app->geom.height, esc_output, app->surface_left,
                      app->surface_top, app->surface_w, app->surface_h, app->last_frame_ms,
-                     (unsigned long long)cstats.frames_drawn, esc_title, esc_spoken_title, app->spoken.len, lit_a,
+                     (unsigned long long)frames_drawn, esc_title, esc_spoken_title, app->spoken.len, lit_a,
                      lit_b, playhead, compose_len, app->time_pos, buffered, buffered, app->paused ? "true" : "false",
                      app->speed, app->eof_reached ? "true" : "false", buffered);
     if (m > 0) {
@@ -5764,11 +5865,8 @@ static fari_widget_kind widget_kind_for(const player_app *app) {
 /* Renders the skin's widget at the rect's device-pixel size and draws it as an image. Uploads alternate
  * between two slots so the changed command damages the widget rect on every animated frame. */
 static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r) {
-    if (app->cpu_target == NULL || d->count >= (uint32_t)MAX_DRAW_CMDS) {
-        return;
-    }
-    umber_cpu *cpu = ush_layer_cpu_target_cpu(app->cpu_target);
-    if (cpu == NULL) {
+    umber_cpu *cpu = app_cpu_rasterizer(app);
+    if (cpu == NULL || d->count >= (uint32_t)MAX_DRAW_CMDS) {
         return;
     }
     umber_rect sr = umber_snap_rect(r.x + d->ox, r.y + d->oy, r.w, r.h, d->scale_x, d->scale_y);
@@ -5779,7 +5877,8 @@ static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r) {
     }
     widget_state *ws = &app->widget;
     uint64_t now = mono_ns();
-    float dt = (ws->last_ns == 0U || now <= ws->last_ns) ? (1.0f / 60.0f) : (float)((double)(now - ws->last_ns) / 1e9);
+    bool first_tick = (ws->last_ns == 0U);
+    float dt = (first_tick || now <= ws->last_ns) ? (1.0f / 60.0f) : (float)((double)(now - ws->last_ns) / 1e9);
     if (dt > 0.1f) {
         dt = 0.1f;
     }
@@ -5792,8 +5891,14 @@ static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r) {
         level = 0.0f;
         memset(bands, 0, sizeof bands);
     }
-    double t = (double)now / 1e9;
-    fari_signal_step(&ws->sig, level, bands, active, t, dt);
+    double t = app->offscreen.enabled ? (effective_playhead(app) + 0.5) : ((double)now / 1e9);
+    if (app->offscreen.enabled && app->offscreen.settle_animations && first_tick && active) {
+        for (int step = 0; step < 18; ++step) {
+            fari_signal_step(&ws->sig, level, bands, true, t + (double)step * (1.0 / 60.0), 1.0f / 60.0f);
+        }
+    } else {
+        fari_signal_step(&ws->sig, level, bands, active, t, dt);
+    }
 
     size_t need = (size_t)pw * (size_t)ph * 4U;
     if (need > ws->pixels_cap) {
@@ -6231,10 +6336,15 @@ static void draw_spoken_body(player_app *app, draw_ctx *d, fari_rect body) {
     float max_scroll = fmaxf(0.0f, content_h - body.h);
     target = fminf(fmaxf(target, 0.0f), max_scroll);
     float delta = target - sp->scroll;
-    sp->scroll = (fabsf(delta) < 0.5f) ? target : sp->scroll + delta * 0.2f;
-    sp->scroll_animating = (sp->scroll != target);
-    if (sp->scroll_animating) {
-        app->needs_redraw = true;
+    if (app->offscreen.enabled && app->offscreen.settle_animations) {
+        sp->scroll = target;
+        sp->scroll_animating = false;
+    } else {
+        sp->scroll = (fabsf(delta) < 0.5f) ? target : sp->scroll + delta * 0.2f;
+        sp->scroll_animating = (sp->scroll != target);
+        if (sp->scroll_animating) {
+            app->needs_redraw = true;
+        }
     }
 
     bool reader = (fari_player_style)app->skin->metrics.player == FARI_PLAYER_READER;
@@ -7347,6 +7457,36 @@ static bool playback_visual_changed(player_app *app) {
     return false;
 }
 
+static void build_view_commands(player_app *app, draw_ctx *d, float w, float h) {
+    bool is_pill = (app->mode == FARI_MODE_PLAYBACK);
+    float rad = effective_card_radius(app, h, is_pill);
+
+    fari_rect card = {0.0f, 0.0f, w, h};
+    uint32_t border_override = 0U;
+    if (app->mode == FARI_MODE_PLAYBACK && app->job.state == FARI_JOB_REFUSED) {
+        border_override = blend_alpha(app->pal.warning, 210U);
+    } else if (app->mode == FARI_MODE_PLAYBACK && app->job.state == FARI_JOB_FAILED) {
+        border_override = blend_alpha(app->pal.error, 210U);
+    }
+    draw_surface_card(app, d, card, rad, app->pal.card_top, app->pal.card_bottom, border_override, 0U);
+
+    if (app->mode == FARI_MODE_COMPOSE) {
+        draw_compose_ui(app, d, w, h);
+    } else if (app->mode == FARI_MODE_PLAYBACK) {
+        draw_playback_ui(app, d, w, h);
+    } else if (app->mode == FARI_MODE_NOWPLAYING) {
+        draw_nowplaying_ui(app, d, w, h);
+    } else if (app->mode == FARI_MODE_CUSTOMIZE) {
+        draw_customize_ui(app, d, w, h);
+    }
+
+    /* Subtle corner resize grip indicator in Compose & Customize */
+    if (fari_mode_is_resizable(app->mode) && app->theme.skin != FARI_SKIN_LIQUID) {
+        fari_rect grip = {w - 9.0f, h - 9.0f, 3.5f, 3.5f};
+        push_fill(d, grip, 1.8f, blend_alpha(app->pal.text3, 120U), 0U);
+    }
+}
+
 static void draw_overlay_frame(player_app *app) {
     if (app->surface == NULL || !ush_layer_surface_is_configured(app->surface)) {
         return;
@@ -7435,33 +7575,7 @@ static void draw_overlay_frame(player_app *app) {
         .oy = draw_oy,
         .g = app_measure_core(app),
     };
-    bool is_pill = (app->mode == FARI_MODE_PLAYBACK);
-    float rad = effective_card_radius(app, h, is_pill);
-
-    fari_rect card = {0.0f, 0.0f, w, h};
-    uint32_t border_override = 0U;
-    if (app->mode == FARI_MODE_PLAYBACK && app->job.state == FARI_JOB_REFUSED) {
-        border_override = blend_alpha(app->pal.warning, 210U);
-    } else if (app->mode == FARI_MODE_PLAYBACK && app->job.state == FARI_JOB_FAILED) {
-        border_override = blend_alpha(app->pal.error, 210U);
-    }
-    draw_surface_card(app, &d, card, rad, app->pal.card_top, app->pal.card_bottom, border_override, 0U);
-
-    if (app->mode == FARI_MODE_COMPOSE) {
-        draw_compose_ui(app, &d, w, h);
-    } else if (app->mode == FARI_MODE_PLAYBACK) {
-        draw_playback_ui(app, &d, w, h);
-    } else if (app->mode == FARI_MODE_NOWPLAYING) {
-        draw_nowplaying_ui(app, &d, w, h);
-    } else if (app->mode == FARI_MODE_CUSTOMIZE) {
-        draw_customize_ui(app, &d, w, h);
-    }
-
-    /* Subtle corner resize grip indicator in Compose & Customize */
-    if (fari_mode_is_resizable(app->mode) && app->theme.skin != FARI_SKIN_LIQUID) {
-        fari_rect grip = {w - 9.0f, h - 9.0f, 3.5f, 3.5f};
-        push_fill(&d, grip, 1.8f, blend_alpha(app->pal.text3, 120U), 0U);
-    }
+    build_view_commands(app, &d, w, h);
 
     umber_frame frame = {
         .commands = d.cmds,
@@ -7552,6 +7666,395 @@ static void close_overlay_ui(player_app *app) {
     app->surface = NULL;
     ush_layer_close(app->layer);
     app->layer = NULL;
+}
+
+static bool parse_offscreen_size(const char *spec, uint32_t *out_w, uint32_t *out_h) {
+    if (spec == NULL || spec[0] == '\0' || out_w == NULL || out_h == NULL) {
+        return false;
+    }
+    char *sep = NULL;
+    errno = 0;
+    unsigned long w = strtoul(spec, &sep, 10);
+    if (errno != 0 || sep == spec || (*sep != 'x' && *sep != 'X')) {
+        return false;
+    }
+    char *endp = NULL;
+    unsigned long h = strtoul(sep + 1, &endp, 10);
+    if (errno != 0 || endp == sep + 1 || *endp != '\0') {
+        return false;
+    }
+    if (w == 0UL || h == 0UL || w > 8192UL || h > 8192UL) {
+        return false;
+    }
+    *out_w = (uint32_t)w;
+    *out_h = (uint32_t)h;
+    return true;
+}
+
+static bool parse_offscreen_scale(const char *spec, float *out_scale) {
+    if (spec == NULL || spec[0] == '\0' || out_scale == NULL) {
+        return false;
+    }
+    char *endp = NULL;
+    errno = 0;
+    double val = strtod(spec, &endp);
+    if (errno != 0 || endp == spec || *endp != '\0' || !isfinite(val) || val < 0.25 || val > 4.0) {
+        return false;
+    }
+    *out_scale = (float)val;
+    return true;
+}
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
+
+static bool parse_hex_colour(const char *spec, uint32_t *out_rgba) {
+    if (spec == NULL || spec[0] != '#' || out_rgba == NULL) {
+        return false;
+    }
+    size_t len = strlen(spec);
+    if (len != 7U && len != 9U) {
+        return false;
+    }
+    uint8_t ch[4] = {0U, 0U, 0U, 0xFFU};
+    size_t pairs = (len - 1U) / 2U;
+    for (size_t i = 0U; i < pairs; ++i) {
+        int hi = hex_nibble(spec[1U + i * 2U]);
+        int lo = hex_nibble(spec[2U + i * 2U]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        ch[i] = (uint8_t)((hi << 4) | lo);
+    }
+    *out_rgba = pack_ui_rgba(ch[0], ch[1], ch[2], ch[3]);
+    return true;
+}
+
+static void close_offscreen_renderer(player_app *app) {
+    if (app == NULL) {
+        return;
+    }
+    if (app->offscreen.enabled) {
+        widget_release(&app->widget);
+        spoken_reset(&app->spoken);
+    }
+    umber_cpu_close(app->offscreen.cpu);
+    app->offscreen.cpu = NULL;
+    umber_close(app->offscreen.measure);
+    app->offscreen.measure = NULL;
+    free(app->offscreen.bg_rgba);
+    app->offscreen.bg_rgba = NULL;
+    app->offscreen.bg_w = 0;
+    app->offscreen.bg_h = 0;
+    app->offscreen.bg_uploaded = false;
+    app->offscreen.loaded_skin = -1;
+}
+
+static bool init_offscreen_backdrop(player_app *app, const char *spec, char *err, size_t err_cap) {
+    if (spec == NULL || spec[0] == '\0') {
+        app->offscreen.bg_kind = OFFSCREEN_BG_GRADIENT;
+        return true;
+    }
+    if (spec[0] == '#') {
+        uint32_t col = 0U;
+        if (!parse_hex_colour(spec, &col)) {
+            snprintf(err, err_cap, "invalid backdrop colour '%s' (expected #RRGGBB)", spec);
+            return false;
+        }
+        app->offscreen.bg_kind = OFFSCREEN_BG_SOLID;
+        app->offscreen.bg_colour = col;
+        return true;
+    }
+    ush_image img = {0};
+    ush_status st = ush_image_decode_file(spec, NULL, &img);
+    if (st != USH_OK || img.rgba == NULL || img.width == 0U || img.height == 0U || img.width > 16384U ||
+        img.height > 16384U) {
+        ush_image_deinit(&img);
+        snprintf(err, err_cap, "cannot load backdrop image '%s'", spec);
+        return false;
+    }
+    size_t bytes = (size_t)img.width * (size_t)img.height * 4U;
+    uint8_t *copy = malloc(bytes);
+    if (copy == NULL) {
+        ush_image_deinit(&img);
+        snprintf(err, err_cap, "out of memory allocating backdrop");
+        return false;
+    }
+    memcpy(copy, img.rgba, bytes);
+    app->offscreen.bg_kind = OFFSCREEN_BG_IMAGE;
+    snprintf(app->offscreen.bg_image_path, sizeof app->offscreen.bg_image_path, "%s", spec);
+    free(app->offscreen.bg_rgba);
+    app->offscreen.bg_rgba = copy;
+    app->offscreen.bg_w = (int)img.width;
+    app->offscreen.bg_h = (int)img.height;
+    app->offscreen.bg_uploaded = false;
+    ush_image_deinit(&img);
+    return true;
+}
+
+static bool ensure_offscreen_renderer_ready(player_app *app, char *err, size_t err_cap) {
+    if (app->offscreen.cpu != NULL && app->offscreen.measure != NULL &&
+        app->offscreen.loaded_skin == (int)app->theme.skin) {
+        return true;
+    }
+    umber_cpu_close(app->offscreen.cpu);
+    app->offscreen.cpu = NULL;
+    umber_close(app->offscreen.measure);
+    app->offscreen.measure = NULL;
+    app->offscreen.bg_uploaded = false;
+
+    build_skin_face_set(app);
+    const umber_face *faces = (app->skin_faces.count > 0U) ? app->skin_faces.faces : NULL;
+    int face_count = (int)app->skin_faces.count;
+    char why[256] = "";
+    umber_cpu *cpu = umber_cpu_open(faces, face_count, why, sizeof why);
+    if (cpu == NULL && faces != NULL) {
+        cpu = umber_cpu_open(NULL, 0, why, sizeof why);
+    }
+    if (cpu == NULL) {
+        snprintf(err, err_cap, "umber_cpu_open failed: %s", why[0] != '\0' ? why : "unknown");
+        return false;
+    }
+    umber *measure = umber_open(NULL, faces, face_count, why, sizeof why);
+    if (measure == NULL && faces != NULL) {
+        measure = umber_open(NULL, NULL, 0, why, sizeof why);
+    }
+    if (measure == NULL) {
+        umber_cpu_close(cpu);
+        snprintf(err, err_cap, "umber_open measure core failed: %s", why[0] != '\0' ? why : "unknown");
+        return false;
+    }
+    umber_cpu_set_text_quarter(cpu, true);
+    umber_set_text_quarter(measure, true);
+    app->offscreen.cpu = cpu;
+    app->offscreen.measure = measure;
+    app->offscreen.loaded_skin = (int)app->theme.skin;
+    return true;
+}
+
+static void offscreen_update_text_scale(player_app *app, int *out_pw, int *out_ph, float *out_sx, float *out_sy,
+                                        float *out_ts) {
+    uint32_t log_w = (app->offscreen.width > 0U) ? app->offscreen.width : 1U;
+    uint32_t log_h = (app->offscreen.height > 0U) ? app->offscreen.height : 1U;
+    float sc = (app->offscreen.scale > 0.0f && isfinite(app->offscreen.scale)) ? app->offscreen.scale : 1.0f;
+    long pw_l = lroundf((float)log_w * sc);
+    long ph_l = lroundf((float)log_h * sc);
+    int pw = (pw_l < 1L) ? 1 : (int)pw_l;
+    int ph = (ph_l < 1L) ? 1 : (int)ph_l;
+    float sx = (float)pw / (float)log_w;
+    float sy = (float)ph / (float)log_h;
+    float max_logical = (log_w >= log_h) ? (float)log_w : (float)log_h;
+    float raw_density = (log_w >= log_h) ? sx : sy;
+    float ts = umber_snap_text_scale(raw_density, max_logical, 0.0f);
+    if (!(ts > 0.0f) || !isfinite(ts)) {
+        ts = sc;
+    }
+    app->text_scale = ts;
+    if (out_pw != NULL) {
+        *out_pw = pw;
+    }
+    if (out_ph != NULL) {
+        *out_ph = ph;
+    }
+    if (out_sx != NULL) {
+        *out_sx = sx;
+    }
+    if (out_sy != NULL) {
+        *out_sy = sy;
+    }
+    if (out_ts != NULL) {
+        *out_ts = ts;
+    }
+}
+
+static void settle_offscreen_state(player_app *app, bool settle) {
+    if (settle) {
+        finish_morph(app);
+        if (app->picker_anim_active) {
+            app->picker_t = app->picker_t_to;
+            app->picker_anim_active = false;
+            if (app->picker_t <= 0.0f && !app->picker_open) {
+                app->picker_layout = (fari_picker_layout){0};
+            }
+        }
+    } else {
+        picker_step(app);
+        if (app->morph.active) {
+            refresh_output_metrics(app);
+            fari_geom sampled = fari_morph_sample(&app->morph, app->mode, mono_ms(), app->output_w, app->output_h);
+            if (sampled.margin_left != app->geom.margin_left || sampled.margin_top != app->geom.margin_top ||
+                sampled.width != app->geom.width || sampled.height != app->geom.height) {
+                app->geom = sampled;
+                apply_surface_geometry(app, true);
+            }
+        }
+    }
+}
+
+static bool offscreen_render_and_save(player_app *app, const char *path, bool settle, int *out_w, int *out_h,
+                                      char *err, size_t err_cap) {
+    if (app == NULL || !app->offscreen.enabled || path == NULL || path[0] == '\0') {
+        snprintf(err, err_cap, "invalid offscreen dump request");
+        return false;
+    }
+    settle_offscreen_state(app, settle);
+    sync_skin_state(app);
+    if (!ensure_offscreen_renderer_ready(app, err, err_cap)) {
+        return false;
+    }
+
+    int pw = 0;
+    int ph = 0;
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    float snapped_ts = 1.0f;
+    offscreen_update_text_scale(app, &pw, &ph, &scale_x, &scale_y, &snapped_ts);
+    if ((size_t)pw > SIZE_MAX / 4U / (size_t)ph) {
+        snprintf(err, err_cap, "offscreen target dimensions overflow (%dx%d)", pw, ph);
+        return false;
+    }
+
+    draw_ctx *d = calloc(1U, sizeof *d);
+    uint8_t *rgba = calloc((size_t)pw * (size_t)ph * 4U, 1U);
+    if (d == NULL || rgba == NULL) {
+        free(d);
+        free(rgba);
+        snprintf(err, err_cap, "out of memory allocating offscreen frame");
+        return false;
+    }
+
+    uint64_t draw_start_ns = mono_ns();
+    d->scale_x = scale_x;
+    d->scale_y = scale_y;
+    d->text_scale = snapped_ts;
+    d->ox = 0.0f;
+    d->oy = 0.0f;
+    d->g = app_measure_core(app);
+
+    /* Draw the configured backdrop across the full offscreen canvas before the card and shadow. */
+    if (app->offscreen.bg_kind == OFFSCREEN_BG_IMAGE && app->offscreen.bg_rgba != NULL) {
+        if (!app->offscreen.bg_uploaded) {
+            if (!umber_cpu_set_image_ex(app->offscreen.cpu, (uint32_t)BACKDROP_SLOT, app->offscreen.bg_w,
+                                        app->offscreen.bg_h, app->offscreen.bg_rgba, 0U)) {
+                free(d);
+                free(rgba);
+                snprintf(err, err_cap, "failed to upload backdrop image");
+                return false;
+            }
+            app->offscreen.bg_uploaded = true;
+        }
+        d->cmds[d->count++] = (umber_command){
+            .kind = UMBER_IMAGE,
+            .x = 0.0f,
+            .y = 0.0f,
+            .w = (float)pw,
+            .h = (float)ph,
+            .colour = 0xFFFFFFFFU,
+            .ref = (uint32_t)BACKDROP_SLOT,
+        };
+    } else if (app->offscreen.bg_kind == OFFSCREEN_BG_SOLID) {
+        d->cmds[d->count++] = (umber_command){
+            .kind = UMBER_FILL,
+            .x = 0.0f,
+            .y = 0.0f,
+            .w = (float)pw,
+            .h = (float)ph,
+            .colour = app->offscreen.bg_colour,
+        };
+    } else {
+        d->cmds[d->count++] = (umber_command){
+            .kind = UMBER_GRADIENT,
+            .x = 0.0f,
+            .y = 0.0f,
+            .w = (float)pw,
+            .h = (float)ph,
+            .colour = pack_ui_rgba(0x7EU, 0x82U, 0x88U, 0xFFU),
+            .colour2 = pack_ui_rgba(0x52U, 0x56U, 0x5CU, 0xFFU),
+            .p = {135.0f, 0.0f, 0.0f, 0.0f},
+        };
+    }
+
+    d->ox = (float)app->geom.margin_left;
+    d->oy = (float)app->geom.margin_top;
+    app->offscreen.settle_animations = settle;
+    build_view_commands(app, d, (float)app->geom.width, (float)app->geom.height);
+    app->offscreen.settle_animations = false;
+
+    umber_frame frame = {
+        .commands = d->cmds,
+        .count = d->count,
+        .clips = (d->clip_count > 0U) ? d->clips : NULL,
+        .clip_count = d->clip_count,
+        .lenses = (d->lens_count > 0U) ? d->lenses : NULL,
+        .lens_count = d->lens_count,
+        .clear = 0x00000000U,
+        .materials = (d->material_count > 0U) ? d->materials : NULL,
+        .material_count = d->material_count,
+        .placements = (d->placement_count > 0U) ? d->placements : NULL,
+        .placement_count = d->placement_count,
+        .studio = d->has_studio ? &d->studio : NULL,
+    };
+
+    if (!umber_cpu_draw(app->offscreen.cpu, &frame, rgba, pw, ph)) {
+        free(d);
+        free(rgba);
+        snprintf(err, err_cap, "umber_cpu_draw failed");
+        return false;
+    }
+    ush_status saved = ush_host_save_png(NULL, rgba, pw, ph, path);
+    free(d);
+    free(rgba);
+    if (saved != USH_OK) {
+        snprintf(err, err_cap, "failed to write PNG '%s'", path);
+        return false;
+    }
+
+    app->last_frame_ms = (double)(mono_ns() - draw_start_ns) / 1e6;
+    app->offscreen.frames_drawn += 1U;
+    app->needs_redraw = false;
+    app->last_drawn_time_pos = effective_playhead(app);
+    app->last_drawn_paused = app->paused;
+    app->last_drawn_eof = playback_at_end(app);
+    app->last_drawn_peaks = app->has_audio ? pcm_stream_peak_count(&app->stream) : 0U;
+    if (out_w != NULL) {
+        *out_w = pw;
+    }
+    if (out_h != NULL) {
+        *out_h = ph;
+    }
+    return true;
+}
+
+/* Loads optional FARIPCM1 audio from stdin into pcm_stream without opening libmpv. */
+static void init_offscreen_playback_from_stdin(player_app *app) {
+    if (isatty(STDIN_FILENO)) {
+        return;
+    }
+    uint32_t rate = 24000U;
+    uint16_t ch = 1U;
+    uint16_t width = 2U;
+    if (!pcm_stream_read_header_fd(STDIN_FILENO, &rate, &ch, &width, NULL)) {
+        return;
+    }
+    if (!pcm_stream_init(&app->stream, rate, ch, width, (size_t)FARI_PCM_DEFAULT_CAP_BYTES)) {
+        return;
+    }
+    pcm_stream_pump_fd(&app->stream, STDIN_FILENO);
+    app->has_audio = true;
+    app->paused = false;
+    app->eof_reached = false;
+    double buffered = pcm_stream_buffered_seconds(&app->stream);
+    app->time_pos = (buffered > 0.0) ? (buffered * 0.35) : 0.0;
 }
 
 static int run_headless_self_check(player_app *app) {
@@ -7798,6 +8301,7 @@ int main(int argc, char **argv) {
         .output_h = FARI_DEFAULT_OUTPUT_H,
         .needs_redraw = true,
         .skin_faces = {.skin = -1},
+        .offscreen = {.scale = 1.0f, .loaded_skin = -1},
     };
     sync_skin_state(&app);
     const char *trace_env = getenv("FARI_UI_FIRST_FRAME_LOG");
@@ -7811,6 +8315,7 @@ int main(int argc, char **argv) {
     bool explicit_mode = false;
     bool has_cli_theme = false;
     bool has_cli_skin = false;
+    const char *cli_backdrop = NULL;
     fari_theme_mode cli_theme = FARI_THEME_SYSTEM;
     fari_skin_id cli_skin = FARI_SKIN_STUDIO;
     double cli_speed = 1.0;
@@ -7828,9 +8333,34 @@ int main(int argc, char **argv) {
                 app.mode = FARI_MODE_CUSTOMIZE;
             } else if (strcmp(m, "playback") == 0) {
                 app.mode = FARI_MODE_PLAYBACK;
+            } else if (strcmp(m, "nowplaying") == 0) {
+                app.mode = FARI_MODE_NOWPLAYING;
             }
         } else if (strcmp(argv[i], "--hidden") == 0) {
             app.start_hidden = true;
+        } else if (strcmp(argv[i], "--offscreen") == 0) {
+            if (i + 1 >= argc || !parse_offscreen_size(argv[++i], &app.offscreen.width, &app.offscreen.height)) {
+                fprintf(stderr, "fari-ui: --offscreen requires WxH logical size (1..8192)\n");
+                return 2;
+            }
+            app.offscreen.enabled = true;
+        } else if (strcmp(argv[i], "--scale") == 0) {
+            if (i + 1 >= argc || !parse_offscreen_scale(argv[++i], &app.offscreen.scale)) {
+                fprintf(stderr, "fari-ui: --scale requires a positive number in [0.25, 4.0]\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--dump") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "fari-ui: --dump requires an output PNG path\n");
+                return 2;
+            }
+            snprintf(app.offscreen.dump_path, sizeof app.offscreen.dump_path, "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--backdrop") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "fari-ui: --backdrop requires PATH.png or #RRGGBB\n");
+                return 2;
+            }
+            cli_backdrop = argv[++i];
         } else if (strcmp(argv[i], "--control-socket") == 0 && i + 1 < argc) {
             snprintf(app.ipc_path, sizeof app.ipc_path, "%s", argv[++i]);
         } else if (strcmp(argv[i], "--catalog-json") == 0 && i + 1 < argc) {
@@ -7895,12 +8425,33 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--check-headless") == 0) {
             check_headless = true;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("usage: fari-ui [--mode open|resident|playback|customize] [--hidden] [--control-socket PATH] "
-                 "[--catalog-json PATH] [--route R] [--setup S] [--prep P] [--speed RATE] "
-                 "[--theme system|dark|light] [--output NAME] [--linger SEC|never] "
-                 "[--status-fd FD] [--overlay|--no-window] [--no-resident] [--check-headless]");
+            puts("usage: fari-ui [--mode open|resident|playback|nowplaying|customize] [--hidden]\n"
+                 "               [--offscreen WxH] [--scale S] [--dump PATH] [--backdrop PATH.png|#RRGGBB]\n"
+                 "               [--control-socket PATH] [--catalog-json PATH] [--route R] [--setup S]\n"
+                 "               [--prep P] [--speed RATE] [--theme system|dark|light] [--skin NAME]\n"
+                 "               [--output NAME] [--linger SEC|never] [--status-fd FD]\n"
+                 "               [--overlay|--no-window] [--no-resident] [--check-headless]\n"
+                 "\n"
+                 "Offscreen rendering (--offscreen WxH) opens no Wayland display and writes 8-bit RGBA PNGs\n"
+                 "via --dump PATH or the IPC verb {\"verb\":\"dump\",\"arg\":\"PATH\"}. Compositor-supplied\n"
+                 "backdrop blur for translucent skins (glass, liquid) is skipped; translucent fills, rims,\n"
+                 "and shadows composite directly over the configured backdrop (default neutral mid-grey gradient).");
             return 0;
         }
+    }
+
+    if (app.offscreen.dump_path[0] != '\0' && !app.offscreen.enabled) {
+        fprintf(stderr, "fari-ui: --dump requires --offscreen WxH\n");
+        return 2;
+    }
+    if (app.offscreen.enabled) {
+        if (app.offscreen.dump_path[0] == '\0' && app.ipc_path[0] == '\0') {
+            fprintf(stderr, "fari-ui: --offscreen requires --dump PATH or --control-socket PATH\n");
+            return 2;
+        }
+        app.overlay_mode = false;
+        no_resident = true;
+        app.start_hidden = false;
     }
 
     if (app.start_hidden) {
@@ -7995,7 +8546,7 @@ int main(int argc, char **argv) {
     }
 
     /* Predictive preloading in Compose mode: deferred until after first paint so it never delays open latency. */
-    if (!app.start_hidden && app.mode == FARI_MODE_COMPOSE) {
+    if (!app.offscreen.enabled && !app.start_hidden && app.mode == FARI_MODE_COMPOSE) {
         if (app.overlay_mode) {
             app.need_daemon_warm = true;
         } else {
@@ -8004,7 +8555,46 @@ int main(int argc, char **argv) {
     }
 
     /* Only initialize libmpv and stdin PCM reader in Playback mode (lazy/non-blocking for Compose/Customize). */
-    if (app.mode == FARI_MODE_PLAYBACK) {
+    if (app.offscreen.enabled) {
+        char oerr[256] = "";
+        if (!init_offscreen_backdrop(&app, cli_backdrop, oerr, sizeof oerr)) {
+            fprintf(stderr, "fari-ui: %s\n", oerr);
+            ush_text_area_close(app.editor);
+            return 1;
+        }
+        if (app.mode == FARI_MODE_PLAYBACK || app.mode == FARI_MODE_NOWPLAYING) {
+            init_offscreen_playback_from_stdin(&app);
+        }
+        app.output_w = app.offscreen.width;
+        app.output_h = app.offscreen.height;
+        snprintf(app.output_name, sizeof app.output_name, "offscreen");
+        offscreen_update_text_scale(&app, NULL, NULL, NULL, NULL, NULL);
+        if (!ensure_offscreen_renderer_ready(&app, oerr, sizeof oerr)) {
+            fprintf(stderr, "fari-ui: %s\n", oerr);
+            close_offscreen_renderer(&app);
+            ush_text_area_close(app.editor);
+            teardown_playback_pipeline(&app);
+            return 1;
+        }
+        restore_ui_state_for_output(&app);
+        apply_surface_geometry(&app, true);
+        if (app.job.status_fd >= 0) {
+            poll_supervised_job(&app);
+        }
+        if (app.offscreen.dump_path[0] != '\0') {
+            int dw = 0;
+            int dh = 0;
+            bool ok = offscreen_render_and_save(&app, app.offscreen.dump_path, true, &dw, &dh, oerr, sizeof oerr);
+            close_offscreen_renderer(&app);
+            ush_text_area_close(app.editor);
+            teardown_playback_pipeline(&app);
+            if (!ok) {
+                fprintf(stderr, "fari-ui: %s\n", oerr);
+                return 1;
+            }
+            return 0;
+        }
+    } else if (app.mode == FARI_MODE_PLAYBACK) {
         if (!init_playback_pipeline(&app)) {
             ush_text_area_close(app.editor);
             return 2;
@@ -8012,7 +8602,15 @@ int main(int argc, char **argv) {
     }
 
     if (app.ipc_fd < 0 && app.ipc_path[0] != '\0') {
-        app.ipc_fd = open_ipc_server(app.ipc_path, NULL);
+        int ipc_err = 0;
+        app.ipc_fd = open_ipc_server(app.ipc_path, &ipc_err);
+        if (app.offscreen.enabled && app.ipc_fd < 0) {
+            fprintf(stderr, "fari-ui: cannot bind control socket %s: %s\n", app.ipc_path, strerror(ipc_err));
+            close_offscreen_renderer(&app);
+            ush_text_area_close(app.editor);
+            teardown_playback_pipeline(&app);
+            return 1;
+        }
     }
     if (app.overlay_mode) {
         bool ok = app.start_hidden ? init_overlay_backend(&app) : open_overlay_ui(&app);
@@ -8232,6 +8830,7 @@ int main(int argc, char **argv) {
     stop_supervised_job(&app);
     stop_catalog_refresh(&app);
     close_overlay_ui(&app);
+    close_offscreen_renderer(&app);
     ush_text_area_close(app.editor);
     app.editor = NULL;
     if (app.ipc_fd >= 0) {

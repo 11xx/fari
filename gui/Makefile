@@ -11,7 +11,7 @@ PKG_MPV_CFLAGS := $(shell pkg-config --cflags mpv)
 PKG_USH_CFLAGS := $(shell PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig:$(HOME)/.local/lib/pkgconfig pkg-config --cflags umber-shell-host umber)
 PKG_USH_LIBS := $(shell PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig:$(HOME)/.local/lib/pkgconfig pkg-config --static --libs umber-shell-host umber)
 
-.PHONY: all test install clean
+.PHONY: all test shots install clean
 
 all: build/fari-ui
 
@@ -38,6 +38,9 @@ test: all build/test_gui build/test_gui_asan
 	FARI_DAEMON_ENABLED=0 XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" XDG_CACHE_HOME="$$tmp/cache" XDG_RUNTIME_DIR="$$tmp/runtime" FARI_UI_BIN=./build/fari-ui ./build/test_gui && \
 	FARI_DAEMON_ENABLED=0 XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" XDG_CACHE_HOME="$$tmp/cache" XDG_RUNTIME_DIR="$$tmp/runtime" ASAN_OPTIONS=detect_leaks=1 ./build/test_gui_asan && \
 	FARI_DAEMON_ENABLED=0 XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" XDG_CACHE_HOME="$$tmp/cache" XDG_RUNTIME_DIR="$$tmp/runtime" ./build/fari-ui --check-headless
+
+shots: all
+	FARI_UI_BIN=./build/fari-ui ./tools/shots.sh
 
 install: all
 	mkdir -p $(PREFIX)/bin $(PREFIX)/share/fari/fonts

@@ -17,6 +17,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <umber-shell/media.h>
 #include <umber.h>
 #include <umber/cpu.h>
 #include <unistd.h>
@@ -2720,6 +2721,237 @@ static void test_prep_picker_catalog_rows_and_hits(void) {
     assert(h.kind == FARI_HIT_PREP_ITEM && h.item_index == 1);
 }
 
+static int run_offscreen_cmd(const char *wayland_val, char *const argv[]) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        if (wayland_val == NULL) {
+            unsetenv("WAYLAND_DISPLAY");
+        } else {
+            setenv("WAYLAND_DISPLAY", wayland_val, 1);
+        }
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    return WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+}
+
+static bool images_differ(const ush_image *a, const ush_image *b) {
+    if (a->width != b->width || a->height != b->height) {
+        return true;
+    }
+    size_t n = (size_t)a->width * (size_t)a->height * 4U;
+    return memcmp(a->rgba, b->rgba, n) != 0;
+}
+
+static void test_offscreen_one_shot_driven_and_no_wayland(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char dir[128];
+    snprintf(dir, sizeof dir, "/tmp/fari-ui-offscreen-%d", (int)getpid());
+    (void)mkdir(dir, 0700);
+
+    char one_shot[192];
+    char scale2[192];
+    char with_bg[192];
+    char before_png[192];
+    char picker_png[192];
+    char after_png[192];
+    char unsettled_png[192];
+    char fail_png[192];
+    char sock_path[192];
+    char cat_path[192];
+    snprintf(one_shot, sizeof one_shot, "%s/one_shot.png", dir);
+    snprintf(scale2, sizeof scale2, "%s/scale2.png", dir);
+    snprintf(with_bg, sizeof with_bg, "%s/with_bg.png", dir);
+    snprintf(before_png, sizeof before_png, "%s/before.png", dir);
+    snprintf(picker_png, sizeof picker_png, "%s/picker.png", dir);
+    snprintf(after_png, sizeof after_png, "%s/after.png", dir);
+    snprintf(unsettled_png, sizeof unsettled_png, "%s/unsettled.png", dir);
+    snprintf(fail_png, sizeof fail_png, "%s/fail.png", dir);
+    snprintf(sock_path, sizeof sock_path, "%s/ctrl.sock", dir);
+    snprintf(cat_path, sizeof cat_path, "%s/cat.json", dir);
+    unlink(sock_path);
+
+    /* 1. One-shot customize dump with WAYLAND_DISPLAY unset. */
+    char *argv_one[] = {(char *)(uintptr_t)bin, (char *)(uintptr_t)"--offscreen", (char *)(uintptr_t)"640x480",
+                        (char *)(uintptr_t)"--mode", (char *)(uintptr_t)"customize", (char *)(uintptr_t)"--dump",
+                        one_shot, NULL};
+    assert(run_offscreen_cmd(NULL, argv_one) == 0);
+
+    ush_image img_one = {0};
+    assert(ush_image_decode_file(one_shot, NULL, &img_one) == USH_OK);
+    assert(img_one.format == USH_IMAGE_FORMAT_PNG);
+    assert(img_one.width == 640U && img_one.height == 480U);
+    size_t center_off = ((size_t)240U * 640U + 320U) * 4U;
+    size_t corner_off = ((size_t)4U * 640U + 4U) * 4U;
+    assert(img_one.rgba[center_off + 3U] == 255U);
+    assert(memcmp(img_one.rgba + center_off, img_one.rgba + corner_off, 3U) != 0);
+
+    /* 2. Never connects to Wayland (bogus WAYLAND_DISPLAY), plus --scale 2 and solid #RRGGBB backdrop. */
+    char *argv_scale[] = {(char *)(uintptr_t)bin, (char *)(uintptr_t)"--offscreen", (char *)(uintptr_t)"640x480",
+                          (char *)(uintptr_t)"--scale", (char *)(uintptr_t)"2", (char *)(uintptr_t)"--mode",
+                          (char *)(uintptr_t)"customize", (char *)(uintptr_t)"--backdrop",
+                          (char *)(uintptr_t)"#104080", (char *)(uintptr_t)"--dump", scale2, NULL};
+    assert(run_offscreen_cmd("nonexistent-socket", argv_scale) == 0);
+
+    ush_image img_s2 = {0};
+    assert(ush_image_decode_file(scale2, NULL, &img_s2) == USH_OK);
+    assert(img_s2.format == USH_IMAGE_FORMAT_PNG);
+    assert(img_s2.width == 1280U && img_s2.height == 960U);
+    size_t bg_off = ((size_t)2U * 1280U + 2U) * 4U;
+    assert(img_s2.rgba[bg_off + 0U] == 0x10U && img_s2.rgba[bg_off + 1U] == 0x40U &&
+           img_s2.rgba[bg_off + 2U] == 0x80U && img_s2.rgba[bg_off + 3U] == 0xFFU);
+    ush_image_deinit(&img_s2);
+
+    /* 3. PNG backdrop with translucent liquid skin. */
+    char *argv_bg[] = {(char *)(uintptr_t)bin, (char *)(uintptr_t)"--offscreen", (char *)(uintptr_t)"640x480",
+                       (char *)(uintptr_t)"--mode", (char *)(uintptr_t)"customize", (char *)(uintptr_t)"--skin",
+                       (char *)(uintptr_t)"liquid", (char *)(uintptr_t)"--theme", (char *)(uintptr_t)"light",
+                       (char *)(uintptr_t)"--backdrop", scale2, (char *)(uintptr_t)"--dump", with_bg, NULL};
+    assert(run_offscreen_cmd(NULL, argv_bg) == 0);
+    ush_image img_bg = {0};
+    assert(ush_image_decode_file(with_bg, NULL, &img_bg) == USH_OK);
+    assert(img_bg.width == 640U && img_bg.height == 480U);
+    assert(images_differ(&img_one, &img_bg));
+    ush_image_deinit(&img_bg);
+    ush_image_deinit(&img_one);
+
+    /* 4. Validation failures exit non-zero cleanly. */
+    char *argv_bad_dump[] = {(char *)(uintptr_t)bin, (char *)(uintptr_t)"--dump", fail_png, NULL};
+    assert(run_offscreen_cmd(NULL, argv_bad_dump) != 0);
+    char *argv_bad_size[] = {(char *)(uintptr_t)bin, (char *)(uintptr_t)"--offscreen", (char *)(uintptr_t)"badsize",
+                             (char *)(uintptr_t)"--dump", fail_png, NULL};
+    assert(run_offscreen_cmd(NULL, argv_bad_size) != 0);
+    char *argv_bad_bg[] = {(char *)(uintptr_t)bin, (char *)(uintptr_t)"--offscreen", (char *)(uintptr_t)"640x480",
+                           (char *)(uintptr_t)"--backdrop", (char *)(uintptr_t)"/nonexistent/fari-backdrop.png",
+                           (char *)(uintptr_t)"--dump", fail_png, NULL};
+    assert(run_offscreen_cmd(NULL, argv_bad_bg) != 0);
+
+    /* 5. Driven mode over --control-socket with bogus WAYLAND_DISPLAY. */
+    FILE *cf = fopen(cat_path, "w");
+    assert(cf != NULL);
+    fputs("{\"default_route\":\"local:kokoro\",\"default_prep\":\"none\",\"prep_on_backend\":\"\","
+          "\"items\":["
+          "{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"},"
+          "{\"kind\":\"route\",\"id\":\"openrouter:gemini-3.8-flash-lite-tts\","
+          "\"route\":\"openrouter:gemini-3.8-flash-lite-tts\",\"name\":\"Gemini Flash Lite\",\"badge\":\"ZDR\"}"
+          "]}\n",
+          cf);
+    fclose(cf);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        setenv("WAYLAND_DISPLAY", "nonexistent-socket", 1);
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--offscreen", "640x480", "--mode", "open", "--control-socket", sock_path, "--catalog-json",
+              cat_path, (char *)NULL);
+        _exit(127);
+    }
+
+    char resp[4096] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+    assert(strstr(resp, "\"ok\": true") != NULL);
+    assert(strstr(resp, "\"mode\": \"compose\"") != NULL);
+
+    char req[512];
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", before_png);
+    assert(send_ipc(sock_path, req, resp, sizeof resp));
+    assert(strstr(resp, "\"ok\":true") != NULL);
+    assert(strstr(resp, "\"w\":640") != NULL && strstr(resp, "\"h\":480") != NULL);
+
+    assert(send_ipc(sock_path, "{\"verb\":\"set_text\",\"text\":\"Offscreen check\"}\n", resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\":\"picker\",\"arg\":\"open\"}\n", resp, sizeof resp));
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", picker_png);
+    assert(send_ipc(sock_path, req, resp, sizeof resp));
+    assert(strstr(resp, "\"ok\":true") != NULL);
+
+    assert(send_ipc(sock_path, "{\"verb\":\"skin\",\"arg\":\"console\"}\n", resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\":\"theme\",\"arg\":\"light\"}\n", resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\":\"customize\"}\n", resp, sizeof resp));
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", after_png);
+    assert(send_ipc(sock_path, req, resp, sizeof resp));
+    assert(strstr(resp, "\"ok\":true") != NULL);
+    assert(strstr(resp, "\"w\":640") != NULL && strstr(resp, "\"h\":480") != NULL);
+
+    assert(send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"mode\": \"customize\"") != NULL);
+    assert(strstr(resp, "\"skin\": \"console\"") != NULL);
+    assert(strstr(resp, "\"dark_theme\": false") != NULL);
+    assert(strstr(resp, "\"frames_drawn\": 3") != NULL);
+
+    assert(send_ipc(sock_path, "{\"verb\":\"open\"}\n", resp, sizeof resp));
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\",\"settle\":false}\n", unsettled_png);
+    assert(send_ipc(sock_path, req, resp, sizeof resp));
+    assert(strstr(resp, "\"ok\":true") != NULL);
+
+    assert(send_ipc(sock_path, "{\"verb\":\"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    ush_image img_before = {0};
+    ush_image img_picker = {0};
+    ush_image img_after = {0};
+    ush_image img_unsettled = {0};
+    assert(ush_image_decode_file(before_png, NULL, &img_before) == USH_OK);
+    assert(ush_image_decode_file(picker_png, NULL, &img_picker) == USH_OK);
+    assert(ush_image_decode_file(after_png, NULL, &img_after) == USH_OK);
+    assert(ush_image_decode_file(unsettled_png, NULL, &img_unsettled) == USH_OK);
+    assert(img_before.width == 640U && img_before.height == 480U);
+    assert(img_picker.width == 640U && img_picker.height == 480U);
+    assert(img_after.width == 640U && img_after.height == 480U);
+    assert(img_unsettled.width == 640U && img_unsettled.height == 480U);
+    assert(images_differ(&img_before, &img_picker));
+    assert(images_differ(&img_before, &img_after));
+    ush_image_deinit(&img_before);
+    ush_image_deinit(&img_picker);
+    ush_image_deinit(&img_after);
+    ush_image_deinit(&img_unsettled);
+
+    unlink(one_shot);
+    unlink(scale2);
+    unlink(with_bg);
+    unlink(before_png);
+    unlink(picker_png);
+    unlink(after_png);
+    unlink(unsettled_png);
+    unlink(fail_png);
+    unlink(sock_path);
+    unlink(cat_path);
+    rmdir(dir);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
@@ -2744,6 +2976,7 @@ int main(void) {
     test_widgets_render_and_settle();
     test_replay_glyph_choice_and_render();
     test_live_replay_at_eof_toggle_and_resume();
+    test_offscreen_one_shot_driven_and_no_wayland();
     puts("test_gui: OK");
     return 0;
 }
