@@ -192,13 +192,12 @@ Settings resolve in one order, each layer overriding the one before it:
 The file holds how you usually listen, the environment bends a shell session,
 and a flag bends one run. Every setting is reachable from every layer, and a
 value that cannot take the type its setting expects is reported by name rather
-than quietly ignored.
+than quietly ignored. [`docs/config.example.toml`](docs/config.example.toml)
+documents every setting with its default; a short file looks like this:
 
 ```toml
 [prep]
-enabled = false
-backend = "antigravity"
-model = "gemini-helium"
+enabled = true
 first_chunk_chars = 600
 chunk_chars = 2400
 

@@ -1,0 +1,215 @@
+# fari configuration, annotated.
+#
+# Copy this file to ${XDG_CONFIG_HOME:-~/.config}/fari/config.toml (or point
+# $FARI_CONFIG or --config at it) and uncomment only what you want to change.
+# Every line below shows the built-in default, so an untouched copy changes
+# nothing, and anything left commented keeps following fari's defaults as they
+# evolve.
+#
+# Settings resolve in one order, each layer overriding the one before:
+# built-in defaults, this file, the environment (one variable per setting,
+# FARI_<SECTION>_<KEY>, e.g. FARI_SPEECH_SPEED=1.4), then command-line options.
+# `fari --help` lists every option beside the value it currently resolves to.
+
+# ---------------------------------------------------------------------------
+# [prep] Model-assisted text preparation
+#
+# Deterministic cleanup (Markdown, links, tables, code, line wraps) always runs.
+# Preparation is an optional extra pass where a fast model fixes what needs
+# judgement. When a chunk fails, it continues with the cleaned text.
+# ---------------------------------------------------------------------------
+[prep]
+# Off until switched on here, with --prep, or with the overlay's prep switch.
+# enabled = false
+
+# Backend for the pass: openrouter, groq, gemini, openai (HTTP APIs) or
+# antigravity, codex, claude, pi (subscription CLIs). The overlay's prep
+# dropdown remembers its own choice, so leave this unset to pick there.
+# backend = "openrouter"
+
+# Empty uses the backend's curated best model (DeepSeek V4.1 Flash on
+# OpenRouter). Any model id the backend accepts works here.
+# model = ""
+
+# Remove visual line wraps inside paragraphs before speaking.
+# unwrap = true
+
+# Chunk sizes in characters: a small first chunk gets audio started quickly,
+# later chunks are larger.
+# first_chunk_chars = 600
+# chunk_chars = 2400
+
+# Preparation requests running at once, and chunks queued ahead of playback.
+# concurrency = 3
+# max_in_flight = 2
+
+# Seconds before a preparation request gives up and the chunk falls back.
+# timeout = 60.0
+
+# ---------------------------------------------------------------------------
+# [speech] Synthesis and playback
+# ---------------------------------------------------------------------------
+[speech]
+# Synthesis route from the catalog (`fari models` lists them). The default
+# runs on this computer and never sends text anywhere.
+# route = "local:kokoro"
+
+# Bound a run for auditioning: a duration ("60s", "1.5m") or characters ("800c").
+# clip = ""
+
+# Delivery style hint for cloud routes that accept one.
+# style = ""
+
+# Kokoro voice and language: "a" is American English, "b" British English
+# (e.g. gen_voice = "bf_emma" with gen_lang = "b"). `fari voices` lists voices.
+# gen_voice = "af_heart"
+# gen_lang = "a"
+
+# Kokoro's own speaking rate. Prefer `speed` below: generating faster speech
+# changes pronunciation and the saved recording keeps it.
+# gen_speed = 1.0
+
+# Where Kokoro runs: "cpu", or a GPU device the runtime supports.
+# gen_device = "cpu"
+
+# Listening pace, time-stretched with pitch correction during playback.
+# speed = 1.0
+
+# Player: "auto" (the overlay when installed, else mpv), "fari-ui", "mpv",
+# or a custom command.
+# player = "auto"
+
+# Play the audio, and wait for playback to finish before the command returns.
+# play = true
+# wait = true
+
+# Seconds the player stays open after the end ("0", a number, or "never").
+# linger = "600"
+
+# For cloud routes, how far synthesis may run ahead of the playhead, in seconds.
+# horizon_seconds = 90.0
+
+# Show the player window (artwork, controls, elapsed time), and the artwork it
+# shows; empty uses the artwork shipped with fari.
+# window = true
+# cover = ""
+
+# Per-route voice overrides: route id = voice name.
+# [speech.voices]
+# "openai:gpt-4o-mini-tts" = "sage"
+
+# ---------------------------------------------------------------------------
+# [daemon] Keeping the local model warm
+# ---------------------------------------------------------------------------
+[daemon]
+# Keep Kokoro loaded between readings so the next one starts at once.
+# enabled = true
+
+# Python interpreter for the daemon; empty uses fari's own.
+# python = ""
+
+# Seconds of idleness before the daemon exits (0 means one-shot synthesis),
+# and how long to wait for it to start.
+# idle_timeout = 120.0
+# startup_timeout = 60.0
+
+# ---------------------------------------------------------------------------
+# [artifacts] What a reading leaves behind
+# ---------------------------------------------------------------------------
+[artifacts]
+# Keep each run (text, script, timeline, audio) under the data directory.
+# retain = true
+
+# Retained audio format and bitrate: Opus at 24 kbps carries Kokoro's 24 kHz
+# mono without audible loss, about 10 MB an hour.
+# audio_format = "opus"
+# opus_bitrate = 24
+
+# ---------------------------------------------------------------------------
+# [routing] Privacy and cost policy for anything that leaves the machine
+# ---------------------------------------------------------------------------
+[routing]
+# Named setup from [setups.<name>] applied to every run.
+# setup = ""
+
+# Require verified zero data retention for cloud synthesis and preparation.
+# zdr = true
+
+# "forbid" or "allow": routes that train on input, and batch APIs that retain it.
+# training = "forbid"
+# batch_retention = "forbid"
+
+# Accept subscription CLIs (Antigravity, Codex, Claude Code, Pi) as preparation
+# and OCR backends even under zdr, since their retention terms are not verified.
+# allow_subscription_cli = false
+
+# Allow routes that are still public previews.
+# public_preview = false
+
+# Refuse a single run estimated to cost more than this, in US dollars.
+# max_cost_usd = 0.25
+
+# ---------------------------------------------------------------------------
+# [region] Reading text captured from the screen (`fari region`)
+# ---------------------------------------------------------------------------
+[region]
+# Synthesis for captures stays local unless set here; it never inherits a
+# cloud [speech] route.
+# setup = ""
+# route = "local:kokoro"
+
+# Preparation backend and model for captures; empty prep follows [prep],
+# "none" turns it off for captures.
+# prep = ""
+# prep_model = ""
+
+# OCR engine, Tesseract language and page segmentation mode.
+# ocr = "tesseract"
+# language = "eng"
+# psm = 6
+
+# Captured image format ("png" or "jxl") and scroll-capture frame rate.
+# image_format = "png"
+# fps = 15.0
+
+# Outline drawn around the capture region while scrolling.
+# overlay = true
+# overlay_color = "#f6c177"
+# overlay_width = 4
+
+# Hide the cursor from captured frames, and refuse a scroll capture that lost
+# tracking instead of reading what it got.
+# mask_cursor = true
+# refuse_gaps = false
+
+# Open the overlay player while a capture is read.
+# window = true
+
+# ---------------------------------------------------------------------------
+# Named tables
+# ---------------------------------------------------------------------------
+
+# A setup bundles route, voice and preparation choices under one name, for
+# --setup NAME or [routing] setup.
+# [setups.cloud-fast]
+# route = "openrouter:gemini-3.8-flash-lite-tts"
+# voice = "Kore"
+# style = "clear, steady narration"
+# speed = 1.0
+# prep_enabled = false
+# prep_backend = ""
+# prep_model = ""
+# zdr = true
+# max_cost_usd = 0.25
+
+# Voices for named speakers in multi-speaker scripts.
+# [cast.narrator]
+# route = "local:kokoro"
+# voice = "bf_emma"
+# lang = "b"
+
+# Declarations about an API key, by provider or host: its tier ("free", "paid",
+# "zdr_enterprise" or "unknown") decides privacy claims and whether usage is
+# recorded at $0. A fingerprint binds a paid tier to one specific key.
+# [keys."generativelanguage.googleapis.com"]
+# tier = "free"
