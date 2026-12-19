@@ -346,16 +346,17 @@ static const fari_skin *skin_or_default(const fari_skin *skin) {
 static float prep_chip_width(const fari_skin *skin, float s) {
     fari_skin_metrics m = metrics_for(skin, s);
     float em = ((fari_player_style)skin->metrics.player == FARI_PLAYER_CONSOLE) ? 0.68f : 0.58f;
-    float name_w = skin->type.chip_name.size * s * em * 4.0f;
-    float sub_w = skin->type.chip_sub.size * s * em * 6.0f;
+    /* The "Prep" legend sits over the active model's short name in 7 px type; the column fits
+     * the wider of the two, up to about 16 characters of the small type. */
+    float label_w = fmaxf(skin->type.chip_name.size * s * em * 4.0f, 7.0f * s * em * 16.0f);
     switch ((fari_switch_style)m.toggle) {
     case FARI_SWITCH_IOS:
-        return 16.0f * s + name_w + 12.0f * s + 46.0f * s + 8.0f * s;
+        return 14.0f * s + label_w + 6.0f * s + 46.0f * s + 6.0f * s;
     case FARI_SWITCH_BOX:
-        return 2.0f * m.chip_pad_x + 10.0f * s + 7.0f * s + name_w + 6.0f * s + sub_w + 8.0f * s;
+        return 2.0f * m.chip_pad_x + 10.0f * s + 7.0f * s + label_w + 6.0f * s;
     case FARI_SWITCH_PILL:
     default:
-        return 2.0f * m.chip_pad_x + 24.0f * s + 7.0f * s + name_w + 6.0f * s + sub_w + 6.0f * s;
+        return 2.0f * m.chip_pad_x + 24.0f * s + 7.0f * s + label_w + 6.0f * s;
     }
 }
 
@@ -410,10 +411,12 @@ fari_compose_layout fari_layout_compose(const fari_skin *skin, float s, float wi
                                    fmaxf(16.0f, text_h - 2.0f * m.field_pad_y)};
     }
 
-    float prep_w = fminf(prep_chip_width(skin, s), inner_w * 0.45f);
+    float menu_w = fari_prep_models_button_w(s);
+    float prep_w = fminf(prep_chip_width(skin, s) + menu_w, inner_w * 0.5f);
     float route_w = fmaxf(60.0f, inner_w - prep_w - gap);
     L.route_picker = (fari_rect){m.pad_x, chips_y, route_w, m.chip_h};
     L.prep_toggle = (fari_rect){m.pad_x + route_w + gap, chips_y, prep_w, m.chip_h};
+    L.prep_menu = (fari_rect){L.prep_toggle.x + prep_w - menu_w, chips_y, menu_w, m.chip_h};
 
     float unit = (inner_w - 2.0f * gap) / 3.6f;
     float speak_w = unit * 1.6f;
@@ -534,12 +537,14 @@ void fari_picker_build(const fari_route_catalog *cat, const char *filter, const 
     out->content_h = y;
 }
 
-fari_picker_layout fari_layout_picker(const fari_skin *skin, float s, float card_w, float card_h, float content_h,
-                                      float room_above, float room_below, fari_rect anchor) {
+static fari_picker_layout layout_picker(const fari_skin *skin, float s, float card_w, float card_h, float content_h,
+                                        float room_above, float room_below, fari_rect anchor, bool with_search) {
     skin = skin_or_default(skin);
     fari_skin_metrics m = metrics_for(skin, s);
     fari_picker_layout L = {0};
-    float chrome = 2.0f * m.menu_pad + m.search_h + m.search_gap;
+    float search_h = with_search ? m.search_h : 0.0f;
+    float search_gap = with_search ? m.search_gap : 0.0f;
+    float chrome = 2.0f * m.menu_pad + search_h + search_gap;
     float desired = chrome + fmaxf(content_h, m.row_h);
     float min_h = chrome + fminf(desired - chrome, 2.0f * m.row_h);
     float x = 0.0f;
@@ -563,10 +568,107 @@ fari_picker_layout fari_layout_picker(const fari_skin *skin, float s, float card
         y = L.above ? -(m.menu_gap + panel_h) : (card_h + m.menu_gap);
     }
     L.panel = (fari_rect){x, y, w, panel_h};
-    L.search = (fari_rect){x + m.menu_pad, y + m.menu_pad, fmaxf(20.0f, w - 2.0f * m.menu_pad), m.search_h};
-    float list_y = L.search.y + m.search_h + m.search_gap;
+    L.search = (fari_rect){x + m.menu_pad, y + m.menu_pad, fmaxf(20.0f, w - 2.0f * m.menu_pad), search_h};
+    float list_y = L.search.y + search_h + search_gap;
     L.list = (fari_rect){x + m.menu_pad, list_y, L.search.w, fmaxf(0.0f, y + panel_h - m.menu_pad - list_y)};
     return L;
+}
+
+fari_picker_layout fari_layout_picker(const fari_skin *skin, float s, float card_w, float card_h, float content_h,
+                                      float room_above, float room_below, fari_rect anchor) {
+    return layout_picker(skin, s, card_w, card_h, content_h, room_above, room_below, anchor, true);
+}
+
+fari_picker_layout fari_layout_prep_picker(const fari_skin *skin, float s, float card_w, float card_h,
+                                           float content_h, float room_above, float room_below, fari_rect anchor) {
+    return layout_picker(skin, s, card_w, card_h, content_h, room_above, room_below, anchor, false);
+}
+
+float fari_prep_models_button_w(float s) {
+    return 26.0f * s;
+}
+
+int32_t fari_prep_find(const fari_route_catalog *cat, const char *backend) {
+    if (cat == NULL || backend == NULL || backend[0] == '\0') {
+        return -1;
+    }
+    for (size_t i = 0U; i < cat->prep_count; ++i) {
+        if (strcmp(cat->prep_items[i].backend, backend) == 0) {
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+void fari_prep_picker_build(const fari_route_catalog *cat, int32_t sub, const fari_skin *skin, float s,
+                            fari_picker_model *out) {
+    if (out == NULL) {
+        return;
+    }
+    *out = (fari_picker_model){0};
+    if (cat == NULL || cat->prep_count == 0U) {
+        return;
+    }
+    skin = skin_or_default(skin);
+    fari_skin_metrics m = metrics_for(skin, s);
+    float y = 0.0f;
+    if (sub >= 0 && (size_t)sub < cat->prep_count) {
+        const fari_prep_item *it = &cat->prep_items[sub];
+        out->entries[out->count++] = (fari_picker_entry){
+            .kind = FARI_PICKER_BACK,
+            .first = 1U,
+            .index = (uint16_t)sub,
+            .y = y,
+            .h = m.row_h,
+        };
+        y += m.row_h;
+        for (size_t i = 0U; i < it->model_count && out->count < (size_t)FARI_MAX_PICKER_ENTRIES; ++i) {
+            out->entries[out->count++] = (fari_picker_entry){
+                .kind = FARI_PICKER_ITEM,
+                .index = (uint16_t)i,
+                .y = y,
+                .h = m.row_h,
+            };
+            y += m.row_h;
+            out->item_count += 1U;
+        }
+        out->content_h = y;
+        return;
+    }
+    /* Groups in order of first appearance; the snapshot already orders items by group. */
+    bool done[FARI_MAX_PREP_ITEMS] = {false};
+    bool first_group = true;
+    for (size_t g = 0U; g < cat->prep_count; ++g) {
+        if (done[g]) {
+            continue;
+        }
+        const char *gname = cat->prep_items[g].group;
+        float gh = m.group_h + ((!first_group && m.group_rules) ? m.group_gap : 0.0f);
+        out->entries[out->count++] = (fari_picker_entry){
+            .kind = FARI_PICKER_GROUP,
+            .first = first_group ? 1U : 0U,
+            .index = (uint16_t)g,
+            .y = y,
+            .h = gh,
+        };
+        y += gh;
+        first_group = false;
+        for (size_t i = g; i < cat->prep_count && out->count < (size_t)FARI_MAX_PICKER_ENTRIES; ++i) {
+            if (done[i] || strcmp(cat->prep_items[i].group, gname) != 0) {
+                continue;
+            }
+            done[i] = true;
+            out->entries[out->count++] = (fari_picker_entry){
+                .kind = FARI_PICKER_ITEM,
+                .index = (uint16_t)i,
+                .y = y,
+                .h = m.row_h,
+            };
+            y += m.row_h;
+            out->item_count += 1U;
+        }
+    }
+    out->content_h = y;
 }
 
 int32_t fari_picker_entry_at(const fari_picker_model *model, float list_y) {
@@ -815,12 +917,26 @@ static fari_hit_result hit_picker(const fari_hit_ctx *c, float px, float py, boo
         return hit(FARI_HIT_NONE, -1);
     }
     *inside = true;
-    if (fari_rect_contains(c->picker->search, px, py)) {
+    if (c->picker->search.h > 0.0f && fari_rect_contains(c->picker->search, px, py)) {
         return hit(FARI_HIT_PICKER_SEARCH, -1);
     }
     if (c->model != NULL && fari_rect_contains(c->picker->list, px, py)) {
         int32_t e = fari_picker_entry_at(c->model, py - c->picker->list.y + c->picker_scroll);
-        if (e >= 0 && c->model->entries[e].kind == FARI_PICKER_ITEM) {
+        if (e >= 0 && c->picker_prep) {
+            const fari_picker_entry *pe = &c->model->entries[e];
+            if (pe->kind == FARI_PICKER_BACK) {
+                return hit(FARI_HIT_PREP_BACK, (int32_t)pe->index);
+            }
+            if (pe->kind == FARI_PICKER_ITEM) {
+                bool scroll = c->model->content_h > c->picker->list.h + 1.0f;
+                float right = c->picker->list.x + c->picker->list.w - (scroll ? 8.0f * c->scale : 0.0f);
+                bool has_models = pe->index < 32U && (c->prep_models & (1U << pe->index)) != 0U;
+                if (c->prep_sub < 0 && has_models && px >= right - fari_prep_models_button_w(c->scale)) {
+                    return hit(FARI_HIT_PREP_MODELS, (int32_t)pe->index);
+                }
+                return hit(FARI_HIT_PREP_ITEM, (int32_t)pe->index);
+            }
+        } else if (e >= 0 && c->model->entries[e].kind == FARI_PICKER_ITEM) {
             return hit(FARI_HIT_ROUTE_ITEM, (int32_t)c->model->entries[e].index);
         }
     }
@@ -990,6 +1106,9 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
         }
         if (fari_rect_contains(L.route_picker, px, py)) {
             return hit(FARI_HIT_ROUTE_PICKER, -1);
+        }
+        if (fari_rect_contains(L.prep_menu, px, py)) {
+            return hit(FARI_HIT_PREP_MENU, -1);
         }
         if (fari_rect_contains(L.prep_toggle, px, py)) {
             return hit(FARI_HIT_PREP_TOGGLE, -1);
@@ -1880,6 +1999,122 @@ void fari_catalog_init_fallback(fari_route_catalog *cat) {
     cat->count = 1U;
 }
 
+/* Copies SRC into DST, cutting at a UTF-8 character boundary when it does not fit. */
+static void copy_text(char *dst, size_t cap, const char *src) {
+    if (dst == NULL || cap == 0U) {
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1U;
+        while (n > 0U && ((unsigned char)src[n] & 0xC0U) == 0x80U) {
+            --n;
+        }
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+/* Reads the curated prep backends. Item fields are read with the nested "models" array blanked
+ * out, so a model's "name" never stands in for the item's. */
+static void parse_prep_items(const char *root, const char *root_end, fari_route_catalog *out) {
+    const char *key = strstr(root, "\"prep_items\"");
+    if (key == NULL || key >= root_end) {
+        return;
+    }
+    const char *br = strchr(key, '[');
+    const char *arr_end = (br != NULL && br < root_end) ? find_matching_bracket(br) : NULL;
+    if (arr_end == NULL) {
+        return;
+    }
+    const char *p = br + 1;
+    while (p < arr_end && out->prep_count < (size_t)FARI_MAX_PREP_ITEMS) {
+        p = skip_ws(p);
+        if (p >= arr_end || *p == ']') {
+            break;
+        }
+        if (*p == ',') {
+            ++p;
+            continue;
+        }
+        if (*p != '{') {
+            break;
+        }
+        const char *obj_end = find_matching_brace(p);
+        if (obj_end == NULL || obj_end > arr_end) {
+            break;
+        }
+        char obj[8192];
+        size_t len = (size_t)(obj_end - p) + 1U;
+        if (len >= sizeof obj) {
+            p = obj_end + 1;
+            continue;
+        }
+        memcpy(obj, p, len);
+        obj[len] = '\0';
+        const char *oe = obj + len - 1U;
+        fari_prep_item item = {0};
+        const char *mkey = strstr(obj, "\"models\"");
+        if (mkey != NULL) {
+            char *mbr = strchr(mkey, '[');
+            const char *mend = (mbr != NULL) ? find_matching_bracket(mbr) : NULL;
+            if (mend != NULL) {
+                const char *q = mbr + 1;
+                while (q < mend && item.model_count < (size_t)FARI_MAX_PREP_MODELS) {
+                    q = skip_ws(q);
+                    if (q >= mend || *q != '{') {
+                        if (q < mend && *q == ',') {
+                            ++q;
+                            continue;
+                        }
+                        break;
+                    }
+                    const char *me = find_matching_brace(q);
+                    if (me == NULL || me > mend) {
+                        break;
+                    }
+                    fari_prep_model pm = {0};
+                    (void)extract_obj_string(q, me, "id", pm.id, sizeof pm.id);
+                    (void)extract_obj_string(q, me, "name", pm.name, sizeof pm.name);
+                    (void)extract_obj_string(q, me, "short", pm.short_name, sizeof pm.short_name);
+                    if (pm.id[0] != '\0') {
+                        if (pm.name[0] == '\0') {
+                            copy_text(pm.name, sizeof pm.name, pm.id);
+                        }
+                        if (pm.short_name[0] == '\0') {
+                            copy_text(pm.short_name, sizeof pm.short_name, pm.name);
+                        }
+                        item.models[item.model_count++] = pm;
+                    }
+                    q = me + 1;
+                }
+                memset(mbr, ' ', (size_t)(mend - mbr) + 1U);
+            }
+        }
+        (void)extract_obj_string(obj, oe, "backend", item.backend, sizeof item.backend);
+        (void)extract_obj_string(obj, oe, "name", item.name, sizeof item.name);
+        (void)extract_obj_string(obj, oe, "short", item.short_name, sizeof item.short_name);
+        (void)extract_obj_string(obj, oe, "provider", item.provider, sizeof item.provider);
+        (void)extract_obj_string(obj, oe, "group", item.group, sizeof item.group);
+        (void)extract_obj_string(obj, oe, "badge", item.badge, sizeof item.badge);
+        (void)extract_obj_string(obj, oe, "reason", item.reason, sizeof item.reason);
+        (void)extract_obj_string(obj, oe, "model", item.model, sizeof item.model);
+        bool avail = true;
+        (void)extract_obj_bool(obj, oe, "available", &avail);
+        item.available = avail;
+        if (item.backend[0] != '\0' && strcmp(item.backend, "none") != 0) {
+            if (item.name[0] == '\0') {
+                copy_text(item.name, sizeof item.name, item.backend);
+            }
+            if (item.short_name[0] == '\0') {
+                copy_text(item.short_name, sizeof item.short_name, item.name);
+            }
+            out->prep_items[out->prep_count++] = item;
+        }
+        p = obj_end + 1;
+    }
+}
+
 bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
     if (json == NULL || out == NULL) {
         return false;
@@ -1905,6 +2140,11 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
             strcmp(parsed.prep_on_backend, "none") == 0) {
             parsed.prep_on_backend[0] = '\0';
         }
+        (void)extract_obj_string(start, root_end, "prep_default_backend", parsed.prep_default_backend,
+                                 sizeof parsed.prep_default_backend);
+        (void)extract_obj_string(start, root_end, "prep_default_model", parsed.prep_default_model,
+                                 sizeof parsed.prep_default_model);
+        parse_prep_items(start, root_end, &parsed);
 
         const char *items_key = strstr(start, "\"items\"");
         if (items_key != NULL && items_key < root_end) {
@@ -2176,6 +2416,10 @@ void fari_ui_state_load(fari_ui_state_store *store) {
         store->has_choice_prep = true;
         store->choice_prep_enabled = prep_flag;
     }
+    (void)extract_obj_string(buf, top_end, "choice_prep_backend", store->choice_prep_backend,
+                             sizeof store->choice_prep_backend);
+    (void)extract_obj_string(buf, top_end, "choice_prep_model", store->choice_prep_model,
+                             sizeof store->choice_prep_model);
 
     if (outputs == NULL) {
         free(buf);
@@ -2275,6 +2519,13 @@ bool fari_ui_state_save(const fari_ui_state_store *store) {
     }
     if (store->has_choice_prep) {
         fprintf(fp, "  \"choice_prep_enabled\": %s,\n", store->choice_prep_enabled ? "true" : "false");
+    }
+    if (store->choice_prep_backend[0] != '\0') {
+        fputs("  \"choice_prep_backend\": ", fp);
+        write_json_escaped(fp, store->choice_prep_backend);
+        fputs(",\n  \"choice_prep_model\": ", fp);
+        write_json_escaped(fp, store->choice_prep_model);
+        fputs(",\n", fp);
     }
     fputs("  \"outputs\": [\n", fp);
     for (size_t i = 0U; i < store->count; ++i) {

@@ -620,6 +620,8 @@ static void test_mode_state_catalog_and_persistence(void) {
     snprintf(store.choice_route, sizeof store.choice_route, "local:kokoro");
     store.has_choice_prep = true;
     store.choice_prep_enabled = true;
+    snprintf(store.choice_prep_backend, sizeof store.choice_prep_backend, "openrouter");
+    snprintf(store.choice_prep_model, sizeof store.choice_prep_model, "openai/gpt-oss-20b");
     fari_output_state out_dp1 = {
         .output_name = "DP-1",
         .margin_left = 3200,
@@ -637,6 +639,8 @@ static void test_mode_state_catalog_and_persistence(void) {
     assert(strcmp(reloaded.choice_setup, "fast") == 0);
     assert(strcmp(reloaded.choice_route, "local:kokoro") == 0);
     assert(reloaded.has_choice_prep && reloaded.choice_prep_enabled);
+    assert(strcmp(reloaded.choice_prep_backend, "openrouter") == 0);
+    assert(strcmp(reloaded.choice_prep_model, "openai/gpt-oss-20b") == 0);
     const fari_output_state *found = fari_ui_state_find(&reloaded, "DP-1");
     assert(found != NULL);
     assert(found->margin_left == 3200 && found->compose_w == 900U);
@@ -2630,11 +2634,98 @@ static void test_live_replay_at_eof_toggle_and_resume(void) {
     unlink(sock_path);
 }
 
+static void test_prep_picker_catalog_rows_and_hits(void) {
+    const fari_skin *studio = fari_skin_get(FARI_SKIN_STUDIO);
+    /* "models" comes before the item's own keys, so a model's name must not stand in for the item's. */
+    const char *json =
+        "{\"schema\":\"fari/ui-catalog-1\",\"prep_on_backend\":\"openrouter\","
+        "\"prep_default_backend\":\"openrouter\",\"prep_default_model\":\"deepseek/flash\","
+        "\"prep_items\":["
+        "{\"models\":[{\"id\":\"deepseek/flash\",\"name\":\"DeepSeek Flash\",\"short\":\"DS Flash\"},"
+        "{\"id\":\"openai/gpt-oss-20b\",\"name\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\"}],"
+        "\"backend\":\"openrouter\",\"name\":\"DeepSeek V4.1 Flash\",\"short\":\"DeepSeek Flash\","
+        "\"provider\":\"OpenRouter\",\"group\":\"API\",\"badge\":\"ZDR\",\"available\":true,\"reason\":\"\","
+        "\"model\":\"deepseek/flash\"},"
+        "{\"backend\":\"gemini\",\"name\":\"Gemini Flash Lite\",\"short\":\"Flash Lite\",\"provider\":\"Gemini API\","
+        "\"group\":\"API\",\"badge\":\"\",\"available\":false,\"reason\":\"needs a Gemini API key\","
+        "\"model\":\"gemini-lite\",\"models\":[{\"id\":\"gemini-lite\",\"name\":\"Gemini Flash Lite\",\"short\":\"Lite\"}]},"
+        "{\"backend\":\"antigravity\",\"name\":\"Gemini Helium\",\"short\":\"Helium\",\"provider\":\"Antigravity\","
+        "\"group\":\"Subscription CLI\",\"available\":true,\"model\":\"gemini-helium-low\","
+        "\"models\":[{\"id\":\"gemini-helium-low\",\"name\":\"Gemini Helium\",\"short\":\"Helium\"}]}"
+        "],"
+        "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]}";
+    fari_route_catalog cat = {0};
+    assert(fari_catalog_parse_json(json, &cat));
+    assert(cat.count == 1U);
+    assert(cat.prep_count == 3U);
+    assert(strcmp(cat.prep_default_backend, "openrouter") == 0);
+    assert(strcmp(cat.prep_default_model, "deepseek/flash") == 0);
+    const fari_prep_item *orr = &cat.prep_items[0];
+    assert(strcmp(orr->backend, "openrouter") == 0);
+    assert(strcmp(orr->name, "DeepSeek V4.1 Flash") == 0);
+    assert(strcmp(orr->short_name, "DeepSeek Flash") == 0);
+    assert(strcmp(orr->badge, "ZDR") == 0 && orr->available);
+    assert(orr->model_count == 2U && strcmp(orr->models[1].id, "openai/gpt-oss-20b") == 0);
+    assert(strcmp(orr->models[1].short_name, "GPT-OSS") == 0);
+    assert(!cat.prep_items[1].available && strcmp(cat.prep_items[1].reason, "needs a Gemini API key") == 0);
+    assert(fari_prep_find(&cat, "antigravity") == 2 && fari_prep_find(&cat, "codex") == -1);
+
+    /* Backend list: two groups in snapshot order; model list: a heading row, then the models. */
+    fari_picker_model top = {0};
+    fari_prep_picker_build(&cat, -1, studio, 1.0f, &top);
+    assert(top.item_count == 3U && top.count == 5U);
+    assert(top.entries[0].kind == FARI_PICKER_GROUP && top.entries[3].kind == FARI_PICKER_GROUP);
+    assert(top.entries[4].kind == FARI_PICKER_ITEM && top.entries[4].index == 2U);
+    fari_picker_model sub = {0};
+    fari_prep_picker_build(&cat, 0, studio, 1.0f, &sub);
+    assert(sub.count == 3U && sub.item_count == 2U && sub.entries[0].kind == FARI_PICKER_BACK);
+
+    /* The prep chip's trailing segment opens the dropdown; the rest of the chip toggles prep. */
+    fari_compose_layout cl = fari_layout_compose(studio, 1.0f, 460.0f, 240.0f, false);
+    assert(cl.prep_menu.w > 0.0f && cl.prep_menu.x + cl.prep_menu.w <= cl.prep_toggle.x + cl.prep_toggle.w + 0.01f);
+    fari_hit_ctx hc = {.mode = FARI_MODE_COMPOSE, .skin = studio, .scale = 1.0f, .width = 460.0f, .height = 240.0f,
+                       .prep_sub = -1};
+    fari_hit_result h = fari_hit_test(&hc, cl.prep_menu.x + cl.prep_menu.w * 0.5f, cl.prep_menu.y + 4.0f);
+    assert(h.kind == FARI_HIT_PREP_MENU);
+    h = fari_hit_test(&hc, cl.prep_toggle.x + 8.0f, cl.prep_toggle.y + 4.0f);
+    assert(h.kind == FARI_HIT_PREP_TOGGLE);
+
+    /* Open backend list below the row: the trailing control of a multi-model row opens its models. */
+    fari_rect row = {cl.route_picker.x, cl.route_picker.y, cl.prep_toggle.x + cl.prep_toggle.w - cl.route_picker.x,
+                     cl.route_picker.h};
+    fari_picker_layout pl = fari_layout_prep_picker(studio, 1.0f, 460.0f, 240.0f, top.content_h, 40.0f, 600.0f, row);
+    assert(!pl.above && pl.search.h == 0.0f);
+    hc.picker_open = true;
+    hc.picker = &pl;
+    hc.model = &top;
+    hc.picker_prep = true;
+    hc.prep_models = 1U; /* only item 0 offers several models */
+    float y_item0 = pl.list.y + top.entries[1].y + top.entries[1].h * 0.5f;
+    h = fari_hit_test(&hc, pl.list.x + pl.list.w - 4.0f, y_item0);
+    assert(h.kind == FARI_HIT_PREP_MODELS && h.item_index == 0);
+    h = fari_hit_test(&hc, pl.list.x + 40.0f, y_item0);
+    assert(h.kind == FARI_HIT_PREP_ITEM && h.item_index == 0);
+    float y_item2 = pl.list.y + top.entries[4].y + top.entries[4].h * 0.5f;
+    h = fari_hit_test(&hc, pl.list.x + pl.list.w - 4.0f, y_item2);
+    assert(h.kind == FARI_HIT_PREP_ITEM && h.item_index == 2);
+
+    /* Inside the model list the heading leads back and model rows pick a model. */
+    fari_picker_layout sl = fari_layout_prep_picker(studio, 1.0f, 460.0f, 240.0f, sub.content_h, 40.0f, 600.0f, row);
+    hc.picker = &sl;
+    hc.model = &sub;
+    hc.prep_sub = 0;
+    h = fari_hit_test(&hc, sl.list.x + 40.0f, sl.list.y + sub.entries[0].h * 0.5f);
+    assert(h.kind == FARI_HIT_PREP_BACK && h.item_index == 0);
+    h = fari_hit_test(&hc, sl.list.x + sl.list.w - 4.0f, sl.list.y + sub.entries[2].y + 4.0f);
+    assert(h.kind == FARI_HIT_PREP_ITEM && h.item_index == 1);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
     test_viewport_clamping_and_taste_bounds();
     test_hit_testing_and_cursor_routing();
+    test_prep_picker_catalog_rows_and_hits();
     test_truncation_sweep_all_skins();
     test_highlight_envelope_alignment();
     test_light_band_fixed_seam_and_independent_halves();
