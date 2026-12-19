@@ -51,20 +51,38 @@ void fari_signal_step(fari_signal *sig, float raw_level, const float raw_bands[F
         sig->peak_hold = 0.6f;
     }
     sig->peak_hold = fmaxf(0.0f, sig->peak_hold - dt);
+    if (!active) {
+        if (sig->level < 0.003f) {
+            sig->level = 0.0f;
+        }
+        for (int k = 0; k < FARI_SIGNAL_BANDS; ++k) {
+            if (sig->bands[k] < 0.003f) {
+                sig->bands[k] = 0.0f;
+            }
+        }
+        for (int i = 0; i < FARI_SIGNAL_SPECTRUM; ++i) {
+            if (sig->spectrum[i] < 0.003f) {
+                sig->spectrum[i] = 0.0f;
+            }
+        }
+        if (sig->vu < 0.004f) {
+            sig->vu = 0.0f;
+        }
+    }
 }
 
 bool fari_signal_moving(const fari_signal *sig) {
     if (sig == NULL) {
         return false;
     }
-    float sum = sig->level + sig->vu + sig->peak_hold;
+    float mx = fmaxf(sig->level, fmaxf(sig->vu, sig->peak_hold));
     for (int k = 0; k < FARI_SIGNAL_BANDS; ++k) {
-        sum += sig->bands[k];
+        mx = fmaxf(mx, sig->bands[k]);
     }
     for (int i = 0; i < FARI_SIGNAL_SPECTRUM; ++i) {
-        sum += sig->spectrum[i];
+        mx = fmaxf(mx, sig->spectrum[i]);
     }
-    return sum > 0.002f;
+    return mx > 0.003f;
 }
 
 void fari_widget_scratch_free(fari_widget_scratch *scratch) {
