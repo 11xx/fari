@@ -183,17 +183,28 @@ says what they are.
 Settings resolve in one order, each layer overriding the one before it:
 
 1. the built-in defaults
-2. the configuration file — `${XDG_CONFIG_HOME:-~/.config}/fari/config.toml`, or
+2. the configuration file: `${XDG_CONFIG_HOME:-~/.config}/fari/config.toml`, or
    whatever `$FARI_CONFIG` or `--config` names
-3. the environment, one variable per setting, named `FARI_<SECTION>_<KEY>`:
+3. the settings file: `${XDG_STATE_HOME:-~/.local/state}/fari/settings.toml`,
+   or whatever `$FARI_SETTINGS` names
+4. the environment, one variable per setting, named `FARI_<SECTION>_<KEY>`:
    `FARI_SPEECH_SPEED=1.4`, `FARI_SPEECH_WINDOW=1`, `FARI_DAEMON_ENABLED=0`
-4. command-line options
+5. command-line options
 
-The file holds how you usually listen, the environment bends a shell session,
-and a flag bends one run. Every setting is reachable from every layer, and a
-value that cannot take the type its setting expects is reported by name rather
-than quietly ignored. [`docs/config.example.toml`](docs/config.example.toml)
-documents every setting with its default; a short file looks like this:
+`config.toml` holds your standing preferences and is never modified by the
+overlay. GUI-edited overrides live in `settings.toml`, using the same sections
+and keys. Use `fari settings show [--json]` to inspect raw overrides,
+`fari settings set <section.key> <value>` to write one, `fari settings unset
+<section.key>` to reset a key back to `config.toml` (or the built-in default),
+and `fari config explain [--json]` to see every effective value alongside its
+origin layer (`default`, `config`, `settings`, `env`, or `cli`) and the
+underlying config value.
+
+The environment bends a shell session, and a flag bends one run. Every setting
+is reachable from every layer, and a value that cannot take the type its
+setting expects is reported by name rather than quietly ignored.
+[`docs/config.example.toml`](docs/config.example.toml) documents every setting
+with its default; a short file looks like this:
 
 ```toml
 [prep]

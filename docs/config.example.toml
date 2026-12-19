@@ -7,9 +7,15 @@
 # evolve.
 #
 # Settings resolve in one order, each layer overriding the one before:
-# built-in defaults, this file, the environment (one variable per setting,
-# FARI_<SECTION>_<KEY>, e.g. FARI_SPEECH_SPEED=1.4), then command-line options.
-# `fari --help` lists every option beside the value it currently resolves to.
+# built-in defaults, this file (config.toml), the GUI-edited settings file
+# (${XDG_STATE_HOME:-~/.local/state}/fari/settings.toml, or $FARI_SETTINGS),
+# the environment (one variable per setting, FARI_<SECTION>_<KEY>, e.g.
+# FARI_SPEECH_SPEED=1.4), then command-line options.
+#
+# The overlay writes choices to settings.toml and never rewrites config.toml.
+# `fari settings show|set|unset` inspects or edits settings.toml,
+# `fari config explain [--json]` reports every effective value with its origin
+# layer, and `fari --help` lists every option beside its resolved value.
 
 # ---------------------------------------------------------------------------
 # [prep] Model-assisted text preparation
@@ -23,8 +29,8 @@
 # enabled = false
 
 # Backend for the pass: openrouter, groq, gemini, openai (HTTP APIs) or
-# antigravity, codex, claude, pi (subscription CLIs). The overlay's prep
-# dropdown remembers its own choice, so leave this unset to pick there.
+# antigravity, codex, claude, pi (subscription CLIs). Overlay choices persist
+# in settings.toml and override this value until unset.
 # backend = "openrouter"
 
 # Empty uses the backend's curated best model (DeepSeek V4.1 Flash on

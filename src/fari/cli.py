@@ -529,6 +529,133 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
     raise ValueError(f"unknown region action: {action}")
 
 
+def _collect_cli_overrides(
+    configured: dict[str, dict[str, Any]],
+    args: argparse.Namespace,
+) -> dict[str, dict[str, Any]]:
+    """Extract only the settings explicitly overridden by command-line flags."""
+    prev_prep_backend = prep.resolve_backend(str(configured.get("prep", {}).get("backend", "")))
+    raw_overrides: dict[str, dict[str, Any]] = {
+        "prep": {
+            "model": args.prep_model,
+            "unwrap": args.unwrap,
+            "chunk_chars": args.chunk_chars,
+            "first_chunk_chars": args.first_chunk_chars,
+            "max_in_flight": args.prep_max_in_flight,
+        },
+        "speech": {
+            "route": args.route,
+            "clip": args.clip,
+            "style": args.style,
+            "gen_voice": args.gen_voice,
+            "gen_speed": args.gen_speed,
+            "gen_lang": args.gen_lang,
+            "gen_device": args.gen_device,
+            "speed": args.speed,
+            "player": getattr(args, "player", None),
+            "linger": getattr(args, "linger", None),
+            "window": args.window,
+            "cover": args.cover,
+            "play": None if args.no_play is False else False,
+            "wait": None if args.detach is False else False,
+        },
+        "routing": {
+            "setup": args.setup,
+            "zdr": args.zdr,
+            "training": "allow" if args.allow_training else None,
+            "batch_retention": "allow" if getattr(args, "allow_batch_retention", False) else None,
+            "allow_subscription_cli": True if args.allow_subscription_prep else None,
+            "public_preview": True if args.public_preview else None,
+            "max_cost_usd": args.max_cost,
+        },
+        "artifacts": {
+            "retain": None if args.ephemeral is False else False,
+            "audio_format": args.audio_format,
+            "opus_bitrate": args.opus_bitrate,
+        },
+        "daemon": {"enabled": None if args.no_daemon is False else False},
+    }
+    cli_overrides: dict[str, dict[str, Any]] = {}
+    for section, values in raw_overrides.items():
+        present = {key: value for key, value in values.items() if value is not None}
+        if present:
+            cli_overrides[section] = present
+
+    if args.prep_backend is not None:
+        prep_ov = cli_overrides.setdefault("prep", {})
+        if args.prep_backend == "none":
+            prep_ov["enabled"] = False
+            prep_ov["backend"] = "none"
+        else:
+            if prev_prep_backend and prev_prep_backend != args.prep_backend and args.prep_model is None:
+                prep_ov["model"] = ""
+            prep_ov["backend"] = args.prep_backend
+            if args.prep_enabled is None:
+                prep_ov["enabled"] = True
+    if args.prep_enabled is not None:
+        cli_overrides.setdefault("prep", {})["enabled"] = args.prep_enabled
+
+    if args.gen_voice is not None:
+        active_route = (
+            str(args.route or configured.get("speech", {}).get("route") or "local:kokoro")
+            or "local:kokoro"
+        )
+        cli_overrides.setdefault("speech", {})["voices"] = {active_route: args.gen_voice}
+    return cli_overrides
+
+
+def settings_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
+    """Inspect or edit persistent GUI/user overrides in settings.toml."""
+    action = args.settings_action
+    if action == "set":
+        canonical_key, coerced, _ = config.set_setting(args.key, args.value)
+        reloaded, _ = config.load(args.config_path)
+        playback_mod.refresh_ui_snapshot(reloaded)
+        print(f"{canonical_key} = {_shown(coerced)}")
+        return 0
+    if action == "unset":
+        canonical_key, removed, _ = config.unset_setting(args.key)
+        reloaded, _ = config.load(args.config_path)
+        playback_mod.refresh_ui_snapshot(reloaded)
+        print(f"unset {canonical_key}" if removed else f"{canonical_key} not set")
+        return 0
+    if action == "show":
+        raw, target = config.show_settings()
+        if args.json:
+            print(json.dumps(raw, indent=2, ensure_ascii=False))
+            return 0
+        if target.exists():
+            text = target.read_text(encoding="utf-8").rstrip("\n")
+            if text:
+                print(text)
+        return 0
+    raise ValueError(f"unknown settings action: {action}")
+
+
+def config_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
+    """Explain effective configuration values and their origin layers."""
+    if args.config_action != "explain":
+        raise ValueError(f"unknown config action: {args.config_action}")
+    cli_overrides = _collect_cli_overrides(configured, args)
+    report = config.explain(args.config_path, os.environ, cli_overrides=cli_overrides)
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+    print(f"config:   {report['paths']['config']}")
+    print(f"settings: {report['paths']['settings']}")
+    print()
+    for dotted, entry in report["values"].items():
+        val = _shown(entry["value"])
+        origin = entry["origin"]
+        if origin == "settings" or entry["config_value"] != entry["value"]:
+            cfg_val = _shown(entry["config_value"])
+            detail = f"{origin}; config: {cfg_val}"
+        else:
+            detail = origin
+        print(f"{dotted:<28} {val:<18} ({detail})")
+    return 0
+
+
 def open_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     """Open the unified floating helper in Compose / Launcher mode, or morph an active session."""
     if getattr(args, "snapshot", False):
@@ -699,7 +826,7 @@ def paint(listing: str) -> str:
 
 
 def _normalize_prep_argv(args: list[str]) -> list[str]:
-    """Translate legacy ``--prep BACKEND`` / ``--prep none`` on ``speak`` subcommand.
+    """Translate legacy ``--prep BACKEND`` / ``--prep none`` on ``speak`` and ``config explain``.
 
     Bare ``--prep`` and ``--no-prep`` toggle preparation using the configured
     backend; ``--prep NAME`` (where ``NAME`` is a known backend or ``none``)
@@ -707,7 +834,7 @@ def _normalize_prep_argv(args: list[str]) -> list[str]:
     existing scripts without consuming positional words after bare ``--prep``.
     """
     out: list[str] = []
-    in_speak = False
+    in_prep_cmd = False
     subcommand_seen = False
     i = 0
     n = len(args)
@@ -726,11 +853,11 @@ def _normalize_prep_argv(args: list[str]) -> list[str]:
                 i += 1
                 continue
             subcommand_seen = True
-            in_speak = tok == "speak"
+            in_prep_cmd = tok in {"speak", "config"}
             out.append(tok)
             i += 1
             continue
-        if in_speak:
+        if in_prep_cmd:
             if tok.startswith("--prep="):
                 val = tok.split("=", 1)[1]
                 if prep.resolve_backend(val) == "none":
@@ -1057,15 +1184,17 @@ def _epilog(config_path: Path) -> str:
     return f"""settings resolve in one order, each layer overriding the one before it:
   1. the built-in defaults
   2. the configuration file: {config_path}
-  3. the environment, one variable per setting, named FARI_<SECTION>_<KEY>:
+  3. the settings file: {config.settings_path()}
+  4. the environment, one variable per setting, named FARI_<SECTION>_<KEY>:
      FARI_SPEECH_SPEED=1.4  FARI_SPEECH_WINDOW=1  FARI_DAEMON_ENABLED=0
-  4. the options above
+  5. the options above
 
-a value in [brackets] is what the first three layers resolve that setting to
+a value in [brackets] is what the first four layers resolve that setting to
 now, so this listing describes the command as it is about to behave.
 
 runs are kept under {artifacts.runs_root()}, with `latest` pointing at the
 most recent one; `fari runs` lists them and `fari replay` plays one again.
+`fari config explain` reports each setting's effective value and origin layer.
 `fari doctor` checks what a run needs before it starts."""
 
 
@@ -1383,6 +1512,50 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         )
         rp.set_defaults(handler=region_cmd, **_speech_defaults())
 
+    settings_parser = subcommands.add_parser(
+        "settings",
+        help="inspect or update persistent overrides in settings.toml",
+        description=(
+            "Read or update $XDG_STATE_HOME/fari/settings.toml (or $FARI_SETTINGS), "
+            "layered over config.toml without modifying config.toml."
+        ),
+        formatter_class=Help,
+    )
+    settings_sub = settings_parser.add_subparsers(dest="settings_action", required=True)
+
+    s_set = settings_sub.add_parser("set", help="set one <section.key> override", formatter_class=Help)
+    s_set.add_argument("key", metavar="SECTION.KEY", help="setting name (e.g. prep.backend)")
+    s_set.add_argument("value", metavar="VALUE", help="value coerced to the setting's type")
+    s_set.set_defaults(handler=settings_cmd, **_speech_defaults())
+
+    s_unset = settings_sub.add_parser(
+        "unset",
+        help="remove one <section.key> override so config.toml or default shows through",
+        formatter_class=Help,
+    )
+    s_unset.add_argument("key", metavar="SECTION.KEY", help="setting name to remove")
+    s_unset.set_defaults(handler=settings_cmd, **_speech_defaults())
+
+    s_show = settings_sub.add_parser("show", help="show raw settings.toml content", formatter_class=Help)
+    s_show.add_argument("--json", action="store_true", help="emit raw settings as JSON")
+    s_show.set_defaults(handler=settings_cmd, **_speech_defaults())
+
+    config_parser = subcommands.add_parser(
+        "config",
+        help="inspect resolved configuration and layer origins",
+        formatter_class=Help,
+    )
+    config_sub = config_parser.add_subparsers(dest="config_action", required=True)
+    c_explain = config_sub.add_parser(
+        "explain",
+        help="show every effective setting with its origin layer and config-layer value",
+        epilog=_epilog(config_path),
+        formatter_class=Help,
+    )
+    c_explain.add_argument("--json", action="store_true", help="emit explanation as JSON")
+    add_speech_options(c_explain, settings)
+    c_explain.set_defaults(handler=config_cmd)
+
     diagnostics = subcommands.add_parser(
         "doctor",
         help="check the active configuration",
@@ -1476,13 +1649,14 @@ def main() -> None:
         configured, config_path = config.load(known.config)
         arguments = build_parser(config_path, configured).parse_args()
         debug = debug or bool(getattr(arguments, "debug", False))
-        if getattr(arguments, "command", None) not in {"control"}:
+        if getattr(arguments, "command", None) not in {"control", "settings", "config"}:
             playback_mod.refresh_ui_snapshot(configured)
         status_fd = getattr(arguments, "status_fd", None)
         if status_fd is not None:
             emitter = status_mod.StatusEmitter.from_fd(status_fd)
             arguments._status_emitter = emitter
-        apply_overrides(configured, arguments)
+        if getattr(arguments, "command", None) != "config":
+            apply_overrides(configured, arguments)
         raise SystemExit(arguments.handler(arguments, configured))
     except KeyboardInterrupt as error:
         _emit_cli_failure(error, arguments, configured, emitter)

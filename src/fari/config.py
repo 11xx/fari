@@ -1,15 +1,24 @@
-"""Configuration defaults, file loading, and validation.
+"""Configuration defaults, file loading, settings persistence, and validation.
 
 Settings resolve in one order, each layer overriding the one before it:
-built-in defaults, the configuration file, the environment, then command-line
-options. Every setting is reachable from every layer, so anything the file
-establishes can be overridden for a single run without editing it.
+built-in defaults, the configuration file (config.toml), the GUI-edited
+settings file (settings.toml), the environment, then command-line options.
+Every setting is reachable from every layer, so anything a file establishes
+can be overridden for a single run without editing it.
 """
 
 from __future__ import annotations
 
+import fcntl
+import json
+import math
 import os
+import re
+import tempfile
 import tomllib
+import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -139,14 +148,50 @@ NESTED_SECTIONS: dict[str, dict[str, Any]] = {
 }
 
 ENVIRONMENT_PREFIX = "FARI_"
+SETTINGS_META_SECTION = "meta"
+MIGRATED_UI_STATE_KEY = "migrated_ui_state"
 
 TRUE = {"1", "true", "yes", "on"}
 FALSE = {"0", "false", "no", "off"}
+
+_BARE_TOML_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def default_path() -> Path:
     root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     return root / "fari" / "config.toml"
+
+
+def state_dir(environ: dict[str, str] | None = None) -> Path:
+    """Return the XDG state directory for fari."""
+    env = os.environ if environ is None else environ
+    raw = (env.get("XDG_STATE_HOME") or os.environ.get("XDG_STATE_HOME") or "").strip()
+    base = Path(raw) if raw else (Path.home() / ".local" / "state")
+    return base / "fari"
+
+
+def default_settings_path(environ: dict[str, str] | None = None) -> Path:
+    """Return the default settings.toml path under XDG_STATE_HOME."""
+    return state_dir(environ) / "settings.toml"
+
+
+def settings_path(
+    path: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> Path:
+    """Resolve the active settings.toml path from explicit path, FARI_SETTINGS, or XDG_STATE_HOME."""
+    if path is not None:
+        return Path(path)
+    env = os.environ if environ is None else environ
+    override = env.get("FARI_SETTINGS", "").strip()
+    if override:
+        return Path(override)
+    return default_settings_path(env)
+
+
+def ui_state_path(environ: dict[str, str] | None = None) -> Path:
+    """Return the path of the legacy overlay ui-state.json file."""
+    return state_dir(environ) / "ui-state.json"
 
 
 def variable(section: str, key: str) -> str:
@@ -176,11 +221,18 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
             return False
         raise ValueError(f"{name} must be true or false, not {value!r}")
     if isinstance(default, float):
+        if isinstance(value, bool):
+            raise ValueError(f"{name} must be a number, not {value!r}")
         try:
-            return float(value)
+            num = float(value)
         except (TypeError, ValueError):
             raise ValueError(f"{name} must be a number, not {value!r}") from None
+        if not math.isfinite(num):
+            raise ValueError(f"{name} must be a finite number, not {value!r}")
+        return num
     if isinstance(default, int):
+        if isinstance(value, bool):
+            raise ValueError(f"{name} must be a whole number, not {value!r}")
         try:
             return int(str(value), 10) if not isinstance(value, int) else value
         except (TypeError, ValueError):
@@ -188,6 +240,203 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
     if isinstance(value, (dict, list)):
         raise ValueError(f"{name} must be text, not {value!r}")
     return str(value)
+
+
+def parse_setting_key(dotted_key: str) -> tuple[str, str, str | None]:
+    """Validate and split ``section.key`` (or ``section.table.subkey``) against ``DEFAULTS``."""
+    raw = dotted_key.strip()
+    if "." not in raw:
+        raise ValueError(f"setting key must be <section>.<key>, not {dotted_key!r}")
+    section, rest = raw.split(".", 1)
+    if section not in DEFAULTS:
+        raise ValueError(f"unknown configuration section: {section}")
+    if rest in DEFAULTS[section]:
+        return section, rest, None
+    if "." in rest:
+        key, subkey = rest.split(".", 1)
+        if key in DEFAULTS[section] and isinstance(DEFAULTS[section][key], dict) and subkey:
+            return section, key, subkey
+    raise ValueError(f"unknown {section} configuration: {rest}")
+
+
+def _format_toml_key(key: str) -> str:
+    if _BARE_TOML_KEY.match(key):
+        return key
+    return json.dumps(key, ensure_ascii=False)
+
+
+def _format_toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    raise ValueError(f"unsupported TOML value: {value!r}")
+
+
+def _format_toml(data: dict[str, Any]) -> str:
+    """Serialize a two-level settings dict (plus optional ``[meta]``) to canonical TOML."""
+    ordered_sections: list[str] = [s for s in DEFAULTS if s in data]
+    for section in data:
+        if section not in ordered_sections and section != SETTINGS_META_SECTION:
+            ordered_sections.append(section)
+    if SETTINGS_META_SECTION in data:
+        ordered_sections.append(SETTINGS_META_SECTION)
+
+    blocks: list[str] = []
+    for section in ordered_sections:
+        table = data.get(section)
+        if not isinstance(table, dict) or not table:
+            continue
+        defaults = DEFAULTS.get(section, {})
+        ordered_keys = [k for k in defaults if k in table]
+        for k in table:
+            if k not in ordered_keys:
+                ordered_keys.append(k)
+
+        scalars: list[str] = []
+        subtables: list[tuple[str, dict[str, Any]]] = []
+        for key in ordered_keys:
+            val = table[key]
+            if isinstance(val, dict):
+                if val:
+                    subtables.append((key, val))
+            else:
+                scalars.append(f"{_format_toml_key(key)} = {_format_toml_value(val)}")
+
+        if scalars:
+            lines = [f"[{_format_toml_key(section)}]", *scalars]
+            blocks.append("\n".join(lines))
+        for subkey, subdict in subtables:
+            sublines = [f"[{_format_toml_key(section)}.{_format_toml_key(subkey)}]"]
+            for k in sorted(subdict):
+                sublines.append(f"{_format_toml_key(k)} = {_format_toml_value(subdict[k])}")
+            blocks.append("\n".join(sublines))
+
+    if not blocks:
+        return ""
+    return "\n\n".join(blocks) + "\n"
+
+
+@contextmanager
+def _settings_lock(path: Path) -> Iterator[None]:
+    """Serialize read-modify-write access to ``path`` using an exclusive flock."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _write_toml_atomic(path: Path, text: str) -> None:
+    """Write ``text`` to a sibling temp file, fsync it, and atomically rename over ``path``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def read_settings_raw(path: Path) -> dict[str, Any]:
+    """Parse ``settings.toml`` as a raw dict, or return ``{}`` when absent."""
+    if not path.exists():
+        return {}
+    return tomllib.loads(path.read_text(encoding="utf-8"))
+
+
+def _extract_ui_state_prep_choices(ui_file: Path) -> dict[str, Any]:
+    """Read legacy prep choice fields from ``ui-state.json`` without modifying it."""
+    if not ui_file.exists():
+        return {}
+    try:
+        payload = json.loads(ui_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    choices: dict[str, Any] = {}
+    if isinstance(payload.get("choice_prep_enabled"), bool):
+        choices["enabled"] = payload["choice_prep_enabled"]
+    raw_backend = payload.get("choice_prep_backend")
+    if isinstance(raw_backend, str) and raw_backend.strip():
+        choices["backend"] = raw_backend.strip()
+    raw_model = payload.get("choice_prep_model")
+    if isinstance(raw_model, str) and raw_model.strip():
+        choices["model"] = raw_model.strip()
+    return choices
+
+
+def _has_migrated_marker(raw: dict[str, Any]) -> bool:
+    meta = raw.get(SETTINGS_META_SECTION)
+    return isinstance(meta, dict) and meta.get(MIGRATED_UI_STATE_KEY) is True
+
+
+def maybe_migrate_ui_state(
+    target_settings: Path,
+    environ: dict[str, str] | None = None,
+) -> bool:
+    """Copy prep choices once from ``ui-state.json`` into ``settings.toml``.
+
+    Leaves ``ui-state.json`` untouched and records ``[meta] migrated_ui_state = true``
+    so subsequent runs perform no writes.
+    """
+    if target_settings.exists():
+        try:
+            if _has_migrated_marker(read_settings_raw(target_settings)):
+                return False
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+
+    ui_file = ui_state_path(environ)
+    choices = _extract_ui_state_prep_choices(ui_file)
+    if not choices:
+        return False
+
+    with _settings_lock(target_settings):
+        raw = read_settings_raw(target_settings) if target_settings.exists() else {}
+        if _has_migrated_marker(raw):
+            return False
+        prep_table = raw.get("prep")
+        if not isinstance(prep_table, dict):
+            prep_table = {}
+            raw["prep"] = prep_table
+        for key, value in choices.items():
+            if key not in prep_table:
+                prep_table[key] = coerce("prep", key, value, DEFAULTS["prep"][key])
+        meta = raw.get(SETTINGS_META_SECTION)
+        if not isinstance(meta, dict):
+            meta = {}
+            raw[SETTINGS_META_SECTION] = meta
+        meta[MIGRATED_UI_STATE_KEY] = True
+        _write_toml_atomic(target_settings, _format_toml(raw))
+        return True
 
 
 def merge(config: dict[str, dict[str, Any]], section: str, values: dict[str, Any]) -> None:
@@ -230,8 +479,10 @@ def merge_nested(
         target[name] = resolved
 
 
-def from_file(config: dict[str, Any], path: Path) -> None:
+def from_file(config: dict[str, Any], path: Path) -> set[tuple[str, str]]:
+    """Fold ``config.toml`` into ``config`` and return the applied ``(section, key)`` pairs."""
     incoming = tomllib.loads(path.read_text(encoding="utf-8"))
+    applied: set[tuple[str, str]] = set()
     for section, values in incoming.items():
         if not isinstance(values, dict):
             raise ValueError(f"unknown configuration section: {section}")
@@ -239,10 +490,47 @@ def from_file(config: dict[str, Any], path: Path) -> None:
             merge_nested(config, section, values)
         else:
             merge(config, section, values)
+            for key in values:
+                applied.add((section, key))
+    return applied
 
 
-def from_environment(config: dict[str, Any], environ: dict[str, str]) -> None:
+def from_settings_file(config: dict[str, Any], path: Path) -> set[tuple[str, str]]:
+    """Fold ``settings.toml`` into ``config``, ignoring unknown keys with a warning."""
+    incoming = tomllib.loads(path.read_text(encoding="utf-8"))
+    applied: set[tuple[str, str]] = set()
+    for section, values in incoming.items():
+        if section == SETTINGS_META_SECTION:
+            continue
+        if section not in DEFAULTS or not isinstance(values, dict):
+            warnings.warn(
+                f"ignoring unknown settings section {section!r} in {path}",
+                UserWarning,
+                stacklevel=2,
+            )
+            continue
+        valid_values: dict[str, Any] = {}
+        for key, value in values.items():
+            if key not in DEFAULTS[section]:
+                warnings.warn(
+                    f"ignoring unknown setting {section}.{key} in {path}",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                continue
+            valid_values[key] = value
+        if valid_values:
+            merge(config, section, valid_values)
+            for key, value in valid_values.items():
+                default = DEFAULTS[section][key]
+                if not isinstance(default, dict) or value:
+                    applied.add((section, key))
+    return applied
+
+
+def from_environment(config: dict[str, Any], environ: dict[str, str]) -> set[tuple[str, str]]:
     """Apply ``FARI_<SECTION>_<KEY>`` variables, one setting each."""
+    applied: set[tuple[str, str]] = set()
     for section, defaults in DEFAULTS.items():
         for key, default in defaults.items():
             if isinstance(default, dict):
@@ -250,6 +538,128 @@ def from_environment(config: dict[str, Any], environ: dict[str, str]) -> None:
             value = environ.get(variable(section, key))
             if value is not None:
                 merge(config, section, {key: value})
+                applied.add((section, key))
+    return applied
+
+
+def set_setting(
+    dotted_key: str,
+    value: Any,
+    *,
+    path: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> tuple[str, Any, Path]:
+    """Validate, coerce, and atomically persist one setting in ``settings.toml``."""
+    section, key, subkey = parse_setting_key(dotted_key)
+    default = DEFAULTS[section][key]
+    if subkey is None:
+        coerced = coerce(section, key, value, default)
+        canonical_key = f"{section}.{key}"
+    else:
+        coerced_map = coerce(section, key, {subkey: value}, default)
+        coerced = coerced_map[subkey]
+        canonical_key = f"{section}.{key}.{subkey}"
+
+    target = settings_path(path, environ)
+    ui_choices = _extract_ui_state_prep_choices(ui_state_path(environ))
+
+    with _settings_lock(target):
+        raw = read_settings_raw(target) if target.exists() else {}
+        if ui_choices and not _has_migrated_marker(raw):
+            prep_table = raw.get("prep")
+            if not isinstance(prep_table, dict):
+                prep_table = {}
+                raw["prep"] = prep_table
+            for mk, mv in ui_choices.items():
+                if mk not in prep_table:
+                    prep_table[mk] = coerce("prep", mk, mv, DEFAULTS["prep"][mk])
+            meta = raw.get(SETTINGS_META_SECTION)
+            if not isinstance(meta, dict):
+                meta = {}
+                raw[SETTINGS_META_SECTION] = meta
+            meta[MIGRATED_UI_STATE_KEY] = True
+
+        sec_table = raw.get(section)
+        if not isinstance(sec_table, dict):
+            sec_table = {}
+            raw[section] = sec_table
+        if subkey is None:
+            sec_table[key] = coerced
+        else:
+            sub_table = sec_table.get(key)
+            if not isinstance(sub_table, dict):
+                sub_table = {}
+                sec_table[key] = sub_table
+            sub_table[subkey] = coerced
+
+        _write_toml_atomic(target, _format_toml(raw))
+    return canonical_key, coerced, target
+
+
+def unset_setting(
+    dotted_key: str,
+    *,
+    path: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> tuple[str, bool, Path]:
+    """Remove one setting from ``settings.toml`` so the lower layer shows through."""
+    section, key, subkey = parse_setting_key(dotted_key)
+    canonical_key = f"{section}.{key}" if subkey is None else f"{section}.{key}.{subkey}"
+    target = settings_path(path, environ)
+    ui_choices = _extract_ui_state_prep_choices(ui_state_path(environ))
+
+    if not target.exists() and not ui_choices:
+        return canonical_key, False, target
+
+    with _settings_lock(target):
+        raw = read_settings_raw(target) if target.exists() else {}
+        migrated_now = False
+        if ui_choices and not _has_migrated_marker(raw):
+            prep_table = raw.get("prep")
+            if not isinstance(prep_table, dict):
+                prep_table = {}
+                raw["prep"] = prep_table
+            for mk, mv in ui_choices.items():
+                if mk not in prep_table:
+                    prep_table[mk] = coerce("prep", mk, mv, DEFAULTS["prep"][mk])
+            meta = raw.get(SETTINGS_META_SECTION)
+            if not isinstance(meta, dict):
+                meta = {}
+                raw[SETTINGS_META_SECTION] = meta
+            meta[MIGRATED_UI_STATE_KEY] = True
+            migrated_now = True
+
+        removed = False
+        sec_table = raw.get(section)
+        if isinstance(sec_table, dict):
+            if subkey is None:
+                if key in sec_table:
+                    del sec_table[key]
+                    removed = True
+            else:
+                sub_table = sec_table.get(key)
+                if isinstance(sub_table, dict) and subkey in sub_table:
+                    del sub_table[subkey]
+                    removed = True
+                    if not sub_table:
+                        del sec_table[key]
+            if not sec_table:
+                del raw[section]
+
+        if removed or migrated_now:
+            _write_toml_atomic(target, _format_toml(raw))
+    return canonical_key, removed, target
+
+
+def show_settings(
+    *,
+    path: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], Path]:
+    """Run one-time migration if needed and return the raw ``settings.toml`` mapping."""
+    target = settings_path(path, environ)
+    maybe_migrate_ui_state(target, environ)
+    return read_settings_raw(target), target
 
 
 def apply_setup(config: dict[str, Any], setup_name: str) -> None:
@@ -305,14 +715,82 @@ def apply_setup(config: dict[str, Any], setup_name: str) -> None:
 def load(
     path: Path | None = None,
     environ: dict[str, str] | None = None,
+    *,
+    settings: Path | None = None,
 ) -> tuple[dict[str, Any], Path]:
-    """Resolve defaults, then the configuration file, then the environment."""
-    environ = os.environ if environ is None else environ
-    selected = path or Path(environ.get("FARI_CONFIG", default_path()))
+    """Resolve defaults, config.toml, settings.toml, then the environment."""
+    env = os.environ if environ is None else environ
+    selected = path or Path(env.get("FARI_CONFIG", default_path()))
+    selected_settings = settings_path(settings, env)
+    maybe_migrate_ui_state(selected_settings, env)
+
     config: dict[str, Any] = deepcopy(DEFAULTS)
     for nested in NESTED_SECTIONS:
         config[nested] = {}
     if selected.exists():
         from_file(config, selected)
-    from_environment(config, environ)
+    if selected_settings.exists():
+        from_settings_file(config, selected_settings)
+    from_environment(config, env)
     return config, selected
+
+
+def explain(
+    path: Path | None = None,
+    environ: dict[str, str] | None = None,
+    *,
+    settings: Path | None = None,
+    cli_overrides: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Report every setting's effective value, origin layer, and config-layer value."""
+    env = os.environ if environ is None else environ
+    selected = path or Path(env.get("FARI_CONFIG", default_path()))
+    selected_settings = settings_path(settings, env)
+    maybe_migrate_ui_state(selected_settings, env)
+
+    effective: dict[str, Any] = deepcopy(DEFAULTS)
+    for nested in NESTED_SECTIONS:
+        effective[nested] = {}
+    origins: dict[tuple[str, str], str] = {
+        (section, key): "default"
+        for section, defaults in DEFAULTS.items()
+        for key in defaults
+    }
+
+    if selected.exists():
+        for pair in from_file(effective, selected):
+            origins[pair] = "config"
+
+    config_only = deepcopy(effective)
+
+    if selected_settings.exists():
+        for pair in from_settings_file(effective, selected_settings):
+            origins[pair] = "settings"
+
+    for pair in from_environment(effective, env):
+        origins[pair] = "env"
+
+    if cli_overrides:
+        for section, values in cli_overrides.items():
+            if not values:
+                continue
+            merge(effective, section, values)
+            for key in values:
+                origins[(section, key)] = "cli"
+
+    values_out: dict[str, dict[str, Any]] = {}
+    for section, defaults in DEFAULTS.items():
+        for key in defaults:
+            values_out[f"{section}.{key}"] = {
+                "value": deepcopy(effective[section][key]),
+                "origin": origins[(section, key)],
+                "config_value": deepcopy(config_only[section][key]),
+            }
+
+    return {
+        "paths": {
+            "config": str(selected),
+            "settings": str(selected_settings),
+        },
+        "values": values_out,
+    }

@@ -1,0 +1,445 @@
+"""Tests for the settings.toml layer, CLI verbs, explain output, and ui-state migration."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from fari import cli, config, playback
+
+
+def _run_fari(
+    argv: list[str],
+    *,
+    env: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "fari", *argv],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _isolated_env(tmp_path: Path, **extra: str) -> dict[str, str]:
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path / "home"),
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "XDG_STATE_HOME": str(tmp_path / "state"),
+        "XDG_DATA_HOME": str(tmp_path / "data"),
+        "XDG_CACHE_HOME": str(tmp_path / "cache"),
+        "XDG_RUNTIME_DIR": str(tmp_path / "runtime"),
+        "AUTHINFO": str(tmp_path / "authinfo-missing"),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+    }
+    env.update(extra)
+    return env
+
+
+def test_precedence_defaults_config_settings_env_cli(tmp_path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[prep]\nenabled = false\nbackend = "gemini"\nmodel = "gemini-3.5-flash-lite"\n'
+        '[speech]\nspeed = 1.2\ngen_voice = "bf_emma"\n',
+        encoding="utf-8",
+    )
+    settings_file = tmp_path / "state" / "fari" / "settings.toml"
+    settings_file.parent.mkdir(parents=True)
+    settings_file.write_text(
+        '[prep]\nenabled = true\nbackend = "groq"\n'
+        '[speech]\nspeed = 1.5\n',
+        encoding="utf-8",
+    )
+
+    # settings.toml overrides config.toml while preserving untouched config keys.
+    loaded, selected = config.load(
+        cfg_path,
+        {"XDG_STATE_HOME": str(tmp_path / "state")},
+    )
+    assert selected == cfg_path
+    assert loaded["prep"]["enabled"] is True
+    assert loaded["prep"]["backend"] == "groq"
+    assert loaded["prep"]["model"] == "gemini-3.5-flash-lite"
+    assert loaded["speech"]["speed"] == 1.5
+    assert loaded["speech"]["gen_voice"] == "bf_emma"
+
+    # Environment overrides settings.toml.
+    loaded_env, _ = config.load(
+        cfg_path,
+        {
+            "XDG_STATE_HOME": str(tmp_path / "state"),
+            "FARI_SPEECH_SPEED": "1.75",
+            "FARI_PREP_BACKEND": "claude",
+        },
+    )
+    assert loaded_env["speech"]["speed"] == 1.75
+    assert loaded_env["prep"]["backend"] == "claude"
+
+    # CLI flag overrides env, settings.toml, config.toml, and defaults.
+    parser = cli.build_parser(cfg_path, loaded_env)
+    args = parser.parse_args(["speak", "--speed", "2.1", "--prep-backend", "openai", "hello"])
+    cli.apply_overrides(loaded_env, args)
+    assert loaded_env["speech"]["speed"] == 2.1
+    assert loaded_env["prep"]["backend"] == "openai"
+
+
+def test_fari_settings_env_var_overrides_path(tmp_path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text('[speech]\nspeed = 1.1\n', encoding="utf-8")
+    custom_settings = tmp_path / "custom-settings.toml"
+    custom_settings.write_text('[speech]\nspeed = 1.8\n', encoding="utf-8")
+
+    loaded, _ = config.load(cfg_path, {"FARI_SETTINGS": str(custom_settings)})
+    assert loaded["speech"]["speed"] == 1.8
+
+
+def test_named_setup_keeps_position_relative_to_file_layers(tmp_path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[speech]\nspeed = 1.1\n'
+        '[routing]\nsetup = "fast"\n'
+        '[setups.fast]\nroute = "local:kokoro"\nspeed = 1.4\nprep_backend = "gemini"\n',
+        encoding="utf-8",
+    )
+    # Config-only user gets identical setup expansion.
+    cfg_only, _ = config.load(cfg_path, {})
+    cli.apply_overrides(cfg_only, cli.build_parser(cfg_path, cfg_only).parse_args(["speak", "hi"]))
+    assert cfg_only["speech"]["speed"] == 1.4
+    assert cfg_only["prep"]["backend"] == "gemini"
+    assert cfg_only["prep"]["enabled"] is True
+
+    # settings.toml can select or clear routing.setup before apply_setup runs.
+    settings_file = tmp_path / "override.toml"
+    settings_file.write_text('[routing]\nsetup = ""\n[speech]\nspeed = 1.6\n', encoding="utf-8")
+    with_settings, _ = config.load(cfg_path, {"FARI_SETTINGS": str(settings_file)})
+    cli.apply_overrides(
+        with_settings,
+        cli.build_parser(cfg_path, with_settings).parse_args(["speak", "hi"]),
+    )
+    assert with_settings["speech"]["speed"] == 1.6
+    assert with_settings["prep"]["enabled"] is False
+
+
+def test_unknown_keys_in_settings_toml_warn_and_are_ignored(tmp_path):
+    cfg_path = tmp_path / "absent.toml"
+    settings_file = tmp_path / "settings.toml"
+    settings_file.write_text(
+        '[prep]\nbackend = "groq"\nfuture_flag = true\n\n'
+        '[unknown_section]\nfoo = "bar"\n\n'
+        '[meta]\nmigrated_ui_state = true\n',
+        encoding="utf-8",
+    )
+    with pytest.warns(UserWarning) as record:
+        loaded, _ = config.load(cfg_path, {"FARI_SETTINGS": str(settings_file)})
+    messages = [str(w.message) for w in record]
+    assert any("prep.future_flag" in m for m in messages)
+    assert any("unknown_section" in m for m in messages)
+    assert not any("meta" in m for m in messages)
+    assert loaded["prep"]["backend"] == "groq"
+
+
+def test_config_explain_json_reports_all_layers_and_config_value(tmp_path):
+    cfg_path = tmp_path / "config" / "fari" / "config.toml"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text(
+        '[prep]\nbackend = "gemini"\nchunk_chars = 1800\n'
+        '[speech]\nspeed = 1.25\ngen_voice = "bf_emma"\n',
+        encoding="utf-8",
+    )
+    settings_file = tmp_path / "state" / "fari" / "settings.toml"
+    settings_file.parent.mkdir(parents=True)
+    settings_file.write_text(
+        '[prep]\nbackend = "groq"\nenabled = true\n'
+        '[speech]\nspeed = 1.6\n',
+        encoding="utf-8",
+    )
+
+    env = _isolated_env(
+        tmp_path,
+        FARI_PREP_CHUNK_CHARS="900",
+        FARI_SPEECH_SPEED="1.8",
+    )
+    proc = _run_fari(
+        ["config", "explain", "--json", "--speed", "2.2", "--gen-voice", "am_adam"],
+        env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+
+    assert data["paths"]["config"] == str(cfg_path)
+    assert data["paths"]["settings"] == str(settings_file)
+    vals = data["values"]
+
+    # default layer
+    assert vals["prep.unwrap"] == {"value": True, "origin": "default", "config_value": True}
+    # config layer
+    assert vals["speech.gen_voice"] == {
+        "value": "am_adam",
+        "origin": "cli",
+        "config_value": "bf_emma",
+    }
+    assert vals["prep.model"] == {"value": "", "origin": "default", "config_value": ""}
+
+    # settings layer overriding config.toml: config_value ignores settings.toml
+    assert vals["prep.backend"] == {
+        "value": "groq",
+        "origin": "settings",
+        "config_value": "gemini",
+    }
+    # settings layer overriding default: config_value is the default
+    assert vals["prep.enabled"] == {
+        "value": True,
+        "origin": "settings",
+        "config_value": False,
+    }
+    # env layer overriding config.toml
+    assert vals["prep.chunk_chars"] == {
+        "value": 900,
+        "origin": "env",
+        "config_value": 1800,
+    }
+    # cli layer overriding env, settings, and config
+    assert vals["speech.speed"] == {
+        "value": 2.2,
+        "origin": "cli",
+        "config_value": 1.25,
+    }
+
+    # Without CLI flags, verify pure config origin too.
+    proc2 = _run_fari(["config", "explain", "--json"], env=env)
+    assert proc2.returncode == 0, proc2.stderr
+    vals2 = json.loads(proc2.stdout)["values"]
+    assert vals2["speech.gen_voice"] == {
+        "value": "bf_emma",
+        "origin": "config",
+        "config_value": "bf_emma",
+    }
+    assert vals2["speech.speed"] == {
+        "value": 1.8,
+        "origin": "env",
+        "config_value": 1.25,
+    }
+
+
+def test_settings_set_unset_show_roundtrip_and_validation(tmp_path):
+    cfg_path = tmp_path / "config" / "fari" / "config.toml"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_bytes = b'[prep]\nbackend = "gemini"\n[speech]\nspeed = 1.2\n'
+    cfg_path.write_bytes(cfg_bytes)
+    cfg_mtime = cfg_path.stat().st_mtime_ns
+    settings_file = tmp_path / "state" / "fari" / "settings.toml"
+    env = _isolated_env(tmp_path)
+
+    # Empty show before any writes.
+    show0 = _run_fari(["settings", "show", "--json"], env=env)
+    assert show0.returncode == 0
+    assert json.loads(show0.stdout) == {}
+    assert not settings_file.exists()
+
+    # Invalid key or value before file exists fails non-zero and creates nothing.
+    for bad in (
+        ["settings", "set", "badkey", "1"],
+        ["settings", "set", "unknown.key", "1"],
+        ["settings", "set", "prep.unknown", "1"],
+        ["settings", "set", "meta.migrated_ui_state", "false"],
+        ["settings", "set", "speech.speed", "not-a-number"],
+        ["settings", "set", "prep.enabled", "maybe"],
+        ["settings", "set", "prep.chunk_chars", "3.5"],
+        ["settings", "set", "speech.voices", "not-a-table"],
+        ["settings", "unset", "prep.unknown"],
+    ):
+        res = _run_fari(bad, env=env)
+        assert res.returncode != 0, f"expected failure for {bad}"
+        assert not settings_file.exists()
+
+    # Valid set round-trips with coercion and refreshes the UI snapshot cache.
+    r1 = _run_fari(["settings", "set", "prep.backend", "groq"], env=env)
+    assert r1.returncode == 0, r1.stderr
+    r2 = _run_fari(["settings", "set", "prep.enabled", "true"], env=env)
+    assert r2.returncode == 0, r2.stderr
+    r3 = _run_fari(["settings", "set", "speech.speed", "1.75"], env=env)
+    assert r3.returncode == 0, r3.stderr
+    r4 = _run_fari(["settings", "set", "speech.voices.local:kokoro", "bf_emma"], env=env)
+    assert r4.returncode == 0, r4.stderr
+
+    show1 = _run_fari(["settings", "show", "--json"], env=env)
+    assert show1.returncode == 0
+    assert json.loads(show1.stdout) == {
+        "prep": {"enabled": True, "backend": "groq"},
+        "speech": {"speed": 1.75, "voices": {"local:kokoro": "bf_emma"}},
+    }
+    show_toml = _run_fari(["settings", "show"], env=env)
+    assert show_toml.returncode == 0
+    assert tomllib.loads(show_toml.stdout) == json.loads(show1.stdout)
+
+    # Cached UI snapshot reflects the new settings immediately.
+    snap_path = tmp_path / "cache" / "fari" / "ui-catalog.json"
+    assert snap_path.exists()
+    snap = json.loads(snap_path.read_text(encoding="utf-8"))
+    assert snap["default_prep"] == "groq"
+    assert snap["prep_on_backend"] == "groq"
+
+    # Invalid write after file exists leaves settings.toml byte-identical and mtime untouched.
+    before_bytes = settings_file.read_bytes()
+    before_mtime = settings_file.stat().st_mtime_ns
+    bad_after = _run_fari(["settings", "set", "speech.speed", "fast"], env=env)
+    assert bad_after.returncode != 0
+    assert settings_file.read_bytes() == before_bytes
+    assert settings_file.stat().st_mtime_ns == before_mtime
+
+    # Unset removes the key so config.toml shows through again.
+    u1 = _run_fari(["settings", "unset", "prep.backend"], env=env)
+    assert u1.returncode == 0, u1.stderr
+    u2 = _run_fari(["settings", "unset", "speech.voices.local:kokoro"], env=env)
+    assert u2.returncode == 0, u2.stderr
+    exp = _run_fari(["config", "explain", "--json"], env=env)
+    assert exp.returncode == 0, exp.stderr
+    vals = json.loads(exp.stdout)["values"]
+    assert vals["prep.backend"] == {
+        "value": "gemini",
+        "origin": "config",
+        "config_value": "gemini",
+    }
+    assert vals["speech.voices"] == {
+        "value": {},
+        "origin": "default",
+        "config_value": {},
+    }
+
+    # config.toml was never touched by any fari settings or config explain path.
+    assert cfg_path.read_bytes() == cfg_bytes
+    assert cfg_path.stat().st_mtime_ns == cfg_mtime
+    # No leftover temp files in state dir.
+    assert [p.name for p in settings_file.parent.glob("*.tmp")] == []
+
+
+def test_atomic_write_and_concurrent_writers_serialize(tmp_path, monkeypatch):
+    settings_file = tmp_path / "settings.toml"
+    config.set_setting("speech.speed", "1.3", path=settings_file, environ={})
+    original = settings_file.read_bytes()
+
+    # Simulated failure during os.replace leaves existing file intact and cleans temp file.
+    def boom(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(config.os, "replace", boom)
+    with pytest.raises(OSError, match="disk full"):
+        config.set_setting("speech.speed", "2.0", path=settings_file, environ={})
+    assert settings_file.read_bytes() == original
+    assert list(tmp_path.glob("*.tmp")) == []
+    monkeypatch.undo()
+
+    # Concurrent writers updating distinct keys serialize via flock and lose no keys.
+    updates = [
+        ("prep.enabled", "true"),
+        ("prep.backend", "groq"),
+        ("prep.model", "openai/gpt-oss-20b"),
+        ("prep.chunk_chars", "1500"),
+        ("prep.first_chunk_chars", "450"),
+        ("speech.speed", "1.6"),
+        ("speech.gen_voice", "bf_emma"),
+        ("routing.max_cost_usd", "0.5"),
+    ]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(updates)) as pool:
+        futs = [
+            pool.submit(config.set_setting, k, v, path=settings_file, environ={})
+            for k, v in updates
+        ]
+        for fut in futs:
+            fut.result()
+
+    raw = config.read_settings_raw(settings_file)
+    assert raw["prep"] == {
+        "enabled": True,
+        "backend": "groq",
+        "model": "openai/gpt-oss-20b",
+        "chunk_chars": 1500,
+        "first_chunk_chars": 450,
+    }
+    assert raw["speech"] == {"speed": 1.6, "gen_voice": "bf_emma"}
+    assert raw["routing"] == {"max_cost_usd": 0.5}
+
+
+def test_migration_from_ui_state_runs_once_and_preserves_ui_state(tmp_path):
+    cfg_path = tmp_path / "config" / "fari" / "config.toml"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_bytes = b'[prep]\nbackend = "openrouter"\n'
+    cfg_path.write_bytes(cfg_bytes)
+    cfg_mtime = cfg_path.stat().st_mtime_ns
+
+    state_fari = tmp_path / "state" / "fari"
+    state_fari.mkdir(parents=True)
+    ui_state_file = state_fari / "ui-state.json"
+    ui_state_bytes = (
+        '{\n'
+        '  "choice_route": "local:kokoro",\n'
+        '  "choice_prep_enabled": true,\n'
+        '  "choice_prep_backend": "groq",\n'
+        '  "choice_prep_model": "openai/gpt-oss-20b",\n'
+        '  "outputs": []\n'
+        '}\n'
+    ).encode("utf-8")
+    ui_state_file.write_bytes(ui_state_bytes)
+    ui_state_mtime = ui_state_file.stat().st_mtime_ns
+
+    settings_file = state_fari / "settings.toml"
+    env = {"XDG_STATE_HOME": str(tmp_path / "state")}
+
+    # First load migrates ui-state prep choices and writes the marker.
+    loaded, _ = config.load(cfg_path, env)
+    assert loaded["prep"]["enabled"] is True
+    assert loaded["prep"]["backend"] == "groq"
+    assert loaded["prep"]["model"] == "openai/gpt-oss-20b"
+    assert settings_file.exists()
+
+    raw = tomllib.loads(settings_file.read_text(encoding="utf-8"))
+    assert raw["prep"] == {
+        "enabled": True,
+        "backend": "groq",
+        "model": "openai/gpt-oss-20b",
+    }
+    assert raw["meta"] == {"migrated_ui_state": True}
+
+    # ui-state.json and config.toml are byte-identical and untouched.
+    assert ui_state_file.read_bytes() == ui_state_bytes
+    assert ui_state_file.stat().st_mtime_ns == ui_state_mtime
+    assert cfg_path.read_bytes() == cfg_bytes
+    assert cfg_path.stat().st_mtime_ns == cfg_mtime
+
+    # Second run changes nothing (same bytes and mtime).
+    first_bytes = settings_file.read_bytes()
+    first_mtime = settings_file.stat().st_mtime_ns
+    loaded2, _ = config.load(cfg_path, env)
+    assert loaded2["prep"]["backend"] == "groq"
+    assert settings_file.read_bytes() == first_bytes
+    assert settings_file.stat().st_mtime_ns == first_mtime
+
+    # Unsetting a migrated key stays unset across future loads because the marker persists.
+    config.unset_setting("prep.backend", environ=env)
+    loaded3, _ = config.load(cfg_path, env)
+    assert loaded3["prep"]["backend"] == "openrouter"
+    assert ui_state_file.read_bytes() == ui_state_bytes
+
+
+def test_snapshot_reflects_settings_toml_non_default_model(tmp_path):
+    cfg_path = tmp_path / "config.toml"
+    settings_file = tmp_path / "settings.toml"
+    config.set_setting("prep.enabled", "true", path=settings_file, environ={})
+    config.set_setting("prep.backend", "openrouter", path=settings_file, environ={})
+    config.set_setting("prep.model", "openai/gpt-oss-20b", path=settings_file, environ={})
+
+    loaded, _ = config.load(cfg_path, {"FARI_SETTINGS": str(settings_file)})
+    snap = playback.build_ui_snapshot(loaded)
+    assert snap["default_prep"] == "openrouter"
+    assert snap["prep_on_backend"] == "openrouter"
+    assert snap["prep_default_backend"] == "openrouter"
+    assert snap["prep_default_model"] == "openai/gpt-oss-20b"
