@@ -305,6 +305,15 @@ typedef struct player_app {
     char initial_prep[32];
     char catalog_json_path[512];
     bool picker_open;
+    ush_layer_surface *menu_surface; /* model dropdown drawn in a child surface of the overlay */
+    ush_layer_cpu_target *menu_target;
+    draw_ctx *menu_ctx;
+    uint32_t menu_drawn_scale;
+    float picker_t; /* dropdown morph progress: 0 closed, 1 open */
+    float picker_t_from;
+    float picker_t_to;
+    uint64_t picker_anim_ms;
+    bool picker_anim_active;
     char picker_filter[FARI_PICKER_FILTER_BYTES];
     size_t picker_cursor;
     float picker_scroll;
@@ -1195,14 +1204,17 @@ static void picker_rebuild(player_app *app, bool snap_to_selected) {
     sync_skin_state(app);
     fari_picker_build(&app->catalog, app->picker_filter, app->skin, app->ui_scale, &app->picker_model);
     float max_picker_h = (float)app->output_h * 0.60f;
-    float room_above = fminf(max_picker_h, fmaxf(0.0f, (float)(app->geom.margin_top - FARI_VIEWPORT_MARGIN)));
-    float room_below = fminf(
-        max_picker_h,
-        fmaxf(0.0f, (float)((int32_t)app->output_h - FARI_VIEWPORT_MARGIN - (app->geom.margin_top + (int32_t)app->geom.height))));
     fari_compose_layout cl = fari_layout_compose(app->skin, app->ui_scale, (float)app->geom.width,
                                                  (float)app->geom.height, app->has_audio);
+    /* The dropdown hangs off the whole chip row, which the model chip widens to cover. */
+    fari_rect row = {cl.route_picker.x, cl.route_picker.y,
+                     cl.prep_toggle.x + cl.prep_toggle.w - cl.route_picker.x, cl.route_picker.h};
+    float row_top = (float)app->geom.margin_top + row.y;
+    float room_above = fminf(max_picker_h, fmaxf(0.0f, row_top - (float)FARI_VIEWPORT_MARGIN));
+    float room_below =
+        fminf(max_picker_h, fmaxf(0.0f, (float)app->output_h - (float)FARI_VIEWPORT_MARGIN - (row_top + row.h)));
     app->picker_layout = fari_layout_picker(app->skin, app->ui_scale, (float)app->geom.width, (float)app->geom.height,
-                                            app->picker_model.content_h, room_above, room_below, cl.route_picker);
+                                            app->picker_model.content_h, room_above, room_below, row);
 
     size_t first_item = app->picker_model.count;
     size_t sel_entry = app->picker_model.count;
@@ -1230,7 +1242,8 @@ static void compute_surface_geom(const player_app *app, int32_t *out_left, int32
                                  uint32_t *out_h, float *out_ox, float *out_oy) {
     uint32_t extra_top = 0U;
     uint32_t extra_bottom = 0U;
-    if (app->mode == FARI_MODE_COMPOSE && app->picker_open && app->picker_layout.panel.h > 0.0f) {
+    if (app->mode == FARI_MODE_COMPOSE && app->picker_open && app->menu_surface == NULL &&
+        app->picker_layout.panel.h > 0.0f) {
         if (app->picker_layout.above && app->picker_layout.panel.y < 0.0f) {
             extra_top = (uint32_t)ceilf(-app->picker_layout.panel.y);
         } else if (!app->picker_layout.above) {
@@ -1269,6 +1282,60 @@ static void compute_surface_geom(const player_app *app, int32_t *out_left, int32
 
 static void apply_surface_geometry(player_app *app, bool commit_now);
 
+enum { PICKER_MORPH_MS = 300 };
+
+static float ease_out_cubic(float t) {
+    float c = (t < 0.0f) ? 0.0f : ((t > 1.0f) ? 1.0f : t);
+    float inv = 1.0f - c;
+    return 1.0f - inv * inv * inv;
+}
+
+/* The chip widens over the first part of the morph; the list card grows out of it over the rest. */
+static float picker_widen(float t) {
+    return ease_out_cubic(t / 0.45f);
+}
+
+static float picker_grow(float t) {
+    return ease_out_cubic((t - 0.30f) / 0.70f);
+}
+
+static void menu_open(player_app *app);
+static void menu_close(player_app *app);
+
+static void picker_animate_to(player_app *app, float target) {
+    if (app->theme.reduced_motion) {
+        app->picker_t = target;
+        app->picker_anim_active = false;
+        if (target <= 0.0f) {
+            menu_close(app);
+        }
+        return;
+    }
+    app->picker_t_from = app->picker_t;
+    app->picker_t_to = target;
+    app->picker_anim_ms = mono_ms();
+    app->picker_anim_active = true;
+}
+
+static void picker_step(player_app *app) {
+    if (!app->picker_anim_active) {
+        return;
+    }
+    float span = fabsf(app->picker_t_to - app->picker_t_from);
+    float dur = (float)PICKER_MORPH_MS * fmaxf(span, 0.05f);
+    float u = (float)(mono_ms() - app->picker_anim_ms) / dur;
+    if (u >= 1.0f) {
+        app->picker_t = app->picker_t_to;
+        app->picker_anim_active = false;
+        if (app->picker_t <= 0.0f) {
+            menu_close(app);
+        }
+    } else {
+        app->picker_t = app->picker_t_from + (app->picker_t_to - app->picker_t_from) * u;
+    }
+    app->needs_redraw = true;
+}
+
 static void picker_set_open(player_app *app, bool open) {
     if (app->mode != FARI_MODE_COMPOSE) {
         open = false;
@@ -1278,20 +1345,38 @@ static void picker_set_open(player_app *app, bool open) {
     }
     bool was_open = app->picker_open;
     app->picker_open = open;
+    app->picker_filter[0] = '\0';
+    app->picker_scroll = 0.0f;
     if (open) {
-        app->picker_filter[0] = '\0';
-        app->picker_scroll = 0.0f;
         refresh_output_metrics(app);
         picker_rebuild(app, true);
-    } else {
-        app->picker_filter[0] = '\0';
-        app->picker_scroll = 0.0f;
-        app->picker_layout = (fari_picker_layout){0};
+        if (!was_open) {
+            menu_open(app);
+        }
     }
-    if (was_open != app->picker_open) {
-        apply_surface_geometry(app, true);
+    if (app->menu_surface != NULL) {
+        if (was_open != open) {
+            picker_animate_to(app, open ? 1.0f : 0.0f);
+        }
+    } else {
+        app->picker_t = open ? 1.0f : 0.0f;
+        if (!open) {
+            app->picker_layout = (fari_picker_layout){0};
+        }
+        if (was_open != open) {
+            apply_surface_geometry(app, true);
+        }
     }
     app->needs_redraw = true;
+}
+
+/* Closes the dropdown at once, without the morph, for mode, skin and surface changes. */
+static void picker_force_close(player_app *app) {
+    app->picker_open = false;
+    app->picker_filter[0] = '\0';
+    app->picker_scroll = 0.0f;
+    menu_close(app);
+    app->picker_layout = (fari_picker_layout){0};
 }
 
 static void picker_move_cursor(player_app *app, int delta) {
@@ -1350,6 +1435,7 @@ static void apply_skin_change(player_app *app, fari_skin_id new_skin, bool persi
         (void)player_appearance_save(&app->theme);
     }
     /* Close the CPU target so the next draw opens lazily with the new skin's vendored faces only. */
+    picker_force_close(app);
     if (app->cpu_target != NULL) {
         ush_layer_cpu_target_close(app->cpu_target);
         app->cpu_target = NULL;
@@ -1507,9 +1593,7 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
     app->prev_mode = old_mode;
     app->has_prev_mode = true;
     app->mode = next_mode;
-    app->picker_open = false;
-    app->picker_filter[0] = '\0';
-    app->picker_layout = (fari_picker_layout){0};
+    picker_force_close(app);
     app->active_action = ACTION_NONE;
     app->left_button_held = false;
 
@@ -1726,6 +1810,7 @@ static void reset_overlay_defaults(player_app *app) {
     app->explicit_prep = false;
     sync_skin_state(app);
     if (prev_skin != app->theme.skin && app->cpu_target != NULL) {
+        picker_force_close(app);
         ush_layer_cpu_target_close(app->cpu_target);
         app->cpu_target = NULL;
         app->skin_faces.skin = -1;
@@ -3481,6 +3566,9 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
         app->left_button_held = true;
 
         fari_hit_result hit = hit_test_app(app, w, h, px, py);
+        if (app->picker_open && hit.kind == FARI_HIT_PREP_TOGGLE && app->menu_surface != NULL) {
+            hit.kind = FARI_HIT_ROUTE_PICKER;
+        }
         if (app->picker_open && hit.kind != FARI_HIT_ROUTE_ITEM && hit.kind != FARI_HIT_ROUTE_PICKER &&
             hit.kind != FARI_HIT_PICKER_SEARCH && hit.kind != FARI_HIT_PICKER_PANEL) {
             picker_set_open(app, false);
@@ -3860,6 +3948,24 @@ static uint32_t pack_ui_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
 
 static uint32_t blend_alpha(uint32_t rgba, uint8_t alpha) {
     return (rgba & 0x00FFFFFFU) | ((uint32_t)alpha << 24U);
+}
+
+static uint32_t mix_argb(uint32_t a, uint32_t b, float t) {
+    float c = (t < 0.0f) ? 0.0f : ((t > 1.0f) ? 1.0f : t);
+    uint32_t out = 0U;
+    for (uint32_t shift = 0U; shift < 32U; shift += 8U) {
+        float x = (float)((a >> shift) & 0xFFU);
+        float y = (float)((b >> shift) & 0xFFU);
+        out |= ((uint32_t)lroundf(x + (y - x) * c) & 0xFFU) << shift;
+    }
+    return out;
+}
+
+/* The dropdown's child surface gets no compositor blur behind it, so its fill is kept nearly
+ * opaque to stay legible over anything. */
+static uint32_t menu_solid_fill(uint32_t fill) {
+    uint32_t a = (fill >> 24U) & 0xFFU;
+    return (a >= 250U) ? fill : ((fill & 0x00FFFFFFU) | (250U << 24U));
 }
 
 static uint32_t brighten_hover(uint32_t fill, bool dark) {
@@ -4457,8 +4563,8 @@ static void format_latency(int32_t ms, char *out, size_t cap) {
     }
 }
 
-static void draw_picker_panel(const player_app *app, draw_ctx *d) {
-    if (!app->picker_open || app->picker_layout.panel.h <= 0.0f) {
+static void draw_picker_panel(const player_app *app, draw_ctx *d, bool with_card) {
+    if (app->picker_layout.panel.h <= 0.0f) {
         return;
     }
     const fari_palette *p = &app->pal;
@@ -4468,7 +4574,9 @@ static void draw_picker_panel(const player_app *app, draw_ctx *d) {
     fari_rect search = app->picker_layout.search;
     fari_rect list = app->picker_layout.list;
 
-    draw_surface_card(app, d, panel, m.menu_radius, p->menu_fill, p->menu_fill, 0U, 0U);
+    if (with_card) {
+        draw_surface_card(app, d, panel, m.menu_radius, p->menu_fill, p->menu_fill, 0U, 0U);
+    }
 
     /* Search field */
     if (m.search_radius > 0.0f || m.search_radius < 0.0f) {
@@ -4837,47 +4945,6 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
         }
     }
 
-    /* Route chip */
-    const fari_route_item *sel = current_route_item(app);
-    bool route_hov = (app->hover_hit.kind == FARI_HIT_ROUTE_PICKER);
-    uint32_t rfill = app->picker_open ? p->chip_open_fill : (route_hov ? brighten_hover(p->chip_fill, app->theme.dark_theme) : p->chip_fill);
-    if (app->picker_open && (p->chip_open_ring >> 24U) > 0U && app->theme.skin != FARI_SKIN_STUDIO) {
-        fari_rect ring = {L.route_picker.x - 2.0f, L.route_picker.y - 2.0f, L.route_picker.w + 4.0f,
-                          L.route_picker.h + 4.0f};
-        push_border(d, ring, m.chip_radius > 0.0f ? m.chip_radius + 2.0f : m.chip_radius, 2.0f, p->chip_open_ring, 0U);
-    }
-    push_fill(d, L.route_picker, m.chip_radius, rfill, 0U);
-    if (app->theme.skin == FARI_SKIN_LIQUID && (p->btn_hi >> 24U) > 0U) {
-        float inset = fminf(resolve_rad(L.route_picker, m.chip_radius), L.route_picker.w * 0.25f);
-        push_fill(d, (fari_rect){L.route_picker.x + inset, L.route_picker.y + 1.0f,
-                                 fmaxf(2.0f, L.route_picker.w - 2.0f * inset), 1.0f},
-                  0.0f, p->btn_hi, 0U);
-    }
-    push_border(d, L.route_picker, m.chip_radius, app->picker_open && app->theme.skin == FARI_SKIN_STUDIO ? 1.5f : m.border_w,
-                app->picker_open ? p->chip_open_border : p->chip_border, 0U);
-
-    const char *rname = (sel != NULL && sel->name[0] != '\0') ? sel->name : "Kokoro";
-    const char *rsub = "on device";
-    if (sel != NULL) {
-        if (strcmp(sel->group, "On this computer") == 0) {
-            rsub = (app->theme.skin == FARI_SKIN_LIQUID) ? "On device" : "on device";
-        } else {
-            rsub = sel->group;
-        }
-    }
-    float rx = L.route_picker.x + m.chip_pad_x;
-    float rlim = L.route_picker.x + L.route_picker.w - m.chip_pad_x - 16.0f * s;
-    float nw = push_text_font(app, d, (fari_rect){rx, L.route_picker.y, fmaxf(20.0f, rlim - rx), L.route_picker.h},
-                              rname, app->skin->type.chip_name, p->chip_name, 0U, 0, true);
-    if (rx + nw + 18.0f * s < rlim) {
-        push_text_font(app, d,
-                       (fari_rect){rx + nw + 8.0f * s, L.route_picker.y, fmaxf(10.0f, rlim - (rx + nw + 8.0f * s)),
-                                   L.route_picker.h},
-                       rsub, app->skin->type.chip_sub, p->chip_sub, 0U, 0, true);
-    }
-    draw_icon_chevron(d, L.route_picker.x + L.route_picker.w - m.chip_pad_x - 4.0f * s,
-                      L.route_picker.y + L.route_picker.h * 0.5f, s, app->picker_open, p->chevron, 0U);
-
     /* Prep toggle chip */
     const char *prep_be = active_prep_backend(app);
     bool prep_disabled = (prep_be == NULL);
@@ -4915,6 +4982,60 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
                            app->skin->type.chip_sub, prep_on ? p->accent : p->chip_sub, 0U, 0, true);
         }
     }
+
+    /* Route chip: while the dropdown is out it widens over the prep toggle and squares the corners
+     * it shares with the list card, so chip and card read as one shape. */
+    const fari_route_item *sel = current_route_item(app);
+    bool route_hov = (app->hover_hit.kind == FARI_HIT_ROUTE_PICKER);
+    bool morphing = (app->menu_surface != NULL && app->picker_t > 0.0f);
+    float widen = morphing ? picker_widen(app->picker_t) : 0.0f;
+    float grow = morphing ? picker_grow(app->picker_t) : 0.0f;
+    fari_rect chip = L.route_picker;
+    chip.w += (L.prep_toggle.x + L.prep_toggle.w - chip.x - chip.w) * widen;
+    uint32_t rfill = app->picker_open ? p->chip_open_fill : (route_hov ? brighten_hover(p->chip_fill, app->theme.dark_theme) : p->chip_fill);
+    if (morphing) {
+        rfill = mix_argb(p->chip_open_fill, menu_solid_fill(p->menu_fill), widen);
+        float cr = resolve_rad(chip, m.chip_radius);
+        float jr = cr * (1.0f - grow);
+        float radii[4] = {cr, cr, cr, cr};
+        if (app->picker_layout.above) {
+            radii[0] = jr;
+            radii[1] = jr;
+        } else {
+            radii[2] = jr;
+            radii[3] = jr;
+        }
+        push_fill_radii(d, chip, radii, rfill, 0U);
+    } else {
+        if (app->picker_open && (p->chip_open_ring >> 24U) > 0U && app->theme.skin != FARI_SKIN_STUDIO) {
+            fari_rect ring = {chip.x - 2.0f, chip.y - 2.0f, chip.w + 4.0f, chip.h + 4.0f};
+            push_border(d, ring, m.chip_radius > 0.0f ? m.chip_radius + 2.0f : m.chip_radius, 2.0f, p->chip_open_ring,
+                        0U);
+        }
+        push_fill(d, chip, m.chip_radius, rfill, 0U);
+        push_border(d, chip, m.chip_radius, app->picker_open && app->theme.skin == FARI_SKIN_STUDIO ? 1.5f : m.border_w,
+                    app->picker_open ? p->chip_open_border : p->chip_border, 0U);
+    }
+
+    const char *rname = (sel != NULL && sel->name[0] != '\0') ? sel->name : "Kokoro";
+    const char *rsub = "on device";
+    if (sel != NULL) {
+        if (strcmp(sel->group, "On this computer") == 0) {
+            rsub = (app->theme.skin == FARI_SKIN_LIQUID) ? "On device" : "on device";
+        } else {
+            rsub = sel->group;
+        }
+    }
+    float rx = chip.x + m.chip_pad_x;
+    float rlim = chip.x + chip.w - m.chip_pad_x - 16.0f * s;
+    float nw = push_text_font(app, d, (fari_rect){rx, chip.y, fmaxf(20.0f, rlim - rx), chip.h}, rname,
+                              app->skin->type.chip_name, p->chip_name, 0U, 0, true);
+    if (rx + nw + 18.0f * s < rlim) {
+        push_text_font(app, d, (fari_rect){rx + nw + 8.0f * s, chip.y, fmaxf(10.0f, rlim - (rx + nw + 8.0f * s)), chip.h},
+                       rsub, app->skin->type.chip_sub, p->chip_sub, 0U, 0, true);
+    }
+    draw_icon_chevron(d, chip.x + chip.w - m.chip_pad_x - 4.0f * s, chip.y + chip.h * 0.5f, s,
+                      app->picker_open, p->chevron, 0U);
 
     /* Action buttons */
     const char *kbd_speak = m.kbd_hints ? (m.lowercase ? "C-ret" : "Ctrl Enter") : NULL;
@@ -4954,8 +5075,8 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
                          app->skin->type.button, false, app->hover_hit.kind == FARI_HIT_BTN_SCROLL, false, 0U);
     }
 
-    if (app->picker_open) {
-        draw_picker_panel(app, d);
+    if (app->picker_open && app->menu_surface == NULL) {
+        draw_picker_panel(app, d, true);
     }
 }
 
@@ -6095,6 +6216,135 @@ static bool ensure_renderer_ready(player_app *app) {
     return true;
 }
 
+static void menu_close(player_app *app) {
+    if (app->menu_target != NULL) {
+        ush_layer_cpu_target_close(app->menu_target);
+        app->menu_target = NULL;
+    }
+    if (app->menu_surface != NULL) {
+        ush_layer_surface_close(app->menu_surface);
+        app->menu_surface = NULL;
+        if (app->surface != NULL) {
+            (void)ush_layer_surface_commit(app->surface);
+        }
+    }
+    app->menu_drawn_scale = 0U;
+    app->picker_t = 0.0f;
+    app->picker_anim_active = false;
+    if (!app->picker_open) {
+        app->picker_layout = (fari_picker_layout){0};
+    }
+    app->needs_redraw = true;
+}
+
+/* Opens the dropdown's child surface; without subsurface support the dropdown falls back to
+ * extending the overlay surface. */
+static void menu_open(player_app *app) {
+    if (app->menu_surface != NULL || app->surface == NULL || app->layer == NULL ||
+        !ush_layer_has_subcompositor(app->layer) || !ensure_renderer_ready(app)) {
+        return;
+    }
+    if (app->menu_ctx == NULL) {
+        app->menu_ctx = calloc(1U, sizeof *app->menu_ctx);
+        if (app->menu_ctx == NULL) {
+            return;
+        }
+    }
+    if (ush_layer_child_open(app->surface, 0, 0, 1U, 1U, &app->menu_surface) != USH_OK) {
+        app->menu_surface = NULL;
+        return;
+    }
+    ush_layer_cpu_config ccfg = ush_layer_cpu_config_default();
+    ccfg.faces = (app->skin_faces.count > 0U) ? app->skin_faces.faces : NULL;
+    ccfg.face_count = (int)app->skin_faces.count;
+    ccfg.transparent = true;
+    ccfg.text_quarter = true;
+    if (ush_layer_surface_open_cpu_target(app->menu_surface, &ccfg, &app->menu_target) != USH_OK) {
+        ush_layer_surface_close(app->menu_surface);
+        app->menu_surface = NULL;
+        app->menu_target = NULL;
+    }
+}
+
+/* Draws the list card into the child surface. The surface spans the grown part of the card plus
+ * a shadow gutter on the three free sides; its edge on the chip side cuts the card's corners
+ * there, so the card meets the chip square. Its commit shows with the overlay's next commit. */
+static bool draw_menu_frame(player_app *app) {
+    if (app->menu_surface == NULL || app->menu_target == NULL || app->menu_ctx == NULL ||
+        app->picker_layout.panel.h <= 0.0f) {
+        return false;
+    }
+    const fari_palette *p = &app->pal;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    fari_rect panel = app->picker_layout.panel;
+    bool above = app->picker_layout.above;
+    float gh = fmaxf(1.0f, panel.h * picker_grow(app->picker_t));
+    fari_rect grown = above ? (fari_rect){panel.x, panel.y + panel.h - gh, panel.w, gh}
+                            : (fari_rect){panel.x, panel.y, panel.w, gh};
+    float gut = (float)FARI_SHADOW_GUTTER;
+    float x0 = grown.x - gut;
+    float x1 = grown.x + grown.w + gut;
+    float y0 = above ? grown.y - gut : grown.y;
+    float y1 = above ? grown.y + grown.h : grown.y + grown.h + gut;
+    int32_t sx = (int32_t)floorf(app->card_ox + x0);
+    int32_t sy = (int32_t)floorf(app->card_oy + y0);
+    uint32_t sw = (uint32_t)fmaxf(1.0f, ceilf(app->card_ox + x1) - (float)sx);
+    uint32_t sh = (uint32_t)fmaxf(1.0f, ceilf(app->card_oy + y1) - (float)sy);
+    (void)ush_layer_surface_request_geometry(app->menu_surface, sx, sy, sw, sh);
+
+    uint32_t scale = ush_layer_surface_scale_num(app->menu_surface);
+    uint32_t pw = ush_layer_scale_pixels(sw, scale);
+    uint32_t ph = ush_layer_scale_pixels(sh, scale);
+    if (pw == 0U || ph == 0U) {
+        return false;
+    }
+    if (scale != app->menu_drawn_scale) {
+        (void)ush_layer_cpu_target_resize(app->menu_target, scale);
+        app->menu_drawn_scale = scale;
+    }
+    draw_ctx *d = app->menu_ctx;
+    memset(d, 0, sizeof *d);
+    d->scale_x = (float)pw / (float)sw;
+    d->scale_y = (float)ph / (float)sh;
+    d->text_scale = app->text_scale;
+    d->ox = app->card_ox - (float)sx;
+    d->oy = app->card_oy - (float)sy;
+    d->g = app_measure_core(app);
+
+    float jr = resolve_rad(grown, m.menu_radius) + 2.0f;
+    fari_rect body = grown;
+    body.h += jr;
+    if (!above) {
+        body.y -= jr;
+    }
+    uint32_t fill = menu_solid_fill(p->menu_fill);
+    draw_surface_card(app, d, body, m.menu_radius, fill, fill, 0U, 0U);
+    draw_picker_panel(app, d, false);
+
+    umber_frame frame = {
+        .commands = d->cmds,
+        .count = d->count,
+        .clips = (d->clip_count > 0U) ? d->clips : NULL,
+        .clip_count = d->clip_count,
+        .lenses = (d->lens_count > 0U) ? d->lenses : NULL,
+        .lens_count = d->lens_count,
+        .clear = 0x00000000U,
+        .materials = (d->material_count > 0U) ? d->materials : NULL,
+        .material_count = d->material_count,
+        .placements = (d->placement_count > 0U) ? d->placements : NULL,
+        .placement_count = d->placement_count,
+        .studio = d->has_studio ? &d->studio : NULL,
+    };
+    ush_layer_cpu_stats before = {0};
+    ush_layer_cpu_target_stats(app->menu_target, &before);
+    if (ush_layer_cpu_target_draw(app->menu_target, &frame) != USH_OK) {
+        return false;
+    }
+    ush_layer_cpu_stats after = {0};
+    ush_layer_cpu_target_stats(app->menu_target, &after);
+    return after.frames_drawn != before.frames_drawn;
+}
+
 static bool init_overlay_backend(player_app *app) {
     if (ush_layer_open(NULL, &app->layer) != USH_OK || ush_layer_roundtrip(app->layer) != USH_OK) {
         return false;
@@ -6237,6 +6487,7 @@ static void hide_overlay_surface(player_app *app) {
     if (app->surface != NULL) {
         ush_layer_surface_cancel_frame(app->surface);
     }
+    menu_close(app);
     ush_layer_surface_close(app->surface);
     app->surface = NULL;
     if (app->layer != NULL) {
@@ -6250,9 +6501,7 @@ static void hide_overlay_surface(player_app *app) {
     app->drawn_w = 0U;
     app->drawn_h = 0U;
     app->morph.active = false;
-    app->picker_open = false;
-    app->picker_filter[0] = '\0';
-    app->picker_layout = (fari_picker_layout){0};
+    picker_force_close(app);
     app->active_action = ACTION_NONE;
     app->drag_dirty = false;
     app->left_button_held = false;
@@ -6289,6 +6538,7 @@ static bool retarget_overlay_output(player_app *app, const fari_output_rect *dst
     if (app->layer == NULL || app->surface == NULL || dst == NULL || dst->name[0] == '\0') {
         return false;
     }
+    picker_force_close(app);
     ush_layer_surface *old_surface = app->surface;
     uint32_t prev_ow = app->output_w;
     uint32_t prev_oh = app->output_h;
@@ -6492,7 +6742,7 @@ static bool overlay_is_animating(const player_app *app) {
     if (!app->mapped || app->surface == NULL) {
         return false;
     }
-    if (app->morph.active || player_widget_animating(app)) {
+    if (app->morph.active || app->picker_anim_active || player_widget_animating(app)) {
         return true;
     }
     if (app->mode == FARI_MODE_NOWPLAYING && app->spoken.scroll_animating) {
@@ -6526,6 +6776,7 @@ static void draw_overlay_frame(player_app *app) {
     if (app->has_audio && (app->seek_pending || app->mpv_seeking || (!app->paused && !app->eof_reached))) {
         refresh_mpv_state(app);
     }
+    picker_step(app);
 
     if (app->morph.active) {
         refresh_output_metrics(app);
@@ -6661,11 +6912,17 @@ static void draw_overlay_frame(player_app *app) {
             app->frame_req_ms = mono_ms();
         }
     }
+    /* The dropdown's child surface commits first; the overlay's commit below makes both visible. */
+    bool menu_drawn = draw_menu_frame(app);
     ush_layer_cpu_stats before_st = {0};
     ush_layer_cpu_target_stats(app->cpu_target, &before_st);
     bool presented = (ush_layer_cpu_target_draw(app->cpu_target, &frame) == USH_OK);
     ush_layer_cpu_stats after_st = {0};
     ush_layer_cpu_target_stats(app->cpu_target, &after_st);
+    if (menu_drawn && (!presented || after_st.frames_drawn == before_st.frames_drawn)) {
+        (void)ush_layer_surface_commit(app->surface);
+        (void)ush_layer_flush(app->layer);
+    }
     if (presented && after_st.frames_drawn == before_st.frames_drawn && want_frame_cb) {
         if (overlay_is_animating(app)) {
             (void)ush_layer_surface_commit(app->surface);

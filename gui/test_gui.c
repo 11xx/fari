@@ -285,21 +285,20 @@ static void test_hit_testing_and_cursor_routing(void) {
     fari_picker_build(&pcat, "", studio, 1.0f, &pmodel);
     assert(pmodel.item_count == 3U);
     assert(pmodel.count == 6U); /* 3 group headers + 3 items */
-    /* A tall card holds the dropdown above the chip, inside the card. */
-    fari_compose_layout tall = fari_layout_compose(studio, 1.0f, 460.0f, 420.0f, false);
-    fari_picker_layout inside =
-        fari_layout_picker(studio, 1.0f, 460.0f, 420.0f, pmodel.content_h, 600.0f, 60.0f, tall.route_picker);
-    assert(inside.inside && inside.above);
-    assert(inside.panel.y >= 0.0f && inside.panel.y + inside.panel.h <= tall.route_picker.y);
-    assert(inside.panel.x == tall.route_picker.x);
-    /* A short card has no room for it, so it opens outside the card. */
-    fari_compose_layout shortl = fari_layout_compose(studio, 1.0f, 460.0f, 150.0f, false);
-    fari_picker_layout outside =
-        fari_layout_picker(studio, 1.0f, 460.0f, 150.0f, pmodel.content_h, 600.0f, 60.0f, shortl.route_picker);
-    assert(!outside.inside);
+    /* Anchored to the chip row, the dropdown hangs flush off it: above with room there, else below. */
+    fari_compose_layout pcl = fari_layout_compose(studio, 1.0f, 460.0f, 240.0f, false);
+    fari_rect row = {pcl.route_picker.x, pcl.route_picker.y,
+                     pcl.prep_toggle.x + pcl.prep_toggle.w - pcl.route_picker.x, pcl.route_picker.h};
+    fari_picker_layout up = fari_layout_picker(studio, 1.0f, 460.0f, 240.0f, pmodel.content_h, 600.0f, 60.0f, row);
+    assert(up.attached && up.above);
+    assert(fabsf(up.panel.y + up.panel.h - row.y) < 0.01f);
+    assert(up.panel.x == row.x && up.panel.w == row.w);
+    fari_picker_layout down = fari_layout_picker(studio, 1.0f, 460.0f, 240.0f, pmodel.content_h, 40.0f, 600.0f, row);
+    assert(down.attached && !down.above);
+    assert(fabsf(down.panel.y - (row.y + row.h)) < 0.01f);
     fari_picker_layout playout = fari_layout_picker(studio, 1.0f, 460.0f, 240.0f, pmodel.content_h, 600.0f, 60.0f,
                                                     (fari_rect){0.0f, 0.0f, 0.0f, 0.0f});
-    assert(playout.above && !playout.inside);
+    assert(playout.above && !playout.attached);
     assert(playout.panel.y < 0.0f);
 
     ctx.picker_open = true;

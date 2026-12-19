@@ -542,22 +542,21 @@ fari_picker_layout fari_layout_picker(const fari_skin *skin, float s, float card
     float chrome = 2.0f * m.menu_pad + m.search_h + m.search_gap;
     float desired = chrome + fmaxf(content_h, m.row_h);
     float min_h = chrome + fminf(desired - chrome, 2.0f * m.row_h);
-    float comfy = chrome + fminf(desired - chrome, 3.0f * m.row_h);
-    float inside_room = anchor.y - m.menu_gap - m.pad_top;
     float x = 0.0f;
     float w = card_w;
     float y = 0.0f;
     float panel_h = 0.0f;
-    if (anchor.w > 0.0f && anchor.h > 0.0f && inside_room >= comfy) {
-        L.above = true;
-        L.inside = true;
-        panel_h = fminf(desired, inside_room);
-        y = anchor.y - m.menu_gap - panel_h;
+    room_above -= m.menu_gap;
+    room_below -= m.menu_gap;
+    if (anchor.w > 0.0f && anchor.h > 0.0f) {
+        L.attached = true;
+        L.above = (room_above + m.menu_gap >= desired) || (room_above >= room_below);
+        float room = (L.above ? room_above : room_below) + m.menu_gap;
+        panel_h = fmaxf(fminf(desired, room), fminf(min_h, fmaxf(room, chrome)));
+        y = L.above ? anchor.y - panel_h : anchor.y + anchor.h;
         x = anchor.x;
-        w = fmaxf(anchor.w, card_w - 2.0f * anchor.x);
+        w = anchor.w;
     } else {
-        room_above -= m.menu_gap;
-        room_below -= m.menu_gap;
         L.above = (room_above >= desired) || (room_above >= room_below) || (room_above >= min_h && room_below < min_h);
         float room = L.above ? room_above : room_below;
         panel_h = fmaxf(fminf(desired, room), fminf(min_h, fmaxf(room, chrome)));
