@@ -266,7 +266,7 @@ def agy_cli(tmp_path, monkeypatch):
     return arguments, source, cwd_file, env_file, cleaned
 
 
-def test_antigravity_defaults_to_neon_low_and_persists_conversation_ref(agy_cli):
+def test_antigravity_defaults_to_helium_low_and_persists_conversation_ref(agy_cli):
     arguments, source, cwd_file, env_file, cleaned = agy_cli
     result = prep.prepare(SAMPLE, "antigravity", "")
     assert result.accepted
@@ -276,7 +276,7 @@ def test_antigravity_defaults_to_neon_low_and_persists_conversation_ref(agy_cli)
     assert command[command.index("--input-format") + 1] == "stream-json"
     assert command[command.index("--output-format") + 1] == "stream-json"
     assert "--disable-slash-commands" in command
-    assert command[command.index("--model") + 1] == "gemini-4-neon-low"
+    assert command[command.index("--model") + 1] == "gemini-helium-low"
     assert "--dangerously-skip-permissions" not in command
     settings = json.loads(command[command.index("--settings") + 1])
     assert settings["agentMode"] == ""
@@ -314,7 +314,7 @@ def test_agy_aliases_antigravity_in_prepare(agy_cli):
     assert result.applied_backend == "antigravity"
     assert result.session_ref == "conv-test-1234"
     command = json.loads(arguments.read_text())
-    assert command[command.index("--model") + 1] == "gemini-4-neon-low"
+    assert command[command.index("--model") + 1] == "gemini-helium-low"
 
 
 def test_antigravity_env_scrubs_outer_acp_profile_but_keeps_standalone_home():
@@ -471,7 +471,8 @@ def test_claude_openrouter_openai_backends_and_unified_contract(tmp_path, monkey
     monkeypatch.setenv("OPENAI_API_KEY", "oa-env-key")
     assert prep.openrouter("raw", "openai/gpt-oss-20b", 10.0) == "Clean text.\n"
     assert seen[-1][0] == prep.OPENROUTER_ENDPOINT
-    assert seen[-1][1]["provider"] == {"zdr": True, "data_collection": "deny"}
+    assert seen[-1][1]["provider"] == {"zdr": True, "data_collection": "deny", "sort": "latency"}
+    assert seen[-1][1]["reasoning"] == prep.openrouter_reasoning(seen[-1][1]["model"])
     assert seen[-1][2]["Authorization"] == "Bearer or-env-key"
 
     assert prep.openai("raw", "gpt-4o-mini", 10.0) == "Clean text.\n"

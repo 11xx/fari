@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from fari import api, audio, cli, playback, region
+from fari import api, audio, cli, playback, prep, region
 
 
 def _start_mock_fari_ui_ipc(sock_path: Path):
@@ -90,14 +90,14 @@ def test_open_snapshot_emits_real_setups_routes_badges_and_prices(tmp_path, caps
     local_item = next(it for it in items if it["kind"] == "route" and it["id"] == "local:kokoro")
     assert local_item["badge"] == "local"
     assert local_item["price_per_1k"] == 0.0
-    assert snap["prep_on_backend"] == ""
+    assert snap["prep_on_backend"] == "openrouter"
 
 
 def test_open_snapshot_prep_backend_uses_configured_value_without_gemini_fallback():
     cfg = api.default_config()
     snap_default = playback.build_ui_snapshot(cfg)
     assert snap_default["default_prep"] == "none"
-    assert snap_default["prep_on_backend"] == ""
+    assert snap_default["prep_on_backend"] == "openrouter"
 
     cfg_groq = api.default_config()
     cfg_groq["prep"]["enabled"] = True
@@ -363,3 +363,63 @@ def test_region_speech_opens_the_overlay_player_by_default():
     assert region.build_region_speech_config(cfg)["speech"]["window"] is True
     cfg["region"]["window"] = False
     assert region.build_region_speech_config(cfg)["speech"]["window"] is False
+
+
+def test_snapshot_lists_curated_prep_backends_default_first(monkeypatch):
+    monkeypatch.setattr(prep, "available", lambda backend: backend != "gemini")
+    snap = playback.build_ui_snapshot(api.default_config())
+    assert snap["prep_default_backend"] == "openrouter"
+    assert snap["prep_default_model"] == "deepseek/deepseek-v4.1-flash-1214"
+    items = snap["prep_items"]
+    assert [it["backend"] for it in items][0] == "openrouter"
+    groups = [it["group"] for it in items]
+    assert groups.index("Subscription CLI") > max(i for i, g in enumerate(groups) if g == "API")
+    first = items[0]
+    assert first["badge"] == "ZDR"
+    assert first["model"] == first["models"][0]["id"]
+    assert first["name"] == "DeepSeek V4.1 Flash" and len(first["short"]) <= 16
+    gem = next(it for it in items if it["backend"] == "gemini")
+    assert gem["available"] is False and gem["reason"] == "needs a Gemini API key"
+    assert {it["backend"] for it in items} == set(prep.BACKENDS) - {"none"}
+
+
+def test_snapshot_prep_default_follows_configured_backend_and_model():
+    cfg = api.default_config()
+    cfg["prep"]["backend"] = "groq"
+    cfg["prep"]["model"] = "openai/gpt-oss-120b"
+    snap = playback.build_ui_snapshot(cfg)
+    assert snap["prep_default_backend"] == "groq"
+    assert snap["prep_default_model"] == "openai/gpt-oss-120b"
+    assert snap["prep_items"][0]["backend"] == "groq"
+
+
+def test_curated_prep_catalog_matches_backend_defaults():
+    for entry in prep.PREP_CATALOG:
+        assert entry.backend in prep.BACKENDS
+        assert entry.models, entry.backend
+        assert entry.models[0].id == prep.DEFAULT_MODELS[entry.backend]
+        ids = [m.id for m in entry.models]
+        assert len(ids) == len(set(ids))
+        assert all(len(m.short) <= 16 and len(m.name) <= 63 for m in entry.models)
+
+
+def test_region_prep_model_flag_reaches_speech_config(tmp_path, monkeypatch):
+    cfg = api.default_config()
+    p = cli.build_parser(tmp_path / "config.toml", cfg)
+    args = p.parse_args(["region", "single", "--prep", "openrouter", "--prep-model", "openai/gpt-oss-20b"])
+    captured: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        cli.region,
+        "cmd_single",
+        lambda c, geometry=None: captured.append(region.build_region_speech_config(c)) or tmp_path,
+    )
+    assert cli.region_cmd(args, cfg) == 0
+    assert captured[0]["prep"]["backend"] == "openrouter"
+    assert captured[0]["prep"]["model"] == "openai/gpt-oss-20b"
+    assert captured[0]["prep"]["enabled"] is True
+
+
+def test_openrouter_reasoning_is_off_where_allowed_and_low_where_required():
+    assert prep.openrouter_reasoning("deepseek/deepseek-v4.1-flash-1214") == {"enabled": False}
+    assert prep.openrouter_reasoning("openai/gpt-oss-20b") == {"effort": "low"}
+    assert prep.openrouter_reasoning("some/uncurated-model") is None

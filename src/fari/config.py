@@ -20,8 +20,9 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     "prep": {
         # Preparation is opt-in: deterministic speech cleanup always runs.
         "enabled": False,
-        # Backend used when preparation is enabled (e.g. antigravity, groq, gemini).
-        "backend": "",
+        # Backend used when preparation is enabled: DeepSeek V4.1 Flash on OpenRouter, routed to
+        # the lowest-latency zero-retention endpoint.
+        "backend": "openrouter",
         # Empty lets the backend resolve its default model; a value overrides it.
         "model": "",
         "unwrap": True,
@@ -103,6 +104,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "overlay_width": 4,
         "mask_cursor": True,
         "refuse_gaps": False,
+        # Model for the region prep backend; empty uses that backend's curated default.
+        "prep_model": "",
         # Spoken captures open the overlay player like any other reading.
         "window": True,
     },

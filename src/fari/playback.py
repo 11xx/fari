@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import catalog, credentials, prep, telemetry
+from . import config as configlib
 from .protocol import CHANNELS, SAMPLE_RATE, SAMPLE_WIDTH
 
 PCM_STREAM_MAGIC = b"FARIPCM1"
@@ -661,15 +662,58 @@ def build_ui_snapshot(
         configured_prep if (prep_enabled and configured_prep not in {"", "none"}) else "none"
     )
     prep_on = configured_prep if configured_prep not in {"", "none"} else ""
+    default_backend = prep_on or str(configlib.DEFAULTS["prep"]["backend"])
+    default_entry = prep.curated_backend(default_backend)
+    default_model = str(prep_cfg.get("model", "")).strip() if prep_on else ""
+    if not default_model and default_entry is not None:
+        default_model = default_entry.models[0].id
 
     return {
         "schema": "fari/ui-catalog-1",
         "default_route": str(speech_cfg.get("route", "local:kokoro")) or "local:kokoro",
         "default_setup": str(routing_cfg.get("setup", "")).strip(),
         "default_prep": default_prep,
-        "prep_on_backend": prep_on,
+        "prep_on_backend": prep_on or default_backend,
+        "prep_default_backend": default_backend,
+        "prep_default_model": default_model,
+        "prep_items": prep_snapshot_items(default_backend),
         "items": items,
     }
+
+
+def _prep_badge(backend: str) -> str:
+    claims = prep.backend_privacy_claims(backend)
+    if claims.get("training") == "none" and claims.get("retention") == "zero":
+        return "ZDR"
+    if claims.get("training") == "none":
+        return "no training"
+    return ""
+
+
+def prep_snapshot_items(default_backend: str) -> list[dict[str, Any]]:
+    """The curated prep backends for the overlay's dropdown: the default first, then API
+    backends, then subscription CLIs, each with its best model and the alternatives."""
+    entries = list(prep.PREP_CATALOG)
+    entries.sort(key=lambda e: (e.backend != default_backend, e.group != "API"))
+    out: list[dict[str, Any]] = []
+    for entry in entries:
+        best = entry.models[0]
+        reason = prep.unavailable_reason(entry.backend)
+        out.append(
+            {
+                "backend": entry.backend,
+                "name": best.name,
+                "short": best.short,
+                "provider": entry.provider,
+                "group": entry.group,
+                "badge": _prep_badge(entry.backend),
+                "available": not reason,
+                "reason": reason,
+                "model": best.id,
+                "models": [{"id": m.id, "name": m.name, "short": m.short} for m in entry.models],
+            }
+        )
+    return out
 
 
 def write_ui_snapshot(

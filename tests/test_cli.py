@@ -93,7 +93,7 @@ def test_a_configuration_file_overlays_the_defaults(tmp_path):
 
 def test_prep_models_are_optional_provider_overrides():
     assert config.DEFAULTS["prep"]["enabled"] is False
-    assert config.DEFAULTS["prep"]["backend"] == ""
+    assert config.DEFAULTS["prep"]["backend"] == "openrouter"
     assert config.DEFAULTS["prep"]["model"] == ""
     assert "fallback_backend" not in config.DEFAULTS["prep"]
     assert "fallback_model" not in config.DEFAULTS["prep"]

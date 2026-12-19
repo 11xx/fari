@@ -116,11 +116,11 @@ def effective_backend(enabled: bool, backend: str) -> str:
 DEFAULT_MODELS: dict[str, str] = {
     "groq": "openai/gpt-oss-20b",
     "gemini": "gemini-3.5-flash-lite",
-    "openrouter": "openai/gpt-oss-20b",
+    "openrouter": "deepseek/deepseek-v4.1-flash-1214",
     "openai": "gpt-4o-mini",
     "codex": "gpt-6-luna",
-    "antigravity": "gemini-4-neon-low",
-    "claude": "",
+    "antigravity": "gemini-helium-low",
+    "claude": "claude-haiku-5-5",
     "pi": "",
 }
 
@@ -311,7 +311,7 @@ BACKEND_SPECS: dict[str, PrepBackendSpec] = {
         credential_source=f"env:OPENROUTER_API_KEY|authinfo:{OPENROUTER_HOST}",
         auth_host=OPENROUTER_HOST,
         env_vars=("OPENROUTER_API_KEY",),
-        usd_per_char=0.0000005,
+        usd_per_char=0.00000005,
         privacy_for_tier=_openrouter_privacy,
     ),
     "openai": PrepBackendSpec(
@@ -326,6 +326,97 @@ BACKEND_SPECS: dict[str, PrepBackendSpec] = {
         privacy_for_tier=_paid_limited_privacy,
     ),
 }
+
+@dataclass(frozen=True)
+class CuratedModel:
+    """One model offered for a preparation backend, with names short enough for the overlay."""
+
+    id: str
+    name: str
+    short: str
+    # "off" disables reasoning; "low" asks for the least a model that cannot turn it off allows.
+    reasoning: str = "off"
+
+
+@dataclass(frozen=True)
+class CuratedBackend:
+    """A preparation backend as the overlay lists it: its best model first, then alternatives."""
+
+    backend: str
+    provider: str
+    group: str
+    models: tuple[CuratedModel, ...]
+
+
+# Fast, cheap models that clean text well, best first. Every id was checked against the
+# provider's model list. Prep always runs at the lowest effort a backend supports.
+PREP_CATALOG: tuple[CuratedBackend, ...] = (
+    CuratedBackend("openrouter", "OpenRouter", "API", (
+        CuratedModel("deepseek/deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash", "DeepSeek Flash"),
+        CuratedModel("openai/gpt-oss-120b", "GPT-OSS 120B", "GPT-OSS 120B", reasoning="low"),
+        CuratedModel("openai/gpt-oss-20b", "GPT-OSS 20B", "GPT-OSS 20B", reasoning="low"),
+        CuratedModel("mistralai/mistral-small-3.2-24b-instruct", "Mistral Small 3.2", "Mistral Small"),
+        CuratedModel("google/gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite", "Flash Lite", reasoning="low"),
+    )),
+    CuratedBackend("groq", "Groq", "API", (
+        CuratedModel("openai/gpt-oss-20b", "GPT-OSS 20B", "GPT-OSS 20B"),
+        CuratedModel("openai/gpt-oss-120b", "GPT-OSS 120B", "GPT-OSS 120B"),
+        CuratedModel("qwen/qwen3.8-27b", "Qwen 3.8 27B", "Qwen 3.8"),
+    )),
+    CuratedBackend("gemini", "Gemini API", "API", (
+        CuratedModel("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite", "Flash Lite"),
+        CuratedModel("gemini-3.8-flash", "Gemini 3.8 Flash", "Gemini Flash"),
+        CuratedModel("gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite", "Flash Lite 3.1"),
+    )),
+    CuratedBackend("openai", "OpenAI", "API", (
+        CuratedModel("gpt-4o-mini", "GPT-4o mini", "GPT-4o mini"),
+        CuratedModel("gpt-4.1-mini", "GPT-4.1 mini", "GPT-4.1 mini"),
+    )),
+    CuratedBackend("antigravity", "Antigravity", "Subscription CLI", (
+        CuratedModel("gemini-helium-low", "Gemini Helium", "Helium"),
+        CuratedModel("gemini-4-neon-low", "Gemini Neon", "Neon"),
+    )),
+    CuratedBackend("codex", "Codex", "Subscription CLI", (
+        CuratedModel("gpt-6-luna", "GPT-6 Luna", "Luna"),
+    )),
+    CuratedBackend("claude", "Claude Code", "Subscription CLI", (
+        CuratedModel("claude-haiku-5-5", "Claude Haiku 5.5", "Haiku 5.5"),
+    )),
+    CuratedBackend("pi", "Pi", "Subscription CLI", (
+        CuratedModel("", "Pi default model", "Pi"),
+    )),
+)
+
+
+def openrouter_reasoning(model: str) -> dict[str, object] | None:
+    """Reasoning setting for an OpenRouter prep request: off for curated models that allow it,
+    low effort for those that require reasoning, and the provider default for any other model."""
+    entry = curated_backend("openrouter")
+    curated = next((m for m in entry.models if m.id == model), None) if entry else None
+    if curated is None:
+        return None
+    return {"enabled": False} if curated.reasoning == "off" else {"effort": curated.reasoning}
+
+
+def curated_backend(backend: str) -> CuratedBackend | None:
+    """Return the curated entry for ``backend`` (resolving aliases), if any."""
+    canonical = resolve_backend(backend)
+    return next((entry for entry in PREP_CATALOG if entry.backend == canonical), None)
+
+
+def unavailable_reason(backend: str) -> str:
+    """Say what ``backend`` is missing, or return an empty string when it can run."""
+    canonical = resolve_backend(backend)
+    if available(canonical):
+        return ""
+    spec = BACKEND_SPECS.get(canonical)
+    if spec is None:
+        return "unknown backend"
+    if spec.kind == "cli":
+        return f"{spec.command} is not installed"
+    entry = curated_backend(canonical)
+    return f"needs a {entry.provider if entry else canonical} key"
+
 
 PREP_USD_PER_CHAR: dict[str, float] = {
     name: spec.usd_per_char for name, spec in BACKEND_SPECS.items() if spec.usd_per_char > 0.0
@@ -445,6 +536,8 @@ def claude(text: str, model: str, timeout: float) -> PrepOutput:
         "--strict-mcp-config",
         "--system-prompt",
         HARNESS_SYSTEM_PROMPT,
+        "--effort",
+        "low",
     ]
     if model:
         arguments.extend(["--model", model])
@@ -760,25 +853,25 @@ def gemini(text: str, model: str, timeout: float, *, api_key: str | None = None)
 
 def openrouter(text: str, model: str, timeout: float, *, api_key: str | None = None) -> str | PrepOutput:
     key = _resolve_http_key("openrouter", api_key)
-    payload = _post(
-        OPENROUTER_ENDPOINT,
-        {
-            "model": model,
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
-            "provider": {"zdr": True, "data_collection": "deny"},
-            "max_tokens": max(1024, len(text)),
-            "messages": [
-                {
-                    "role": "system",
-                    "content": JSON_SHAPE,
-                },
-                {"role": "user", "content": text},
-            ],
-        },
-        {"Authorization": f"Bearer {key}", "X-Title": "fari"},
-        timeout,
-    )
+    body: dict[str, object] = {
+        "model": model,
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+        # Zero-retention endpoints only, fastest first.
+        "provider": {"zdr": True, "data_collection": "deny", "sort": "latency"},
+        "max_tokens": max(1024, len(text)),
+        "messages": [
+            {
+                "role": "system",
+                "content": JSON_SHAPE,
+            },
+            {"role": "user", "content": text},
+        ],
+    }
+    reasoning = openrouter_reasoning(model)
+    if reasoning is not None:
+        body["reasoning"] = reasoning
+    payload = _post(OPENROUTER_ENDPOINT, body, {"Authorization": f"Bearer {key}", "X-Title": "fari"}, timeout)
     try:
         content = payload["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as error:

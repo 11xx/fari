@@ -393,6 +393,9 @@ def build_region_speech_config(configured: dict[str, dict[str, Any]]) -> dict[st
                 speech_cfg["prep"]["model"] = ""
             speech_cfg["prep"]["enabled"] = True
             speech_cfg["prep"]["backend"] = region_prep
+    region_model = str(region_cfg.get("prep_model", "")).strip()
+    if region_model:
+        speech_cfg["prep"]["model"] = region_model
     return speech_cfg
 
 

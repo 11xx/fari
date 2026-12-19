@@ -498,6 +498,8 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         region_cfg["setup"] = args.region_setup
     if getattr(args, "region_prep", None) is not None:
         region_cfg["prep"] = args.region_prep
+    if getattr(args, "region_prep_model", None) is not None:
+        region_cfg["prep_model"] = args.region_prep_model
     if getattr(args, "window", None) is not None:
         region_cfg["window"] = args.window
     if getattr(args, "overlay", None) is not None:
@@ -1361,6 +1363,12 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
             choices=prep.BACKENDS,
             metavar="BACKEND",
             help="one-shot preparation backend override for region (e.g. none, gemini, groq)",
+        )
+        rp.add_argument(
+            "--prep-model",
+            dest="region_prep_model",
+            metavar="NAME",
+            help="model for the region preparation backend; unset uses its curated default",
         )
         rp.add_argument("--no-play", action="store_true", help="save audio without playing")
         rp.add_argument("--voice", dest="gen_voice", help="voice override")

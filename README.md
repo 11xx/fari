@@ -72,7 +72,10 @@ line wraps while leaving plain prose unchanged.
 Model preparation is a single optional pass, off by default (`prep.enabled =
 false`). Toggle it with `--prep` / `--no-prep`, choose the provider with
 `--prep-backend NAME` (or the shorthand `--prep NAME`, with `--prep none` to
-disable), and override its model with `--prep-model NAME`. When a preparation
+disable), and override its model with `--prep-model NAME`. The default backend
+is `openrouter` with DeepSeek V4.1 Flash, routed to the lowest-latency
+zero-retention endpoint. Every backend runs at the lowest effort it supports.
+The overlay's prep chip lists a curated model set per backend. When a preparation
 request fails, the chunk continues with the deterministically cleaned text and
 prints a one-line notice to stderr.
 
@@ -81,14 +84,15 @@ credential source:
 
 - **Harness CLIs** (subscription cost basis, requiring
   `--allow-subscription-prep` or `routing.allow_subscription_cli = true` under
-  ZDR): `antigravity` (alias `agy`, default `gemini-4-neon-low`), `codex`
-  (alias `luna`, default `gpt-6-luna`), `claude`, and `pi`. Antigravity runs
+  ZDR): `antigravity` (alias `agy`, default `gemini-helium-low`), `codex`
+  (alias `luna`, default `gpt-6-luna`), `claude` (default `claude-haiku-5-5`),
+  and `pi`. Antigravity runs
   headlessly in `stream-json` mode with strict tool permissions and keeps its
   conversation record; the run manifest records the session reference.
 - **HTTP APIs** (metered, or `free-tier` at `$0` when the key is declared
   `tier = "free"`): `gemini` (default `gemini-3.5-flash-lite`), `groq` (default
-  `openai/gpt-oss-20b`), `openrouter` (default `openai/gpt-oss-20b`, ZDR
-  enforced), and `openai` (default `gpt-4o-mini`).
+  `openai/gpt-oss-20b`), `openrouter` (default
+  `deepseek/deepseek-v4.1-flash-1214`, ZDR enforced), and `openai` (default `gpt-4o-mini`).
 
 The per-chunk timeout terminates any harness CLI and its child processes.
 `fari doctor` checks the configured backend's command or credential without
