@@ -1236,14 +1236,26 @@ static void picker_rebuild(player_app *app, bool snap_to_selected) {
         app->picker_cursor = (sel_entry < app->picker_model.count) ? sel_entry : first_item;
     }
     picker_ensure_cursor_visible(app);
+    if (app->menu_surface != NULL && !app->picker_layout.above) {
+        apply_surface_geometry(app, true);
+    }
 }
 
 static void compute_surface_geom(const player_app *app, int32_t *out_left, int32_t *out_top, uint32_t *out_w,
                                  uint32_t *out_h, float *out_ox, float *out_oy) {
     uint32_t extra_top = 0U;
     uint32_t extra_bottom = 0U;
-    if (app->mode == FARI_MODE_COMPOSE && app->picker_open && app->menu_surface == NULL &&
-        app->picker_layout.panel.h > 0.0f) {
+    if (app->mode == FARI_MODE_COMPOSE && app->menu_surface != NULL && app->picker_layout.panel.h > 0.0f &&
+        !app->picker_layout.above) {
+        /* Hyprland squeezes a child surface that reaches below its parent into the parent's box,
+         * so a dropdown opening downward gets room inside the overlay surface. */
+        float over = app->picker_layout.panel.y + app->picker_layout.panel.h + (float)FARI_SHADOW_GUTTER -
+                     (float)app->geom.height;
+        if (over > 0.0f) {
+            extra_bottom = (uint32_t)ceilf(over);
+        }
+    } else if (app->mode == FARI_MODE_COMPOSE && app->picker_open && app->menu_surface == NULL &&
+               app->picker_layout.panel.h > 0.0f) {
         if (app->picker_layout.above && app->picker_layout.panel.y < 0.0f) {
             extra_top = (uint32_t)ceilf(-app->picker_layout.panel.y);
         } else if (!app->picker_layout.above) {
@@ -1357,6 +1369,9 @@ static void picker_set_open(player_app *app, bool open) {
     if (app->menu_surface != NULL) {
         if (was_open != open) {
             picker_animate_to(app, open ? 1.0f : 0.0f);
+        }
+        if (open && !was_open && !app->picker_layout.above) {
+            apply_surface_geometry(app, true);
         }
     } else {
         app->picker_t = open ? 1.0f : 0.0f;
@@ -4578,12 +4593,21 @@ static void draw_picker_panel(const player_app *app, draw_ctx *d, bool with_card
         draw_surface_card(app, d, panel, m.menu_radius, p->menu_fill, p->menu_fill, 0U, 0U);
     }
 
-    /* Search field */
+    /* Search field: it holds keyboard focus while the dropdown is open, so it shows a focus ring
+     * and a caret. */
+    bool search_focused = app->picker_open;
+    uint32_t ring = blend_alpha(p->caret, 150U);
     if (m.search_radius > 0.0f || m.search_radius < 0.0f) {
         push_fill(d, search, m.search_radius, p->search_fill, 0U);
-        push_border(d, search, m.search_radius, 1.0f, p->search_border, 0U);
+        if (search_focused) {
+            push_border(d, search, m.search_radius, 1.5f, ring, 0U);
+        } else {
+            push_border(d, search, m.search_radius, 1.0f, p->search_border, 0U);
+        }
     } else {
-        push_fill(d, (fari_rect){search.x, search.y + search.h - 1.0f, search.w, 1.0f}, 0.0f, p->divider, 0U);
+        push_fill(d, (fari_rect){search.x, search.y + search.h - (search_focused ? 1.5f : 1.0f), search.w,
+                                 search_focused ? 1.5f : 1.0f},
+                  0.0f, search_focused ? ring : p->divider, 0U);
     }
 
     float sx = search.x + 10.0f * s;
@@ -4617,8 +4641,9 @@ static void draw_picker_panel(const player_app *app, draw_ctx *d, bool with_card
     uint32_t search_col = (app->picker_filter[0] != '\0') ? p->text : p->search_text;
     fari_rect sbox = {sx, search.y, fmaxf(20.0f, search.x + search.w - sx - hint_w - 10.0f * s), search.h};
     float typed_w = push_text_font(app, d, sbox, search_str, app->skin->type.search, search_col, 0U, 0, true);
-    if (app->picker_filter[0] != '\0') {
-        push_fill(d, (fari_rect){sbox.x + typed_w + 1.5f * s, scy - 7.0f * s, 1.5f * s, 14.0f * s}, 0.5f, p->caret, 0U);
+    if (search_focused) {
+        float cx = (app->picker_filter[0] != '\0') ? sbox.x + typed_w + 1.5f * s : sbox.x - 1.0f * s;
+        push_fill(d, (fari_rect){cx, scy - 8.0f * s, 2.0f * s, 16.0f * s}, 1.0f * s, p->caret, 0U);
     }
 
     /* Scrollable grouped list */
@@ -6222,9 +6247,13 @@ static void menu_close(player_app *app) {
         app->menu_target = NULL;
     }
     if (app->menu_surface != NULL) {
+        bool grew = !app->picker_layout.above;
         ush_layer_surface_close(app->menu_surface);
         app->menu_surface = NULL;
         if (app->surface != NULL) {
+            if (grew) {
+                apply_surface_geometry(app, true);
+            }
             (void)ush_layer_surface_commit(app->surface);
         }
     }
