@@ -6403,6 +6403,25 @@ static bool init_overlay_backend(player_app *app) {
     return true;
 }
 
+/* The compositor names the output of a surface it placed only once the surface is mapped. A fully
+ * transparent first frame maps it, so the first visible frame already uses the state saved for that
+ * output instead of appearing for one frame at the position of the previous one. */
+static void resolve_placed_output(player_app *app) {
+    if (app->requested_output[0] != '\0' || ush_layer_surface_output_name(app->surface) != NULL ||
+        ush_layer_output_count(app->layer) < 2U) {
+        return;
+    }
+    umber_frame blank = {.clear = 0x00000000U};
+    if (ush_layer_cpu_target_draw(app->cpu_target, &blank) != USH_OK) {
+        return;
+    }
+    for (int i = 0; i < 4 && ush_layer_surface_output_name(app->surface) == NULL; i++) {
+        if (ush_layer_roundtrip(app->layer) != USH_OK) {
+            return;
+        }
+    }
+}
+
 static bool show_overlay_surface(player_app *app, bool reload_state) {
     if (app->layer == NULL) {
         return false;
@@ -6480,6 +6499,7 @@ static bool show_overlay_surface(player_app *app, bool reload_state) {
         return false;
     }
     app->trace.surface_ns = mono_ns();
+    resolve_placed_output(app);
 
     /* Re-clamp once the compositor reports actual wl_output name and geometry. */
     uint32_t prev_ow = app->output_w;
