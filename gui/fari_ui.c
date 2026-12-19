@@ -1623,11 +1623,15 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
         tw = (app->saved_compose_w > 0U) ? app->saved_compose_w : def_w;
         th = compose_desired_height(app, tw, (app->saved_compose_h > 0U) ? app->saved_compose_h : def_h);
     } else if (next_mode == FARI_MODE_CUSTOMIZE) {
-        /* Customize opens at the size of the card it came from, so the card keeps its shape. */
+        /* Customize opens at the size of the card it came from, so the card keeps its shape, but
+         * never shorter than its controls need. */
         if (old_mode == FARI_MODE_COMPOSE || old_mode == FARI_MODE_NOWPLAYING) {
             fari_geom from = app->morph.active ? app->morph.to : app->geom;
+            uint32_t fit_w = 0U;
+            uint32_t fit_h = 0U;
+            preferred_mode_size(app, FARI_MODE_CUSTOMIZE, &fit_w, &fit_h);
             tw = from.width;
-            th = from.height;
+            th = (from.height > fit_h) ? from.height : fit_h;
         } else {
             tw = app->saved_customize_w;
             th = app->saved_customize_h;
