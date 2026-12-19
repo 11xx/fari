@@ -50,7 +50,7 @@ typedef struct fari_widget_style {
     uint32_t text;
     uint32_t muted;
     uint32_t alert;
-    bool dark;       /* false selects the ink (subtractive) rendering of the light band */
+    bool dark;       /* false selects the high-exposure light-surface rendering of the light band */
 } fari_widget_style;
 
 /* Reusable float scratch for the light-band renderer; grows on demand. */

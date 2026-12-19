@@ -10,6 +10,11 @@ static float clamp01(float v) {
     return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
 }
 
+static float smoothstep01(float edge0, float edge1, float x) {
+    float t = clamp01((x - edge0) / (edge1 - edge0));
+    return t * t * (3.0f - 2.0f * t);
+}
+
 static float clamp_sym(float v) {
     return v < -1.0f ? -1.0f : (v > 1.0f ? 1.0f : v);
 }
@@ -549,10 +554,14 @@ static bool render_light_band(bool vibrancy, const fari_widget_style *style, con
     blur3(X, w, h, 1.1f * R, true, tmp);
     blur3(X, w, h, 1.1f * R, false, tmp);
     float exposure = powf(2.0f, vibrancy ? -0.35f : fari_widget_band_exposure);
+    const bool light_mode = (style != NULL && !style->dark);
+    const float disp_gate = light_mode ? smoothstep01(0.01f, 0.14f, fmaxf(open_hi, open_lo)) : 0.0f;
     for (size_t i = 0; i < n; ++i) {
+        float raw[3];
         float lin[3];
         for (int c = 0; c < 3; ++c) {
-            lin[c] = (T[i * 3U + (size_t)c] + fari_widget_band_glow * X[i * 3U + (size_t)c]) * exposure;
+            raw[c] = (T[i * 3U + (size_t)c] + fari_widget_band_glow * X[i * 3U + (size_t)c]) * exposure;
+            lin[c] = raw[c];
         }
         /* Inset toward neutral before the curve, as Blender's AgX does, so bright light whitens. */
         float mean = (lin[0] + lin[1] + lin[2]) / 3.0f;
@@ -566,16 +575,87 @@ static bool render_light_band(bool vibrancy, const fari_widget_style *style, con
         for (int c = 0; c < 3; ++c) {
             d[c] = clamp01((d[c] - 0.012f) / 0.988f);
         }
-        if (style != NULL && !style->dark) {
-            /* Ink on a light surface: coverage follows the light, while the white body reads as
-             * graphite and the fringes keep their hue. */
+        if (light_mode) {
+            /* High-exposure light on a light surface: keep maximum value near 1.0 with vivid
+             * pre-AgX spectral chromaticity so dispersed red, amber, cyan and violet stay
+             * luminous rather than darkening into ochre or slate ink. */
             float cover = fmaxf(fmaxf(d[0], d[1]), d[2]);
-            float mn = fminf(d[0], fminf(d[1], d[2]));
-            float k = cover > 0.0f ? (1.0f - 0.82f * mn / cover) : 1.0f;
-            out[i * 4U + 0U] = to_u8(cover > 0.0f ? d[0] / cover * k : 0.0f);
-            out[i * 4U + 1U] = to_u8(cover > 0.0f ? d[1] / cover * k : 0.0f);
-            out[i * 4U + 2U] = to_u8(cover > 0.0f ? d[2] / cover * k : 0.0f);
-            out[i * 4U + 3U] = to_u8(cover);
+            if (cover <= 0.0f) {
+                memset(out + i * 4U, 0, 4U);
+                continue;
+            }
+            float rmax = fmaxf(fmaxf(raw[0], raw[1]), raw[2]);
+            float u[3] = {1.0f, 1.0f, 1.0f};
+            if (rmax > 1e-8f) {
+                for (int c = 0; c < 3; ++c) {
+                    u[c] = powf(clamp01(raw[c] / rmax), 1.0f / 2.2f);
+                }
+            }
+            float umn = fminf(fminf(u[0], u[1]), u[2]);
+            float sat = 1.0f - umn;
+            /* Gate Liquid chroma by dispersion amplitude so the undispersed idle seam stays pure
+             * neutral white, and suppress the tiny green crossover on the active white core. */
+            float sat_eff = vibrancy ? sat : (sat * disp_gate);
+            if (!vibrancy) {
+                float rb_max = fmaxf(u[0], u[2]);
+                float g_excess = clamp01((u[1] - rb_max) / 0.14f);
+                float rb_overlap = smoothstep01(0.45f, 0.80f, fminf(u[0], u[2]) / fmaxf(rb_max, 1e-5f));
+                float green_core = fmaxf(g_excess, rb_overlap * smoothstep01(0.55f, 0.92f, u[1]));
+                /* Suppress the extreme-blur magenta bleed (R >= B > G) at undispersed tips. */
+                float rb_min = fminf(u[0], u[2]);
+                float mag_bleed = smoothstep01(0.75f, 0.92f, u[0] / fmaxf(u[2], 1e-5f)) *
+                                  smoothstep01(0.02f, 0.12f, rb_min - u[1]);
+                sat_eff *= (1.0f - 0.85f * green_core) * (1.0f - mag_bleed);
+            }
+            float sat_lo = vibrancy ? 0.06f : 0.24f;
+            float sat_hi = vibrancy ? 0.62f : 0.64f;
+            float s_norm = clamp01((sat_eff - sat_lo) / (sat_hi - sat_lo));
+            float sat_out = s_norm * s_norm * (3.0f - 2.0f * s_norm);
+            if (vibrancy) {
+                sat_out = 0.72f * sat + 0.28f * sat_out;
+                float core_glow = smoothstep01(0.76f, 0.96f, cover) * (1.0f - 0.50f * disp_gate);
+                sat_out *= (1.0f - 0.24f * core_glow);
+            }
+            float rgb[3];
+            if (sat > 1e-5f) {
+                float scale = sat_out / sat;
+                for (int c = 0; c < 3; ++c) {
+                    rgb[c] = clamp01(1.0f - (1.0f - u[c]) * scale);
+                }
+            } else {
+                rgb[0] = rgb[1] = rgb[2] = 1.0f;
+            }
+            /* Perceptual luminance floor keeps low-luminance blue/violet and outer red glowing
+             * at the same high exposure as amber and cyan without shifting hue. */
+            const float min_luma = 0.32f;
+            float luma = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
+            if (luma < min_luma && luma < 0.999f) {
+                float lift = (min_luma - luma) / (1.0f - luma);
+                for (int c = 0; c < 3; ++c) {
+                    rgb[c] = rgb[c] + (1.0f - rgb[c]) * lift;
+                }
+            }
+            /* Liquid white core and idle seam: keep the filament axis pure white and frame only
+             * the outer achromatic skirt with a delicate cool-silver optical edge so the seam
+             * reads cleanly against white cards while vanishing once rainbow flanks open. */
+            if (!vibrancy) {
+                float achrom = (1.0f - sat_out) * (1.0f - sat_out);
+                float skirt = smoothstep01(0.03f, 0.38f, cover) * (1.0f - smoothstep01(0.54f, 0.87f, cover));
+                float rim = achrom * skirt * 0.68f;
+                rgb[0] = rgb[0] * (1.0f - rim) + 0.45f * rim;
+                rgb[1] = rgb[1] * (1.0f - rim) + 0.50f * rim;
+                rgb[2] = rgb[2] * (1.0f - rim) + 0.58f * rim;
+            }
+            /* High-exposure coverage boosts mid-band opacity over light surfaces while leaving
+             * faint outer tails soft and unclipped at the widget box edges. */
+            float tail_guard = smoothstep01(0.05f, 0.28f, cover);
+            float boosted = powf(cover, 0.64f);
+            float a = cover + tail_guard * (boosted - cover);
+            a = clamp01(a * (1.0f + 0.08f * sat_out * tail_guard));
+            out[i * 4U + 0U] = to_u8(rgb[0]);
+            out[i * 4U + 1U] = to_u8(rgb[1]);
+            out[i * 4U + 2U] = to_u8(rgb[2]);
+            out[i * 4U + 3U] = to_u8(a);
             continue;
         }
         float a = fmaxf(fmaxf(d[0], d[1]), d[2]);

@@ -1833,6 +1833,15 @@ static void test_highlight_envelope_alignment(void) {
     assert(out[0].end_s < out[1].end_s && out[1].end_s < out[2].end_s);
 }
 
+static uint64_t fnv1a_64_bytes(const uint8_t *buf, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0U; i < n; ++i) {
+        h ^= (uint64_t)buf[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 static void test_light_band_fixed_seam_and_independent_halves(void) {
     enum { WW = 58, WH = 40 };
     static uint8_t px_a[WW * WH * 4];
@@ -2019,6 +2028,112 @@ static void test_light_band_fixed_seam_and_independent_halves(void) {
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double avg_ms = ((double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6) / 20.0;
     assert(avg_ms < 2.0);
+
+    /* 6. Dark-theme regression pin: Liquid dark and Glass dark stay bit-identical at fixed signals. */
+    fari_signal sig_sib = {.level = 0.9f, .bands = {0.1f, 0.2f, 0.95f}};
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_idle, 0.0, WW, WH, &scratch, px_a));
+    assert(fnv1a_64_bytes(px_a, sizeof px_a) == 0x7c35ca39f1ecc2a5ULL);
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_peak, 0.0, WW, WH, &scratch, px_a));
+    assert(fnv1a_64_bytes(px_a, sizeof px_a) == 0x2d3ff9e8f206ddb1ULL);
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_sib, 0.0, WW, WH, &scratch, px_a));
+    assert(fnv1a_64_bytes(px_a, sizeof px_a) == 0x2e87cb397a437a4fULL);
+    assert(fari_widget_render(FARI_WIDGET_VIBRANCY, &st, &sig_idle, 0.0, WW, WH, &scratch, px_a));
+    assert(fnv1a_64_bytes(px_a, sizeof px_a) == 0x17b07ba96923a02dULL);
+    assert(fari_widget_render(FARI_WIDGET_VIBRANCY, &st, &sig_peak, 0.0, WW, WH, &scratch, px_a));
+    assert(fnv1a_64_bytes(px_a, sizeof px_a) == 0x0fa88a49acebdd45ULL);
+    assert(fari_widget_render(FARI_WIDGET_VIBRANCY, &st, &sig_sib, 0.0, WW, WH, &scratch, px_a));
+    assert(fnv1a_64_bytes(px_a, sizeof px_a) == 0x8bfadbc764ccea34ULL);
+
+    /* 7. Light-theme high exposure (Liquid light and Glass light):
+     * bright, saturated dispersed colour with no muddy darkening, legible neutral white core and
+     * idle seam in Liquid light, luminous orchid/coral/indigo in Glass light, unclipped edges,
+     * silence collapse, and < 2 ms render time. */
+    fari_widget_style st_light = st;
+    st_light.dark = false;
+
+    /* Liquid light peak: every strongly visible center-column pixel stays near maximum value
+     * (>= 245) and separates vivid red, amber, luminous white core, cyan, and violet. */
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st_light, &sig_peak, 0.0, WW, WH, &scratch, px_b));
+    bool l_red = false, l_amber = false, l_white = false, l_cyan = false, l_violet = false;
+    for (int y = 0; y < WH; ++y) {
+        const uint8_t *p = px_b + ((size_t)y * WW + (size_t)(WW / 2)) * 4U;
+        uint8_t r = p[0], g = p[1], b = p[2], a = p[3];
+        if (a < 128U) {
+            continue;
+        }
+        uint8_t mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        assert(mx >= 245U);
+        if (y < WH / 2) {
+            if (r >= 250U && g < 90U && b < 90U) l_red = true;
+            if (r >= 250U && g > 140U && b < 40U) l_amber = true;
+        } else {
+            if (b >= 250U && g > 150U && r < 40U) l_cyan = true;
+            if (b >= 250U && r > 120U && (int)r - (int)g > 40) l_violet = true;
+        }
+        if (abs(y - WH / 2) <= 2 && r >= 240U && g >= 240U && b >= 240U) l_white = true;
+    }
+    assert(l_red && l_amber && l_white && l_cyan && l_violet);
+    for (int x = 0; x < WW; ++x) {
+        assert(px_b[(size_t)x * 4U + 3U] < 96U);
+        assert(px_b[((size_t)(WH - 1) * WW + (size_t)x) * 4U + 3U] < 96U);
+    }
+
+    /* Liquid light idle seam: bright white filament axis, subtle outer contrast edge for light
+     * cards, no spurious magenta/chromatic fringe, and exact collapse after silence. */
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st_light, &sig_idle, 0.0, WW, WH, &scratch, px_a));
+    bool has_white_axis = false;
+    bool has_contrast_edge = false;
+    for (int y = 0; y < WH; ++y) {
+        const uint8_t *p = px_a + ((size_t)y * WW + (size_t)(WW / 2)) * 4U;
+        uint8_t r = p[0], g = p[1], b = p[2], a = p[3];
+        if (a < 16U) {
+            continue;
+        }
+        uint8_t mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        uint8_t mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+        assert((int)mx - (int)mn < 40);
+        if (abs(y - WH / 2) <= 1 && r >= 250U && g >= 250U && b >= 250U && a >= 220U) {
+            has_white_axis = true;
+        }
+        if (abs(y - WH / 2) >= 2 && abs(y - WH / 2) <= 5 && a >= 80U && mx < 220U) {
+            has_contrast_edge = true;
+        }
+    }
+    assert(has_white_axis && has_contrast_edge);
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st_light, &stepped, 0.0, WW, WH, &scratch, px_r));
+    assert(memcmp(px_a, px_r, sizeof px_a) == 0);
+
+    /* Glass light (vibrancy): bright high-exposure coral-red top, electric indigo-violet bottom,
+     * luminous orchid idle seam, and unclipped border rows. */
+    assert(fari_widget_render(FARI_WIDGET_VIBRANCY, &st_light, &sig_peak, 0.0, WW, WH, &scratch, px_b));
+    bool g_coral = false, g_indigo = false;
+    for (int y = 0; y < WH; ++y) {
+        const uint8_t *p = px_b + ((size_t)y * WW + (size_t)(WW / 2)) * 4U;
+        uint8_t r = p[0], g = p[1], b = p[2], a = p[3];
+        if (a < 128U) {
+            continue;
+        }
+        uint8_t mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        assert(mx >= 245U);
+        if (y < WH / 2 && r >= 250U && g < 110U && b < 80U) g_coral = true;
+        if (y >= WH / 2 && b >= 250U && r > 70U && r < 170U && g < 110U) g_indigo = true;
+    }
+    assert(g_coral && g_indigo);
+    for (int x = 0; x < WW; ++x) {
+        assert(px_b[(size_t)x * 4U + 3U] < 96U);
+        assert(px_b[((size_t)(WH - 1) * WW + (size_t)x) * 4U + 3U] < 96U);
+    }
+    assert(fari_widget_render(FARI_WIDGET_VIBRANCY, &st_light, &sig_idle, 0.0, WW, WH, &scratch, px_a));
+    const uint8_t *g_mid = px_a + ((size_t)(WH / 2) * WW + (size_t)(WW / 2)) * 4U;
+    assert(g_mid[0] >= 250U && g_mid[2] >= 220U && g_mid[1] < 180U && g_mid[3] >= 220U);
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int it = 0; it < 20; ++it) {
+        assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st_light, &sig_peak, 0.0, WW, WH, &scratch, px_b));
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double light_avg_ms = ((double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6) / 20.0;
+    assert(light_avg_ms < 2.0);
 
     fari_widget_scratch_free(&scratch);
 }
