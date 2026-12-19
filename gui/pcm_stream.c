@@ -345,6 +345,16 @@ double pcm_stream_buffered_seconds(pcm_stream *s) {
     return secs;
 }
 
+bool pcm_stream_is_complete(pcm_stream *s) {
+    if (s == NULL) {
+        return false;
+    }
+    pthread_mutex_lock(&s->mu);
+    bool done = (s->state == PCM_COMPLETE || s->state == PCM_FAILED);
+    pthread_mutex_unlock(&s->mu);
+    return done;
+}
+
 size_t pcm_stream_peak_count(pcm_stream *s) {
     if (s == NULL) {
         return 0U;
@@ -353,6 +363,27 @@ size_t pcm_stream_peak_count(pcm_stream *s) {
     size_t count = s->peak_count;
     pthread_mutex_unlock(&s->mu);
     return count;
+}
+
+size_t pcm_stream_copy_peaks_range(pcm_stream *s, size_t start_bin, float *dst, size_t max_bins,
+                                   double *out_bin_seconds) {
+    if (s == NULL) {
+        return 0U;
+    }
+    pthread_mutex_lock(&s->mu);
+    if (out_bin_seconds != NULL) {
+        *out_bin_seconds =
+            (s->sample_rate > 0U && s->bin_samples > 0U) ? ((double)s->bin_samples / (double)s->sample_rate) : 0.02;
+    }
+    if (dst == NULL || max_bins == 0U || start_bin >= s->peak_count || s->peaks == NULL) {
+        pthread_mutex_unlock(&s->mu);
+        return 0U;
+    }
+    size_t avail = s->peak_count - start_bin;
+    size_t take = (avail < max_bins) ? avail : max_bins;
+    memcpy(dst, s->peaks + start_bin, take * sizeof *dst);
+    pthread_mutex_unlock(&s->mu);
+    return take;
 }
 
 size_t pcm_stream_copy_peaks(pcm_stream *s, float *dst, size_t max_bins) {

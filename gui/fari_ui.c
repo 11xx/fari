@@ -236,6 +236,10 @@ typedef struct spoken_chunk {
     size_t off;
     size_t len;
     double start;
+    bool aligned_final;
+    size_t aligned_bins;
+    size_t sentence_count;
+    fari_sentence_timing *sentences;
 } spoken_chunk;
 
 /* Text the speak job reports as it synthesizes (post-prep when prep ran), plus its wrapped layout. */
@@ -322,6 +326,8 @@ typedef struct player_app {
     bool paused;
     bool eof_reached;
     double time_pos;
+    double time_pos_anchor;
+    double time_pos_anchor_mono;
     double speed;
     double last_drawn_time_pos;
     size_t last_drawn_peaks;
@@ -1522,12 +1528,39 @@ static void refresh_mpv_state(player_app *app) {
     }
     double pos = 0.0;
     if (app->mpv_lib.get_property(app->mpv, "time-pos", MPV_FORMAT_DOUBLE, &pos) == 0) {
+        if (fabs(pos - app->time_pos) > 1e-4 || app->time_pos_anchor_mono <= 0.0) {
+            app->time_pos_anchor = pos;
+            app->time_pos_anchor_mono = mono_now();
+        }
         app->time_pos = pos;
+    }
+    if (app->paused || app->eof_reached) {
+        app->time_pos_anchor = app->time_pos;
+        app->time_pos_anchor_mono = mono_now();
     }
     double sp = 1.0;
     if (app->mpv_lib.get_property(app->mpv, "speed", MPV_FORMAT_DOUBLE, &sp) == 0) {
         app->speed = sp;
     }
+}
+
+/* Smooth playhead between libmpv's quantized time-pos updates (~80-120 ms on PipeWire). */
+static double effective_playhead(player_app *app) {
+    if (!app->has_audio || app->paused || app->eof_reached || app->time_pos_anchor_mono <= 0.0) {
+        return app->time_pos;
+    }
+    double dt = mono_now() - app->time_pos_anchor_mono;
+    if (dt < 0.0) {
+        dt = 0.0;
+    } else if (dt > 0.14) {
+        dt = 0.14;
+    }
+    double est = app->time_pos_anchor + dt * app->speed;
+    double buffered = pcm_stream_buffered_seconds(&app->stream);
+    if (buffered > 0.0 && est > buffered) {
+        est = buffered;
+    }
+    return est;
 }
 
 static void apply_speed(player_app *app, double new_speed, bool persist) {
@@ -1703,6 +1736,9 @@ static void stop_supervised_job(player_app *app) {
 }
 
 static void spoken_reset(spoken_text *sp) {
+    for (size_t i = 0U; i < sp->count; ++i) {
+        free(sp->chunks[i].sentences);
+    }
     free(sp->buf);
     free(sp->lines);
     *sp = (spoken_text){0};
@@ -4831,7 +4867,7 @@ static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r) {
     float level = 0.0f;
     float bands[FARI_SIGNAL_BANDS] = {0.0f, 0.0f, 0.0f};
     bool active = app->has_audio && !app->paused && !app->eof_reached;
-    if (active && !pcm_stream_level_at(&app->stream, app->time_pos, &level, bands)) {
+    if (active && !pcm_stream_level_at(&app->stream, effective_playhead(app), &level, bands)) {
         level = 0.0f;
         memset(bands, 0, sizeof bands);
     }
@@ -5139,42 +5175,66 @@ static float draw_spoken_segment(const player_app *app, draw_ctx *d, float x, fl
     return sw;
 }
 
-/* The sentence being heard: the reported passage under the playhead, narrowed to the sentence at the
- * playhead's proportional position through that passage's audio. */
+/* The sentence being heard: aligns sentences in the active passage to silent pauses in its
+ * 20 ms peak envelope (with voiced-time fallback) and caches boundaries once passage audio finishes. */
 static void spoken_lit_range(player_app *app, size_t *out_a, size_t *out_b) {
-    const spoken_text *sp = &app->spoken;
-    size_t cur = spoken_chunk_at(sp, app->time_pos);
+    spoken_text *sp = &app->spoken;
+    double playhead = effective_playhead(app);
+    size_t cur = spoken_chunk_at(sp, playhead);
     if (cur == SIZE_MAX) {
         *out_a = 0U;
         *out_b = 0U;
         return;
     }
-    const spoken_chunk *ch = &sp->chunks[cur];
-    double end = (cur + 1U < sp->count) ? sp->chunks[cur + 1U].start
-                                        : (app->has_audio ? pcm_stream_buffered_seconds(&app->stream) : 0.0);
-    double span = end - ch->start;
-    double f = (span > 0.05) ? (app->time_pos - ch->start) / span : 0.0;
-    f = (f < 0.0) ? 0.0 : ((f > 1.0) ? 1.0 : f);
-    size_t a = ch->off;
-    size_t b = ch->off + ch->len;
-    size_t target = a + (size_t)(f * (double)ch->len);
-    size_t sa = a;
-    for (size_t k = a; k + 1U < b && k < target; ++k) {
-        char c = sp->buf[k];
-        if ((c == '.' || c == '!' || c == '?' || c == ';') && sp->buf[k + 1U] == ' ') {
-            sa = k + 2U;
+    spoken_chunk *ch = &sp->chunks[cur];
+    bool has_next = (cur + 1U < sp->count);
+    double buffered = app->has_audio ? pcm_stream_buffered_seconds(&app->stream) : 0.0;
+    double end = has_next ? sp->chunks[cur + 1U].start : buffered;
+    if (end < ch->start) {
+        end = ch->start;
+    }
+    bool stream_done = app->has_audio && pcm_stream_is_complete(&app->stream);
+    bool complete = has_next ? (buffered + 1e-4 >= end) : stream_done;
+
+    if (!ch->aligned_final) {
+        double bin_s = 0.02;
+        (void)pcm_stream_copy_peaks_range(&app->stream, 0U, NULL, 0U, &bin_s);
+        size_t start_bin = (ch->start > 0.0 && bin_s > 0.0) ? (size_t)floor(ch->start / bin_s) : 0U;
+        size_t total_peaks = app->has_audio ? pcm_stream_peak_count(&app->stream) : 0U;
+        size_t end_bin = (end > ch->start && bin_s > 0.0) ? (size_t)ceil(end / bin_s) : start_bin;
+        if (end_bin > total_peaks) {
+            end_bin = total_peaks;
+        }
+        size_t avail_bins = (end_bin > start_bin) ? (end_bin - start_bin) : 0U;
+        if (ch->sentences == NULL || complete || avail_bins >= ch->aligned_bins + 5U) {
+            float *peaks = (avail_bins > 0U) ? malloc(avail_bins * sizeof *peaks) : NULL;
+            size_t got = (peaks != NULL) ? pcm_stream_copy_peaks_range(&app->stream, start_bin, peaks, avail_bins, &bin_s)
+                                         : 0U;
+            fari_sentence_timing tmp[FARI_MAX_SENTENCES_PER_CHUNK];
+            size_t n = fari_align_passage_sentences(sp->buf + ch->off, ch->len, ch->start, end - ch->start, peaks, got,
+                                                    bin_s, tmp, (size_t)FARI_MAX_SENTENCES_PER_CHUNK, NULL);
+            free(peaks);
+            if (n > 0U) {
+                fari_sentence_timing *copy = realloc(ch->sentences, n * sizeof *copy);
+                if (copy != NULL) {
+                    memcpy(copy, tmp, n * sizeof *copy);
+                    ch->sentences = copy;
+                    ch->sentence_count = n;
+                    ch->aligned_bins = got;
+                    ch->aligned_final = complete;
+                }
+            }
         }
     }
-    size_t sb = b;
-    for (size_t k = (target > sa) ? target : sa; k + 1U < b; ++k) {
-        char c = sp->buf[k];
-        if ((c == '.' || c == '!' || c == '?' || c == ';') && sp->buf[k + 1U] == ' ') {
-            sb = k + 1U;
-            break;
-        }
+
+    if (ch->sentences != NULL && ch->sentence_count > 0U) {
+        size_t sidx = fari_sentence_index_at(ch->sentences, ch->sentence_count, playhead);
+        *out_a = ch->off + ch->sentences[sidx].off;
+        *out_b = *out_a + ch->sentences[sidx].len;
+        return;
     }
-    *out_a = (sa < b) ? sa : a;
-    *out_b = sb;
+    *out_a = ch->off;
+    *out_b = ch->off + ch->len;
 }
 
 static void draw_spoken_body(player_app *app, draw_ctx *d, fari_rect body) {
@@ -6245,6 +6305,8 @@ static void teardown_playback_pipeline(player_app *app) {
         app->paused = false;
         app->eof_reached = false;
         app->time_pos = 0.0;
+        app->time_pos_anchor = 0.0;
+        app->time_pos_anchor_mono = 0.0;
         app->eof_since = 0.0;
     }
     unload_mpv(&app->mpv_lib);

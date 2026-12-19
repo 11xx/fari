@@ -319,6 +319,7 @@ float fari_widget_band_magnify = 0.5f;
 
 static bool render_light_band(bool vibrancy, const fari_widget_style *style, const fari_signal *sig, double t, int w,
                               int h, fari_widget_scratch *scratch, uint8_t *out) {
+    (void)t;
     build_tables();
     size_t n = (size_t)w * (size_t)h;
     size_t tmp_len = (size_t)(w > h ? w : h) * 3U;
@@ -326,7 +327,7 @@ static bool render_light_band(bool vibrancy, const fari_widget_style *style, con
     if (base == NULL) {
         return false;
     }
-    float *T = base;         /* all light */
+    float *T = base;          /* all light */
     float *X = base + n * 3U; /* extreme-band light (>= 620 nm or <= 450 nm) */
     float *Q = base + n * 6U; /* deep-end light (Liquid) */
     float *tmp = base + n * 9U;
@@ -337,18 +338,14 @@ static bool render_light_band(bool vibrancy, const fari_widget_style *style, con
     const float len = (float)w - 2.0f * margin;
     const float R = fari_widget_band_thickness * len; /* C5 thickness at the widget's framing */
     const float G = fari_widget_band_reach * R;       /* dispersion reach at full drive */
-    const float B = fari_widget_band_bend * R;        /* how far the whole line bends */
     const float cy = 0.5f * (float)h;
     float lv = sig != NULL ? sig->level : 0.0f;
-    float lo = sig != NULL ? sig->bands[0] : 0.0f;
-    float hi = sig != NULL ? fmaxf(sig->bands[1], sig->bands[2]) : 0.0f;
-    float a1 = 0.45f + 0.55f * lo;
-    float a2 = 0.35f + 0.65f * hi;
-    float ph1 = (float)fmod(t * 0.9, 6.283185307);
-    float ph2 = (float)fmod(t * 1.3, 6.283185307);
-    float bob = 0.12f * R * (0.25f + lv);
-    float yl = cy + bob * sinf((float)fmod(t * 1.7, 6.283185307));
-    float yr = cy + bob * sinf((float)fmod(t * 1.3, 6.283185307) + 2.1f);
+    float low_mid = sig != NULL ? (0.55f * sig->bands[0] + 0.45f * sig->bands[1]) : 0.0f;
+    float high = sig != NULL ? sig->bands[2] : 0.0f;
+    /* Fixed seam anchored at both ends: red (upper) opening follows low/mid energy and violet
+     * (lower) opening follows high-band energy, both scaled by overall loudness. */
+    float open_red = lv * clamp01(0.10f + 1.05f * low_mid);
+    float open_vio = lv * clamp01(0.10f + 1.05f * high);
 
     for (int x = 0; x < w; ++x) {
         float u = ((float)x + 0.5f - margin) / len;
@@ -357,25 +354,20 @@ static bool render_light_band(bool vibrancy, const fari_widget_style *style, con
         }
         float uc = clamp01(u);
         float env = powf(fmaxf(0.0f, sinf(3.14159265f * uc)), 1.2f);
-        float r = R * (0.35f + 0.65f * sqrtf(env));
+        float r_base = R * (0.35f + 0.65f * sqrtf(env));
         if (u < 0.0f || u > 1.0f) {
-            r *= 0.6f;
+            r_base *= 0.6f;
         }
-        float wave = (a1 * sinf(6.2831853f * 0.5f * uc + 0.3f + ph1) + a2 * sinf(6.2831853f * 1.3f * uc + 1.7f - ph2)) /
-                     (a1 + a2);
-        float s = lv * env * wave;
-        /* The fan opens along the whole line with speech and swells with the waves. */
-        float fan = lv * env * (0.6f + 0.4f * fabsf(wave));
-        float yc = yl + (yr - yl) * uc + B * s;
-        /* A steep wedge stretches the image of the tube (anamorphic prism magnification); radiance is
-         * conserved, so the stretched band stays as bright. */
-        float sa = fan;
-        r *= 1.0f + fari_widget_band_magnify * sa;
+        float sa_red = env * open_red;
+        float sa_vio = env * open_vio;
         float(*cols)[3] = vibrancy ? g_tables.vib_rgb : g_tables.rgb;
         for (int b = 0; b < SPEC_BINS; ++b) {
-            /* The fan keeps one orientation (red above, violet below) while the seam itself bends
-             * both ways. */
-            float y0 = yc + G * sa * g_tables.dn[b];
+            float dn = g_tables.dn[b];
+            float sa = (dn < 0.0f) ? sa_red : sa_vio;
+            /* A steep wedge stretches the image of the tube (anamorphic prism magnification); radiance is
+             * conserved, so the stretched band stays as bright. */
+            float r = r_base * (1.0f + fari_widget_band_magnify * sa);
+            float y0 = cy + G * sa * dn;
             splat_profile(T, w, h, x, y0, r, cols[b], strength);
             if (g_tables.extreme[b]) {
                 splat_profile(X, w, h, x, y0, r, cols[b], strength);
@@ -383,7 +375,10 @@ static bool render_light_band(bool vibrancy, const fari_widget_style *style, con
         }
         if (!vibrancy) {
             for (int b = 0; b < DEEP_BINS; ++b) {
-                splat_profile(Q, w, h, x, yc + G * sa * g_tables.deep_dn[b], r, g_tables.deep_rgb[b], strength);
+                float dn = g_tables.deep_dn[b];
+                float sa = (dn < 0.0f) ? sa_red : sa_vio;
+                float r = r_base * (1.0f + fari_widget_band_magnify * sa);
+                splat_profile(Q, w, h, x, cy + G * sa * dn, r, g_tables.deep_rgb[b], strength);
             }
         }
     }

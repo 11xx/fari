@@ -19,6 +19,7 @@ enum {
     FARI_SHADOW_GUTTER = 12,
     FARI_LEGEND_KEYS = 5,
     FARI_MAX_SAVED_OUTPUTS = 16,
+    FARI_MAX_SENTENCES_PER_CHUNK = 64,
 };
 
 typedef enum fari_ui_mode {
@@ -386,6 +387,20 @@ double fari_speed_step(double speed, int delta_tenths);
 /* Next preset in the 1.0, 1.25, 1.5, 2.0, 0.75 speed cycle. */
 double fari_speed_cycle(double speed);
 void fari_format_speed(double speed, char *out, size_t cap);
+
+/* Sentence alignment against per-20 ms audio peak envelopes */
+typedef struct fari_sentence_timing {
+    size_t off;
+    size_t len;
+    double start_s;
+    double end_s;
+} fari_sentence_timing;
+
+size_t fari_split_sentences(const char *passage, size_t len, fari_sentence_timing *out, size_t max_out);
+size_t fari_align_passage_sentences(const char *passage, size_t len, double start_seconds, double span_seconds,
+                                    const float *peaks, size_t peak_count, double bin_seconds,
+                                    fari_sentence_timing *out, size_t max_out, bool *out_used_gaps);
+size_t fari_sentence_index_at(const fari_sentence_timing *sentences, size_t count, double playhead_seconds);
 
 /* Status channel NDJSON line parser */
 bool fari_status_parse_line(const char *line, fari_status_event *out);

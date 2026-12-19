@@ -1714,12 +1714,151 @@ static void test_truncation_sweep_all_skins(void) {
     assert(failures == 0);
 }
 
+static void test_highlight_envelope_alignment(void) {
+    const char *passage = "First sentence here. Second sentence is a bit longer! Third sentence ends.";
+    size_t len = strlen(passage);
+    fari_sentence_timing out[16];
+    bool used_gaps = false;
+
+    /* 1. Clear inter-sentence pauses + minor intra-sentence dip + 1.0s trailing silence.
+     * 20 ms bins, 250 bins = 5.0 s:
+     *   [0..50)    voiced (1.0 s)  -- sentence 0 (with tiny 4-bin comma dip at [20..24))
+     *   [50..70)   silent (0.4 s)  -- pause 0 midpoint = 60 -> 1.20 s
+     *   [70..135)  voiced (1.3 s)  -- sentence 1
+     *   [135..155) silent (0.4 s)  -- pause 1 midpoint = 145 -> 2.90 s
+     *   [155..200) voiced (0.9 s)  -- sentence 2
+     *   [200..250) silent (1.0 s)  -- trailing silence (must NOT drag boundaries late) */
+    float env[250];
+    for (size_t i = 0U; i < 250U; ++i) {
+        env[i] = 0.001f;
+    }
+    for (size_t i = 0U; i < 50U; ++i) {
+        env[i] = (i >= 20U && i < 24U) ? 0.002f : 0.6f;
+    }
+    for (size_t i = 70U; i < 135U; ++i) {
+        env[i] = 0.65f;
+    }
+    for (size_t i = 155U; i < 200U; ++i) {
+        env[i] = 0.55f;
+    }
+    size_t n = fari_align_passage_sentences(passage, len, 10.0, 5.0, env, 250U, 0.02, out, 16U, &used_gaps);
+    assert(n == 3U);
+    assert(used_gaps);
+    assert(fabs(out[0].start_s - 10.0) < 1e-6);
+    assert(fabs(out[0].end_s - 11.20) < 0.03);
+    assert(fabs(out[1].start_s - 11.20) < 0.03);
+    assert(fabs(out[1].end_s - 12.90) < 0.03);
+    assert(fabs(out[2].start_s - 12.90) < 0.03);
+    assert(fabs(out[2].end_s - 15.0) < 1e-6);
+    assert(fari_sentence_index_at(out, n, 10.5) == 0U);
+    assert(fari_sentence_index_at(out, n, 11.5) == 1U);
+    assert(fari_sentence_index_at(out, n, 13.1) == 2U);
+
+    /* 2. Continuous audio with ZERO pauses + 1.5 s trailing silence -> voiced-time proportion fallback
+     * excludes trailing silence so boundary 1 lands well before the trailing silence starts. */
+    float flat[200]; /* 4.0 s total: [0..125) voiced (2.5 s), [125..200) trailing silence (1.5 s) */
+    for (size_t i = 0U; i < 200U; ++i) {
+        flat[i] = (i < 125U) ? 0.5f : 0.0f;
+    }
+    n = fari_align_passage_sentences(passage, len, 0.0, 4.0, flat, 200U, 0.02, out, 16U, &used_gaps);
+    assert(n == 3U);
+    assert(!used_gaps);
+    /* Linear over 4.0 s would put boundary 1 at ~2.9s; voiced-time over 2.5 s puts it at ~1.8s. */
+    assert(out[1].end_s < 2.2);
+    assert(out[0].end_s > 0.4 && out[0].end_s < 1.0);
+
+    /* 3. Ambiguous uniform pauses (5 equal 200 ms pauses for 3 sentences) -> falls back to voiced-time. */
+    float ambig[200];
+    for (size_t i = 0U; i < 200U; ++i) {
+        ambig[i] = 0.5f;
+    }
+    const size_t starts[5] = {25U, 55U, 85U, 115U, 145U};
+    for (size_t g = 0U; g < 5U; ++g) {
+        for (size_t i = starts[g]; i < starts[g] + 10U; ++i) {
+            ambig[i] = 0.0f;
+        }
+    }
+    n = fari_align_passage_sentences(passage, len, 0.0, 4.0, ambig, 200U, 0.02, out, 16U, &used_gaps);
+    assert(n == 3U);
+    assert(!used_gaps);
+    assert(out[0].end_s < out[1].end_s && out[1].end_s < out[2].end_s);
+}
+
+static void test_light_band_fixed_seam_and_independent_halves(void) {
+    enum { WW = 58, WH = 40 };
+    static uint8_t px_a[WW * WH * 4];
+    static uint8_t px_b[WW * WH * 4];
+    fari_widget_scratch scratch = {0};
+    fari_widget_style st = {
+        .accent = fari_rgba(0x0A84FFFFU),
+        .text = fari_rgba(0xFFFFFFFFU),
+        .muted = fari_rgba(0x8E8E93FFU),
+        .alert = fari_rgba(0xFF453AFFU),
+        .dark = true,
+    };
+
+    /* 1. Identical across different t values (travelling wave removed). */
+    fari_signal sig_both = {.level = 0.8f, .bands = {0.7f, 0.6f, 0.5f}};
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_both, 0.1, WW, WH, &scratch, px_a));
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_both, 4.7, WW, WH, &scratch, px_b));
+    assert(memcmp(px_a, px_b, sizeof px_a) == 0);
+    assert(fari_widget_render(FARI_WIDGET_VIBRANCY, &st, &sig_both, 0.1, WW, WH, &scratch, px_a));
+    assert(fari_widget_render(FARI_WIDGET_VIBRANCY, &st, &sig_both, 4.7, WW, WH, &scratch, px_b));
+    assert(memcmp(px_a, px_b, sizeof px_a) == 0);
+
+    /* 2. Low/mid energy opens the upper (red) half independently of high energy. */
+    fari_signal sig_low = {.level = 0.9f, .bands = {0.95f, 0.90f, 0.0f}};
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_low, 0.0, WW, WH, &scratch, px_a));
+    double upper_low = 0.0;
+    double lower_low = 0.0;
+    for (int y = 0; y < WH; ++y) {
+        int dy = abs(y - WH / 2);
+        if (dy < 4) {
+            continue;
+        }
+        for (int x = WW / 4; x < (WW * 3) / 4; ++x) {
+            double a = (double)px_a[((size_t)y * WW + (size_t)x) * 4U + 3U] * (double)dy;
+            if (y < WH / 2) {
+                upper_low += a;
+            } else {
+                lower_low += a;
+            }
+        }
+    }
+    assert(upper_low > lower_low * 1.5);
+
+    /* 3. High-band energy opens the lower (violet) half independently of low/mid energy. */
+    fari_signal sig_high = {.level = 0.9f, .bands = {0.0f, 0.0f, 0.95f}};
+    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_high, 0.0, WW, WH, &scratch, px_b));
+    double upper_hi = 0.0;
+    double lower_hi = 0.0;
+    for (int y = 0; y < WH; ++y) {
+        int dy = abs(y - WH / 2);
+        if (dy < 4) {
+            continue;
+        }
+        for (int x = WW / 4; x < (WW * 3) / 4; ++x) {
+            double a = (double)px_b[((size_t)y * WW + (size_t)x) * 4U + 3U] * (double)dy;
+            if (y < WH / 2) {
+                upper_hi += a;
+            } else {
+                lower_hi += a;
+            }
+        }
+    }
+    assert(lower_hi > upper_hi * 1.5);
+
+    fari_widget_scratch_free(&scratch);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
     test_viewport_clamping_and_taste_bounds();
     test_hit_testing_and_cursor_routing();
     test_truncation_sweep_all_skins();
+    test_highlight_envelope_alignment();
+    test_light_band_fixed_seam_and_independent_halves();
     test_mode_state_catalog_and_persistence();
     test_status_parser_and_job_layout_hits();
     test_live_libmpv_fari_ui_ipc_roundtrip();

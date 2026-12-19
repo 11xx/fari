@@ -96,8 +96,12 @@ int64_t pcm_stream_read(pcm_stream *s, uint64_t offset, uint8_t *out, size_t n);
 /* Fails (-1) when seeking past written extent rather than blocking. */
 int64_t pcm_stream_seek(pcm_stream *s, int64_t offset);
 double pcm_stream_buffered_seconds(pcm_stream *s);
+bool pcm_stream_is_complete(pcm_stream *s);
 size_t pcm_stream_peak_count(pcm_stream *s);
 size_t pcm_stream_copy_peaks(pcm_stream *s, float *dst, size_t max_bins);
+/* Copies up to MAX_BINS un-downsampled peak bins starting at START_BIN and reports bin duration. */
+size_t pcm_stream_copy_peaks_range(pcm_stream *s, size_t start_bin, float *dst, size_t max_bins,
+                                   double *out_bin_seconds);
 /* Envelope at a playback position: overall peak and the three band peaks of the 20 ms bin under
  * SECONDS. Returns false when that bin has not been written yet. */
 bool pcm_stream_level_at(pcm_stream *s, double seconds, float *out_level, float out_bands[3]);

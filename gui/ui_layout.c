@@ -1085,6 +1085,291 @@ void fari_format_speed(double speed, char *out, size_t cap) {
     }
 }
 
+/* --- Sentence splitting and audio-envelope highlight alignment --- */
+
+static bool is_sentence_punct(char c) {
+    return c == '.' || c == '!' || c == '?' || c == ';';
+}
+
+static bool is_closing_punct(char c) {
+    return c == '"' || c == '\'' || c == ')' || c == ']';
+}
+
+size_t fari_split_sentences(const char *passage, size_t len, fari_sentence_timing *out, size_t max_out) {
+    if (passage == NULL || len == 0U || out == NULL || max_out == 0U) {
+        return 0U;
+    }
+    size_t count = 0U;
+    size_t i = 0U;
+    while (i < len && isspace((unsigned char)passage[i])) {
+        ++i;
+    }
+    size_t start = i;
+    while (i < len) {
+        if (count + 1U < max_out && is_sentence_punct(passage[i])) {
+            size_t end = i + 1U;
+            while (end < len && (is_sentence_punct(passage[end]) || is_closing_punct(passage[end]))) {
+                ++end;
+            }
+            if (end < len && isspace((unsigned char)passage[end])) {
+                size_t next = end;
+                while (next < len && isspace((unsigned char)passage[next])) {
+                    ++next;
+                }
+                if (next < len) {
+                    out[count++] = (fari_sentence_timing){
+                        .off = start,
+                        .len = end - start,
+                        .start_s = 0.0,
+                        .end_s = 0.0,
+                    };
+                    start = next;
+                    i = next;
+                    continue;
+                }
+            }
+        }
+        ++i;
+    }
+    size_t end = len;
+    while (end > start && isspace((unsigned char)passage[end - 1U])) {
+        --end;
+    }
+    if (end > start && count < max_out) {
+        out[count++] = (fari_sentence_timing){
+            .off = start,
+            .len = end - start,
+            .start_s = 0.0,
+            .end_s = 0.0,
+        };
+    }
+    return count;
+}
+
+typedef struct silence_gap {
+    size_t gs;
+    size_t ge;
+    float prominence;
+    double v_frac;
+} silence_gap;
+
+static int cmp_gap_prom_desc(const void *a, const void *b) {
+    const silence_gap *ga = a;
+    const silence_gap *gb = b;
+    if (ga->prominence > gb->prominence) {
+        return -1;
+    }
+    if (ga->prominence < gb->prominence) {
+        return 1;
+    }
+    return (ga->gs < gb->gs) ? -1 : ((ga->gs > gb->gs) ? 1 : 0);
+}
+
+static int cmp_gap_pos_asc(const void *a, const void *b) {
+    const silence_gap *ga = a;
+    const silence_gap *gb = b;
+    return (ga->gs < gb->gs) ? -1 : ((ga->gs > gb->gs) ? 1 : 0);
+}
+
+static void assign_linear_boundaries(fari_sentence_timing *out, size_t n, const double *c_frac, double start_s,
+                                     double span_s) {
+    out[0].start_s = start_s;
+    for (size_t k = 0U; k + 1U < n; ++k) {
+        double t = start_s + c_frac[k] * span_s;
+        out[k].end_s = t;
+        out[k + 1U].start_s = t;
+    }
+    out[n - 1U].end_s = start_s + span_s;
+}
+
+size_t fari_align_passage_sentences(const char *passage, size_t len, double start_seconds, double span_seconds,
+                                    const float *peaks, size_t peak_count, double bin_seconds,
+                                    fari_sentence_timing *out, size_t max_out, bool *out_used_gaps) {
+    if (out_used_gaps != NULL) {
+        *out_used_gaps = false;
+    }
+    size_t n = fari_split_sentences(passage, len, out, max_out);
+    if (n == 0U) {
+        return 0U;
+    }
+    double eff_span = (span_seconds > 0.0) ? span_seconds : ((bin_seconds > 0.0) ? (double)peak_count * bin_seconds : 0.0);
+    if (n == 1U) {
+        out[0].start_s = start_seconds;
+        out[0].end_s = start_seconds + eff_span;
+        return 1U;
+    }
+
+    /* Cumulative character fractions at each of the N-1 boundaries. */
+    double c_frac[FARI_MAX_SENTENCES_PER_CHUNK];
+    size_t cap_n = (n < (size_t)FARI_MAX_SENTENCES_PER_CHUNK) ? n : (size_t)FARI_MAX_SENTENCES_PER_CHUNK;
+    size_t total_chars = 0U;
+    for (size_t i = 0U; i < cap_n; ++i) {
+        total_chars += (out[i].len > 0U) ? out[i].len : 1U;
+    }
+    size_t accum_chars = 0U;
+    for (size_t k = 0U; k + 1U < cap_n; ++k) {
+        accum_chars += (out[k].len > 0U) ? out[k].len : 1U;
+        c_frac[k] = (total_chars > 0U) ? ((double)accum_chars / (double)total_chars) : ((double)(k + 1U) / (double)cap_n);
+    }
+
+    if (peaks == NULL || peak_count < 4U || !(bin_seconds > 0.0)) {
+        assign_linear_boundaries(out, cap_n, c_frac, start_seconds, eff_span);
+        return cap_n;
+    }
+
+    float max_p = 0.0f;
+    for (size_t i = 0U; i < peak_count; ++i) {
+        if (peaks[i] > max_p) {
+            max_p = peaks[i];
+        }
+    }
+    if (max_p < 0.005f) {
+        assign_linear_boundaries(out, cap_n, c_frac, start_seconds, eff_span);
+        return cap_n;
+    }
+
+    float thresh = fmaxf(0.012f, 0.08f * max_p);
+    size_t first_v = peak_count;
+    size_t last_v = 0U;
+    size_t total_voiced = 0U;
+    for (size_t i = 0U; i < peak_count; ++i) {
+        if (peaks[i] > thresh) {
+            if (first_v == peak_count) {
+                first_v = i;
+            }
+            last_v = i;
+            total_voiced += 1U;
+        }
+    }
+    if (total_voiced == 0U || first_v >= last_v) {
+        assign_linear_boundaries(out, cap_n, c_frac, start_seconds, eff_span);
+        return cap_n;
+    }
+
+    /* Collect interior silent gaps strictly inside (first_v, last_v). */
+    enum { MAX_GAPS = 256 };
+    silence_gap gaps[MAX_GAPS];
+    size_t gap_count = 0U;
+    size_t voiced_so_far = 0U;
+    size_t idx = first_v;
+    while (idx <= last_v) {
+        if (peaks[idx] > thresh) {
+            voiced_so_far += 1U;
+            ++idx;
+            continue;
+        }
+        size_t gs = idx;
+        float sum_p = 0.0f;
+        while (idx <= last_v && peaks[idx] <= thresh) {
+            sum_p += peaks[idx];
+            ++idx;
+        }
+        size_t ge = idx;
+        size_t dur = ge - gs;
+        /* Ignore micro-dips shorter than 60 ms (3 bins at 20 ms), typical of consonant closures. */
+        if (dur >= 3U && gap_count < (size_t)MAX_GAPS) {
+            float mean_p = sum_p / (float)dur;
+            float depth = f_clamp(1.0f - (mean_p / thresh), 0.0f, 1.0f);
+            gaps[gap_count++] = (silence_gap){
+                .gs = gs,
+                .ge = ge,
+                .prominence = (float)dur * (0.5f + 0.5f * depth),
+                .v_frac = (double)voiced_so_far / (double)total_voiced,
+            };
+        }
+    }
+
+    size_t need = cap_n - 1U;
+    bool use_gaps = false;
+    silence_gap chosen[FARI_MAX_SENTENCES_PER_CHUNK];
+    if (gap_count >= need) {
+        qsort(gaps, gap_count, sizeof gaps[0], cmp_gap_prom_desc);
+        bool distinct = (gap_count == need) || (gaps[need - 1U].prominence >= 1.15f * gaps[need].prominence);
+        if (distinct) {
+            memcpy(chosen, gaps, need * sizeof chosen[0]);
+            qsort(chosen, need, sizeof chosen[0], cmp_gap_pos_asc);
+            bool plausible = true;
+            double prev_v = 0.0;
+            for (size_t k = 0U; k < need; ++k) {
+                if (fabs(chosen[k].v_frac - c_frac[k]) > 0.35 || chosen[k].v_frac <= prev_v + 1e-6) {
+                    plausible = false;
+                    break;
+                }
+                prev_v = chosen[k].v_frac;
+            }
+            if (plausible && prev_v < 1.0 - 1e-6) {
+                use_gaps = true;
+            }
+        }
+    }
+
+    out[0].start_s = start_seconds;
+    if (use_gaps) {
+        if (out_used_gaps != NULL) {
+            *out_used_gaps = true;
+        }
+        for (size_t k = 0U; k < need; ++k) {
+            double mid_bin = 0.5 * (double)(chosen[k].gs + chosen[k].ge);
+            double t = start_seconds + mid_bin * bin_seconds;
+            if (t < out[k].start_s) {
+                t = out[k].start_s;
+            }
+            out[k].end_s = t;
+            out[k + 1U].start_s = t;
+        }
+    } else {
+        /* Fallback: place boundaries by cumulative voiced-time proportion inside [first_v, last_v]. */
+        size_t scan = first_v;
+        size_t v_seen = 0U;
+        for (size_t k = 0U; k < need; ++k) {
+            double want_v = c_frac[k] * (double)total_voiced;
+            while (scan < last_v && (double)v_seen < want_v) {
+                if (peaks[scan] > thresh) {
+                    v_seen += 1U;
+                }
+                ++scan;
+            }
+            double boundary_bin = (double)scan;
+            /* If we landed right on a silent pause, snap to its midpoint. */
+            if (scan <= last_v && peaks[scan] <= thresh) {
+                size_t ps = scan;
+                while (ps > first_v && peaks[ps - 1U] <= thresh) {
+                    --ps;
+                }
+                size_t pe = scan;
+                while (pe <= last_v && peaks[pe] <= thresh) {
+                    ++pe;
+                }
+                boundary_bin = 0.5 * (double)(ps + pe);
+            }
+            double t = start_seconds + boundary_bin * bin_seconds;
+            if (t < out[k].start_s) {
+                t = out[k].start_s;
+            }
+            out[k].end_s = t;
+            out[k + 1U].start_s = t;
+        }
+    }
+    double final_end = start_seconds + eff_span;
+    if (final_end < out[cap_n - 1U].start_s) {
+        final_end = out[cap_n - 1U].start_s;
+    }
+    out[cap_n - 1U].end_s = final_end;
+    return cap_n;
+}
+
+size_t fari_sentence_index_at(const fari_sentence_timing *sentences, size_t count, double playhead_seconds) {
+    if (sentences == NULL || count == 0U) {
+        return 0U;
+    }
+    for (size_t i = 0U; i < count; ++i) {
+        if (playhead_seconds < sentences[i].end_s || i + 1U == count) {
+            return i;
+        }
+    }
+    return count - 1U;
+}
+
 /* --- Minimal zero-dependency JSON helpers for catalog snapshot and ui-state.json --- */
 
 static const char *skip_ws(const char *p) {
