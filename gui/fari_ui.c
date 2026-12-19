@@ -393,6 +393,7 @@ typedef struct player_app {
     uint32_t active_mods;
     bool needs_redraw;
     bool frame_requested;
+    uint64_t frame_req_ms;
 
     /* Wayland layer-shell + umber-shell CPU target */
     ush_layer *layer;
@@ -2411,6 +2412,20 @@ static bool extract_json_string(const char *json, const char *key, char *out, si
         p += 1;
         size_t i = 0;
         while (*p != '\0' && *p != '"' && i + 1U < cap) {
+            if (*p == '\\' && p[1] != '\0') {
+                ++p;
+                if (*p == 'n') {
+                    out[i++] = '\n';
+                } else if (*p == 't') {
+                    out[i++] = '\t';
+                } else if (*p == 'r') {
+                    out[i++] = '\r';
+                } else {
+                    out[i++] = *p;
+                }
+                ++p;
+                continue;
+            }
             out[i++] = *p++;
         }
         out[i] = '\0';
@@ -2598,7 +2613,7 @@ static void handle_ipc_client(player_app *app, int fd) {
         stop_supervised_job(app);
         app->quit = true;
     } else if (strcmp(verb, "speak") == 0) {
-        char speak_text[512] = "";
+        char speak_text[2048] = "";
         if (extract_json_string(req, "text", speak_text, sizeof speak_text) && speak_text[0] != '\0' &&
             app->editor != NULL) {
             (void)ush_text_area_set_text(app->editor, speak_text, strlen(speak_text));
@@ -6362,7 +6377,9 @@ static void draw_overlay_frame(player_app *app) {
         app->active_action == ACTION_SLIDER_RADIUS || app->active_action == ACTION_RESIZE_RIGHT ||
         app->active_action == ACTION_RESIZE_BOTTOM || app->active_action == ACTION_RESIZE_CORNER;
     if (want_frame_cb) {
-        (void)ush_layer_surface_request_frame(app->surface);
+        if (ush_layer_surface_request_frame(app->surface) == USH_OK) {
+            app->frame_req_ms = mono_ms();
+        }
     }
     ush_layer_cpu_stats before_st = {0};
     ush_layer_cpu_target_stats(app->cpu_target, &before_st);
@@ -6375,9 +6392,11 @@ static void draw_overlay_frame(player_app *app) {
             (void)ush_layer_flush(app->layer);
         } else {
             ush_layer_surface_cancel_frame(app->surface);
+            app->frame_req_ms = 0U;
         }
     } else if (!presented && want_frame_cb) {
         ush_layer_surface_cancel_frame(app->surface);
+        app->frame_req_ms = 0U;
     }
     if (presented) {
         app->last_frame_ms = (double)(mono_ns() - draw_start_ns) / 1e6;
@@ -7048,6 +7067,21 @@ int main(int argc, char **argv) {
         }
 
         frame_busy = (app.surface != NULL && ush_layer_surface_frame_pending(app.surface));
+        if (frame_busy) {
+            uint64_t now_f = mono_ms();
+            if (app.morph.active && now_f >= app.morph.start_ms + (uint64_t)app.morph.duration_ms) {
+                refresh_output_metrics(&app);
+                app.geom = fari_morph_sample(&app.morph, app.mode, now_f, app.output_w, app.output_h);
+                apply_surface_geometry(&app, true);
+                app.needs_redraw = true;
+            }
+            if (app.needs_redraw && app.frame_req_ms > 0U && now_f >= app.frame_req_ms + 200U) {
+                /* Compositor throttled frame callbacks (e.g. DPMS off / occluded); allow explicit redraws to commit. */
+                ush_layer_surface_cancel_frame(app.surface);
+                app.frame_req_ms = 0U;
+                frame_busy = false;
+            }
+        }
         if (app.layer != NULL && app.mapped && !frame_busy &&
             (app.needs_redraw || overlay_is_animating(&app) || surface_needs_geometry_sync(&app) ||
              playback_visual_changed(&app))) {
