@@ -375,7 +375,7 @@ def build_region_speech_config(configured: dict[str, dict[str, Any]]) -> dict[st
             speech_cfg[nested] = deepcopy(configured[nested])
 
     speech_cfg["speech"]["route"] = str(region_cfg.get("route", "local:kokoro")) or "local:kokoro"
-    speech_cfg["speech"]["window"] = bool(region_cfg.get("window", False))
+    speech_cfg["speech"]["window"] = bool(region_cfg.get("window", True))
     speech_cfg["speech"]["speed"] = float(configured["speech"]["speed"])
     speech_cfg["speech"]["play"] = bool(configured["speech"]["play"])
     speech_cfg["speech"]["wait"] = bool(configured["speech"]["wait"])

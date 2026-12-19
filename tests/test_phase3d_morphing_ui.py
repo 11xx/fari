@@ -356,3 +356,10 @@ def test_open_snapshot_groups_providers_with_names_subtitles_tiers_and_telemetry
     assert unmeasured["group"] == "OpenAI"
     assert unmeasured["tier"] == "paid"
     assert "first_audio_ms" not in unmeasured
+
+
+def test_region_speech_opens_the_overlay_player_by_default():
+    cfg = api.default_config()
+    assert region.build_region_speech_config(cfg)["speech"]["window"] is True
+    cfg["region"]["window"] = False
+    assert region.build_region_speech_config(cfg)["speech"]["window"] is False

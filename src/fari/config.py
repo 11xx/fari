@@ -103,7 +103,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "overlay_width": 4,
         "mask_cursor": True,
         "refuse_gaps": False,
-        "window": False,
+        # Spoken captures open the overlay player like any other reading.
+        "window": True,
     },
 }
 
