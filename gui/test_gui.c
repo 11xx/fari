@@ -16,6 +16,8 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <umber.h>
+#include <umber/cpu.h>
 #include <unistd.h>
 
 static void sleep_ms(long ms) {
@@ -1227,6 +1229,162 @@ static void test_resident_socket_guard_overlong_and_dead_lock(void) {
     rmdir(rt_root);
 }
 
+static void test_liquid_glass_frame_with_and_without_backdrop(void) {
+    /* 1. Backdrop coverage helper checks panel bounds cleanly (including 1px rounding tolerance). */
+    assert(fari_liquid_backdrop_covers(100, 200, 500U, 300U, 124.0f, 224.0f, 452.0f, 252.0f));
+    assert(fari_liquid_backdrop_covers(100, 200, 500U, 300U, 99.5f, 199.5f, 501.0f, 301.0f));
+    assert(!fari_liquid_backdrop_covers(100, 200, 500U, 300U, 100.0f, 50.0f, 460.0f, 300.0f));
+    assert(!fari_liquid_backdrop_covers(100, 200, 0U, 300U, 120.0f, 220.0f, 100.0f, 100.0f));
+
+    /* 2. Build a real Liquid Glass UMBER_MATERIAL frame and render via umber_cpu with & without backdrop. */
+    enum { W = 160, H = 96 };
+    char why[256] = "";
+    umber_cpu *cpu = umber_cpu_open(NULL, 0, why, sizeof why);
+    assert(cpu != NULL);
+
+    uint8_t *bg = calloc((size_t)W * (size_t)H * 4U, 1U);
+    uint8_t *out_fallback = calloc((size_t)W * (size_t)H * 4U, 1U);
+    uint8_t *out_glass_light = calloc((size_t)W * (size_t)H * 4U, 1U);
+    uint8_t *out_glass_dark = calloc((size_t)W * (size_t)H * 4U, 1U);
+    assert(bg != NULL && out_fallback != NULL && out_glass_light != NULL && out_glass_dark != NULL);
+
+    /* High-contrast striped XRGB8888 backdrop so rim refraction and frost are unambiguously exercised. */
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            uint32_t px = ((x / 16 + y / 12) & 1) ? 0xFFE84C3DU : 0xFF1F78D1U;
+            memcpy(bg + ((size_t)y * (size_t)W + (size_t)x) * 4U, &px, 4U);
+        }
+    }
+
+    const fari_skin *liquid = fari_skin_get(FARI_SKIN_LIQUID);
+    fari_skin_metrics m = fari_skin_metrics_scaled(&liquid->metrics, 1.0f);
+    fari_palette pal_light = {0};
+    fari_palette pal_dark = {0};
+    fari_skin_resolve_palette(liquid, false, 1.0f, 0U, &pal_light);
+    fari_skin_resolve_palette(liquid, true, 1.0f, 0U, &pal_dark);
+
+    umber_material mat = {0};
+    umber_material_placement pl = {0};
+    fari_liquid_glass_material(&pal_light, &m, pal_light.card_top, 1.25f, false, 0U, &mat, &pl);
+    assert(mat.transmission > 0.9f);
+    assert(mat.frost > 0.0f && mat.refraction > 0.0f && mat.rim_band > 0.0f);
+    assert(pl.backdrop == UMBER_BACKDROP_SCREEN);
+
+    umber_studio studio = umber_default_studio();
+    umber_command cmd_glass = {
+        .kind = UMBER_MATERIAL,
+        .x = 12.0f,
+        .y = 12.0f,
+        .w = (float)(W - 24),
+        .h = (float)(H - 24),
+        .radii = {24.0f, 24.0f, 24.0f, 24.0f},
+        .ref = 0U,
+        .plane = 0U,
+    };
+    umber_frame fr = {
+        .commands = &cmd_glass,
+        .count = 1U,
+        .materials = &mat,
+        .material_count = 1U,
+        .placements = &pl,
+        .placement_count = 1U,
+        .studio = &studio,
+        .clear = 0x00000000U,
+    };
+
+    /* Without backdrop: umber_cpu renders cleanly without drawing glass from backdrop. */
+    umber_cpu_target t_fb = {
+        .pixels = out_fallback,
+        .width = W,
+        .height = H,
+        .stride = (size_t)W * 4U,
+        .format = UMBER_CPU_FORMAT_ARGB8888,
+    };
+    assert(!umber_cpu_has_backdrop(cpu));
+    assert(umber_cpu_draw_target(cpu, &fr, &t_fb));
+    umber_cpu_glass_stats st0 = {0};
+    umber_cpu_glass_stats_get(cpu, &st0);
+    assert(st0.drawn == 0U);
+
+    /* With backdrop (light mode sheet): UMBER_MATERIAL draws real glass from the backdrop. */
+    umber_cpu_backdrop bd = {
+        .pixels = bg,
+        .width = W,
+        .height = H,
+        .stride = (size_t)W * 4U,
+        .format = UMBER_CPU_FORMAT_XRGB8888,
+        .x = 0,
+        .y = 0,
+    };
+    assert(umber_cpu_set_backdrop(cpu, &bd) && umber_cpu_has_backdrop(cpu));
+    umber_cpu_target t_gl = {
+        .pixels = out_glass_light,
+        .width = W,
+        .height = H,
+        .stride = (size_t)W * 4U,
+        .format = UMBER_CPU_FORMAT_ARGB8888,
+    };
+    assert(umber_cpu_draw_target(cpu, &fr, &t_gl));
+    umber_cpu_glass_stats st1 = {0};
+    umber_cpu_glass_stats_get(cpu, &st1);
+    assert(st1.drawn >= 1U && st1.cache_bytes > 0U);
+    assert(memcmp(out_fallback, out_glass_light, (size_t)W * (size_t)H * 4U) != 0);
+
+    /* Center pixel must be opaque and bright-tinted; dark compact capsule must differ from light sheet. */
+    uint32_t center_light = 0U;
+    memcpy(&center_light, out_glass_light + ((size_t)(H / 2) * (size_t)W + (size_t)(W / 2)) * 4U, 4U);
+    assert((center_light >> 24U) == 0xFFU);
+
+    fari_liquid_glass_material(&pal_dark, &m, pal_dark.card_top, 1.25f, true, 0U, &mat, &pl);
+    umber_cpu_target t_gd = {
+        .pixels = out_glass_dark,
+        .width = W,
+        .height = H,
+        .stride = (size_t)W * 4U,
+        .format = UMBER_CPU_FORMAT_ARGB8888,
+    };
+    assert(umber_cpu_draw_target(cpu, &fr, &t_gd));
+    uint32_t center_dark = 0U;
+    memcpy(&center_dark, out_glass_dark + ((size_t)(H / 2) * (size_t)W + (size_t)(W / 2)) * 4U, 4U);
+    assert((center_dark >> 24U) == 0xFFU);
+    assert(((center_light >> 16U) & 0xFFU) > ((center_dark >> 16U) & 0xFFU));
+
+    /* Also verify UMBER_LENS Liquid Glass frame path (fast interior shading) with & without offset backdrop. */
+    umber_lens lens = {0};
+    fari_liquid_glass_lens(pal_light.card_top, 1.25f, false, &lens);
+    assert(lens.backdrop == UMBER_BACKDROP_SCREEN && lens.deviation > 0.0f && lens.reach < 0.0f);
+    umber_command cmd_lens = cmd_glass;
+    cmd_lens.kind = UMBER_LENS;
+    umber_frame fr_lens = {
+        .commands = &cmd_lens,
+        .count = 1U,
+        .lenses = &lens,
+        .lens_count = 1U,
+        .clear = 0x00000000U,
+    };
+    assert(umber_cpu_draw_target(cpu, &fr_lens, &t_gl));
+    uint32_t center_lens = 0U;
+    memcpy(&center_lens, out_glass_light + ((size_t)(H / 2) * (size_t)W + (size_t)(W / 2)) * 4U, 4U);
+    assert((center_lens >> 24U) == 0xFFU);
+
+    /* Offset backdrop + clean teardown frees all glass cache bytes (zero LSan leaks). */
+    bd.x = -8;
+    bd.y = -4;
+    assert(umber_cpu_set_backdrop(cpu, &bd));
+    assert(umber_cpu_draw_target(cpu, &fr, &t_gd));
+    assert(umber_cpu_draw_target(cpu, &fr_lens, &t_gl));
+    assert(umber_cpu_set_backdrop(cpu, NULL) && !umber_cpu_has_backdrop(cpu));
+    umber_cpu_glass_stats st2 = {0};
+    umber_cpu_glass_stats_get(cpu, &st2);
+    assert(st2.cache_bytes == 0U);
+
+    free(out_glass_dark);
+    free(out_glass_light);
+    free(out_fallback);
+    free(bg);
+    umber_cpu_close(cpu);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
@@ -1241,6 +1399,7 @@ int main(void) {
     test_resident_wake_and_stale_socket_recovery();
     test_resident_hidden_startup_does_not_wake_existing();
     test_resident_socket_guard_overlong_and_dead_lock();
+    test_liquid_glass_frame_with_and_without_backdrop();
     puts("test_gui: OK");
     return 0;
 }

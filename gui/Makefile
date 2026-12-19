@@ -23,11 +23,13 @@ build/fari-ui: pcm_stream.c pcm_stream.h skin.c skin.h ui_layout.c ui_layout.h f
 		-o $@ -Wl,--as-needed $(PKG_USH_LIBS) -lm -ldl -lpthread
 
 build/test_gui: pcm_stream.c pcm_stream.h skin.c skin.h ui_layout.c ui_layout.h test_gui.c | build
-	$(CC) $(CFLAGS_STRICT) pcm_stream.c skin.c ui_layout.c test_gui.c -o $@ -lm -lpthread
+	$(CC) $(CFLAGS_STRICT) $(PKG_USH_CFLAGS) pcm_stream.c skin.c ui_layout.c test_gui.c \
+		-o $@ -Wl,--as-needed $(PKG_USH_LIBS) -lm -lpthread
 
 build/test_gui_asan: pcm_stream.c pcm_stream.h skin.c skin.h ui_layout.c ui_layout.h test_gui.c | build
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -fsanitize=address,undefined -fno-omit-frame-pointer \
-		pcm_stream.c skin.c ui_layout.c test_gui.c -o $@ -lm -lpthread
+		$(PKG_USH_CFLAGS) pcm_stream.c skin.c ui_layout.c test_gui.c \
+		-o $@ -Wl,--as-needed $(PKG_USH_LIBS) -lm -lpthread
 
 test: all build/test_gui build/test_gui_asan
 	@tmp=$$(mktemp -d /tmp/fari-test-gui-XXXXXX); \

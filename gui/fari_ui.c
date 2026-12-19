@@ -42,8 +42,13 @@ enum {
     MAX_WAVE_BINS = 96,
     MAX_DRAW_CMDS = 2048,
     MAX_DRAW_CLIPS = 48,
+    MAX_DRAW_LENSES = 8,
+    MAX_DRAW_MATERIALS = 8,
+    MAX_DRAW_PLACEMENTS = 8,
     TEXT_ARENA_BYTES = 16384,
     BTN_LEFT = 272U,
+    BACKDROP_CAPTURE_TIMEOUT_MS = 200U,
+    BACKDROP_PREMAP_WAIT_MS = 25U,
 };
 
 typedef enum pointer_action {
@@ -121,6 +126,15 @@ typedef struct draw_ctx {
     uint32_t count;
     int32_t clips[MAX_DRAW_CLIPS * 4];
     uint32_t clip_count;
+    umber_lens lenses[MAX_DRAW_LENSES];
+    uint32_t lens_count;
+    umber_material materials[MAX_DRAW_MATERIALS];
+    uint32_t material_count;
+    umber_material_placement placements[MAX_DRAW_PLACEMENTS];
+    uint32_t placement_count;
+    umber_studio studio;
+    bool has_studio;
+    bool has_liquid_backdrop;
     char text_arena[TEXT_ARENA_BYTES];
     size_t text_used;
     float scale_x;
@@ -337,6 +351,25 @@ typedef struct player_app {
     uint32_t drawn_scale;
     uint32_t drawn_w;
     uint32_t drawn_h;
+    double last_frame_ms;
+
+    /* Pre-map desktop backdrop snapshot for CPU Liquid Glass refraction (freed on hide). */
+    uint8_t *backdrop_pixels;
+    uint32_t backdrop_pw;
+    uint32_t backdrop_ph;
+    size_t backdrop_stride;
+    umber_cpu_format backdrop_format;
+    int32_t backdrop_left;
+    int32_t backdrop_top;
+    uint32_t backdrop_w;
+    uint32_t backdrop_h;
+    uint32_t backdrop_scale;
+    int32_t backdrop_off_x;
+    int32_t backdrop_off_y;
+    bool backdrop_valid;
+    bool backdrop_applied;
+    ush_layer_capture_protocol backdrop_protocol;
+    uint64_t backdrop_elapsed_us;
     open_trace trace;
 } player_app;
 
@@ -1003,7 +1036,8 @@ static void preferred_mode_size(const player_app *app, fari_ui_mode mode, uint32
         return;
     }
     if (mode == FARI_MODE_COMPOSE) {
-        float min_h = m.pad_top + m.header_h + m.header_gap + 104.0f * s + m.field_gap + m.chip_h + m.row_gap +
+        float text_min = (skin == fari_skin_get(FARI_SKIN_LIQUID)) ? 120.0f : 104.0f;
+        float min_h = m.pad_top + m.header_h + m.header_gap + text_min * s + m.field_gap + m.chip_h + m.row_gap +
                       m.btn_h + m.pad_bottom;
         *out_w = (uint32_t)lroundf(460.0f * s);
         *out_h = (uint32_t)lroundf(fmaxf(240.0f * s, min_h));
@@ -1117,6 +1151,292 @@ static void compute_surface_geom(const player_app *app, int32_t *out_left, int32
 
 static void apply_surface_geometry(player_app *app, bool commit_now);
 
+static const char *backdrop_protocol_name(ush_layer_capture_protocol proto) {
+    switch (proto) {
+    case USH_LAYER_CAPTURE_EXT_IMAGE_COPY:
+        return "ext_image_copy";
+    case USH_LAYER_CAPTURE_WLR_SCREENCOPY:
+        return "wlr_screencopy";
+    case USH_LAYER_CAPTURE_NONE:
+    default:
+        return "none";
+    }
+}
+
+static void clear_liquid_backdrop(player_app *app, bool clear_target) {
+    if (app == NULL) {
+        return;
+    }
+    free(app->backdrop_pixels);
+    app->backdrop_pixels = NULL;
+    app->backdrop_pw = 0U;
+    app->backdrop_ph = 0U;
+    app->backdrop_stride = 0U;
+    app->backdrop_format = UMBER_CPU_FORMAT_XRGB8888;
+    app->backdrop_left = 0;
+    app->backdrop_top = 0;
+    app->backdrop_w = 0U;
+    app->backdrop_h = 0U;
+    app->backdrop_scale = 0U;
+    app->backdrop_off_x = 0;
+    app->backdrop_off_y = 0;
+    app->backdrop_valid = false;
+    app->backdrop_applied = false;
+    app->backdrop_protocol = USH_LAYER_CAPTURE_NONE;
+    app->backdrop_elapsed_us = 0U;
+    if (clear_target && app->cpu_target != NULL) {
+        ush_layer_cpu_target_clear_backdrop(app->cpu_target);
+    }
+}
+
+static void on_backdrop_ready(void *user_data, const ush_layer_capture_result *res) {
+    player_app *app = user_data;
+    if (app == NULL || res == NULL) {
+        return;
+    }
+    app->backdrop_protocol = res->protocol;
+    app->backdrop_elapsed_us = res->elapsed_us;
+    if (res->state != USH_LAYER_CAPTURE_READY || res->pixels == NULL || res->width == 0U || res->height == 0U) {
+        free(app->backdrop_pixels);
+        app->backdrop_pixels = NULL;
+        app->backdrop_pw = 0U;
+        app->backdrop_ph = 0U;
+        app->backdrop_stride = 0U;
+        app->backdrop_valid = false;
+        app->backdrop_applied = false;
+        return;
+    }
+    size_t row_bytes = (size_t)res->width * 4U;
+    if (res->stride >= row_bytes && (size_t)res->height <= SIZE_MAX / row_bytes) {
+        uint8_t *copy = malloc((size_t)res->height * row_bytes);
+        if (copy != NULL) {
+            for (uint32_t y = 0U; y < res->height; ++y) {
+                memcpy(copy + (size_t)y * row_bytes, res->pixels + (size_t)y * res->stride, row_bytes);
+            }
+            free(app->backdrop_pixels);
+            app->backdrop_pixels = copy;
+            app->backdrop_pw = res->width;
+            app->backdrop_ph = res->height;
+            app->backdrop_stride = row_bytes;
+            app->backdrop_format = res->format;
+        }
+    }
+    app->backdrop_valid = true;
+    app->backdrop_applied = true;
+    app->backdrop_off_x = 0;
+    app->backdrop_off_y = 0;
+    if (app->cpu_target != NULL) {
+        ush_layer_cpu_target_invalidate(app->cpu_target);
+    }
+    app->needs_redraw = true;
+}
+
+typedef struct strip_cap_ctx {
+    bool done;
+    ush_layer_capture_state state;
+    ush_layer_capture_protocol protocol;
+    uint64_t elapsed_us;
+    uint8_t *pixels;
+    uint32_t width;
+    uint32_t height;
+    size_t stride;
+    umber_cpu_format format;
+} strip_cap_ctx;
+
+static void on_strip_capture_done(void *user_data, const ush_layer_capture_result *res) {
+    strip_cap_ctx *ctx = user_data;
+    if (ctx == NULL || res == NULL) {
+        return;
+    }
+    ctx->done = true;
+    ctx->state = res->state;
+    ctx->protocol = res->protocol;
+    ctx->elapsed_us = res->elapsed_us;
+    if (res->state != USH_LAYER_CAPTURE_READY || res->pixels == NULL || res->width == 0U || res->height == 0U) {
+        return;
+    }
+    size_t row_bytes = (size_t)res->width * 4U;
+    if (res->stride < row_bytes || (size_t)res->height > SIZE_MAX / row_bytes) {
+        return;
+    }
+    uint8_t *copy = malloc((size_t)res->height * row_bytes);
+    if (copy == NULL) {
+        return;
+    }
+    for (uint32_t y = 0U; y < res->height; ++y) {
+        memcpy(copy + (size_t)y * row_bytes, res->pixels + (size_t)y * res->stride, row_bytes);
+    }
+    ctx->pixels = copy;
+    ctx->width = res->width;
+    ctx->height = res->height;
+    ctx->stride = row_bytes;
+    ctx->format = res->format;
+}
+
+/* Captures only the newly exposed desktop strip outside the already-mapped compose surface before
+ * enlarging the surface for the tall picker, stitching it onto the existing unoccluded backdrop so
+ * neither the compose sheet nor the picker self-captures. */
+static void extend_liquid_backdrop_for_picker(player_app *app) {
+    if (app == NULL || app->theme.skin != FARI_SKIN_LIQUID || !app->mapped || !app->backdrop_valid ||
+        app->backdrop_pixels == NULL || app->surface == NULL || app->layer == NULL ||
+        !ush_layer_has_capture(app->layer)) {
+        return;
+    }
+    int32_t new_left = 0;
+    int32_t new_top = 0;
+    uint32_t new_w = 0U;
+    uint32_t new_h = 0U;
+    float dummy_ox = 0.0f;
+    float dummy_oy = 0.0f;
+    compute_surface_geom(app, &new_left, &new_top, &new_w, &new_h, &dummy_ox, &dummy_oy);
+
+    uint32_t scale = ush_layer_surface_scale_num(app->surface);
+    if (scale == 0U || scale != app->backdrop_scale || new_left != app->backdrop_left || new_w != app->backdrop_w) {
+        return;
+    }
+    bool grow_above = new_top < app->backdrop_top;
+    int32_t old_bottom = app->backdrop_top + (int32_t)app->backdrop_h;
+    int32_t new_bottom = new_top + (int32_t)new_h;
+    bool grow_below = !grow_above && (new_bottom > old_bottom);
+    if (!grow_above && !grow_below) {
+        return;
+    }
+
+    int32_t strip_top = grow_above ? new_top : old_bottom;
+    uint32_t strip_h = grow_above ? (uint32_t)(app->backdrop_top - new_top) : (uint32_t)(new_bottom - old_bottom);
+    uint32_t merged_h = app->backdrop_h + strip_h;
+    uint32_t merged_ph = ush_layer_scale_pixels(merged_h, scale);
+    if (strip_h == 0U || merged_ph <= app->backdrop_ph || app->backdrop_pw == 0U) {
+        return;
+    }
+    uint32_t strip_ph = merged_ph - app->backdrop_ph;
+
+    ush_layer_capture_config cfg = ush_layer_capture_config_default();
+    cfg.output_name = ush_layer_surface_output_name(app->surface);
+    cfg.region = (ush_layer_rect){
+        .x = new_left,
+        .y = strip_top,
+        .width = (int32_t)new_w,
+        .height = (int32_t)strip_h,
+    };
+    cfg.target_width = app->backdrop_pw;
+    cfg.target_height = strip_ph;
+    cfg.timeout_ms = (uint32_t)BACKDROP_PREMAP_WAIT_MS;
+
+    strip_cap_ctx sctx = {0};
+    ush_layer_capture *cap = NULL;
+    if (ush_layer_capture_start(app->layer, &cfg, on_strip_capture_done, &sctx, &cap) != USH_OK || cap == NULL) {
+        return;
+    }
+
+    uint64_t deadline = mono_ms() + (uint64_t)BACKDROP_PREMAP_WAIT_MS;
+    while (!sctx.done) {
+        uint64_t now = mono_ms();
+        ush_layer_capture_check_timeout(cap, now);
+        if (sctx.done) {
+            break;
+        }
+        int step = (now >= deadline) ? 0 : (int)(deadline - now);
+        if (ush_layer_prepare_read(app->layer) == USH_OK) {
+            if (ush_layer_flush(app->layer) == USH_ERR_IO) {
+                ush_layer_cancel_read(app->layer);
+                break;
+            }
+            struct pollfd pfd = {.fd = ush_layer_display_fd(app->layer), .events = POLLIN};
+            int pr = poll(&pfd, 1U, step);
+            if (pr > 0) {
+                if (ush_layer_read_events(app->layer) != USH_OK) {
+                    break;
+                }
+            } else {
+                ush_layer_cancel_read(app->layer);
+                if (pr < 0 && errno != EINTR) {
+                    break;
+                }
+            }
+        }
+        if (ush_layer_dispatch(app->layer) != USH_OK) {
+            break;
+        }
+        if (!sctx.done && mono_ms() >= deadline) {
+            ush_layer_capture_check_timeout(cap, mono_ms());
+            break;
+        }
+    }
+    ush_layer_capture_close(cap);
+
+    if (sctx.state == USH_LAYER_CAPTURE_READY && sctx.pixels != NULL && sctx.width == app->backdrop_pw &&
+        sctx.height == strip_ph && sctx.format == app->backdrop_format) {
+        size_t row_bytes = (size_t)app->backdrop_pw * 4U;
+        if ((size_t)merged_ph <= SIZE_MAX / row_bytes) {
+            uint8_t *merged = malloc((size_t)merged_ph * row_bytes);
+            if (merged != NULL) {
+                size_t strip_bytes = (size_t)strip_ph * row_bytes;
+                size_t old_bytes = (size_t)app->backdrop_ph * row_bytes;
+                if (grow_above) {
+                    memcpy(merged, sctx.pixels, strip_bytes);
+                    memcpy(merged + strip_bytes, app->backdrop_pixels, old_bytes);
+                    app->backdrop_top = new_top;
+                } else {
+                    memcpy(merged, app->backdrop_pixels, old_bytes);
+                    memcpy(merged + old_bytes, sctx.pixels, strip_bytes);
+                }
+                free(app->backdrop_pixels);
+                app->backdrop_pixels = merged;
+                app->backdrop_h = merged_h;
+                app->backdrop_ph = merged_ph;
+                app->backdrop_stride = row_bytes;
+                app->backdrop_applied = false;
+                app->backdrop_protocol = sctx.protocol;
+            }
+        }
+    }
+    free(sctx.pixels);
+}
+
+static void sync_liquid_backdrop_for_draw(player_app *app, uint32_t scale, float scale_x, float scale_y) {
+    if (app == NULL || app->cpu_target == NULL) {
+        return;
+    }
+    if (app->theme.skin != FARI_SKIN_LIQUID) {
+        if (app->backdrop_valid || app->backdrop_pixels != NULL || ush_layer_cpu_target_has_backdrop(app->cpu_target)) {
+            clear_liquid_backdrop(app, true);
+        }
+        return;
+    }
+    if (!app->backdrop_valid) {
+        return;
+    }
+    if (app->backdrop_scale != scale) {
+        clear_liquid_backdrop(app, true);
+        return;
+    }
+    int32_t off_x = (int32_t)lroundf((float)(app->backdrop_left - app->surface_left) * scale_x);
+    int32_t off_y = (int32_t)lroundf((float)(app->backdrop_top - app->surface_top) * scale_y);
+    if (app->backdrop_pixels != NULL &&
+        (!app->backdrop_applied || off_x != app->backdrop_off_x || off_y != app->backdrop_off_y ||
+         !ush_layer_cpu_target_has_backdrop(app->cpu_target))) {
+        umber_cpu *cpu = ush_layer_cpu_target_cpu(app->cpu_target);
+        if (cpu != NULL) {
+            umber_cpu_backdrop bd = {
+                .pixels = app->backdrop_pixels,
+                .width = (int)app->backdrop_pw,
+                .height = (int)app->backdrop_ph,
+                .stride = app->backdrop_stride,
+                .format = app->backdrop_format,
+                .x = off_x,
+                .y = off_y,
+            };
+            if (umber_cpu_set_backdrop(cpu, &bd)) {
+                app->backdrop_applied = true;
+                app->backdrop_off_x = off_x;
+                app->backdrop_off_y = off_y;
+                ush_layer_cpu_target_invalidate(app->cpu_target);
+            }
+        }
+    }
+}
+
 static void picker_set_open(player_app *app, bool open) {
     if (app->mode != FARI_MODE_COMPOSE) {
         open = false;
@@ -1131,6 +1451,9 @@ static void picker_set_open(player_app *app, bool open) {
         app->picker_scroll = 0.0f;
         refresh_output_metrics(app);
         picker_rebuild(app, true);
+        if (!was_open) {
+            extend_liquid_backdrop_for_picker(app);
+        }
     } else {
         app->picker_filter[0] = '\0';
         app->picker_scroll = 0.0f;
@@ -1198,6 +1521,7 @@ static void apply_skin_change(player_app *app, fari_skin_id new_skin, bool persi
         (void)player_appearance_save(&app->theme);
     }
     /* Close the CPU target so the next draw opens lazily with the new skin's vendored faces only. */
+    clear_liquid_backdrop(app, false);
     if (app->cpu_target != NULL) {
         ush_layer_cpu_target_close(app->cpu_target);
         app->cpu_target = NULL;
@@ -1461,6 +1785,9 @@ static void reset_overlay_defaults(player_app *app) {
     app->explicit_route = false;
     app->explicit_prep = false;
     sync_skin_state(app);
+    if (prev_skin != app->theme.skin) {
+        clear_liquid_backdrop(app, false);
+    }
     if (prev_skin != app->theme.skin && app->cpu_target != NULL) {
         ush_layer_cpu_target_close(app->cpu_target);
         app->cpu_target = NULL;
@@ -2351,6 +2678,8 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"theme_mode\": \"%s\", \"dark_theme\": %s, \"scale_num\": %u, "
                      "\"pixel_w\": %d, \"pixel_h\": %d, \"margin_left\": %d, \"margin_top\": %d, "
                      "\"surface_left\": %d, \"surface_top\": %d, \"surface_w\": %u, \"surface_h\": %u, "
+                     "\"has_backdrop\": %s, \"backdrop_protocol\": \"%s\", \"backdrop_elapsed_us\": %llu, "
+                     "\"last_frame_ms\": %.3f, "
                      "\"compose_len\": %zu, \"time_pos\": %.3f, \"duration\": %.3f, "
                      "\"buffered_seconds\": %.3f, \"paused\": %s, \"speed\": %.3f, \"eof_reached\": %s, "
                      "\"seekable_ranges\": [{\"start\": 0.0, \"end\": %.3f}]}\n",
@@ -2361,8 +2690,10 @@ static void handle_ipc_client(player_app *app, int fd) {
                      app->prep_enabled ? "true" : "false", esc_prep, player_theme_mode_name(app->theme.theme_mode),
                      app->theme.dark_theme ? "true" : "false", scale_num, tpw, tph, app->geom.margin_left,
                      app->geom.margin_top, app->surface_left, app->surface_top, app->surface_w, app->surface_h,
-                     compose_len, app->time_pos, buffered, buffered, app->paused ? "true" : "false", app->speed,
-                     app->eof_reached ? "true" : "false", buffered);
+                     ush_layer_cpu_target_has_backdrop(app->cpu_target) ? "true" : "false",
+                     backdrop_protocol_name(app->backdrop_protocol), (unsigned long long)app->backdrop_elapsed_us,
+                     app->last_frame_ms, compose_len, app->time_pos, buffered, buffered,
+                     app->paused ? "true" : "false", app->speed, app->eof_reached ? "true" : "false", buffered);
     if (m > 0) {
         (void)write(fd, resp, (size_t)m);
     }
@@ -3639,9 +3970,7 @@ static void draw_icon_wave_art(draw_ctx *d, fari_rect r, float s, uint32_t col, 
     }
 }
 
-/* --- Liquid Glass fallback material (structured for future umber CPU lens + backdrop capture) ---
- * Once umber's CPU UMBER_LENS and umber-shell's layer backdrop snapshot land, this helper receives the
- * captured backdrop image slot and emits UMBER_LENS before the tint/sheen/specular rim below. */
+/* --- Liquid Glass surface (CPU UMBER_LENS over captured desktop backdrop, with translucent fallback) --- */
 static void draw_liquid_glass_surface(const player_app *app, draw_ctx *d, fari_rect r, float rad, uint32_t fill_col,
                                       uint32_t edge_col, uint16_t clip) {
     const fari_palette *p = &app->pal;
@@ -3649,13 +3978,51 @@ static void draw_liquid_glass_surface(const player_app *app, draw_ctx *d, fari_r
     if ((p->shadow >> 24U) > 0U) {
         push_shadow(d, r, rad, m.shadow_blur, m.shadow_y, p->shadow, clip);
     }
+
+    float panel_x = (float)app->surface_left + d->ox + r.x;
+    float panel_y = (float)app->surface_top + d->oy + r.y;
+    bool use_lens =
+        d->has_liquid_backdrop &&
+        fari_liquid_backdrop_covers(app->backdrop_left, app->backdrop_top, app->backdrop_w, app->backdrop_h, panel_x,
+                                    panel_y, r.w, r.h) &&
+        d->lens_count < (uint32_t)MAX_DRAW_LENSES && d->count < (uint32_t)MAX_DRAW_CMDS;
+
+    if (use_lens) {
+        umber_rect sr = umber_snap_rect(r.x + d->ox, r.y + d->oy, r.w, r.h, d->scale_x, d->scale_y);
+        if (sr.w > 0.0f && sr.h > 0.0f) {
+            uint32_t lidx = d->lens_count++;
+            bool compact = (r.h <= 80.0f * app->ui_scale);
+            fari_liquid_glass_lens(fill_col, d->text_scale, compact, &d->lenses[lidx]);
+            float rad_px = resolve_rad(r, rad) * d->text_scale;
+            d->cmds[d->count++] = (umber_command){
+                .kind = UMBER_LENS,
+                .clip = clip,
+                .x = sr.x,
+                .y = sr.y,
+                .w = sr.w,
+                .h = sr.h,
+                .radii = {rad_px, rad_px, rad_px, rad_px},
+                .ref = lidx,
+                .plane = 0U,
+            };
+            /* Darkened iOS 27 outer edge + bright angled specular rim highlight. */
+            push_border(d, r, rad, m.border_w > 0.0f ? m.border_w : 0.5f, edge_col, clip);
+            if (m.rim_w > 0.0f && (p->rim >> 24U) > 0U) {
+                uint32_t rim_lo = blend_alpha(p->rim, 0U);
+                push_specular_border(
+                    d, (fari_rect){r.x + 0.5f, r.y + 0.5f, fmaxf(2.0f, r.w - 1.0f), fmaxf(2.0f, r.h - 1.0f)},
+                    rad > 0.5f ? rad - 0.5f : rad, m.rim_w, p->rim, rim_lo, m.rim_angle, m.rim_tail, clip);
+            }
+            return;
+        }
+    }
+
+    /* Translucent fallback when backdrop capture is unavailable, pending, or out of captured bounds. */
     push_fill(d, r, rad, fill_col, clip);
-    /* Subtle top-edge internal diffusion sheen so the capsule reads with depth over any wallpaper. */
     uint32_t sheen_top = app->theme.dark_theme ? pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0x12U)
                                                : pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0x2EU);
     uint32_t sheen_bot = pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0x00U);
     push_gradient(d, r, rad, sheen_top, sheen_bot, 90.0f, clip);
-    /* Darkened iOS 27 outer edge + bright angled specular rim. */
     push_border(d, r, rad, m.border_w > 0.0f ? m.border_w : 0.5f, edge_col, clip);
     if (m.rim_w > 0.0f && (p->rim >> 24U) > 0U) {
         uint32_t rim_lo = blend_alpha(p->rim, 0U);
@@ -5196,10 +5563,17 @@ static void build_skin_face_set(player_app *app) {
     app->skin_faces.count = 0U;
     app->skin_faces.skin = (int)app->theme.skin;
 
-    /* Copy system fallback faces first (family < FARI_FAMILY_BASE). */
+    /* Copy system fallback faces first (family < FARI_FAMILY_BASE). When vendored skin faces are
+     * present, keep one regular (400) fallback face per system script family so every script/emoji
+     * resolves without re-opening dozens of redundant weights in FreeType on every wake. */
+    bool has_vendored = (app->font_dir[0] != '\0' && skin->faces[0].file != NULL && skin->faces[0].file[0] != '\0');
     size_t max_sys = (size_t)UMBER_MAX_FACES - (size_t)FARI_SKIN_MAX_FACES;
     for (size_t i = 0U; i < app->font_cache.count && app->skin_faces.count < max_sys; ++i) {
-        app->skin_faces.faces[app->skin_faces.count++] = app->font_cache.faces[i];
+        const umber_face *f = &app->font_cache.faces[i];
+        if (has_vendored && f->weight != 400) {
+            continue;
+        }
+        app->skin_faces.faces[app->skin_faces.count++] = *f;
     }
 
     /* Append ONLY the active skin's vendored faces so other skins' fonts stay untouched until selected. */
@@ -5342,6 +5716,7 @@ static bool show_overlay_surface(player_app *app, bool reload_state) {
     }
     scfg.plane = USH_LAYER_OVERLAY;
     scfg.anchor = USH_LAYER_ANCHOR_TOP | USH_LAYER_ANCHOR_LEFT;
+    scfg.exclusive_zone = -1;
     scfg.margins.left = sleft;
     scfg.margins.top = stop;
     scfg.width = sw;
@@ -5359,7 +5734,8 @@ static bool show_overlay_surface(player_app *app, bool reload_state) {
         return false;
     }
     if (ush_layer_roundtrip(app->layer) != USH_OK) {
-        ush_layer_cpu_target_shed(app->cpu_target);
+        clear_liquid_backdrop(app, false);
+    ush_layer_cpu_target_shed(app->cpu_target);
         ush_layer_surface_close(app->surface);
         app->surface = NULL;
         return false;
@@ -5374,7 +5750,32 @@ static bool show_overlay_surface(player_app *app, bool reload_state) {
         strcmp(app->output_name, app->restored_output_name) != 0) {
         restore_ui_state_for_output(app);
         apply_surface_geometry(app, true);
+        (void)ush_layer_roundtrip(app->layer);
     }
+
+    /* Capture desktop pixels beneath the unmapped surface before first buffer attach so Liquid Glass
+     * refracts real background content without self-capturing the overlay. */
+    clear_liquid_backdrop(app, false);
+    if (app->theme.skin == FARI_SKIN_LIQUID && app->cpu_target != NULL && ush_layer_has_capture(app->layer)) {
+        ush_layer_rect bd_rect = {0};
+        if (ush_layer_surface_logical_rect(app->surface, &bd_rect) && bd_rect.width > 0 && bd_rect.height > 0) {
+            app->backdrop_left = bd_rect.x;
+            app->backdrop_top = bd_rect.y;
+            app->backdrop_w = (uint32_t)bd_rect.width;
+            app->backdrop_h = (uint32_t)bd_rect.height;
+        } else {
+            app->backdrop_left = app->surface_left;
+            app->backdrop_top = app->surface_top;
+            app->backdrop_w = app->surface_w;
+            app->backdrop_h = app->surface_h;
+        }
+        app->backdrop_scale = ush_layer_surface_scale_num(app->surface);
+        if (ush_layer_cpu_target_capture_backdrop(app->cpu_target, (uint32_t)BACKDROP_CAPTURE_TIMEOUT_MS,
+                                                  on_backdrop_ready, app) == USH_OK) {
+            (void)ush_layer_cpu_target_wait_backdrop(app->cpu_target, (uint32_t)BACKDROP_PREMAP_WAIT_MS);
+        }
+    }
+
     if (app->editor != NULL) {
         ush_text_area_set_focused(app->editor, app->mode == FARI_MODE_COMPOSE, mono_ms());
     }
@@ -5405,6 +5806,7 @@ static void hide_overlay_surface(player_app *app) {
     if (app->layer != NULL) {
         (void)ush_layer_flush(app->layer);
     }
+    clear_liquid_backdrop(app, false);
     ush_layer_cpu_target_shed(app->cpu_target);
     app->mapped = false;
     app->daemon_warmed = false;
@@ -5586,7 +5988,12 @@ static void draw_overlay_frame(player_app *app) {
     }
     app->text_scale = snapped_ts;
 
+    uint64_t draw_start_ns = mono_ns();
+    sync_liquid_backdrop_for_draw(app, scale, scale_x, scale_y);
+
     draw_ctx d = {
+        .has_liquid_backdrop = (app->theme.skin == FARI_SKIN_LIQUID && app->backdrop_valid &&
+                                app->backdrop_scale == scale && ush_layer_cpu_target_has_backdrop(app->cpu_target)),
         .scale_x = scale_x,
         .scale_y = scale_y,
         .text_scale = snapped_ts,
@@ -5627,12 +6034,22 @@ static void draw_overlay_frame(player_app *app) {
         .count = d.count,
         .clips = (d.clip_count > 0U) ? d.clips : NULL,
         .clip_count = d.clip_count,
+        .lenses = (d.lens_count > 0U) ? d.lenses : NULL,
+        .lens_count = d.lens_count,
         .clear = 0x00000000U,
+        .materials = (d.material_count > 0U) ? d.materials : NULL,
+        .material_count = d.material_count,
+        .placements = (d.placement_count > 0U) ? d.placements : NULL,
+        .placement_count = d.placement_count,
+        .studio = d.has_studio ? &d.studio : NULL,
     };
     if (scale_changed) {
         (void)ush_layer_cpu_target_resize(app->cpu_target, scale);
     }
     bool presented = (ush_layer_cpu_target_draw(app->cpu_target, &frame) == USH_OK);
+    if (presented) {
+        app->last_frame_ms = (double)(mono_ns() - draw_start_ns) / 1e6;
+    }
     if (presented && app->skin_switch.pending) {
         double ms = (double)(mono_ns() - app->skin_switch.request_ns) / 1e6;
         app->last_skin_switch_ms = ms;
@@ -5660,6 +6077,7 @@ static void draw_overlay_frame(player_app *app) {
 }
 
 static void close_overlay_ui(player_app *app) {
+    clear_liquid_backdrop(app, false);
     ush_portal_close(app->portal);
     app->portal = NULL;
     ush_layer_cpu_target_close(app->cpu_target);
@@ -6136,6 +6554,12 @@ int main(int argc, char **argv) {
             } else if (app.job.pid > 0 || app.refresh.pid > 0) {
                 timeout_ms = 50;
             }
+            if (app.cpu_target != NULL && timeout_ms != 0) {
+                int bd_ms = ush_layer_cpu_target_backdrop_timeout_ms(app.cpu_target, mono_ms());
+                if (bd_ms >= 0 && (timeout_ms < 0 || bd_ms < timeout_ms)) {
+                    timeout_ms = bd_ms;
+                }
+            }
             int pr = (nfds > 0U) ? poll(pfds, nfds, timeout_ms) : 0;
             if (prepared) {
                 if (pr > 0 && wl_idx >= 0 && (pfds[wl_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
@@ -6157,8 +6581,12 @@ int main(int argc, char **argv) {
                     app.quit = true;
                     break;
                 }
+                uint64_t after_ms = mono_ms();
+                if (app.cpu_target != NULL) {
+                    ush_layer_cpu_target_check_backdrop_timeout(app.cpu_target, after_ms);
+                }
                 if (app.mapped) {
-                    ush_layer_dispatch_repeat(app.layer, mono_ms());
+                    ush_layer_dispatch_repeat(app.layer, after_ms);
                 }
             }
         }
@@ -6195,8 +6623,12 @@ int main(int argc, char **argv) {
                 app.quit = true;
                 break;
             }
+            uint64_t mpv_now_ms = mono_ms();
+            if (app.cpu_target != NULL) {
+                ush_layer_cpu_target_check_backdrop_timeout(app.cpu_target, mpv_now_ms);
+            }
             if (app.mapped) {
-                ush_layer_dispatch_repeat(app.layer, mono_ms());
+                ush_layer_dispatch_repeat(app.layer, mpv_now_ms);
             }
         }
 
