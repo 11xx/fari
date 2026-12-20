@@ -2473,6 +2473,7 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
     (void)extract_obj_string(start, end, "prep_backend", parsed.prep_backend, sizeof parsed.prep_backend);
     (void)extract_obj_string(start, end, "error_class", parsed.error_class, sizeof parsed.error_class);
     (void)extract_obj_string(start, end, "reason", parsed.reason, sizeof parsed.reason);
+    (void)extract_obj_string(start, end, "short", parsed.short_text, sizeof parsed.short_text);
     if (!extract_obj_string(start, end, "message", parsed.message, sizeof parsed.message) &&
         parsed.reason[0] != '\0') {
         snprintf(parsed.message, sizeof parsed.message, "%s", parsed.reason);
@@ -2520,6 +2521,102 @@ const char *fari_catalog_route_display_name(const fari_route_catalog *cat, const
     return route_id;
 }
 
+static void sanitize_notice_ws(char *s) {
+    for (char *p = s; *p != '\0'; ++p) {
+        if (*p == '\n' || *p == '\r' || *p == '\t') {
+            *p = ' ';
+        }
+    }
+}
+
+static bool ascii_icontains_cstr(const char *hay, const char *needle) {
+    return hay != NULL && needle != NULL && ascii_icontains(hay, needle, strlen(needle));
+}
+
+static void route_short_name(const fari_route_catalog *cat, const char *route_id, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return;
+    }
+    out[0] = '\0';
+    if (route_id == NULL || route_id[0] == '\0') {
+        return;
+    }
+    const char *disp = fari_catalog_route_display_name(cat, route_id);
+    if (strcmp(route_id, "local:kokoro") == 0 || strncmp(disp, "Kokoro", 6U) == 0) {
+        snprintf(out, cap, "Kokoro");
+        return;
+    }
+    const char *colon = strchr(disp, ':');
+    if (colon != NULL && colon[1] != '\0') {
+        snprintf(out, cap, "%s", colon + 1);
+        return;
+    }
+    snprintf(out, cap, "%s", disp);
+    size_t n = strlen(out);
+    if (n > 4U && strcmp(out + n - 4U, " TTS") == 0) {
+        out[n - 4U] = '\0';
+    }
+}
+
+static void notice_short_reason(const char *reason, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return;
+    }
+    if (reason == NULL || reason[0] == '\0') {
+        snprintf(out, cap, "Voice failed");
+        return;
+    }
+    if (ascii_icontains_cstr(reason, "cost ceiling") || ascii_icontains_cstr(reason, "cost limit")) {
+        snprintf(out, cap, "Cost limit");
+        return;
+    }
+    if (ascii_icontains_cstr(reason, "rejected api key")) {
+        snprintf(out, cap, "Key rejected");
+        return;
+    }
+    if (ascii_icontains_cstr(reason, "missing api key")) {
+        snprintf(out, cap, "Key missing");
+        return;
+    }
+    if (ascii_icontains_cstr(reason, "quota")) {
+        snprintf(out, cap, "Quota hit");
+        return;
+    }
+    if (ascii_icontains_cstr(reason, "rate limit")) {
+        snprintf(out, cap, "Rate limited");
+        return;
+    }
+    if (ascii_icontains_cstr(reason, "timed out") || ascii_icontains_cstr(reason, "timeout")) {
+        snprintf(out, cap, "Timed out");
+        return;
+    }
+    if (ascii_icontains_cstr(reason, "network error")) {
+        snprintf(out, cap, "Network error");
+        return;
+    }
+    if (ascii_icontains_cstr(reason, "provider error") || ascii_icontains_cstr(reason, "unavailable")) {
+        snprintf(out, cap, "Voice failed");
+        return;
+    }
+    const char *paren = strchr(reason, '(');
+    size_t len = (paren != NULL) ? (size_t)(paren - reason) : strlen(reason);
+    while (len > 0U && (reason[len - 1U] == ' ' || reason[len - 1U] == '\t')) {
+        --len;
+    }
+    if (len == 0U) {
+        snprintf(out, cap, "Voice failed");
+        return;
+    }
+    if (len >= cap) {
+        len = cap - 1U;
+    }
+    memcpy(out, reason, len);
+    out[len] = '\0';
+    if (out[0] >= 'a' && out[0] <= 'z') {
+        out[0] = (char)(out[0] - ('a' - 'A'));
+    }
+}
+
 bool fari_notice_format(const fari_route_catalog *cat, const fari_status_event *ev, char *out, size_t cap) {
     if (out == NULL || cap == 0U) {
         return false;
@@ -2544,15 +2641,36 @@ bool fari_notice_format(const fari_route_catalog *cat, const fari_status_event *
     } else {
         return false;
     }
-    for (char *p = out; *p != '\0'; ++p) {
-        if (*p == '\n' || *p == '\r' || *p == '\t') {
-            *p = ' ';
-        }
-    }
+    sanitize_notice_ws(out);
     return out[0] != '\0';
 }
 
-void fari_notice_set(fari_run_notice *notice, const char *text, uint64_t now_ms) {
+bool fari_notice_format_short(const fari_route_catalog *cat, const fari_status_event *ev, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return false;
+    }
+    out[0] = '\0';
+    if (ev == NULL) {
+        return false;
+    }
+    if (ev->short_text[0] != '\0') {
+        snprintf(out, cap, "%s", ev->short_text);
+        sanitize_notice_ws(out);
+        return out[0] != '\0';
+    }
+    if (ev->route[0] != '\0') {
+        char rshort[96] = "";
+        char why[96] = "";
+        route_short_name(cat, ev->route, rshort, sizeof rshort);
+        notice_short_reason(ev->reason, why, sizeof why);
+        snprintf(out, cap, "%s, now %s", why, rshort[0] != '\0' ? rshort : ev->route);
+        sanitize_notice_ws(out);
+        return out[0] != '\0';
+    }
+    return fari_notice_format(cat, ev, out, cap);
+}
+
+void fari_notice_set_forms(fari_run_notice *notice, const char *text, const char *short_text, uint64_t now_ms) {
     if (notice == NULL) {
         return;
     }
@@ -2561,8 +2679,14 @@ void fari_notice_set(fari_run_notice *notice, const char *text, uint64_t now_ms)
         return;
     }
     snprintf(notice->text, sizeof notice->text, "%s", text);
+    const char *st = (short_text != NULL && short_text[0] != '\0') ? short_text : text;
+    snprintf(notice->short_text, sizeof notice->short_text, "%s", st);
     notice->arrived_ms = now_ms;
     notice->expires_ms = now_ms + (uint64_t)FARI_NOTICE_DURATION_MS;
+}
+
+void fari_notice_set(fari_run_notice *notice, const char *text, uint64_t now_ms) {
+    fari_notice_set_forms(notice, text, text, now_ms);
 }
 
 void fari_notice_clear(fari_run_notice *notice) {
@@ -2570,6 +2694,7 @@ void fari_notice_clear(fari_run_notice *notice) {
         return;
     }
     notice->text[0] = '\0';
+    notice->short_text[0] = '\0';
     notice->arrived_ms = 0U;
     notice->expires_ms = 0U;
 }
@@ -2580,6 +2705,13 @@ bool fari_notice_is_active(const fari_run_notice *notice, uint64_t now_ms) {
 
 const char *fari_notice_active_text(const fari_run_notice *notice, uint64_t now_ms) {
     return fari_notice_is_active(notice, now_ms) ? notice->text : "";
+}
+
+const char *fari_notice_active_short_text(const fari_run_notice *notice, uint64_t now_ms) {
+    if (!fari_notice_is_active(notice, now_ms)) {
+        return "";
+    }
+    return (notice->short_text[0] != '\0') ? notice->short_text : notice->text;
 }
 
 const char *fari_notice_latest_text(const fari_run_notice *notice) {

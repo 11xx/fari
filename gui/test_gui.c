@@ -3370,34 +3370,71 @@ static void test_run_notice_format_replace_clear_and_expiry(void) {
         &ev));
     assert(ev.chunk_index == 0);
     char formatted[FARI_NOTICE_BYTES] = "";
+    char short_fmt[FARI_NOTICE_BYTES] = "";
     assert(fari_notice_format(&cat, &ev, formatted, sizeof formatted));
     assert(strcmp(formatted, "Continuing on Gemini Flash Lite: rejected API key (HTTP 401)") == 0);
+    assert(fari_notice_format_short(&cat, &ev, short_fmt, sizeof short_fmt));
+    assert(strcmp(short_fmt, "Key rejected, now Gemini Flash Lite") == 0);
 
-    /* Route present but missing from catalog -> fall back to route id. */
+    /* Provider error falling back to Kokoro leads with cause and short route name. */
+    assert(fari_status_parse_line(
+        "{\"event\":\"notice\",\"route\":\"local:kokoro\",\"from_route\":\"openai:gpt-4o-mini-tts\","
+        "\"reason\":\"provider error (HTTP 503)\"}",
+        &ev));
+    assert(fari_notice_format(&cat, &ev, formatted, sizeof formatted));
+    assert(strcmp(formatted, "Continuing on Kokoro 82M: provider error (HTTP 503)") == 0);
+    assert(fari_notice_format_short(&cat, &ev, short_fmt, sizeof short_fmt));
+    assert(strcmp(short_fmt, "Voice failed, now Kokoro") == 0);
+
+    /* Cost ceiling reached falling back to Kokoro. */
+    assert(fari_status_parse_line(
+        "{\"event\":\"notice\",\"route\":\"local:kokoro\",\"reason\":\"cost ceiling reached\"}", &ev));
+    assert(fari_notice_format_short(&cat, &ev, short_fmt, sizeof short_fmt));
+    assert(strcmp(short_fmt, "Cost limit, now Kokoro") == 0);
+
+    /* Explicit short field on status notice overrides GUI derivation. */
+    assert(fari_status_parse_line(
+        "{\"event\":\"notice\",\"route\":\"local:kokoro\",\"reason\":\"rate limited (HTTP 429)\","
+        "\"short\":\"Quota low, now Kokoro\"}",
+        &ev));
+    assert(fari_notice_format(&cat, &ev, formatted, sizeof formatted));
+    assert(strcmp(formatted, "Continuing on Kokoro 82M: rate limited (HTTP 429)") == 0);
+    assert(fari_notice_format_short(&cat, &ev, short_fmt, sizeof short_fmt));
+    assert(strcmp(short_fmt, "Quota low, now Kokoro") == 0);
+
+    /* Route present but missing from catalog -> full uses route id, short strips provider prefix. */
     assert(fari_status_parse_line(
         "{\"event\":\"notice\",\"route\":\"openai:unknown-tts\",\"reason\":\"quota exhausted\"}", &ev));
     assert(fari_notice_format(&cat, &ev, formatted, sizeof formatted));
     assert(strcmp(formatted, "Continuing on openai:unknown-tts: quota exhausted") == 0);
+    assert(fari_notice_format_short(&cat, &ev, short_fmt, sizeof short_fmt));
+    assert(strcmp(short_fmt, "Quota hit, now unknown-tts") == 0);
 
-    /* No route fields -> message as is. */
+    /* No route fields -> message as is in both forms. */
     assert(fari_status_parse_line("{\"event\":\"notice\",\"message\":\"Promotion ended on 2026-12-31\"}", &ev));
     assert(fari_notice_format(&cat, &ev, formatted, sizeof formatted));
     assert(strcmp(formatted, "Promotion ended on 2026-12-31") == 0);
+    assert(fari_notice_format_short(&cat, &ev, short_fmt, sizeof short_fmt));
+    assert(strcmp(short_fmt, "Promotion ended on 2026-12-31") == 0);
 
     /* Active window expires after 6000 ms; latest text remains for expanded now-playing until cleared. */
     fari_run_notice n = {0};
     assert(!fari_notice_is_active(&n, 1000U));
     assert(fari_notice_active_text(&n, 1000U)[0] == '\0');
+    assert(fari_notice_active_short_text(&n, 1000U)[0] == '\0');
     assert(fari_notice_latest_text(&n)[0] == '\0');
 
-    fari_notice_set(&n, "Continuing on Gemini Flash Lite: rejected API key (HTTP 401)", 1000U);
+    fari_notice_set_forms(&n, "Continuing on Gemini Flash Lite: rejected API key (HTTP 401)",
+                          "Key rejected, now Gemini Flash Lite", 1000U);
     assert(n.arrived_ms == 1000U && n.expires_ms == 7000U);
     assert(fari_notice_is_active(&n, 1000U));
     assert(fari_notice_is_active(&n, 6999U));
     assert(strcmp(fari_notice_active_text(&n, 6999U),
                   "Continuing on Gemini Flash Lite: rejected API key (HTTP 401)") == 0);
+    assert(strcmp(fari_notice_active_short_text(&n, 6999U), "Key rejected, now Gemini Flash Lite") == 0);
     assert(!fari_notice_is_active(&n, 7000U));
     assert(fari_notice_active_text(&n, 7000U)[0] == '\0');
+    assert(fari_notice_active_short_text(&n, 7000U)[0] == '\0');
     assert(strcmp(fari_notice_latest_text(&n),
                   "Continuing on Gemini Flash Lite: rejected API key (HTTP 401)") == 0);
 
@@ -3405,12 +3442,14 @@ static void test_run_notice_format_replace_clear_and_expiry(void) {
     fari_notice_set(&n, "Promotion ended on 2026-12-31", 4000U);
     assert(n.expires_ms == 10000U);
     assert(strcmp(fari_notice_active_text(&n, 9999U), "Promotion ended on 2026-12-31") == 0);
+    assert(strcmp(fari_notice_active_short_text(&n, 9999U), "Promotion ended on 2026-12-31") == 0);
     assert(!fari_notice_is_active(&n, 10000U));
 
     /* Clear removes both active and latest run notice. */
     fari_notice_clear(&n);
     assert(!fari_notice_is_active(&n, 4000U));
     assert(fari_notice_active_text(&n, 4000U)[0] == '\0');
+    assert(fari_notice_active_short_text(&n, 4000U)[0] == '\0');
     assert(fari_notice_latest_text(&n)[0] == '\0');
 }
 
@@ -3537,7 +3576,8 @@ static void test_offscreen_run_notices_and_clear_on_new_run(void) {
     bool saw_notice1 = false;
     for (int i = 0; i < 50; ++i) {
         if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp) &&
-            strstr(resp, "\"notice\": \"Continuing on Gemini Flash Lite: rejected API key (HTTP 401)\"") != NULL) {
+            strstr(resp, "\"notice\": \"Continuing on Gemini Flash Lite: rejected API key (HTTP 401)\"") != NULL &&
+            strstr(resp, "\"notice_short\": \"Key rejected, now Gemini Flash Lite\"") != NULL) {
             saw_notice1 = true;
             break;
         }

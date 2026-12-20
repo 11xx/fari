@@ -97,6 +97,7 @@ typedef struct fari_status_event {
     char error_class[64];
     char reason[256];
     char message[256];
+    char short_text[FARI_NOTICE_BYTES];
     int32_t chunk_index; /* -1 when omitted */
     bool stopped;
     /* FARI_STATUS_TEXT: one spoken chunk (post-prep) and where its audio starts. */
@@ -107,6 +108,7 @@ typedef struct fari_status_event {
 
 typedef struct fari_run_notice {
     char text[FARI_NOTICE_BYTES];
+    char short_text[FARI_NOTICE_BYTES];
     uint64_t arrived_ms;
     uint64_t expires_ms;
 } fari_run_notice;
@@ -743,10 +745,13 @@ bool fari_status_parse_line(const char *line, fari_status_event *out);
 /* Run notices: formatting against the catalog and 6-second active banner state */
 const char *fari_catalog_route_display_name(const fari_route_catalog *cat, const char *route_id);
 bool fari_notice_format(const fari_route_catalog *cat, const fari_status_event *ev, char *out, size_t cap);
+bool fari_notice_format_short(const fari_route_catalog *cat, const fari_status_event *ev, char *out, size_t cap);
 void fari_notice_set(fari_run_notice *notice, const char *text, uint64_t now_ms);
+void fari_notice_set_forms(fari_run_notice *notice, const char *text, const char *short_text, uint64_t now_ms);
 void fari_notice_clear(fari_run_notice *notice);
 bool fari_notice_is_active(const fari_run_notice *notice, uint64_t now_ms);
 const char *fari_notice_active_text(const fari_run_notice *notice, uint64_t now_ms);
+const char *fari_notice_active_short_text(const fari_run_notice *notice, uint64_t now_ms);
 const char *fari_notice_latest_text(const fari_run_notice *notice);
 
 /* Catalog snapshot parsing (supports fari open --snapshot JSON and fari models --json) */

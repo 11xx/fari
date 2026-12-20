@@ -3164,8 +3164,12 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
     }
     if (ev->kind == FARI_STATUS_NOTICE) {
         char text[FARI_NOTICE_BYTES] = "";
+        char short_text[FARI_NOTICE_BYTES] = "";
         if (fari_notice_format(&app->catalog, ev, text, sizeof text)) {
-            fari_notice_set(&app->notice, text, mono_ms());
+            if (!fari_notice_format_short(&app->catalog, ev, short_text, sizeof short_text)) {
+                snprintf(short_text, sizeof short_text, "%s", text);
+            }
+            fari_notice_set_forms(&app->notice, text, short_text, mono_ms());
             app->needs_redraw = true;
         }
         return;
@@ -4080,6 +4084,7 @@ static void handle_ipc_client(player_app *app, int fd) {
     char esc_err_cls[128] = "";
     char esc_err_msg[512] = "";
     char esc_notice[512] = "";
+    char esc_notice_short[512] = "";
     char esc_route[160] = "";
     char esc_prep[64] = "";
     char raw_title[160] = "";
@@ -4091,6 +4096,7 @@ static void handle_ipc_client(player_app *app, int fd) {
     escape_json_str(app->job.error_class, esc_err_cls, sizeof esc_err_cls);
     escape_json_str(app->job.error_msg, esc_err_msg, sizeof esc_err_msg);
     escape_json_str(fari_notice_active_text(&app->notice, mono_ms()), esc_notice, sizeof esc_notice);
+    escape_json_str(fari_notice_active_short_text(&app->notice, mono_ms()), esc_notice_short, sizeof esc_notice_short);
     escape_json_str(active_route, esc_route, sizeof esc_route);
     escape_json_str((prep_be != NULL) ? prep_be : "", esc_prep, sizeof esc_prep);
     char esc_prep_model[200] = "";
@@ -4118,7 +4124,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"settings_error\": \"%s\", "
                      "\"last_skin_switch_ms\": %.3f, \"mapped\": %s, \"resident\": %s, \"has_audio\": %s, "
                      "\"job_state\": \"%s\", \"job_running\": %s, \"job_stage\": \"%s\", "
-                     "\"job_error_class\": \"%s\", \"job_error\": \"%s\", \"notice\": \"%s\", "
+                     "\"job_error_class\": \"%s\", \"job_error\": \"%s\", \"notice\": \"%s\", \"notice_short\": \"%s\", "
                      "\"route\": \"%s\", \"prep_enabled\": %s, \"prep_backend\": \"%s\", \"prep_model\": \"%s\", "
                      "\"theme_mode\": \"%s\", \"dark_theme\": %s, \"scale_num\": %u, "
                      "\"pixel_w\": %d, \"pixel_h\": %d, \"margin_left\": %d, \"margin_top\": %d, "
@@ -4135,7 +4141,8 @@ static void handle_ipc_client(player_app *app, int fd) {
                      providers_state_name(app->providers.state), app->providers.count, esc_settings_err,
                      app->last_skin_switch_ms, app->mapped ? "true" : "false", app->resident_mode ? "true" : "false",
                      app->has_audio ? "true" : "false", fari_job_state_name(app->job.state),
-                     app->job.pid > 0 ? "true" : "false", esc_stage, esc_err_cls, esc_err_msg, esc_notice, esc_route,
+                     app->job.pid > 0 ? "true" : "false", esc_stage, esc_err_cls, esc_err_msg, esc_notice,
+                     esc_notice_short, esc_route,
                      app->prep_enabled ? "true" : "false", esc_prep, esc_prep_model,
                      player_theme_mode_name(app->theme.theme_mode),
                      app->theme.dark_theme ? "true" : "false", scale_num, tpw, tph, app->geom.margin_left,
@@ -7098,7 +7105,7 @@ static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
                           s * 0.85f, true, p->text2, 0U);
     }
 
-    const char *notice = fari_notice_active_text(&app->notice, mono_ms());
+    const char *notice = fari_notice_active_short_text(&app->notice, mono_ms());
     if (notice[0] != '\0') {
         fari_rect notice_r = {L.label.x, L.progress.y - 1.0f * s, L.label.w, fmaxf(L.progress.h + 2.0f * s, 16.0f * s)};
         push_text_font(app, d, notice_r, notice, app->skin->type.pill_time, p->warning, 0U, 0, true);
