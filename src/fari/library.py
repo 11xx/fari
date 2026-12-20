@@ -945,6 +945,10 @@ class Take:
         self.write_manifest(update_index=False)
         return (self.path / relpath).resolve()
 
+    def record_batch(self, batch: Mapping[str, Any]) -> None:
+        self.manifest.setdefault("batches", []).append(dict(batch))
+        self.write_manifest(update_index=False)
+
     def phase(self, phase: str, **fields: Any) -> None:
         self.manifest["phase"] = phase
         self.manifest.update(fields)
@@ -991,6 +995,9 @@ class NullTake:
     manifest: dict[str, Any] = {}
 
     def artifact(self, name: str, relpath: str) -> None:
+        return None
+
+    def record_batch(self, batch: Mapping[str, Any]) -> None:
         return None
 
     def phase(self, phase: str, **fields: Any) -> None:
@@ -1116,6 +1123,7 @@ def create_take(
             "words": lex_words,
             "digest": lexicon_digest(lex_words),
         },
+        "batches": [],
         "artifacts": {},
     }
     if operation is not None:
@@ -1869,6 +1877,21 @@ def _id_matches_ref(entity_id: str, ref: str) -> bool:
         if len(suffix) == 26 and suffix[10:].startswith(ref):
             return True
     return False
+
+
+def find_take_for_ref(root: Path, reference: str = "latest") -> Take:
+    """Resolve ``latest``, a reading or take TypeID, a unique prefix, or a path to a take.
+
+    Unlike ``find_take_for_replay``, a reading reference resolves to its newest
+    take regardless of whether that take retained an audio file.
+    """
+    reading, take = find_reading_for_ref(root, reference)
+    if take is not None:
+        return take
+    newest = _newest_take(reading)
+    if newest is None:
+        raise FileNotFoundError(f"reading {reading.id} has no takes")
+    return newest
 
 
 def find_take_for_replay(root: Path, reference: str = "latest") -> Take:

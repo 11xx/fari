@@ -33,6 +33,7 @@ from . import (
     contract,
     credentials,
     errors,
+    export as export_mod,
     ids,
     jobs,
     library,
@@ -459,6 +460,33 @@ def replay(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
         player.close()
     if configured["speech"]["wait"] and not player.stopped:
         player.wait()
+    return 0
+
+
+def export_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Export a retained take to FLAC, WAV, or Opus with optional per-speaker stems."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    take = library.find_take_for_ref(resolved.path, args.ref)
+    default_bitrate = int(
+        configured.get("library", config.DEFAULTS["library"]).get(
+            "opus_bitrate", config.DEFAULTS["library"]["opus_bitrate"]
+        )
+    )
+    payload = export_mod.export_take(
+        take,
+        fmt=args.export_format,
+        out=args.out,
+        stems=bool(args.stems),
+        bitrate=args.bitrate,
+        default_opus_bitrate=default_bitrate,
+        force=bool(args.force),
+    )
+    if args.json:
+        cli_output.emit_success(payload)
+        return 0
+    print(payload["path"])
+    for message in payload["notices"]:
+        print(f"fari: {message}", file=sys.stderr)
     return 0
 
 
@@ -2368,6 +2396,66 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     again.set_defaults(handler=replay, **_speech_defaults())
     add_playback_options(again, settings)
 
+    export_parser = subcommands.add_parser(
+        "export",
+        help="export a retained take to FLAC, WAV, or Opus with optional speaker stems",
+        description=(
+            "Export a retained take to FLAC, WAV, or Opus, assembling losslessly from "
+            "the audio cache when every batch is complete and cached."
+        ),
+        epilog=_epilog(config_path),
+        formatter_class=Help,
+    )
+    export_parser.add_argument(
+        "ref",
+        nargs="?",
+        default="latest",
+        metavar="REF",
+        help="latest, a reading or take TypeID, a unique prefix of its random part, or a path [latest]",
+    )
+    export_parser.add_argument(
+        "--format",
+        dest="export_format",
+        choices=export_mod.EXPORT_FORMATS,
+        default=export_mod.DEFAULT_FORMAT,
+        help=f"output audio format [{export_mod.DEFAULT_FORMAT}]",
+    )
+    export_parser.add_argument(
+        "--out",
+        default=None,
+        metavar="PATH",
+        help="output file path or directory [./<reading-title-slug>-<take-id-tail>.<ext>]",
+    )
+    export_parser.add_argument(
+        "--stems",
+        action="store_true",
+        default=False,
+        help="write sample-aligned per-speaker stems beside the output file",
+    )
+    export_parser.add_argument(
+        "--bitrate",
+        type=int,
+        default=None,
+        metavar="KBPS",
+        help=(
+            "Opus bitrate in kbps when encoding Opus "
+            f"[{settings['library']['opus_bitrate']}]"
+        ),
+    )
+    export_parser.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="overwrite an existing output file or stems directory",
+    )
+    export_parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="emit export result in a fari.result/1 envelope",
+    )
+    export_parser.set_defaults(handler=export_cmd, **_speech_defaults())
+
     script_parser = subcommands.add_parser(
         "script",
         help="inspect, edit, and re-render versioned reading scripts",
@@ -2950,6 +3038,7 @@ def main() -> None:
                 "library",
                 "readings",
                 "cache",
+                "export",
             }
             and not (
                 getattr(arguments, "command", None) == "script"

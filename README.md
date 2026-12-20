@@ -186,6 +186,7 @@ fari init                     # initialize a project root in the current directo
 fari readings                 # newest first: id, state, take count, length, title
 fari replay                   # play the latest take again without synthesis
 fari replay <ref> --speed 2   # replay by reading/take TypeID, random prefix, or path
+fari export [ref]             # export a take to FLAC, WAV, or Opus (with optional --stems)
 fari library info             # root, project id, reading/take counts, bytes on disk
 fari library reindex          # rebuild library.sqlite3 from manifests
 fari cache info               # audio and prep cache paths, entries, bytes, and caps
@@ -257,6 +258,40 @@ preparation, casts any newly introduced speakers, filters cues for the active
 route's dialect, and creates a new take pointing at the rendered script version.
 See [doc/script-text.md](doc/script-text.md) for the complete grammar and
 command reference.
+
+### Exporting audio and stems
+
+`fari export` writes a retained take to FLAC (default), WAV, or Opus, with
+optional sample-aligned per-speaker stems:
+
+```sh
+fari export [REF] [--format flac|wav|opus] [--out PATH] [--stems] [--bitrate KBPS] [--force] [--json]
+```
+
+- **Reference resolution (`REF`):** accepts `latest` (default), a reading or
+  take TypeID, a unique prefix of its random part, or a path. Naming a reading
+  selects its newest take, including `keep = "text"` takes whose batches are
+  still present in the audio cache.
+- **Lossless assembly:** each take manifest records its synthesis batches in
+  emit order. When every batch is complete and present in the audio cache at the
+  take's sample rate, export assembles PCM directly from the cache
+  (`source: "lossless-cache"`), filling any inter-batch gap with silence.
+  Otherwise it falls back to the take's retained `audio.opus`
+  (`source: "take-audio"`), emitting a notice for WAV and FLAC exports that the
+  result is not lossless. When exporting Opus from `take-audio` without
+  `--bitrate`, `audio.opus` is copied byte for byte.
+- **Output paths:** omitting `--out` writes
+  `./<reading-title-slug>-<take-id-tail>.<ext>` (title slug capped at 48
+  characters) in the current directory. Passing a directory to `--out` places
+  the default filename inside it. Existing targets are refused unless `--force`
+  is given, and all writes replace via a temporary file in the target directory.
+- **Per-speaker stems (`--stems`):** writes one file per speaker in the chosen
+  format alongside `<out stem>.stems/stems.json` (`fari.stems/1`), each matching
+  the full export's exact sample count with silence outside that speaker's
+  timeline extents. Segments without a speaker map to `narrator`, and colliding
+  speaker slugs are deduplicated with `-2`, `-3`, and so on. Packed
+  multi-speaker batches mark affected speakers as `estimated: true` and emit a
+  notice. See [doc/contracts.md](doc/contracts.md) for the JSON schemas.
 
 ## Playback
 

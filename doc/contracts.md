@@ -164,3 +164,59 @@ conflict.
 - `speak_request(request, *, config=None) -> dict`: executes a speak request with the same validation, digest, replay, and result shape as `fari speak --request`, raising `fari.api.FariError` on failure.
 - `FariError` and the error code constants (`INVALID_REQUEST`, `INVALID_CONFIGURATION`, `UNSUPPORTED_SCHEMA`, `AUTHENTICATION`, `THROTTLED`, `PROVIDER_FAILED`, `PARTIAL`, `IDEMPOTENCY_CONFLICT`, `DEPENDENCY`, `STORAGE`, `COST_LIMIT`, `CANCELLED`, `INTERNAL`, `ERROR_CODES`, `EXIT_CODES`).
 - `speak`: direct `pipeline.speak` re-export for embedding callers.
+
+## Export Result
+
+`fari export [REF] [--format opus|wav|flac] [--out PATH] [--stems] [--bitrate KBPS] [--force] [--json]`
+returns the following object inside the `fari.result/1` envelope `result`:
+
+- `take_id`: exported take TypeID.
+- `reading_id`: parent reading TypeID.
+- `format`: output audio format (`"flac"`, `"wav"`, or `"opus"`).
+- `path`: absolute path to the exported audio file.
+- `source`: `"lossless-cache"` when assembled from complete cached synthesis batches at the take's sample rate, or `"take-audio"` when decoded or copied from the take's retained audio file.
+- `seconds`: rounded duration of the exported audio in seconds.
+- `bytes`: size of the exported audio file in bytes.
+- `notices`: list of human-readable notice strings (for example when falling back to saved Opus for WAV/FLAC, or when stem extents are estimated from packed batches).
+- `stems` (present only when `--stems` is requested): the `fari.stems/1` manifest object described below plus `directory` (absolute path to `<out stem>.stems`).
+
+If neither complete cache entries nor a retained audio file exist (such as a
+`keep = "text"` take after cache eviction), export fails with `invalid_request`
+(exit 2). Missing `ffmpeg` when encoding FLAC/Opus or decoding Opus fails with
+`dependency` (exit 6). Refused overwrites (without `--force`) fail with
+`invalid_request` (exit 2).
+
+## Stems Manifest (`fari.stems/1`)
+
+When `--stems` is requested, `fari export` writes one sample-aligned file per
+speaker under `<out stem>.stems/<speaker-slug>.<ext>` along with
+`<out stem>.stems/stems.json`:
+
+```json
+{
+  "schema": "fari.stems/1",
+  "take_id": "take_...",
+  "sample_rate": 24000,
+  "total_samples": 48000,
+  "source": "lossless-cache",
+  "speakers": [
+    {
+      "speaker": "narrator",
+      "file": "narrator.flac",
+      "segments": 2,
+      "estimated": false
+    }
+  ]
+}
+```
+
+- `schema`: `"fari.stems/1"`.
+- `take_id`: exported take TypeID.
+- `sample_rate`: PCM sample rate in Hz.
+- `total_samples`: exact sample count shared by the full export and every stem file.
+- `source`: `"lossless-cache"` or `"take-audio"`.
+- `speakers`: ordered list of speaker entries, each carrying:
+  - `speaker`: canonical speaker label (segments with no speaker map to `"narrator"`).
+  - `file`: filename relative to `<out stem>.stems` (`<slug>.<ext>`, lowercase ASCII with `-`, deduplicated with `-2`, `-3`, ...).
+  - `segments`: number of timeline segments assigned to this speaker.
+  - `estimated`: `true` when any of the speaker's extents came from an `extent: "estimated"` packed batch entry, `false` otherwise.

@@ -1954,6 +1954,7 @@ def _speak(
                 "words": lex_words,
                 "digest": library.lexicon_digest(lex_words),
             }
+            existing_take.manifest["batches"] = []
             existing_take.write_manifest()
             take = existing_take
         else:
@@ -2957,9 +2958,34 @@ def _speak(
                     script.write_script(script_path, segments)
                 return start_sample
 
+            def _record_batch(
+                batch_segments: Sequence[script.Segment],
+                start_sample: int,
+                end_sample: int,
+                *,
+                cache_key: str,
+                cached: bool,
+                complete: bool,
+            ) -> None:
+                if not batch_segments:
+                    return
+                run.record_batch(
+                    {
+                        "cache_key": cache_key,
+                        "start_sample": int(start_sample),
+                        "end_sample": int(end_sample),
+                        "segment_ids": [seg.id for seg in batch_segments],
+                        "cached": bool(cached),
+                        "complete": bool(complete),
+                    }
+                )
+
             def _close_partial_batch(
                 batch_segments: Sequence[script.Segment],
                 start_sample: int,
+                *,
+                cache_key: str = "",
+                cached: bool = False,
             ) -> None:
                 end_sample = frames_written // SAMPLE_WIDTH
                 if end_sample <= start_sample:
@@ -2998,6 +3024,14 @@ def _speak(
                                 partial=True,
                             )
                         )
+                _record_batch(
+                    batch_segments,
+                    start_sample,
+                    end_sample,
+                    cache_key=cache_key,
+                    cached=cached,
+                    complete=False,
+                )
 
             def _finalize_batch(
                 batch_segments: Sequence[script.Segment],
@@ -3009,11 +3043,19 @@ def _speak(
                 cached: bool = False,
                 cache_key: str = "",
                 captured_pcm: list[bytes] | None = None,
+                partial: bool = False,
             ) -> None:
                 nonlocal audio_cache_dirty
                 end_sample = frames_written // SAMPLE_WIDTH
                 batch_seconds = (end_sample - start_sample) / sample_rate
                 total_chars = sum(len(seg.text) for seg in batch_segments)
+                is_complete = (
+                    not partial
+                    and not clip_hit
+                    and not run_cancel.is_cancelled
+                    and not (player is not None and player.stopped)
+                    and end_sample > start_sample
+                )
                 if cached:
                     seg_state.chunks_cached += 1
                     seg_state.chars_cached += total_chars
@@ -3033,11 +3075,22 @@ def _speak(
                             )
                     if not seg_state.spec.is_local and not clip_hit and not run_cancel.is_cancelled:
                         joined_text = "\n\n".join(seg.text for seg in batch_segments if seg.text)
-                        policy.check_audio_plausibility(
-                            joined_text,
-                            batch_seconds,
-                            seg_state.spec.chars_per_second,
-                        )
+                        try:
+                            policy.check_audio_plausibility(
+                                joined_text,
+                                batch_seconds,
+                                seg_state.spec.chars_per_second,
+                            )
+                        except BaseException:
+                            _record_batch(
+                                batch_segments,
+                                start_sample,
+                                end_sample,
+                                cache_key=cache_key,
+                                cached=cached,
+                                complete=False,
+                            )
+                            raise
                 if end_sample > start_sample:
                     if len(batch_segments) == 1:
                         seg = batch_segments[0]
@@ -3052,6 +3105,7 @@ def _speak(
                                 kind=seg.kind,
                                 source_span=seg.source_span,
                                 route=seg.route,
+                                partial=partial,
                             )
                         )
                     else:
@@ -3069,14 +3123,13 @@ def _speak(
                                     source_span=seg.source_span,
                                     route=seg.route,
                                     extent="estimated",
+                                    partial=partial,
                                 )
                             )
                 if (
                     not cached
                     and _audio_cache_can_write(seg_state)
-                    and not clip_hit
-                    and not run_cancel.is_cancelled
-                    and not (player is not None and player.stopped)
+                    and is_complete
                     and not midstream_fallback_occurred
                     and cache_key
                     and captured_pcm
@@ -3093,6 +3146,15 @@ def _speak(
                             audio_cache_dirty = True
                         except OSError as cache_err:
                             _emit_run_notice(f"could not write audio cache: {cache_err}")
+                if end_sample > start_sample or not is_complete:
+                    _record_batch(
+                        batch_segments,
+                        start_sample,
+                        end_sample,
+                        cache_key=cache_key,
+                        cached=cached,
+                        complete=is_complete,
+                    )
 
             pending_segments: deque[_PendingSegment] = deque()
             prepared_exhausted = is_prebuilt
@@ -3852,7 +3914,12 @@ def _speak(
                                         and not (player is not None and player.stopped)
                                     ):
                                         _write_out_frame(slot.resampler.flush(), slot.state)
-                                    _close_partial_batch(slot.segments, slot.start_sample)
+                                    _close_partial_batch(
+                                        slot.segments,
+                                        slot.start_sample,
+                                        cache_key=slot.cache_key,
+                                        cached=slot.cached,
+                                    )
                                     _settle_partial_slot_cost(slot)
                                     if (
                                         clip_hit
@@ -3876,8 +3943,28 @@ def _speak(
                                         consecutive_successes = 0
                                         switched_route = True
                                         break
+                                    if not slot.stream_started:
+                                        cur_sample = frames_written // SAMPLE_WIDTH
+                                        _record_batch(
+                                            slot.segments,
+                                            cur_sample,
+                                            cur_sample,
+                                            cache_key=slot.cache_key,
+                                            cached=slot.cached,
+                                            complete=False,
+                                        )
                                     raise slot.error
                                 _discard_window(requeue=False)
+                                if not slot.stream_started:
+                                    cur_sample = frames_written // SAMPLE_WIDTH
+                                    _record_batch(
+                                        slot.segments,
+                                        cur_sample,
+                                        cur_sample,
+                                        cache_key=slot.cache_key,
+                                        cached=slot.cached,
+                                        complete=False,
+                                    )
                                 raise slot.error
 
                             assert slot.frames is not None
@@ -3969,6 +4056,9 @@ def _speak(
                                     head_slot.start_sample,
                                     chunk_cost=None,
                                     cost_already_settled=True,
+                                    cached=head_slot.cached,
+                                    cache_key=head_slot.cache_key,
+                                    partial=True,
                                 )
                             run_cancel.cancel()
                             break
@@ -4118,7 +4208,11 @@ def _speak(
                                 recorded = True
                             partial_written = (frames_written // SAMPLE_WIDTH) > attempt_start_sample
                             if partial_written:
-                                _close_partial_batch(batch_segments, attempt_start_sample)
+                                _close_partial_batch(
+                                    batch_segments,
+                                    attempt_start_sample,
+                                    cache_key=batch_cache_key,
+                                )
                                 partial_cost = getattr(active.adapter, "last_cost_usd", None)
                                 if partial_cost is not None:
                                     active.cost_guard.settle_synth_chunk(
@@ -4126,12 +4220,24 @@ def _speak(
                                     )
                             else:
                                 active.cost_guard.release_synth_chunk(reserved_usd)
+                                _record_batch(
+                                    batch_segments,
+                                    attempt_start_sample,
+                                    attempt_start_sample,
+                                    cache_key=batch_cache_key,
+                                    cached=False,
+                                    complete=False,
+                                )
                             raise
                         except InterruptedError:
                             partial_written = (frames_written // SAMPLE_WIDTH) > attempt_start_sample
                             if not run_cancel.is_cancelled:
                                 if partial_written:
-                                    _close_partial_batch(batch_segments, attempt_start_sample)
+                                    _close_partial_batch(
+                                        batch_segments,
+                                        attempt_start_sample,
+                                        cache_key=batch_cache_key,
+                                    )
                                     partial_cost = getattr(active.adapter, "last_cost_usd", None)
                                     if partial_cost is not None:
                                         active.cost_guard.settle_synth_chunk(
@@ -4139,6 +4245,14 @@ def _speak(
                                         )
                                 else:
                                     active.cost_guard.release_synth_chunk(reserved_usd)
+                                    _record_batch(
+                                        batch_segments,
+                                        attempt_start_sample,
+                                        attempt_start_sample,
+                                        cache_key=batch_cache_key,
+                                        cached=False,
+                                        complete=False,
+                                    )
                                 raise
                             if not partial_written:
                                 active.cost_guard.release_synth_chunk(reserved_usd)
@@ -4148,7 +4262,11 @@ def _speak(
                             _drain_adapter_notices(active.adapter)
                             partial_written = (frames_written // SAMPLE_WIDTH) > attempt_start_sample
                             if partial_written:
-                                _close_partial_batch(batch_segments, attempt_start_sample)
+                                _close_partial_batch(
+                                    batch_segments,
+                                    attempt_start_sample,
+                                    cache_key=batch_cache_key,
+                                )
                                 partial_cost = getattr(active.adapter, "last_cost_usd", None)
                                 if partial_cost is not None:
                                     active.cost_guard.settle_synth_chunk(
@@ -4175,6 +4293,15 @@ def _speak(
                                     _requeue_items(batch)
                                     switched_seq = True
                                     break
+                            if not partial_written:
+                                _record_batch(
+                                    batch_segments,
+                                    attempt_start_sample,
+                                    attempt_start_sample,
+                                    cache_key=batch_cache_key,
+                                    cached=False,
+                                    complete=False,
+                                )
                             raise
                         if not recorded:
                             start_sample = _record_batch_start(batch, batch_segments)
