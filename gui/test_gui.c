@@ -5,13 +5,16 @@
 #include "widgets.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -21,6 +24,35 @@
 #include <umber.h>
 #include <umber/cpu.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t g_test_child_pid = 0;
+static char g_test_cleanup_sock[256] = "";
+static char g_test_cleanup_dir[256] = "";
+
+static void cleanup_tracked_child(void) {
+    pid_t pid = (pid_t)g_test_child_pid;
+    if (pid > 0) {
+        g_test_child_pid = 0;
+        (void)kill(pid, SIGKILL);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+        }
+    }
+    if (g_test_cleanup_sock[0] != '\0') {
+        unlink(g_test_cleanup_sock);
+        g_test_cleanup_sock[0] = '\0';
+    }
+    if (g_test_cleanup_dir[0] != '\0') {
+        rmdir(g_test_cleanup_dir);
+        g_test_cleanup_dir[0] = '\0';
+    }
+}
+
+static void on_test_fatal_signal(int sig) {
+    cleanup_tracked_child();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
 
 static void sleep_ms(long ms) {
     struct timespec ts = {.tv_sec = ms / 1000L, .tv_nsec = (ms % 1000L) * 1000000L};
@@ -2304,14 +2336,48 @@ static bool extract_json_num_field(const char *json, const char *key, double *ou
     return true;
 }
 
+static bool wait_seek_settled(const char *sock_path, double min_tp, double max_tp, bool require_paused, double *out_tp,
+                              double *out_lit_s, double *out_lit_e) {
+    char resp[4096] = "";
+    for (int i = 0; i < 125; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp)) {
+            double tp = -1.0;
+            double ph = -1.0;
+            double ls = -1.0;
+            double le = -1.0;
+            bool paused_ok = !require_paused || strstr(resp, "\"paused\": true") != NULL;
+            if (paused_ok && extract_json_num_field(resp, "time_pos", &tp) &&
+                extract_json_num_field(resp, "playhead", &ph) && extract_json_num_field(resp, "lit_start", &ls) &&
+                extract_json_num_field(resp, "lit_end", &le) && tp >= min_tp && tp <= max_tp &&
+                fabs(tp - ph) <= 0.35) {
+                if (out_tp != NULL) {
+                    *out_tp = tp;
+                }
+                if (out_lit_s != NULL) {
+                    *out_lit_s = ls;
+                }
+                if (out_lit_e != NULL) {
+                    *out_lit_e = le;
+                }
+                return true;
+            }
+        }
+        sleep_ms(20);
+    }
+    return false;
+}
+
 static void test_live_fast_scroll_seek_burst_highlight(void) {
     const char *bin = getenv("FARI_UI_BIN");
     if (bin == NULL || access(bin, X_OK) != 0) {
         return;
     }
-    char sock_path[128];
-    snprintf(sock_path, sizeof sock_path, "/tmp/fari-ui-seekburst-%d.sock", (int)getpid());
-    unlink(sock_path);
+    char dir[] = "/tmp/fari-ui-seekburst-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char sock_path[192];
+    snprintf(sock_path, sizeof sock_path, "%s/seek.sock", dir);
+    snprintf(g_test_cleanup_dir, sizeof g_test_cleanup_dir, "%s", dir);
+    snprintf(g_test_cleanup_sock, sizeof g_test_cleanup_sock, "%s", sock_path);
 
     int pipefd[2];
     int statusfd[2];
@@ -2319,17 +2385,31 @@ static void test_live_fast_scroll_seek_burst_highlight(void) {
     assert(pipe(statusfd) == 0);
     char sfd_str[16];
     snprintf(sfd_str, sizeof sfd_str, "%d", statusfd[0]);
+    pid_t parent_pid = getpid();
     pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent_pid) {
+            _exit(1);
+        }
         dup2(pipefd[0], STDIN_FILENO);
         close(pipefd[0]);
         close(pipefd[1]);
         close(statusfd[1]);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
         execl(bin, bin, "--mode", "playback", "--no-window", "--audio-device", "null", "--linger", "20",
               "--control-socket", sock_path, "--route", "fixture:tone", "--status-fd", sfd_str, (char *)NULL);
         _exit(127);
     }
+    g_test_child_pid = (sig_atomic_t)pid;
     close(pipefd[0]);
     close(statusfd[0]);
 
@@ -2397,26 +2477,21 @@ static void test_live_fast_scroll_seek_burst_highlight(void) {
     size_t scount = fari_split_sentences(text, strlen(text), sents, 8U);
     assert(scount == 5U);
 
-    /* Pause so audible position is deterministic, then send a rapid back-and-forth burst of relative seeks
+    /* Pause so audible position is deterministic, wait for 0.2s settle, then send a rapid back-and-forth burst
      * (+2 x5 = +10, -2 x2 = +6, +2 x4 = +14, -2 x2 = +10s net from ~0.2s -> sentence 2 [7.8..11.8s]). */
     assert(send_ipc(sock_path, "{\"verb\": \"pause\"}\n", resp, sizeof resp));
     assert(send_ipc(sock_path, "{\"verb\": \"seek\", \"arg\": \"0.2\"}\n", resp, sizeof resp));
-    sleep_ms(80);
+    double tp = 0.0, lit_s = -1.0, lit_e = -1.0;
+    assert(wait_seek_settled(sock_path, 0.0, 0.8, true, &tp, &lit_s, &lit_e));
     const char *burst[] = {"+2", "+2", "+2", "+2", "+2", "-2", "-2", "+2", "+2", "+2", "+2", "-2", "-2"};
     for (size_t i = 0U; i < sizeof burst / sizeof burst[0]; ++i) {
         char req[64];
         snprintf(req, sizeof req, "{\"verb\": \"seek\", \"arg\": \"%s\"}\n", burst[i]);
         assert(send_ipc(sock_path, req, resp, sizeof resp));
     }
-    sleep_ms(120);
-    assert(send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp));
-    double tp = 0.0, lit_s = -1.0, lit_e = -1.0;
-    assert(extract_json_num_field(resp, "time_pos", &tp));
-    assert(extract_json_num_field(resp, "lit_start", &lit_s));
-    assert(extract_json_num_field(resp, "lit_end", &lit_e));
     /* Net +10.0s burst stacks cleanly even while seeks are in flight (accounting for rawaudio
      * packet-boundary snapping ~0.18s per settled step), and the lit sentence matches settled time_pos. */
-    assert(tp >= 7.8 && tp <= 11.5);
+    assert(wait_seek_settled(sock_path, 7.8, 11.5, true, &tp, &lit_s, &lit_e));
     assert((size_t)llround(lit_s) == sents[2].off);
     assert((size_t)llround(lit_e) == sents[2].off + sents[2].len);
 
@@ -2424,17 +2499,12 @@ static void test_live_fast_scroll_seek_burst_highlight(void) {
     for (int i = 0; i < 6; ++i) {
         assert(send_ipc(sock_path, "{\"verb\": \"seek\", \"arg\": \"+2\"}\n", resp, sizeof resp));
     }
-    sleep_ms(120);
+    assert(wait_seek_settled(sock_path, 18.0, 20.5, true, &tp, &lit_s, &lit_e));
     for (int i = 0; i < 4; ++i) {
         assert(send_ipc(sock_path, "{\"verb\": \"seek\", \"arg\": \"-2\"}\n", resp, sizeof resp));
     }
-    sleep_ms(120);
-    assert(send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp));
-    assert(extract_json_num_field(resp, "time_pos", &tp));
-    assert(extract_json_num_field(resp, "lit_start", &lit_s));
-    assert(extract_json_num_field(resp, "lit_end", &lit_e));
     /* Must move back well before EOF into sentence 2 or 3, and lit range must match the exact sentence at tp. */
-    assert(tp >= 9.0 && tp <= 14.5);
+    assert(wait_seek_settled(sock_path, 9.0, 14.5, true, &tp, &lit_s, &lit_e));
     size_t want_idx = (tp < 11.8) ? 2U : 3U;
     assert((size_t)llround(lit_s) == sents[want_idx].off);
     assert((size_t)llround(lit_e) == sents[want_idx].off + sents[want_idx].len);
@@ -2444,20 +2514,19 @@ static void test_live_fast_scroll_seek_burst_highlight(void) {
     for (int i = 0; i < 8; ++i) {
         assert(send_ipc(sock_path, "{\"verb\": \"seek\", \"arg\": \"-2\"}\n", resp, sizeof resp));
     }
-    sleep_ms(120);
-    assert(send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp));
-    assert(extract_json_num_field(resp, "time_pos", &tp));
-    assert(extract_json_num_field(resp, "lit_start", &lit_s));
-    assert(extract_json_num_field(resp, "lit_end", &lit_e));
-    assert(tp >= 0.0 && tp < 3.6);
+    assert(wait_seek_settled(sock_path, 0.0, 3.6, false, &tp, &lit_s, &lit_e));
     assert((size_t)llround(lit_s) == sents[0].off);
     assert((size_t)llround(lit_e) == sents[0].off + sents[0].len);
 
     assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
     int wstatus = 0;
     assert(waitpid(pid, &wstatus, 0) == pid);
+    g_test_child_pid = 0;
     assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
     unlink(sock_path);
+    rmdir(dir);
+    g_test_cleanup_sock[0] = '\0';
+    g_test_cleanup_dir[0] = '\0';
 }
 
 static void test_replay_glyph_choice_and_render(void) {
@@ -3213,7 +3282,7 @@ static void test_prep_choice_invokes_settings_cli_and_ignores_ui_state(void) {
     fputs(snap_json, cf);
     fclose(cf);
 
-    /* Legacy choice_prep_* in ui-state.json must be ignored by fari-ui and never rewritten by prep_choose. */
+    /* Legacy choice_prep_* in ui-state.json must be ignored by fari-ui and never rewritten by settings writes. */
     snprintf(state_file, sizeof state_file, "%s/ui-state.json", state_fari);
     const char *legacy_state =
         "{\n"
@@ -4762,6 +4831,10 @@ static void test_offscreen_speech_sound_effects_row_and_ipc(void) {
 }
 
 int main(void) {
+    atexit(cleanup_tracked_child);
+    signal(SIGABRT, on_test_fatal_signal);
+    signal(SIGTERM, on_test_fatal_signal);
+    signal(SIGINT, on_test_fatal_signal);
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
     test_viewport_clamping_and_taste_bounds();

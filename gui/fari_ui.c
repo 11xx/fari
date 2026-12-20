@@ -2725,9 +2725,9 @@ static void refresh_mpv_state(player_app *app) {
     }
     double pos = 0.0;
     bool got_pos = (app->mpv_lib.get_property(app->mpv, "time-pos", MPV_FORMAT_DOUBLE, &pos) == 0);
+    double buffered = pcm_stream_buffered_seconds(&app->stream);
     double now = mono_now();
     if (app->seek_pending) {
-        double buffered = pcm_stream_buffered_seconds(&app->stream);
         bool away_from_eof = (buffered > 0.0 && app->seek_target < buffered - 0.05);
         bool eof_settle =
             got_eof && (eof != 0) && !away_from_eof && (buffered <= 0.0 || app->seek_target >= buffered - 0.5);
@@ -2739,7 +2739,11 @@ static void refresh_mpv_state(player_app *app) {
             if (got_eof) {
                 app->eof_reached = eof != 0;
             }
-            if (got_pos) {
+            if (eof_settle && buffered > 0.0 && (!got_pos || pos < buffered - 0.5)) {
+                app->time_pos = buffered;
+                app->time_pos_anchor = buffered;
+                app->time_pos_anchor_mono = now;
+            } else if (got_pos) {
                 app->time_pos = pos;
                 app->time_pos_anchor = pos;
                 app->time_pos_anchor_mono = now;
@@ -2751,7 +2755,11 @@ static void refresh_mpv_state(player_app *app) {
         if (got_eof) {
             app->eof_reached = eof != 0;
         }
-        if (got_pos) {
+        if (app->eof_reached && buffered > 0.0 && (!got_pos || pos < buffered - 0.5)) {
+            app->time_pos = buffered;
+            app->time_pos_anchor = buffered;
+            app->time_pos_anchor_mono = now;
+        } else if (got_pos) {
             if (fabs(pos - app->time_pos) > 1e-4 || app->time_pos_anchor_mono <= 0.0) {
                 app->time_pos_anchor = pos;
                 app->time_pos_anchor_mono = now;
