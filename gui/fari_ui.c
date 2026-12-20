@@ -7795,8 +7795,13 @@ static float draw_settings_tag_right(const player_app *app, draw_ctx *d, float r
         snprintf(buf, sizeof buf, "%s", text);
     }
     float pad = (m.tag == FARI_TAG_BRACKET) ? 0.0f : (m.tag_pad_x + 2.0f * s);
-    float tw = measure_text_logical_w(app, d, buf, app->skin->type.tag) + 2.0f * pad;
     float th = m.tag_h;
+    if (m.tag == FARI_TAG_TEXT) {
+        /* Text-tag skins draw Settings tags as soft capsules, which need their own inset. */
+        pad = fmaxf(pad, 8.0f * s);
+        th = fmaxf(th, 20.0f * s);
+    }
+    float tw = measure_text_logical_w(app, d, buf, app->skin->type.tag) + 2.0f * pad;
     fari_rect box = {right_x - tw, cy - th * 0.5f, tw, th};
     if (m.tag == FARI_TAG_OUTLINE || m.tag == FARI_TAG_PILL) {
         push_fill(d, box, m.tag_radius, fill, clip);
@@ -7813,9 +7818,9 @@ static float draw_settings_tag_right(const player_app *app, draw_ctx *d, float r
         } else if (tone == TAG_TONE_DEFAULT) {
             fg = p->text2;
         }
-        push_fill(d, box, 6.0f * s, lf, clip);
+        push_fill(d, box, th * 0.5f, lf, clip);
         if (tone == TAG_TONE_WARN) {
-            push_border(d, box, 6.0f * s, 1.0f, p->warning, clip);
+            push_border(d, box, th * 0.5f, 1.0f, p->warning, clip);
         }
     }
     push_text_font(app, d, box, buf, app->skin->type.tag, fg, clip, 1, true);

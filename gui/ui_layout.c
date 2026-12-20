@@ -996,6 +996,16 @@ static bool settings_uses_sheet_header(const fari_skin *skin) {
     return skin->metrics.header == FARI_HEADER_SHEET || skin->metrics.player == FARI_PLAYER_GLASS;
 }
 
+/* Left edge of the reset mark on a switch row, matching draw_settings_switch_row: sheet rows
+ * are inset panels with 12 px padding, and an iOS switch sits at the right end before the mark. */
+static float settings_switch_reset_x(const fari_skin *skin, fari_skin_metrics m, fari_rect row, float rsz, float s) {
+    float right = row.x + row.w - (settings_uses_sheet_header(skin) ? 12.0f * s : 0.0f);
+    if ((fari_switch_style)m.toggle == FARI_SWITCH_IOS) {
+        right -= 46.0f * s + 8.0f * s;
+    }
+    return right - rsz;
+}
+
 static float settings_tab_slot_w(const fari_skin *skin, float s, fari_settings_tab idx, bool active) {
     static const size_t lens[FARI_SETTINGS_TAB_COUNT] = {10U, 4U, 6U, 7U};
     size_t ch = (idx < FARI_SETTINGS_TAB_COUNT) ? lens[idx] : 6U;
@@ -1107,14 +1117,13 @@ fari_settings_prep_layout fari_layout_settings_prep(const fari_skin *skin, float
     skin = skin_or_default(skin);
     fari_skin_metrics m = metrics_for(skin, s);
     fari_settings_prep_layout L = {0};
-    bool sheet = (m.header == FARI_HEADER_SHEET);
+    bool sheet = settings_uses_sheet_header(skin);
     float sw_h = sheet ? 40.0f * s : 28.0f * s;
     float y = body.y;
     L.sw_row = (fari_rect){body.x, y, body.w, sw_h};
     if (cat != NULL && fari_setting_bool_can_reset(&cat->settings.prep_enabled)) {
         float rsz = 20.0f * s;
-        float rx = sheet ? (L.sw_row.x + L.sw_row.w - 46.0f * s - 14.0f * s - rsz)
-                         : (L.sw_row.x + L.sw_row.w - rsz);
+        float rx = settings_switch_reset_x(skin, m, L.sw_row, rsz, s);
         L.sw_reset = (fari_rect){rx, L.sw_row.y + (L.sw_row.h - rsz) * 0.5f, rsz, rsz};
     }
     y += sw_h + 10.0f * s;
@@ -1171,7 +1180,8 @@ fari_settings_entry_layout fari_layout_settings_entry(const fari_skin *skin, flo
                                    : NULL;
     L.has_providers = (e != NULL && strcmp(e->backend, "openrouter") == 0);
     L.is_custom = (e != NULL && strcmp(e->origin, "custom") == 0);
-    bool sheet = ((fari_header_style)skin->metrics.header == FARI_HEADER_SHEET);
+    bool sheet = settings_uses_sheet_header(skin);
+    fari_skin_metrics m = metrics_for(skin, s);
 
     float y = body.y;
     if (L.has_providers) {
@@ -1201,8 +1211,7 @@ fari_settings_entry_layout fari_layout_settings_entry(const fari_skin *skin, flo
     L.sw_fallback = (fari_rect){body.x, y, body.w, row_h};
     if (cat != NULL && fari_setting_str_can_reset(&cat->settings.prep_fallback_entry)) {
         float rsz = 20.0f * s;
-        float rx = sheet ? (L.sw_fallback.x + L.sw_fallback.w - 46.0f * s - 14.0f * s - rsz)
-                         : (L.sw_fallback.x + L.sw_fallback.w - rsz);
+        float rx = settings_switch_reset_x(skin, m, L.sw_fallback, rsz, s);
         L.sw_fallback_reset = (fari_rect){rx, L.sw_fallback.y + (row_h - rsz) * 0.5f, rsz, rsz};
     }
     y += row_h + (sheet ? 2.0f * s : 6.0f * s);
@@ -1218,7 +1227,7 @@ fari_settings_add_layout fari_layout_settings_add(const fari_skin *skin, float s
                                                   const fari_route_catalog *cat, int32_t selected_backend) {
     skin = skin_or_default(skin);
     fari_settings_add_layout L = {0};
-    bool sheet = ((fari_header_style)skin->metrics.header == FARI_HEADER_SHEET);
+    bool sheet = settings_uses_sheet_header(skin);
 
     if (cat != NULL) {
         for (size_t i = 0U; i < cat->prep_count && L.avail_count < (size_t)FARI_MAX_PREP_ITEMS; ++i) {
@@ -1293,7 +1302,7 @@ fari_settings_speech_layout fari_layout_settings_speech(const fari_skin *skin, f
     skin = skin_or_default(skin);
     fari_skin_metrics m = metrics_for(skin, s);
     fari_settings_speech_layout L = {0};
-    bool sheet = (m.header == FARI_HEADER_SHEET);
+    bool sheet = settings_uses_sheet_header(skin);
     float y = body.y + 4.0f * s;
     L.group_hdr = (fari_rect){body.x, y, body.w, 20.0f * s};
     y += L.group_hdr.h + 6.0f * s;
@@ -1310,8 +1319,7 @@ fari_settings_speech_layout fari_layout_settings_speech(const fari_skin *skin, f
     L.kokoro_row = (fari_rect){body.x, y, body.w, sheet ? 56.0f * s : 52.0f * s};
     if (cat != NULL && fari_setting_bool_can_reset(&cat->settings.speech_local_fallback)) {
         float rsz = 20.0f * s;
-        float rx = sheet ? (L.kokoro_row.x + L.kokoro_row.w - 46.0f * s - 14.0f * s - rsz)
-                         : (L.kokoro_row.x + L.kokoro_row.w - rsz);
+        float rx = settings_switch_reset_x(skin, m, L.kokoro_row, rsz, s);
         L.kokoro_reset = (fari_rect){rx, L.kokoro_row.y + (L.kokoro_row.h - rsz) * 0.5f, rsz, rsz};
     }
 
@@ -1342,7 +1350,7 @@ fari_settings_privacy_layout fari_layout_settings_privacy(const fari_skin *skin,
     skin = skin_or_default(skin);
     fari_skin_metrics m = metrics_for(skin, s);
     fari_settings_privacy_layout L = {0};
-    bool sheet = (m.header == FARI_HEADER_SHEET);
+    bool sheet = settings_uses_sheet_header(skin);
     float row_h = sheet ? 40.0f * s : 34.0f * s;
     float gap = sheet ? 6.0f * s : 8.0f * s;
     float y = body.y + 4.0f * s;
@@ -1350,16 +1358,14 @@ fari_settings_privacy_layout fari_layout_settings_privacy(const fari_skin *skin,
 
     L.zdr_row = (fari_rect){body.x, y, body.w, row_h};
     if (cat != NULL && fari_setting_bool_can_reset(&cat->settings.routing_zdr)) {
-        float rx = sheet ? (L.zdr_row.x + L.zdr_row.w - 46.0f * s - 14.0f * s - rsz)
-                         : (L.zdr_row.x + L.zdr_row.w - rsz);
+        float rx = settings_switch_reset_x(skin, m, L.zdr_row, rsz, s);
         L.zdr_reset = (fari_rect){rx, L.zdr_row.y + (row_h - rsz) * 0.5f, rsz, rsz};
     }
     y += row_h + gap;
 
     L.training_row = (fari_rect){body.x, y, body.w, row_h};
     if (cat != NULL && fari_setting_bool_can_reset(&cat->settings.routing_training)) {
-        float rx = sheet ? (L.training_row.x + L.training_row.w - 46.0f * s - 14.0f * s - rsz)
-                         : (L.training_row.x + L.training_row.w - rsz);
+        float rx = settings_switch_reset_x(skin, m, L.training_row, rsz, s);
         L.training_reset = (fari_rect){rx, L.training_row.y + (row_h - rsz) * 0.5f, rsz, rsz};
     }
     y += row_h + gap + 4.0f * s;
