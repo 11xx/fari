@@ -1577,6 +1577,198 @@ def _script_count_for_reading(root: Path, reading_id: str) -> int:
     return len(scripts) if isinstance(scripts, list) else 0
 
 
+_VOICE_SHORT_NAMES: dict[str, str] = {
+    "local:kokoro": "Kokoro",
+    "openrouter:kokoro-82m": "Kokoro",
+    "openrouter:gemini-3.8-flash-lite-tts": "Gemini Flash Lite",
+    "openrouter:gemini-3.8-flash-tts": "Gemini Flash",
+    "gemini:gemini-3.8-flash-lite-tts": "Gemini Flash Lite",
+    "gemini:gemini-3.8-flash-tts": "Gemini Flash",
+    "openai:gpt-4o-mini-tts": "OpenAI",
+    "openrouter:qwen3-tts": "Qwen3",
+    "openrouter:eleven-v4-turbo": "Eleven v4 Turbo",
+    "openrouter:eleven-v4": "Eleven v4",
+    "elevenlabs:eleven-v4-turbo": "Eleven v4 Turbo",
+    "elevenlabs:eleven-v4": "Eleven v4",
+}
+
+_DEFAULT_SAMPLE_RATE = 24000
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
+def _voice_display_name(route: str, manifest: Mapping[str, Any] | None = None) -> str:
+    """Return the short display name for a take's route family, matching overlay labels."""
+    resolved = str(route or "").strip()
+    synth_meta = manifest.get("synthesizer") if isinstance(manifest, Mapping) else None
+    if not resolved and isinstance(synth_meta, Mapping):
+        resolved = str(synth_meta.get("route") or "").strip()
+    if not resolved and isinstance(manifest, Mapping):
+        settings = manifest.get("settings")
+        if isinstance(settings, Mapping):
+            speech = settings.get("speech")
+            if isinstance(speech, Mapping):
+                resolved = str(speech.get("route") or "").strip()
+
+    low = resolved.lower()
+    if low in _VOICE_SHORT_NAMES:
+        return _VOICE_SHORT_NAMES[low]
+
+    if not low or low in {"unknown", "replay"}:
+        if isinstance(synth_meta, Mapping):
+            hint = " ".join(
+                str(synth_meta.get(k) or "")
+                for k in ("engine", "provider", "model")
+            ).lower()
+            if "kokoro" in hint:
+                return "Kokoro"
+            if "gemini" in hint:
+                if "flash-lite" in hint or "flash lite" in hint:
+                    return "Gemini Flash Lite"
+                if "flash" in hint:
+                    return "Gemini Flash"
+                return "Gemini"
+            if "openai" in hint or "gpt-4o" in hint:
+                return "OpenAI"
+            if "qwen3" in hint:
+                return "Qwen3"
+            if "eleven" in hint:
+                return "ElevenLabs"
+        return ""
+
+    provider, tail = low.split(":", 1) if ":" in low else ("", low)
+    if "kokoro" in tail or provider == "local":
+        return "Kokoro" if "kokoro" in tail else tail.capitalize()
+    if provider == "openai" or "gpt-4o" in tail:
+        return "OpenAI"
+    if "gemini" in tail or provider == "gemini":
+        if "flash-lite" in tail:
+            return "Gemini Flash Lite"
+        if "flash" in tail:
+            return "Gemini Flash"
+        return "Gemini"
+    if "qwen3" in tail:
+        return "Qwen3"
+
+    parts = [p for p in tail.replace("_", "-").split("-") if p]
+    formatted: list[str] = []
+    for part in parts:
+        if part in {"tts", "gpt"}:
+            formatted.append(part.upper())
+        elif part.startswith("v") and len(part) > 1 and part[1].isdigit():
+            formatted.append(part)
+        elif any(ch.isdigit() for ch in part):
+            formatted.append(part.upper() if part.endswith(("m", "b")) else part)
+        else:
+            formatted.append(part.capitalize())
+    label = " ".join(formatted)
+    if len(label) > 4 and label.endswith(" TTS"):
+        label = label[:-4]
+    return label or resolved
+
+
+def _read_take_manifest(take_dir: Path) -> dict[str, Any] | None:
+    try:
+        doc = json.loads((take_dir / "take.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _take_dir_has_audio(take_dir: Path, manifest: Mapping[str, Any] | None = None) -> bool:
+    if isinstance(manifest, Mapping):
+        artifacts = manifest.get("artifacts")
+        if isinstance(artifacts, Mapping):
+            filename = artifacts.get("audio")
+            if isinstance(filename, str) and filename and (take_dir / filename).is_file():
+                return True
+    for fallback in ("audio.opus", "audio.wav"):
+        if (take_dir / fallback).is_file():
+            return True
+    return False
+
+
+def _reading_has_audio(
+    root: Path,
+    reading_id: str,
+    latest_take_id: str | None,
+    latest_manifest: Mapping[str, Any] | None,
+) -> bool:
+    takes_dir = root / "readings" / reading_id / "takes"
+    if latest_take_id:
+        if _take_dir_has_audio(takes_dir / latest_take_id, latest_manifest):
+            return True
+    if not takes_dir.is_dir():
+        return False
+    try:
+        entries = list(takes_dir.iterdir())
+    except OSError:
+        return False
+    for tpath in entries:
+        if tpath.name == latest_take_id or not tpath.is_dir():
+            continue
+        doc = _read_take_manifest(tpath)
+        if _take_dir_has_audio(tpath, doc):
+            return True
+    return False
+
+
+def _timeline_audio_seconds(take_dir: Path, manifest: Mapping[str, Any] | None) -> float | None:
+    timeline_path = take_dir / "timeline.jsonl"
+    if not timeline_path.is_file():
+        return None
+    last_end_sample: int | None = None
+    entry_rate: int | None = None
+    try:
+        with timeline_path.open(encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    item = json.loads(stripped)
+                except ValueError:
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                end_sample = _positive_int(item.get("end_sample"))
+                if end_sample is not None:
+                    last_end_sample = end_sample
+                    rate = _positive_int(item.get("sample_rate"))
+                    if rate is not None:
+                        entry_rate = rate
+    except OSError:
+        return None
+    if last_end_sample is None:
+        return None
+
+    sample_rate = entry_rate
+    if sample_rate is None and isinstance(manifest, Mapping):
+        synth_meta = manifest.get("synthesizer")
+        if isinstance(synth_meta, Mapping):
+            sample_rate = _positive_int(synth_meta.get("sample_rate"))
+        if sample_rate is None:
+            audio_meta = manifest.get("audio")
+            if isinstance(audio_meta, Mapping):
+                sample_rate = _positive_int(audio_meta.get("sample_rate"))
+    if sample_rate is None:
+        sample_rate = _DEFAULT_SAMPLE_RATE
+    return round(last_end_sample / sample_rate, 3)
+
+
+def _cast_speaker_count(manifest: Mapping[str, Any] | None) -> int:
+    if not isinstance(manifest, Mapping):
+        return 1
+    raw_cast = manifest.get("cast")
+    if isinstance(raw_cast, Mapping) and len(raw_cast) >= 1:
+        return len(raw_cast)
+    return 1
+
+
 def list_readings(
     root: Path,
     *,
@@ -1624,6 +1816,16 @@ def list_readings(
         reading_id = str(row["id"])
         latest_take_id = str(row["latest_take_id"]) if row["latest_take_id"] else None
         state = _live_state_for_take(root, reading_id, latest_take_id, row["latest_phase"])
+        latest_dir = (
+            root / "readings" / reading_id / "takes" / latest_take_id
+            if latest_take_id
+            else None
+        )
+        latest_manifest = _read_take_manifest(latest_dir) if latest_dir is not None else None
+        audio_seconds = row["latest_audio_seconds"]
+        if audio_seconds is None and latest_dir is not None:
+            audio_seconds = _timeline_audio_seconds(latest_dir, latest_manifest)
+        route_str = str(row["latest_route"] or "")
         results.append(
             {
                 "id": reading_id,
@@ -1634,8 +1836,11 @@ def list_readings(
                 "script_count": _script_count_for_reading(root, reading_id),
                 "latest_take_id": latest_take_id,
                 "state": state,
-                "audio_seconds": row["latest_audio_seconds"],
-                "route": str(row["latest_route"] or ""),
+                "has_audio": _reading_has_audio(root, reading_id, latest_take_id, latest_manifest),
+                "voice": _voice_display_name(route_str, latest_manifest),
+                "speakers": _cast_speaker_count(latest_manifest),
+                "audio_seconds": audio_seconds,
+                "route": route_str,
                 "caller": str(row["caller"]) if row["caller"] else None,
                 "tags": _decode_tags(row["tags_json"]),
                 "path": str(root / "readings" / reading_id),

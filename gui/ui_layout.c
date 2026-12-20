@@ -12,6 +12,7 @@
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static uint32_t u32_min(uint32_t a, uint32_t b) {
@@ -457,7 +458,94 @@ static float prep_chip_width(const fari_skin *skin, float s) {
     }
 }
 
-fari_compose_layout fari_layout_compose(const fari_skin *skin, float s, float width, float height, bool has_audio) {
+typedef struct recent_metrics {
+    float top_gap;
+    float collapsed_h;
+    float hdr_h;
+    float row_h;
+    float row_gap;
+    float box_pad_top;
+    float box_pad_bot;
+    float box_pad_x;
+} recent_metrics;
+
+static recent_metrics recent_metrics_for(const fari_skin *skin, float s) {
+    skin = skin_or_default(skin);
+    bool liquid = (skin->metrics.header == FARI_HEADER_SHEET);
+    bool glass = (skin->metrics.player == FARI_PLAYER_GLASS);
+    bool console = (skin->metrics.header == FARI_HEADER_PROMPT);
+    bool reader = (skin->metrics.player == FARI_PLAYER_READER);
+    if (liquid) {
+        return (recent_metrics){
+            .top_gap = 8.0f * s,
+            .collapsed_h = 32.0f * s,
+            .hdr_h = 28.0f * s,
+            .row_h = 44.0f * s,
+            .row_gap = 2.0f * s,
+            .box_pad_top = 2.0f * s,
+            .box_pad_bot = 4.0f * s,
+            .box_pad_x = 4.0f * s,
+        };
+    }
+    if (glass) {
+        return (recent_metrics){
+            .top_gap = 10.0f * s,
+            .collapsed_h = 32.0f * s,
+            .hdr_h = 26.0f * s,
+            .row_h = 44.0f * s,
+            .row_gap = 2.0f * s,
+            .box_pad_top = 3.0f * s,
+            .box_pad_bot = 4.0f * s,
+            .box_pad_x = 4.0f * s,
+        };
+    }
+    if (console) {
+        return (recent_metrics){
+            .top_gap = 10.0f * s,
+            .collapsed_h = 24.0f * s,
+            .hdr_h = 22.0f * s,
+            .row_h = 38.0f * s,
+            .row_gap = 0.0f,
+            .box_pad_top = 4.0f * s,
+            .box_pad_bot = 0.0f,
+            .box_pad_x = 0.0f,
+        };
+    }
+    if (reader) {
+        return (recent_metrics){
+            .top_gap = 12.0f * s,
+            .collapsed_h = 30.0f * s,
+            .hdr_h = 28.0f * s,
+            .row_h = 44.0f * s,
+            .row_gap = 0.0f,
+            .box_pad_top = 4.0f * s,
+            .box_pad_bot = 0.0f,
+            .box_pad_x = 0.0f,
+        };
+    }
+    /* Studio */
+    return (recent_metrics){
+        .top_gap = 11.0f * s,
+        .collapsed_h = 28.0f * s,
+        .hdr_h = 26.0f * s,
+        .row_h = 42.0f * s,
+        .row_gap = 0.0f,
+        .box_pad_top = 4.0f * s,
+        .box_pad_bot = 0.0f,
+        .box_pad_x = 0.0f,
+    };
+}
+
+static float recent_expanded_box_h(const recent_metrics *rm, size_t rows) {
+    if (rows == 0U) {
+        return 0.0f;
+    }
+    return rm->box_pad_top + rm->hdr_h + (float)rows * rm->row_h +
+           ((rows > 1U) ? (float)(rows - 1U) * rm->row_gap : 0.0f) + rm->box_pad_bot;
+}
+
+fari_compose_layout fari_layout_compose_recent(const fari_skin *skin, float s, float width, float height,
+                                               bool has_audio, size_t recent_count, bool recent_expanded) {
     skin = skin_or_default(skin);
     fari_skin_metrics m = metrics_for(skin, s);
     fari_compose_layout L = {0};
@@ -494,9 +582,62 @@ fari_compose_layout fari_layout_compose(const fari_skin *skin, float s, float wi
         L.title = (fari_rect){m.pad_x, m.pad_top, fmaxf(20.0f, left_edge - m.pad_x - gap), bh};
     }
 
-    float btn_y = height - m.pad_bottom - m.btn_h;
-    float chips_y = btn_y - m.row_gap - m.chip_h;
     float text_y = m.pad_top + m.header_h + m.header_gap;
+    float recent_total_h = 0.0f;
+    size_t want = (recent_count > (size_t)FARI_MAX_RECENT_READINGS) ? (size_t)FARI_MAX_RECENT_READINGS : recent_count;
+    if (want > 0U) {
+        recent_metrics rm = recent_metrics_for(skin, s);
+        float default_lh = skin->type.editor.size * s * 1.25f;
+        float field_pad_v = (m.field == FARI_FIELD_RULE) ? (m.field_pad_y + 12.0f * s) : (2.0f * m.field_pad_y);
+        float comf_text_h = fmaxf(36.0f * s, field_pad_v + 2.0f * default_lh);
+        float fixed_above_comf = text_y + comf_text_h + m.field_gap + m.chip_h + m.row_gap + m.btn_h + m.pad_bottom;
+        float fixed_above_min = text_y + 36.0f * s + m.field_gap + m.chip_h + m.row_gap + m.btn_h + m.pad_bottom;
+        float avail_comf = height - fixed_above_comf;
+        float avail_min = height - fixed_above_min;
+
+        if (recent_expanded) {
+            size_t shown = 0U;
+            for (size_t k = want; k >= 1U; --k) {
+                float need = rm.top_gap + recent_expanded_box_h(&rm, k);
+                if (need <= avail_comf + 0.5f) {
+                    shown = k;
+                    break;
+                }
+            }
+            if (shown == 0U) {
+                for (size_t k = want; k >= 1U; --k) {
+                    float need = rm.top_gap + recent_expanded_box_h(&rm, k);
+                    if (need <= avail_min + 0.5f) {
+                        shown = k;
+                        break;
+                    }
+                }
+            }
+            if (shown > 0U) {
+                float box_h = recent_expanded_box_h(&rm, shown);
+                recent_total_h = rm.top_gap + box_h;
+                L.recent_visible = true;
+                L.recent_expanded = true;
+                L.recent_shown = shown;
+            } else if (rm.top_gap + rm.collapsed_h <= avail_min + 0.5f) {
+                recent_total_h = rm.top_gap + rm.collapsed_h;
+                L.recent_visible = true;
+                L.recent_expanded = false;
+                L.recent_shown = 0U;
+            }
+        } else {
+            float need = rm.top_gap + rm.collapsed_h;
+            if (need <= avail_min + 0.5f) {
+                recent_total_h = need;
+                L.recent_visible = true;
+                L.recent_expanded = false;
+                L.recent_shown = 0U;
+            }
+        }
+    }
+
+    float btn_y = height - m.pad_bottom - recent_total_h - m.btn_h;
+    float chips_y = btn_y - m.row_gap - m.chip_h;
     float text_h = fmaxf(36.0f * s, chips_y - m.field_gap - text_y);
     L.text_area = (fari_rect){m.pad_x, text_y, inner_w, text_h};
     if (m.field == FARI_FIELD_RULE) {
@@ -529,7 +670,30 @@ fari_compose_layout fari_layout_compose(const fari_skin *skin, float s, float wi
     L.btn_region = (fari_rect){m.pad_x + speak_w + gap, btn_y, unit, m.btn_h};
     L.btn_scroll = (fari_rect){m.pad_x + speak_w + unit + 2.0f * gap, btn_y,
                                fmaxf(24.0f, inner_w - speak_w - unit - 2.0f * gap), m.btn_h};
+
+    if (L.recent_visible) {
+        recent_metrics rm = recent_metrics_for(skin, s);
+        float ry0 = btn_y + m.btn_h + rm.top_gap;
+        if (L.recent_expanded && L.recent_shown > 0U) {
+            float box_h = recent_expanded_box_h(&rm, L.recent_shown);
+            L.recent_box = (fari_rect){m.pad_x, ry0, inner_w, box_h};
+            float rx = L.recent_box.x + rm.box_pad_x;
+            float rw = fmaxf(40.0f, inner_w - 2.0f * rm.box_pad_x);
+            L.recent_toggle = (fari_rect){rx, L.recent_box.y + rm.box_pad_top, rw, rm.hdr_h};
+            for (size_t i = 0U; i < L.recent_shown; ++i) {
+                float y = L.recent_toggle.y + rm.hdr_h + (float)i * (rm.row_h + rm.row_gap);
+                L.recent_rows[i] = (fari_rect){rx, y, rw, rm.row_h};
+            }
+        } else {
+            L.recent_box = (fari_rect){m.pad_x, ry0, inner_w, rm.collapsed_h};
+            L.recent_toggle = L.recent_box;
+        }
+    }
     return L;
+}
+
+fari_compose_layout fari_layout_compose(const fari_skin *skin, float s, float width, float height, bool has_audio) {
+    return fari_layout_compose_recent(skin, s, width, height, has_audio, 0U, false);
 }
 
 /* --- Model picker --- */
@@ -1937,23 +2101,41 @@ static fari_hit_result hit_playback(const fari_hit_ctx *c, float px, float py) {
     return hit(FARI_HIT_DRAG, -1);
 }
 
-uint32_t fari_compose_auto_height(const fari_skin *skin, float s, float content_h_logical, float line_h_logical,
-                                  uint32_t manual_floor_h, uint32_t output_h) {
+uint32_t fari_compose_auto_height_recent(const fari_skin *skin, float s, float content_h_logical,
+                                         float line_h_logical, uint32_t manual_floor_h, uint32_t output_h,
+                                         size_t recent_count, bool recent_expanded) {
     skin = skin_or_default(skin);
     fari_skin_metrics m = metrics_for(skin, s);
-    float lh = (line_h_logical > 4.0f) ? line_h_logical : (skin->type.editor.size * s * 1.35f);
+    float floor_lh = skin->type.editor.size * s * 1.25f;
+    float lh = (line_h_logical > 4.0f) ? fmaxf(line_h_logical, floor_lh) : (skin->type.editor.size * s * 1.35f);
     float least = 2.0f * lh;
     float most = 7.0f * lh;
     float inner_h = f_clamp(content_h_logical, least, most);
     float field_pad_v = (m.field == FARI_FIELD_RULE) ? (m.field_pad_y + 12.0f * s) : (2.0f * m.field_pad_y);
     float chrome = m.pad_top + m.header_h + m.header_gap + m.field_gap + m.chip_h + m.row_gap + m.btn_h +
                    m.pad_bottom + field_pad_v;
-    uint32_t target_h = (uint32_t)lroundf(chrome + inner_h);
+    float recent_h = 0.0f;
+    size_t want = (recent_count > (size_t)FARI_MAX_RECENT_READINGS) ? (size_t)FARI_MAX_RECENT_READINGS : recent_count;
+    if (want > 0U) {
+        recent_metrics rm = recent_metrics_for(skin, s);
+        if (recent_expanded) {
+            recent_h = rm.top_gap + recent_expanded_box_h(&rm, want);
+        } else {
+            recent_h = rm.top_gap + rm.collapsed_h;
+        }
+    }
+    uint32_t target_h = (uint32_t)lroundf(chrome + inner_h + recent_h);
     if (manual_floor_h > target_h) {
         target_h = manual_floor_h;
     }
     fari_size_bounds b = fari_mode_bounds(FARI_MODE_COMPOSE, FARI_DEFAULT_OUTPUT_W, output_h);
     return u32_clamp(target_h, b.min_h, b.max_h);
+}
+
+uint32_t fari_compose_auto_height(const fari_skin *skin, float s, float content_h_logical, float line_h_logical,
+                                  uint32_t manual_floor_h, uint32_t output_h) {
+    return fari_compose_auto_height_recent(skin, s, content_h_logical, line_h_logical, manual_floor_h, output_h, 0U,
+                                           false);
 }
 
 bool fari_drag_exceeds_threshold(double x0, double y0, double x1, double y1) {
@@ -2034,7 +2216,8 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
     }
 
     if (c->mode == FARI_MODE_COMPOSE) {
-        fari_compose_layout L = fari_layout_compose(c->skin, c->scale, width, height, c->has_audio);
+        fari_compose_layout L = fari_layout_compose_recent(c->skin, c->scale, width, height, c->has_audio,
+                                                           c->recent_count, c->recent_expanded);
         if (fari_rect_contains(L.text_area, px, py)) {
             return hit(FARI_HIT_TEXT_AREA, -1);
         }
@@ -2069,6 +2252,18 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
         }
         if (fari_rect_contains(L.prep_toggle, px, py)) {
             return hit(FARI_HIT_PREP_TOGGLE, -1);
+        }
+        if (L.recent_visible) {
+            if (fari_rect_contains(L.recent_toggle, px, py)) {
+                return hit(FARI_HIT_RECENT_TOGGLE, -1);
+            }
+            if (L.recent_expanded) {
+                for (size_t i = 0U; i < L.recent_shown; ++i) {
+                    if (fari_rect_contains(L.recent_rows[i], px, py)) {
+                        return hit(FARI_HIT_RECENT_ROW, (int32_t)i);
+                    }
+                }
+            }
         }
         if (fari_rect_contains(L.btn_customize, px, py)) {
             return hit(FARI_HIT_BTN_CUSTOMIZE, -1);
@@ -4550,6 +4745,304 @@ bool fari_clear_arm_is_armed(const fari_clear_arm_state *st, fari_clear_target t
     return now_ms >= st->armed_at_ms && (now_ms - st->armed_at_ms) < (uint64_t)FARI_CLEAR_ARM_TIMEOUT_MS;
 }
 
+/* --- Recent readings: JSON parser, formatting, and focus movement --- */
+
+bool fari_recent_parse_json(const char *json, fari_recent_list *out, char *err_buf, size_t err_cap) {
+    if (err_buf != NULL && err_cap > 0U) {
+        err_buf[0] = '\0';
+    }
+    if (json == NULL || out == NULL) {
+        return false;
+    }
+    *out = (fari_recent_list){0};
+
+    const char *start = skip_ws(json);
+    const char *arr = NULL;
+    const char *arr_end = NULL;
+    if (*start == '{') {
+        const char *end = find_matching_brace(start);
+        if (end == NULL) {
+            return false;
+        }
+        bool ok_val = false;
+        if (!extract_direct_bool(start, end, "ok", &ok_val)) {
+            return false;
+        }
+        if (!ok_val) {
+            const char *err_obj = find_obj_field(start, end, "error");
+            if (err_obj != NULL && *err_obj == '{') {
+                const char *err_end = find_matching_brace(err_obj);
+                if (err_end != NULL && err_end <= end && err_buf != NULL && err_cap > 0U) {
+                    (void)extract_direct_string(err_obj, err_end, "message", err_buf, err_cap);
+                }
+            }
+            return false;
+        }
+        arr = find_obj_field(start, end, "result");
+        if (arr == NULL || *arr != '[') {
+            return false;
+        }
+        arr_end = find_matching_bracket(arr);
+        if (arr_end == NULL || arr_end > end) {
+            return false;
+        }
+    } else if (*start == '[') {
+        arr = start;
+        arr_end = find_matching_bracket(arr);
+        if (arr_end == NULL) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    const char *p = arr + 1;
+    while (p < arr_end && out->count < (size_t)FARI_MAX_RECENT_READINGS) {
+        p = skip_ws(p);
+        if (p >= arr_end || *p == ']') {
+            break;
+        }
+        if (*p == ',') {
+            ++p;
+            continue;
+        }
+        if (*p != '{') {
+            return false;
+        }
+        const char *oe = find_matching_brace(p);
+        if (oe == NULL || oe > arr_end) {
+            return false;
+        }
+        fari_recent_reading item = {0};
+        item.speakers = 1;
+        snprintf(item.kind, sizeof item.kind, "speak");
+        if (extract_direct_string(p, oe, "id", item.id, sizeof item.id) && item.id[0] != '\0') {
+            (void)extract_direct_string(p, oe, "title", item.title, sizeof item.title);
+            char kind_tmp[24] = "";
+            if (extract_direct_string(p, oe, "kind", kind_tmp, sizeof kind_tmp) && kind_tmp[0] != '\0') {
+                snprintf(item.kind, sizeof item.kind, "%s", kind_tmp);
+            }
+            (void)extract_direct_string(p, oe, "created_at", item.created_at, sizeof item.created_at);
+            (void)extract_direct_string(p, oe, "voice", item.voice, sizeof item.voice);
+            double spk = 0.0;
+            if (extract_direct_double(p, oe, "speakers", &spk) && isfinite(spk) && spk >= 1.0) {
+                item.speakers = (spk > 99.0) ? 99 : (int32_t)llround(spk);
+            }
+            bool ha = false;
+            if (extract_direct_bool(p, oe, "has_audio", &ha)) {
+                item.has_audio = ha;
+            }
+            double secs = 0.0;
+            if (extract_direct_double(p, oe, "audio_seconds", &secs) && isfinite(secs) && secs >= 0.0) {
+                item.has_duration = true;
+                item.audio_seconds = secs;
+            }
+            out->items[out->count++] = item;
+        }
+        p = oe + 1;
+    }
+    return true;
+}
+
+void fari_recent_format_duration(bool has_duration, double audio_seconds, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return;
+    }
+    out[0] = '\0';
+    if (!has_duration || !isfinite(audio_seconds) || audio_seconds < 0.0) {
+        return;
+    }
+    long long total = llround(audio_seconds);
+    if (total < 0) {
+        total = 0;
+    }
+    long long hours = total / 3600;
+    long long mins = (total % 3600) / 60;
+    long long secs = total % 60;
+    if (hours > 0) {
+        snprintf(out, cap, "%lld:%02lld:%02lld", hours, mins, secs);
+    } else {
+        snprintf(out, cap, "%lld:%02lld", mins, secs);
+    }
+}
+
+/* Civil calendar day index (days since 1970-01-01) from proleptic Gregorian Y-M-D. */
+static int64_t civil_days(int64_t y, unsigned m, unsigned d) {
+    y -= (m <= 2U) ? 1 : 0;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153U * (m + (m > 2U ? (unsigned)-3 : 9U)) + 2U) / 5U + d - 1U;
+    unsigned doe = yoe * 365U + yoe / 4U - yoe / 100U + doy;
+    return era * 146097 + (int64_t)doe - 719468;
+}
+
+static bool parse_2digits(const char *s, int *out) {
+    if (!isdigit((unsigned char)s[0]) || !isdigit((unsigned char)s[1])) {
+        return false;
+    }
+    *out = (s[0] - '0') * 10 + (s[1] - '0');
+    return true;
+}
+
+static bool parse_iso8601_epoch(const char *s, int64_t *out_epoch) {
+    if (s == NULL || strlen(s) < 19U) {
+        return false;
+    }
+    int y_hi = 0;
+    int y_lo = 0;
+    int mo = 0;
+    int da = 0;
+    int ho = 0;
+    int mi = 0;
+    int se = 0;
+    if (!parse_2digits(s, &y_hi) || !parse_2digits(s + 2, &y_lo) || s[4] != '-' || !parse_2digits(s + 5, &mo) ||
+        s[7] != '-' || !parse_2digits(s + 8, &da) || (s[10] != 'T' && s[10] != 't' && s[10] != ' ') ||
+        !parse_2digits(s + 11, &ho) || s[13] != ':' || !parse_2digits(s + 14, &mi) || s[16] != ':' ||
+        !parse_2digits(s + 17, &se)) {
+        return false;
+    }
+    if (mo < 1 || mo > 12 || da < 1 || da > 31 || ho < 0 || ho > 23 || mi < 0 || mi > 59 || se < 0 || se > 60) {
+        return false;
+    }
+    const char *p = s + 19;
+    if (*p == '.') {
+        ++p;
+        while (isdigit((unsigned char)*p)) {
+            ++p;
+        }
+    }
+    int64_t tz_offset = 0;
+    if (*p == 'Z' || *p == 'z' || *p == '\0') {
+        tz_offset = 0;
+    } else if (*p == '+' || *p == '-') {
+        int sign = (*p == '+') ? 1 : -1;
+        ++p;
+        int tzh = 0;
+        int tzm = 0;
+        if (!parse_2digits(p, &tzh)) {
+            return false;
+        }
+        p += 2;
+        if (*p == ':') {
+            ++p;
+        }
+        if (*p != '\0') {
+            if (!parse_2digits(p, &tzm)) {
+                return false;
+            }
+        }
+        tz_offset = (int64_t)sign * ((int64_t)tzh * 3600 + (int64_t)tzm * 60);
+    } else {
+        return false;
+    }
+    int64_t year = (int64_t)(y_hi * 100 + y_lo);
+    int64_t days = civil_days(year, (unsigned)mo, (unsigned)da);
+    *out_epoch = days * 86400 + (int64_t)ho * 3600 + (int64_t)mi * 60 + (int64_t)se - tz_offset;
+    return true;
+}
+
+static void append_meta_part(char *out, size_t cap, size_t *io_len, const char *part) {
+    if (part == NULL || part[0] == '\0' || *io_len + 1U >= cap) {
+        return;
+    }
+    if (*io_len > 0U) {
+        int n = snprintf(out + *io_len, cap - *io_len, ", ");
+        if (n > 0) {
+            size_t adv = (size_t)n;
+            *io_len += (adv < cap - *io_len) ? adv : (cap - *io_len - 1U);
+        }
+    }
+    int n = snprintf(out + *io_len, cap - *io_len, "%s", part);
+    if (n > 0) {
+        size_t adv = (size_t)n;
+        *io_len += (adv < cap - *io_len) ? adv : (cap - *io_len - 1U);
+    }
+}
+
+void fari_recent_format_meta(const fari_recent_reading *item, int64_t now_epoch, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return;
+    }
+    out[0] = '\0';
+    if (item == NULL) {
+        return;
+    }
+    size_t len = 0U;
+
+    int64_t item_epoch = 0;
+    if (parse_iso8601_epoch(item->created_at, &item_epoch)) {
+        time_t t_item = (time_t)item_epoch;
+        time_t t_now = (time_t)now_epoch;
+        struct tm tm_item = {0};
+        struct tm tm_now = {0};
+        if (localtime_r(&t_item, &tm_item) != NULL && localtime_r(&t_now, &tm_now) != NULL) {
+            int64_t d_item = civil_days((int64_t)tm_item.tm_year + 1900, (unsigned)(tm_item.tm_mon + 1),
+                                        (unsigned)tm_item.tm_mday);
+            int64_t d_now =
+                civil_days((int64_t)tm_now.tm_year + 1900, (unsigned)(tm_now.tm_mon + 1), (unsigned)tm_now.tm_mday);
+            int64_t diff = d_now - d_item;
+            char when[32] = "";
+            if (diff == 0) {
+                snprintf(when, sizeof when, "Today %02d:%02d", tm_item.tm_hour, tm_item.tm_min);
+            } else if (diff == 1) {
+                snprintf(when, sizeof when, "Yesterday %02d:%02d", tm_item.tm_hour, tm_item.tm_min);
+            } else {
+                static const char *const MONTHS[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                                       "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+                int m_idx = (tm_item.tm_mon >= 0 && tm_item.tm_mon < 12) ? tm_item.tm_mon : 0;
+                snprintf(when, sizeof when, "%s %d", MONTHS[m_idx], tm_item.tm_mday);
+            }
+            append_meta_part(out, cap, &len, when);
+        }
+    }
+
+    bool is_region = (strcmp(item->kind, "region") == 0);
+    if (!item->has_audio) {
+        if (is_region) {
+            append_meta_part(out, cap, &len, "screen capture");
+        }
+        append_meta_part(out, cap, &len, "text only");
+        return;
+    }
+
+    if (item->voice[0] != '\0') {
+        append_meta_part(out, cap, &len, item->voice);
+    }
+    if (item->speakers > 1) {
+        char spk_buf[32];
+        snprintf(spk_buf, sizeof spk_buf, "%d voices", (int)item->speakers);
+        append_meta_part(out, cap, &len, spk_buf);
+    } else if (is_region) {
+        append_meta_part(out, cap, &len, "screen capture");
+    }
+}
+
+int32_t fari_recent_focus_move(int32_t current_focus, size_t shown_count, int dir) {
+    if (shown_count == 0U) {
+        return -1;
+    }
+    int32_t max_idx = (int32_t)shown_count - 1;
+    if (current_focus > max_idx) {
+        current_focus = max_idx;
+    }
+    if (current_focus < -1) {
+        current_focus = -1;
+    }
+    if (dir > 0) {
+        if (current_focus < 0) {
+            return 0;
+        }
+        return (current_focus < max_idx) ? (current_focus + 1) : max_idx;
+    }
+    if (dir < 0) {
+        if (current_focus <= 0) {
+            return -1;
+        }
+        return current_focus - 1;
+    }
+    return current_focus;
+}
+
 static size_t parse_json_str_array(const char *obj, const char *obj_end, const char *field, char *dst_base,
                                    size_t max_items, size_t item_cap) {
     const char *arr = find_obj_field(obj, obj_end, field);
@@ -5782,6 +6275,10 @@ void fari_ui_state_load(fari_ui_state_store *store) {
     if (extract_obj_double(buf, top_end, "prune_audio_days_last", &prune_last) && prune_last >= 1.0) {
         store->prune_audio_days_last = fari_prune_days_clamp((int32_t)llround(prune_last));
     }
+    bool rec_exp = false;
+    if (extract_obj_bool(buf, top_end, "recent_expanded", &rec_exp)) {
+        store->recent_expanded = rec_exp;
+    }
 
     if (outputs == NULL) {
         free(buf);
@@ -5883,6 +6380,7 @@ bool fari_ui_state_save(const fari_ui_state_store *store) {
         fprintf(fp, "  \"prune_audio_days_last\": %d,\n",
                 (int)fari_prune_days_clamp(store->prune_audio_days_last));
     }
+    fprintf(fp, "  \"recent_expanded\": %s,\n", store->recent_expanded ? "true" : "false");
     fputs("  \"outputs\": [\n", fp);
     for (size_t i = 0U; i < store->count; ++i) {
         const fari_output_state *e = &store->entries[i];

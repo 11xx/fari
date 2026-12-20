@@ -1140,11 +1140,14 @@ static void test_live_supervised_job_failure_and_back_restore(void) {
     assert(strstr(resp, "\"compose_len\": 12") != NULL);
 
     /* Rewrite mock fari to crash silently without emitting any status event -> fallback Failed state. */
-    ff = fopen(fake_fari, "w");
+    char fake_tmp[256];
+    snprintf(fake_tmp, sizeof fake_tmp, "%s.tmp", fake_fari);
+    ff = fopen(fake_tmp, "w");
     assert(ff != NULL);
     fputs("#!/bin/sh\necho \"unexpected boom\" >&2\nexit 1\n", ff);
     fclose(ff);
-    assert(chmod(fake_fari, 0755) == 0);
+    assert(chmod(fake_tmp, 0755) == 0);
+    assert(rename(fake_tmp, fake_fari) == 0);
 
     assert(send_ipc(sock_path, "{\"verb\": \"speak\"}\n", resp, sizeof resp));
     bool saw_failed = false;
@@ -3859,9 +3862,12 @@ static void test_offscreen_run_notices_and_clear_on_new_run(void) {
     assert(strstr(resp, "\"ok\":true") != NULL);
 
     /* Rewrite fake fari without a notice; starting a new run clears the prior notice. */
-    ff = fopen(fake_fari, "w");
+    char fake_tmp2[256];
+    snprintf(fake_tmp2, sizeof fake_tmp2, "%s.tmp", fake_fari);
+    ff = fopen(fake_tmp2, "w");
     assert(ff != NULL);
     fputs("#!/bin/sh\n"
+          "if [ \"$1\" = \"readings\" ]; then exit 0; fi\n"
           "SFD=\"\"\n"
           "while [ $# -gt 0 ]; do\n"
           "  if [ \"$1\" = \"--status-fd\" ]; then SFD=\"$2\"; shift 2; continue; fi\n"
@@ -3873,7 +3879,8 @@ static void test_offscreen_run_notices_and_clear_on_new_run(void) {
           "sleep 5\n",
           ff);
     fclose(ff);
-    assert(chmod(fake_fari, 0755) == 0);
+    assert(chmod(fake_tmp2, 0755) == 0);
+    assert(rename(fake_tmp2, fake_fari) == 0);
 
     assert(send_ipc(sock2_path, "{\"verb\":\"speak\",\"text\":\"Second clean run\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"notice\": \"\"") != NULL);
@@ -5871,6 +5878,440 @@ static void test_settings_storage_helpers_layout_and_state_machine(void) {
     free(cat);
 }
 
+static void test_recent_readings_parsing_formatting_layout_and_persistence(void) {
+    /* 1. JSON parsing: envelope, error, empty list, missing optional fields, cap at 5. */
+    fari_recent_list list = {0};
+    char err[128] = "";
+    const char *env_json =
+        "{\"schema\":\"fari.result/1\",\"ok\":true,\"result\":["
+        "{\"id\":\"rdg_01\",\"title\":\"Harbour \\\"North\\\" bulletin\",\"kind\":\"speak\","
+        "\"created_at\":\"2026-12-20T00:56:00Z\",\"voice\":\"Gemini Flash\",\"speakers\":3,"
+        "\"has_audio\":true,\"audio_seconds\":339.0},"
+        "{\"id\":\"rdg_02\",\"title\":\"Tide notes\",\"kind\":\"speak\","
+        "\"created_at\":\"2026-12-19T19:22:00Z\",\"voice\":\"Kokoro\",\"speakers\":1,"
+        "\"has_audio\":true,\"audio_seconds\":1034.0},"
+        "{\"id\":\"rdg_03\",\"title\":\"Field checklist\",\"kind\":\"region\","
+        "\"created_at\":\"2026-12-19T01:06:00Z\",\"voice\":\"\",\"speakers\":1,"
+        "\"has_audio\":true,\"audio_seconds\":48.0},"
+        "{\"id\":\"rdg_04\",\"title\":\"Workshop summary\",\"kind\":\"speak\","
+        "\"created_at\":\"2026-12-15T12:00:00Z\",\"voice\":\"OpenAI\",\"speakers\":1,"
+        "\"has_audio\":false,\"audio_seconds\":null},"
+        "{\"id\":\"rdg_05\"},"
+        "{\"id\":\"rdg_06\",\"title\":\"Sixth should be capped\"}"
+        "]}";
+    assert(fari_recent_parse_json(env_json, &list, err, sizeof err));
+    assert(list.count == 5U);
+    assert(strcmp(list.items[0].id, "rdg_01") == 0);
+    assert(strcmp(list.items[0].title, "Harbour \"North\" bulletin") == 0);
+    assert(strcmp(list.items[0].voice, "Gemini Flash") == 0);
+    assert(list.items[0].speakers == 3);
+    assert(list.items[0].has_audio);
+    assert(list.items[0].has_duration && fabs(list.items[0].audio_seconds - 339.0) < 0.01);
+
+    assert(strcmp(list.items[2].kind, "region") == 0);
+    assert(list.items[2].voice[0] == '\0');
+    assert(list.items[2].has_audio);
+
+    assert(!list.items[3].has_audio);
+    assert(!list.items[3].has_duration);
+
+    /* Missing optional fields default cleanly. */
+    assert(strcmp(list.items[4].id, "rdg_05") == 0);
+    assert(list.items[4].title[0] == '\0');
+    assert(strcmp(list.items[4].kind, "speak") == 0);
+    assert(list.items[4].speakers == 1);
+    assert(!list.items[4].has_audio);
+    assert(!list.items[4].has_duration);
+
+    /* Empty list succeeds with count == 0. */
+    assert(fari_recent_parse_json("{\"schema\":\"fari.result/1\",\"ok\":true,\"result\":[]}", &list, err, sizeof err));
+    assert(list.count == 0U);
+
+    /* Error envelope fails and captures message. */
+    assert(!fari_recent_parse_json(
+        "{\"schema\":\"fari.result/1\",\"ok\":false,\"error\":{\"code\":\"io\",\"message\":\"index busy\"}}", &list,
+        err, sizeof err));
+    assert(strcmp(err, "index busy") == 0);
+    assert(!fari_recent_parse_json("not json", &list, err, sizeof err));
+
+    /* 2. Duration formatting: m:ss and h:mm:ss at an hour or more. */
+    char dbuf[32];
+    fari_recent_format_duration(false, 12.0, dbuf, sizeof dbuf);
+    assert(dbuf[0] == '\0');
+    fari_recent_format_duration(true, 0.0, dbuf, sizeof dbuf);
+    assert(strcmp(dbuf, "0:00") == 0);
+    fari_recent_format_duration(true, 48.0, dbuf, sizeof dbuf);
+    assert(strcmp(dbuf, "0:48") == 0);
+    fari_recent_format_duration(true, 59.6, dbuf, sizeof dbuf);
+    assert(strcmp(dbuf, "1:00") == 0);
+    fari_recent_format_duration(true, 339.0, dbuf, sizeof dbuf);
+    assert(strcmp(dbuf, "5:39") == 0);
+    fari_recent_format_duration(true, 1034.0, dbuf, sizeof dbuf);
+    assert(strcmp(dbuf, "17:14") == 0);
+    fari_recent_format_duration(true, 3600.0, dbuf, sizeof dbuf);
+    assert(strcmp(dbuf, "1:00:00") == 0);
+    fari_recent_format_duration(true, 3909.0, dbuf, sizeof dbuf);
+    assert(strcmp(dbuf, "1:05:09") == 0);
+
+    /* 3. Meta line formatting with a fixed clock in UTC. */
+    const char *prev_tz = getenv("TZ");
+    char saved_tz[128] = "";
+    bool had_tz = (prev_tz != NULL);
+    if (had_tz) {
+        snprintf(saved_tz, sizeof saved_tz, "%s", prev_tz);
+    }
+    setenv("TZ", "UTC", 1);
+    tzset();
+
+    /* Fixed clock: 2026-12-20T12:00:00Z */
+    const int64_t now_utc = 1797768000LL;
+    char mbuf[160];
+
+    fari_recent_reading r_multi = {
+        .id = "r1",
+        .kind = "speak",
+        .created_at = "2026-12-20T00:56:00Z",
+        .voice = "Gemini Flash",
+        .speakers = 3,
+        .has_audio = true,
+    };
+    fari_recent_format_meta(&r_multi, now_utc, mbuf, sizeof mbuf);
+    assert(strcmp(mbuf, "Today 00:56, Gemini Flash, 3 voices") == 0);
+
+    fari_recent_reading r_kokoro = {
+        .id = "r2",
+        .kind = "speak",
+        .created_at = "2026-12-19T19:22:00Z",
+        .voice = "Kokoro",
+        .speakers = 1,
+        .has_audio = true,
+    };
+    fari_recent_format_meta(&r_kokoro, now_utc, mbuf, sizeof mbuf);
+    assert(strcmp(mbuf, "Yesterday 19:22, Kokoro") == 0);
+
+    fari_recent_reading r_region = {
+        .id = "r3",
+        .kind = "region",
+        .created_at = "2026-12-19T01:06:00Z",
+        .voice = "",
+        .speakers = 1,
+        .has_audio = true,
+    };
+    fari_recent_format_meta(&r_region, now_utc, mbuf, sizeof mbuf);
+    assert(strcmp(mbuf, "Yesterday 01:06, screen capture") == 0);
+
+    fari_recent_reading r_region_voice = {
+        .id = "r3b",
+        .kind = "region",
+        .created_at = "2026-12-19T01:06:00Z",
+        .voice = "Kokoro",
+        .speakers = 1,
+        .has_audio = true,
+    };
+    fari_recent_format_meta(&r_region_voice, now_utc, mbuf, sizeof mbuf);
+    assert(strcmp(mbuf, "Yesterday 01:06, Kokoro, screen capture") == 0);
+
+    fari_recent_reading r_older_text = {
+        .id = "r4",
+        .kind = "speak",
+        .created_at = "2026-12-15T08:30:00Z",
+        .voice = "OpenAI",
+        .speakers = 1,
+        .has_audio = false,
+    };
+    fari_recent_format_meta(&r_older_text, now_utc, mbuf, sizeof mbuf);
+    assert(strcmp(mbuf, "Dec 15, text only") == 0);
+
+    fari_recent_reading r_nodate = {
+        .id = "r5",
+        .kind = "speak",
+        .created_at = "",
+        .voice = "OpenAI",
+        .speakers = 2,
+        .has_audio = true,
+    };
+    fari_recent_format_meta(&r_nodate, now_utc, mbuf, sizeof mbuf);
+    assert(strcmp(mbuf, "OpenAI, 2 voices") == 0);
+
+    if (had_tz) {
+        setenv("TZ", saved_tz, 1);
+    } else {
+        unsetenv("TZ");
+    }
+    tzset();
+
+    /* 4. Layout fit rule, row hit testing, and keyboard focus movement across all skins. */
+    for (uint32_t si = 0U; si < (uint32_t)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+        uint32_t h_none = fari_compose_auto_height_recent(sk, 1.0f, 0.0f, 0.0f, 0U, 1080U, 0U, false);
+        uint32_t h_coll = fari_compose_auto_height_recent(sk, 1.0f, 0.0f, 0.0f, 0U, 1080U, 5U, false);
+        uint32_t h_exp = fari_compose_auto_height_recent(sk, 1.0f, 0.0f, 0.0f, 0U, 1080U, 5U, true);
+        assert(h_coll > h_none);
+        assert(h_exp > h_coll);
+        assert(h_exp <= 540U);
+
+        /* At 1080p, all 5 expanded rows fit cleanly within the card without overlapping buttons. */
+        fari_compose_layout L5 = fari_layout_compose_recent(sk, 1.0f, 460.0f, (float)h_exp, false, 5U, true);
+        assert(L5.recent_visible && L5.recent_expanded && L5.recent_shown == 5U);
+        assert(L5.recent_box.y >= L5.btn_speak.y + L5.btn_speak.h + 4.0f);
+        assert(L5.recent_box.y + L5.recent_box.h <= (float)h_exp - sk->metrics.pad_bottom + 0.5f);
+
+        /* Collapsed hit test hits FARI_HIT_RECENT_TOGGLE. */
+        fari_compose_layout Lc = fari_layout_compose_recent(sk, 1.0f, 460.0f, (float)h_coll, false, 5U, false);
+        assert(Lc.recent_visible && !Lc.recent_expanded && Lc.recent_shown == 0U);
+        fari_hit_ctx ctx_c = {
+            .mode = FARI_MODE_COMPOSE,
+            .skin = sk,
+            .scale = 1.0f,
+            .width = 460.0f,
+            .height = (float)h_coll,
+            .recent_count = 5U,
+            .recent_expanded = false,
+        };
+        fari_hit_result hc = fari_hit_test(&ctx_c, Lc.recent_toggle.x + 20.0f,
+                                           Lc.recent_toggle.y + Lc.recent_toggle.h * 0.5f);
+        assert(hc.kind == FARI_HIT_RECENT_TOGGLE);
+        assert(fari_cursor_for_hit(hc.kind, false) == FARI_CURSOR_POINTER);
+
+        /* Expanded hit test hits header toggle and each row index 0..4. */
+        fari_hit_ctx ctx_e = ctx_c;
+        ctx_e.height = (float)h_exp;
+        ctx_e.recent_expanded = true;
+        fari_hit_result hhdr = fari_hit_test(&ctx_e, L5.recent_toggle.x + 20.0f,
+                                             L5.recent_toggle.y + L5.recent_toggle.h * 0.5f);
+        assert(hhdr.kind == FARI_HIT_RECENT_TOGGLE);
+        for (size_t ri = 0U; ri < L5.recent_shown; ++ri) {
+            fari_hit_result hr = fari_hit_test(&ctx_e, L5.recent_rows[ri].x + 24.0f,
+                                               L5.recent_rows[ri].y + L5.recent_rows[ri].h * 0.5f);
+            assert(hr.kind == FARI_HIT_RECENT_ROW && hr.item_index == (int32_t)ri);
+            assert(fari_cursor_for_hit(hr.kind, false) == FARI_CURSOR_POINTER);
+        }
+
+        /* Fit rule: when card height is constrained so 5 rows exceed height, fewer rows are shown with no clipping. */
+        uint32_t h_tight = fari_compose_auto_height_recent(sk, 1.0f, 0.0f, 0.0f, 0U, 580U, 5U, true);
+        assert(h_tight <= 348U);
+        fari_compose_layout Lt = fari_layout_compose_recent(sk, 1.0f, 460.0f, (float)h_tight, false, 5U, true);
+        assert(Lt.recent_visible && Lt.recent_expanded);
+        assert(Lt.recent_shown >= 1U && Lt.recent_shown < 5U);
+        assert(Lt.recent_box.y >= Lt.btn_speak.y + Lt.btn_speak.h + 4.0f);
+        assert(Lt.recent_box.y + Lt.recent_box.h <= (float)h_tight - sk->metrics.pad_bottom + 0.5f);
+    }
+
+    /* Keyboard focus movement. */
+    assert(fari_recent_focus_move(-1, 0U, 1) == -1);
+    assert(fari_recent_focus_move(-1, 4U, 1) == 0);
+    assert(fari_recent_focus_move(0, 4U, 1) == 1);
+    assert(fari_recent_focus_move(3, 4U, 1) == 3);
+    assert(fari_recent_focus_move(3, 4U, -1) == 2);
+    assert(fari_recent_focus_move(0, 4U, -1) == -1);
+    assert(fari_recent_focus_move(-1, 4U, -1) == -1);
+    assert(fari_recent_focus_move(5, 3U, 0) == 2);
+
+    /* 5. Collapse and expand persistence round-trip in ui-state.json. */
+    char tmp_dir[] = "/tmp/fari-recent-state-XXXXXX";
+    assert(mkdtemp(tmp_dir) != NULL);
+    const char *prev_state = getenv("XDG_STATE_HOME");
+    char saved_state[512] = "";
+    bool had_state = (prev_state != NULL);
+    if (had_state) {
+        snprintf(saved_state, sizeof saved_state, "%s", prev_state);
+    }
+    setenv("XDG_STATE_HOME", tmp_dir, 1);
+
+    fari_ui_state_store st = {.prune_audio_days_last = 30, .recent_expanded = true};
+    assert(fari_ui_state_save(&st));
+    fari_ui_state_store loaded = {0};
+    fari_ui_state_load(&loaded);
+    assert(loaded.recent_expanded == true);
+
+    loaded.recent_expanded = false;
+    assert(fari_ui_state_save(&loaded));
+    fari_ui_state_store loaded2 = {0};
+    fari_ui_state_load(&loaded2);
+    assert(loaded2.recent_expanded == false);
+
+    assert(fari_ui_state_reset(&loaded2));
+    if (had_state) {
+        setenv("XDG_STATE_HOME", saved_state, 1);
+    } else {
+        unsetenv("XDG_STATE_HOME");
+    }
+    char sub[600];
+    snprintf(sub, sizeof sub, "%s/fari", tmp_dir);
+    (void)rmdir(sub);
+    (void)rmdir(tmp_dir);
+}
+
+static void test_offscreen_recent_readings_fetch_toggle_and_activation(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || bin[0] == '\0') {
+        return;
+    }
+    char dir[] = "/tmp/fari-recent-e2e-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char state_dir[192];
+    char cfg_dir[192];
+    char cache_dir[192];
+    char data_dir[192];
+    char rt_dir[192];
+    char sock_path[224];
+    char cat_path[224];
+    char shim_path[224];
+    char log_path[224];
+    char fail_flag[224];
+    snprintf(state_dir, sizeof state_dir, "%s/state", dir);
+    snprintf(cfg_dir, sizeof cfg_dir, "%s/config", dir);
+    snprintf(cache_dir, sizeof cache_dir, "%s/cache", dir);
+    snprintf(data_dir, sizeof data_dir, "%s/data", dir);
+    snprintf(rt_dir, sizeof rt_dir, "%s/runtime", dir);
+    snprintf(sock_path, sizeof sock_path, "%s/recent.sock", rt_dir);
+    snprintf(cat_path, sizeof cat_path, "%s/catalog.json", dir);
+    snprintf(shim_path, sizeof shim_path, "%s/fari-shim.sh", dir);
+    snprintf(log_path, sizeof log_path, "%s/argv.log", dir);
+    snprintf(fail_flag, sizeof fail_flag, "%s/fail-readings", dir);
+    assert(mkdir(state_dir, 0700) == 0);
+    assert(mkdir(cfg_dir, 0700) == 0);
+    assert(mkdir(cache_dir, 0700) == 0);
+    assert(mkdir(data_dir, 0700) == 0);
+    assert(mkdir(rt_dir, 0700) == 0);
+
+    FILE *cf = fopen(cat_path, "w");
+    assert(cf != NULL);
+    fputs("{\"default_route\":\"local:kokoro\",\"default_prep\":\"none\","
+          "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]}\n",
+          cf);
+    fclose(cf);
+
+    FILE *sf = fopen(shim_path, "w");
+    assert(sf != NULL);
+    fprintf(sf,
+            "#!/bin/sh\n"
+            "printf '%%s\\n' \"$*\" >> \"%s\"\n"
+            "if [ \"$1\" = \"readings\" ]; then\n"
+            "  if [ -f \"%s\" ]; then\n"
+            "    echo 'boom' >&2\n"
+            "    exit 1\n"
+            "  fi\n"
+            "  printf '{\"schema\":\"fari.result/1\",\"ok\":true,\"result\":["
+            "{\"id\":\"rdg_audio01\",\"title\":\"Audio item\",\"kind\":\"speak\","
+            "\"created_at\":\"2026-12-20T09:00:00Z\",\"voice\":\"Kokoro\",\"speakers\":1,"
+            "\"has_audio\":true,\"audio_seconds\":125.0},"
+            "{\"id\":\"rdg_text02\",\"title\":\"Text item\",\"kind\":\"speak\","
+            "\"created_at\":\"2026-12-19T09:00:00Z\",\"voice\":\"OpenAI\",\"speakers\":1,"
+            "\"has_audio\":false,\"audio_seconds\":null}]}\\n'\n"
+            "  exit 0\n"
+            "fi\n"
+            "SFD=\"\"\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  if [ \"$1\" = \"--status-fd\" ]; then SFD=\"$2\"; shift 2; continue; fi\n"
+            "  shift\n"
+            "done\n"
+            "if [ -n \"$SFD\" ]; then\n"
+            "  printf '{\"event\":\"accepted\",\"route\":\"local:kokoro\"}\\n' >&$SFD\n"
+            "fi\n"
+            "exit 0\n",
+            log_path, fail_flag);
+    fclose(sf);
+    assert(chmod(shim_path, 0755) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        unsetenv("WAYLAND_DISPLAY");
+        setenv("FARI_DAEMON_ENABLED", "0", 1);
+        setenv("XDG_STATE_HOME", state_dir, 1);
+        setenv("XDG_CONFIG_HOME", cfg_dir, 1);
+        setenv("XDG_CACHE_HOME", cache_dir, 1);
+        setenv("XDG_DATA_HOME", data_dir, 1);
+        setenv("XDG_RUNTIME_DIR", rt_dir, 1);
+        setenv("FARI_BIN", shim_path, 1);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--offscreen", "640x920", "--mode", "open", "--control-socket", sock_path, "--catalog-json",
+              cat_path, (char *)NULL);
+        _exit(127);
+    }
+    g_test_child_pid = (sig_atomic_t)pid;
+
+    char resp[4096] = "";
+    bool ready = false;
+    for (int i = 0; i < 150; ++i) {
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"recent_state\": \"ready\"") != NULL) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+    assert(strstr(resp, "\"recent_count\": 2") != NULL);
+    assert(strstr(resp, "\"recent_expanded\": false") != NULL);
+    assert(wait_log_contains(log_path, "readings --json --limit 5"));
+
+    /* Expand and confirm persistence in ui-state.json. */
+    assert(send_ipc(sock_path, "{\"verb\":\"recent\",\"arg\":\"expand\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"recent_expanded\": true") != NULL);
+    char state_file[256];
+    snprintf(state_file, sizeof state_file, "%s/fari/ui-state.json", state_dir);
+    assert(log_contains(state_file, "\"recent_expanded\": true"));
+
+    /* Failed refresh keeps the previous list (recent_count stays 2) and stays in compose without error. */
+    FILE *ff = fopen(fail_flag, "w");
+    assert(ff != NULL);
+    fclose(ff);
+    assert(send_ipc(sock_path, "{\"verb\":\"recent\",\"arg\":\"refresh\"}\n", resp, sizeof resp));
+    bool saw_err = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"recent_state\": \"error\"") != NULL) {
+            saw_err = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(saw_err);
+    assert(strstr(resp, "\"recent_count\": 2") != NULL);
+    assert(strstr(resp, "\"mode\": \"compose\"") != NULL);
+    unlink(fail_flag);
+
+    /* Activate audio row 0 -> spawns `fari replay rdg_audio01` and morphs to playback. */
+    assert(send_ipc(sock_path, "{\"verb\":\"recent_activate\",\"arg\":\"0\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"mode\": \"playback\"") != NULL);
+    assert(wait_log_contains(log_path, "replay rdg_audio01 --status-fd "));
+
+    /* Return to compose and activate text-only row 1 -> spawns `fari script render rdg_text02`. */
+    assert(send_ipc(sock_path, "{\"verb\":\"back\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"mode\": \"compose\"") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\":\"recent_activate\",\"arg\":\"1\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"mode\": \"playback\"") != NULL);
+    assert(wait_log_contains(log_path, "script render rdg_text02 --surface overlay --status-fd "));
+
+    assert(send_ipc(sock_path, "{\"verb\":\"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    g_test_child_pid = 0;
+    unlink(sock_path);
+    unlink(cat_path);
+    unlink(shim_path);
+    unlink(log_path);
+    unlink(state_file);
+    char state_fari[224];
+    snprintf(state_fari, sizeof state_fari, "%s/fari", state_dir);
+    (void)rmdir(state_fari);
+    (void)rmdir(state_dir);
+    (void)rmdir(cfg_dir);
+    (void)rmdir(cache_dir);
+    (void)rmdir(data_dir);
+    (void)rmdir(rt_dir);
+    (void)rmdir(dir);
+}
+
 int main(void) {
     atexit(cleanup_tracked_child);
     signal(SIGABRT, on_test_fatal_signal);
@@ -5911,6 +6352,8 @@ int main(void) {
     test_settings_view_layouts_and_hit_testing();
     test_settings_privacy_keys_parsing_and_layout();
     test_settings_storage_helpers_layout_and_state_machine();
+    test_recent_readings_parsing_formatting_layout_and_persistence();
+    test_offscreen_recent_readings_fetch_toggle_and_activation();
     test_offscreen_speech_sound_effects_row_and_ipc();
     test_offscreen_speech_rendering_steppers_and_ipc();
     test_settings_expression_cast_and_voice_picker();

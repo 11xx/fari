@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import contextvars
 import json
+import math
 import os
 import re
 import shlex
@@ -420,6 +421,37 @@ def library_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]])
     raise ValueError(f"unknown library action: {action}")
 
 
+def _format_bytes(size: int) -> str:
+    """Format byte counts with B, KB, MB, GB (one decimal under 10, matching the GUI)."""
+    n = max(0, int(size))
+    if n < 1024:
+        return f"{n} B"
+    units = ("KB", "MB", "GB")
+    val = float(n) / 1024.0
+    u = 0
+    while u < 2 and val >= 1024.0:
+        val /= 1024.0
+        u += 1
+    tenths = math.floor(val * 10.0 + 0.5) / 10.0
+    if u < 2 and tenths >= 1024.0:
+        val = tenths / 1024.0
+        u += 1
+        tenths = math.floor(val * 10.0 + 0.5) / 10.0
+    if tenths >= 10.0:
+        whole = math.floor(val + 0.5)
+        if u < 2 and whole >= 1024.0:
+            whole /= 1024.0
+            u += 1
+            tenths = math.floor(whole * 10.0 + 0.5) / 10.0
+            if tenths < 10.0 and abs(tenths - math.floor(tenths)) >= 0.05:
+                return f"{tenths:.1f} {units[u]}"
+            return f"{int(tenths)} {units[u]}"
+        return f"{int(whole)} {units[u]}"
+    if abs(tenths - math.floor(tenths)) < 0.05:
+        return f"{int(tenths)} {units[u]}"
+    return f"{tenths:.1f} {units[u]}"
+
+
 def storage_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
     """Report library and cache storage usage alongside retention settings."""
     resolved = library.resolve_root(getattr(args, "root", None))
@@ -460,18 +492,18 @@ def storage_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]])
         return 0
     print(f"root: {report['root']} ({report['root_source']})")
     print(
-        f"library: {report['library']['bytes']} bytes "
+        f"library: {_format_bytes(report['library']['bytes'])} "
         f"({report['library']['readings']} readings, {report['library']['takes']} takes)"
     )
     print(
-        f"audio cache: {report['audio_cache']['bytes']} bytes "
-        f"({report['audio_cache']['entries']} entries, cap {report['audio_cache']['max_bytes']} bytes)"
+        f"audio cache: {_format_bytes(report['audio_cache']['bytes'])} "
+        f"({report['audio_cache']['entries']} entries, cap {_format_bytes(report['audio_cache']['max_bytes'])})"
     )
     print(
-        f"prep cache: {report['prep_cache']['bytes']} bytes "
-        f"({report['prep_cache']['entries']} entries, cap {report['prep_cache']['max_bytes']} bytes)"
+        f"prep cache: {_format_bytes(report['prep_cache']['bytes'])} "
+        f"({report['prep_cache']['entries']} entries, cap {_format_bytes(report['prep_cache']['max_bytes'])})"
     )
-    print(f"total: {report['total_bytes']} bytes")
+    print(f"total: {_format_bytes(report['total_bytes'])}")
     print(f"keep: {report['keep']}")
     print(f"logs_keep: {str(report['logs_keep']).lower()}")
     print(f"prune_audio_days: {report['prune_audio_days']}")
@@ -522,14 +554,98 @@ def cache_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -
     raise ValueError(f"unknown cache action: {action}")
 
 
+def _emit_replay_text(take: library.Take, emitter: status_mod.StatusEmitter) -> None:
+    """Emit spoken text events for a replayed take so Now Playing shows title and text."""
+    title_str = take.title
+    timeline = take.timeline_path
+    emitted = False
+    if timeline is not None and timeline.is_file():
+        default_rate = audio.SAMPLE_RATE
+        synth_meta = take.manifest.get("synthesizer")
+        if isinstance(synth_meta, dict):
+            sr = synth_meta.get("sample_rate")
+            if isinstance(sr, int) and not isinstance(sr, bool) and sr > 0:
+                default_rate = sr
+        try:
+            with timeline.open(encoding="utf-8") as handle:
+                for line in handle:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        entry = json.loads(stripped)
+                    except ValueError:
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+                    text = str(entry.get("text") or "")
+                    if not text:
+                        continue
+                    rate = entry.get("sample_rate")
+                    sr = rate if isinstance(rate, int) and not isinstance(rate, bool) and rate > 0 else default_rate
+                    start_sample = entry.get("start_sample")
+                    start_s = (
+                        float(start_sample) / float(sr)
+                        if isinstance(start_sample, int) and not isinstance(start_sample, bool) and start_sample >= 0
+                        else 0.0
+                    )
+                    emitter.emit("text", title=title_str, text=text, start_seconds=round(start_s, 3))
+                    emitted = True
+        except OSError:
+            pass
+    if not emitted:
+        speech = take.speech_path
+        speech_text = ""
+        if speech is not None and speech.is_file():
+            try:
+                speech_text = speech.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                speech_text = ""
+        if speech_text or title_str:
+            emitter.emit("text", title=title_str, text=speech_text, start_seconds=0.0)
+
+
 def replay(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
     """Play a retained take's audio without synthesis."""
-    resolved = library.resolve_root(getattr(args, "root", None))
-    take = library.find_take_for_replay(resolved.path, args.ref)
-    recording = take.audio
-    if recording is None:
-        raise FileNotFoundError(f"take {take.id} kept no audio")
-    print(f"{take.id}  {take.title}", file=sys.stderr)
+    pcm_fd = getattr(args, "pcm_fd", None)
+    emitter = getattr(args, "_status_emitter", None)
+    pcm_handed_off = False
+    try:
+        resolved = library.resolve_root(getattr(args, "root", None))
+        take = library.find_take_for_replay(resolved.path, args.ref)
+        recording = take.audio
+        if recording is None:
+            raise FileNotFoundError(f"take {take.id} kept no audio")
+        print(f"{take.id}  {take.title}", file=sys.stderr)
+        route_label = take.route or "replay"
+        if pcm_fd is not None:
+            if emitter is not None:
+                emitter.emit("accepted", route=route_label)
+                _emit_replay_text(take, emitter)
+            player_fd = audio.FdPlayer(pcm_fd, sample_rate=audio.SAMPLE_RATE)
+            pcm_handed_off = True
+            sent_first = False
+            try:
+                for chunk in audio.decode(recording, sample_rate=audio.SAMPLE_RATE):
+                    if chunk and not sent_first:
+                        sent_first = True
+                        if emitter is not None:
+                            emitter.emit("first_audio", route=route_label)
+                            emitter.emit("playing", route=route_label)
+                    player_fd.write(chunk)
+                    if player_fd.stopped:
+                        break
+            finally:
+                player_fd.close()
+            if emitter is not None:
+                emitter.emit("complete", route=route_label, stopped=player_fd.stopped)
+            return 0
+    finally:
+        if pcm_fd is not None and not pcm_handed_off:
+            try:
+                os.close(pcm_fd)
+            except OSError:
+                pass
     player_opts = pipeline.playback(configured["speech"])
     player_opts.update(
         route=take.route or "replay",
@@ -2515,6 +2631,8 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         metavar="REF",
         help="latest, a reading or take TypeID, a unique prefix of its random part, or a path [latest]",
     )
+    again.add_argument("--status-fd", type=int, default=None, help=argparse.SUPPRESS)
+    again.add_argument("--pcm-fd", type=int, default=None, help=argparse.SUPPRESS)
     again.set_defaults(handler=replay, **_speech_defaults())
     add_playback_options(again, settings)
 
@@ -3083,8 +3201,9 @@ def _emit_cli_failure(
     configured: dict[str, Any] | None,
     emitter: status_mod.StatusEmitter | None,
 ) -> None:
-    """Ensure pre-pipeline speak errors still report over --status-fd and telemetry."""
-    if arguments is None or getattr(arguments, "command", None) != "speak":
+    """Ensure pre-pipeline speak, replay, and script errors report over --status-fd and telemetry."""
+    command = getattr(arguments, "command", None) if arguments is not None else None
+    if command not in {"speak", "replay", "script"}:
         return
     route = (
         str(getattr(arguments, "route", None) or (configured or {}).get("speech", {}).get("route", "local:kokoro"))
@@ -3104,7 +3223,7 @@ def _emit_cli_failure(
             reason=err_msg,
             message=err_msg,
         )
-    if not getattr(error, "_fari_telemetry_recorded", False):
+    if command == "speak" and not getattr(error, "_fari_telemetry_recorded", False):
         surface = telemetry.infer_surface(
             str(getattr(arguments, "source", "text")),
             getattr(arguments, "surface", None),

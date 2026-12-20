@@ -30,6 +30,7 @@ enum {
     FARI_LEGEND_KEYS = 5,
     FARI_MAX_SAVED_OUTPUTS = 16,
     FARI_MAX_SENTENCES_PER_CHUNK = 64,
+    FARI_MAX_RECENT_READINGS = 5,
 };
 
 typedef enum fari_ui_mode {
@@ -148,6 +149,8 @@ typedef enum fari_hit_kind {
     FARI_HIT_PICKER_PANEL,
     FARI_HIT_PREP_TOGGLE,
     FARI_HIT_PREP_SETTINGS, /* clicking the model label on the compose prep chip opens Settings at Prep */
+    FARI_HIT_RECENT_TOGGLE,
+    FARI_HIT_RECENT_ROW,
     /* Playback controls */
     FARI_HIT_WAVEFORM,
     FARI_HIT_BTN_PLAY_PAUSE,
@@ -284,7 +287,31 @@ typedef struct fari_compose_layout {
     fari_rect btn_speak;
     fari_rect btn_region;
     fari_rect btn_scroll;
+    /* Recent readings section below the action row */
+    bool recent_visible;
+    bool recent_expanded;
+    size_t recent_shown;
+    fari_rect recent_box;
+    fari_rect recent_toggle;
+    fari_rect recent_rows[FARI_MAX_RECENT_READINGS];
 } fari_compose_layout;
+
+typedef struct fari_recent_reading {
+    char id[64];
+    char title[256];
+    char kind[24];
+    char created_at[40];
+    char voice[64];
+    int32_t speakers;
+    bool has_audio;
+    bool has_duration;
+    double audio_seconds;
+} fari_recent_reading;
+
+typedef struct fari_recent_list {
+    fari_recent_reading items[FARI_MAX_RECENT_READINGS];
+    size_t count;
+} fari_recent_list;
 
 typedef enum fari_picker_entry_kind {
     FARI_PICKER_GROUP = 0,
@@ -629,6 +656,8 @@ typedef struct fari_hit_ctx {
     const fari_picker_model *model;
     float picker_scroll;
     bool chip_widened;     /* the open dropdown's chip covers the entire chip row */
+    size_t recent_count;
+    bool recent_expanded;
     /* Settings view state */
     fari_settings_tab settings_tab;
     fari_settings_sub settings_sub;
@@ -888,6 +917,7 @@ typedef struct fari_ui_state_store {
     char choice_route[96];
     char choice_setup[96];
     int32_t prune_audio_days_last;
+    bool recent_expanded;
     fari_output_state entries[FARI_MAX_SAVED_OUTPUTS];
     size_t count;
 } fari_ui_state_store;
@@ -921,6 +951,8 @@ fari_geom fari_morph_sample(fari_morph *m, fari_ui_mode mode, uint64_t now_ms, u
 /* Layout calculation & hit testing; S is the appearance scale. */
 bool fari_rect_contains(fari_rect r, float x, float y);
 fari_compose_layout fari_layout_compose(const fari_skin *skin, float s, float width, float height, bool has_audio);
+fari_compose_layout fari_layout_compose_recent(const fari_skin *skin, float s, float width, float height,
+                                               bool has_audio, size_t recent_count, bool recent_expanded);
 void fari_picker_build(const fari_route_catalog *cat, const char *filter, const fari_skin *skin, float s,
                        fari_picker_model *out);
 /* Places the picker beside a compose card of CARD_W x CARD_H, preferring the side with room for its content. */
@@ -966,6 +998,14 @@ void fari_playback_size(const fari_skin *skin, float s, uint32_t *w, uint32_t *h
  * chrome, never shrinking below manual_floor_h when > 0. */
 uint32_t fari_compose_auto_height(const fari_skin *skin, float s, float content_h_logical, float line_h_logical,
                                   uint32_t manual_floor_h, uint32_t output_h);
+uint32_t fari_compose_auto_height_recent(const fari_skin *skin, float s, float content_h_logical,
+                                         float line_h_logical, uint32_t manual_floor_h, uint32_t output_h,
+                                         size_t recent_count, bool recent_expanded);
+/* Recent readings helpers: JSON parsing, duration and meta formatting, and keyboard focus movement. */
+bool fari_recent_parse_json(const char *json, fari_recent_list *out, char *err_buf, size_t err_cap);
+void fari_recent_format_duration(bool has_duration, double audio_seconds, char *out, size_t cap);
+void fari_recent_format_meta(const fari_recent_reading *item, int64_t now_epoch, char *out, size_t cap);
+int32_t fari_recent_focus_move(int32_t current_focus, size_t shown_count, int dir);
 /* Pointer travel past the click-vs-drag threshold (4 logical px). */
 bool fari_drag_exceeds_threshold(double x0, double y0, double x1, double y1);
 /* Wheel step delta (+ forward/faster, - backward/slower) from Wayland axis sign (+ = down). */

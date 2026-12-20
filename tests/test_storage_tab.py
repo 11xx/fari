@@ -159,10 +159,44 @@ def test_storage_json_shape_and_values(tmp_path):
 def test_storage_human_output_empty(tmp_path):
     proc = _run_cli(["storage"], cwd=tmp_path)
     assert proc.returncode == 0, proc.stderr
-    assert "total: 0 bytes" in proc.stdout
+    assert "library: 0 B (0 readings, 0 takes)" in proc.stdout
+    assert "audio cache: 0 B (0 entries, cap 2 GB)" in proc.stdout
+    assert "prep cache: 0 B (0 entries, cap 256 MB)" in proc.stdout
+    assert "total: 0 B" in proc.stdout
     assert "keep: everything" in proc.stdout
     assert "logs_keep: true" in proc.stdout
     assert "prune_audio_days: 0" in proc.stdout
+
+
+def test_storage_human_sizes_format_and_cli(tmp_path):
+    from fari import cli
+
+    assert cli._format_bytes(0) == "0 B"
+    assert cli._format_bytes(512) == "512 B"
+    assert cli._format_bytes(1024) == "1 KB"
+    assert cli._format_bytes(1536) == "1.5 KB"
+    assert cli._format_bytes(10 * 1024) == "10 KB"
+    assert cli._format_bytes(6 * 1024 * 1024) == "6 MB"
+    assert cli._format_bytes(6710886) == "6.4 MB"
+    assert cli._format_bytes(44 * 1024 * 1024) == "44 MB"
+    assert cli._format_bytes(1610612736) == "1.5 GB"
+    assert cli._format_bytes(2 * 1024 * 1024 * 1024) == "2 GB"
+
+    default_lib = library.default_root()
+    now = datetime.now(UTC)
+    _make_take(default_lib, created_at=now, title="Size test", audio_bytes=b"Z" * 150_000)
+
+    proc_human = _run_cli(["storage"], cwd=tmp_path)
+    assert proc_human.returncode == 0, proc_human.stderr
+    assert "KB (" in proc_human.stdout
+    assert " bytes" not in proc_human.stdout
+
+    proc_json = _run_cli(["storage", "--json"], cwd=tmp_path)
+    assert proc_json.returncode == 0, proc_json.stderr
+    res = json.loads(proc_json.stdout.strip())["result"]
+    assert isinstance(res["library"]["bytes"], int)
+    assert res["library"]["bytes"] > 150_000
+    assert isinstance(res["total_bytes"], int)
 
 
 # ---------------------------------------------------------------------------

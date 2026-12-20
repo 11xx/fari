@@ -15,6 +15,7 @@ OUT_DIR="${SHOTS_OUT_DIR:-$CACHE_BASE/fari/shots}"
 SIZE="${SHOTS_SIZE:-640x480}"
 PICKER_SIZE="${SHOTS_PICKER_SIZE:-640x640}"
 SETTINGS_SIZE="${SHOTS_SETTINGS_SIZE:-800x640}"
+RECENT_SIZE="${SHOTS_RECENT_SIZE:-640x920}"
 SCALE="${SHOTS_SCALE:-1}"
 BACKDROP="${SHOTS_BACKDROP:-}"
 
@@ -25,7 +26,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$WORK_DIR/config" "$WORK_DIR/state" "$WORK_DIR/cache" "$WORK_DIR/runtime"
+mkdir -p "$WORK_DIR/config" "$WORK_DIR/state" "$WORK_DIR/cache" "$WORK_DIR/data" "$WORK_DIR/runtime"
 chmod 700 "$WORK_DIR/runtime"
 
 CAT_JSON="$WORK_DIR/catalog.json"
@@ -376,7 +377,8 @@ cat >"$CAT_JSON" <<'EOF'
 }
 EOF
 
-python3 - "$FARI_UI_BIN" "$WORK_DIR" "$OUT_DIR" "$CAT_JSON" "$PCM_FILE" "$SIZE" "$PICKER_SIZE" "$SETTINGS_SIZE" "$SCALE" "$BACKDROP" <<'PY'
+python3 - "$FARI_UI_BIN" "$WORK_DIR" "$OUT_DIR" "$CAT_JSON" "$PCM_FILE" "$SIZE" "$PICKER_SIZE" "$SETTINGS_SIZE" "$RECENT_SIZE" "$SCALE" "$BACKDROP" <<'PY'
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
@@ -395,9 +397,10 @@ import time
     size,
     picker_size,
     settings_size,
+    recent_size,
     scale,
     backdrop,
-) = sys.argv[1:11]
+) = sys.argv[1:12]
 
 skins = os.environ.get("SHOTS_SKINS", "studio reader glass liquid console").split()
 themes = os.environ.get("SHOTS_THEMES", "dark light").split()
@@ -432,6 +435,7 @@ def base_env(fari_bin=None):
     env["XDG_CONFIG_HOME"] = os.path.join(work_dir, "config")
     env["XDG_STATE_HOME"] = os.path.join(work_dir, "state")
     env["XDG_CACHE_HOME"] = os.path.join(work_dir, "cache")
+    env["XDG_DATA_HOME"] = os.path.join(work_dir, "data")
     env["XDG_RUNTIME_DIR"] = os.path.join(work_dir, "runtime")
     if fari_bin:
         env["FARI_BIN"] = fari_bin
@@ -517,8 +521,20 @@ def stop_session(proc, sock_path):
 
 count = 0
 
-# 1. Compose view across skins x themes.
-proc, sock = start_session("compose", "open", size)
+stub_empty_fari = os.path.join(work_dir, "stub-empty-fari.sh")
+with open(stub_empty_fari, "w", encoding="utf-8") as efh:
+    efh.write(
+        "#!/bin/sh\n"
+        'if [ "$1" = "readings" ]; then\n'
+        """  printf '{"schema":"fari.result/1","ok":true,"result":[]}\\n'\n"""
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+os.chmod(stub_empty_fari, 0o755)
+
+# 1. Compose view across skins x themes (no readings: Recent section stays hidden).
+proc, sock = start_session("compose", "open", size, fari_bin=stub_empty_fari)
 try:
     send_ipc(sock, {"verb": "set_text", "text": "The harbour was still as the morning ferry cleared the breakwater."})
     for skin in skins:
@@ -531,8 +547,119 @@ try:
 finally:
     stop_session(proc, sock)
 
+# 1b. Compose view with Recent readings (expanded with row 0 hovered, and collapsed) across skins x themes.
+now_local = datetime.now().astimezone()
+today_ts = now_local.replace(hour=9, minute=40, second=0, microsecond=0).astimezone(timezone.utc)
+yest_eve = (now_local - timedelta(days=1)).replace(hour=19, minute=22, second=0, microsecond=0).astimezone(timezone.utc)
+yest_am = (now_local - timedelta(days=1)).replace(hour=8, minute=15, second=0, microsecond=0).astimezone(timezone.utc)
+older_1 = (now_local - timedelta(days=3)).replace(hour=14, minute=10, second=0, microsecond=0).astimezone(timezone.utc)
+older_2 = (now_local - timedelta(days=5)).replace(hour=11, minute=5, second=0, microsecond=0).astimezone(timezone.utc)
+
+recent_json_path = os.path.join(work_dir, "recent.json")
+with open(recent_json_path, "w", encoding="utf-8") as rfh:
+    json.dump(
+        {
+            "schema": "fari.result/1",
+            "ok": True,
+            "result": [
+                {
+                    "id": "rdg_01shotsrecentmulti00001",
+                    "title": "Harbour weather bulletin for the northern coast",
+                    "kind": "speak",
+                    "created_at": today_ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "voice": "Gemini Flash",
+                    "speakers": 3,
+                    "has_audio": True,
+                    "audio_seconds": 339.0,
+                },
+                {
+                    "id": "rdg_01shotsrecentkokor00002",
+                    "title": "Notes on ferry schedules and winter tide tables across the bay",
+                    "kind": "speak",
+                    "created_at": yest_eve.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "voice": "Kokoro",
+                    "speakers": 1,
+                    "has_audio": True,
+                    "audio_seconds": 1034.0,
+                },
+                {
+                    "id": "rdg_01shotsrecentregin00003",
+                    "title": "Release checklist for the quarterly field manual update",
+                    "kind": "region",
+                    "created_at": yest_am.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "voice": "",
+                    "speakers": 1,
+                    "has_audio": True,
+                    "audio_seconds": 48.0,
+                },
+                {
+                    "id": "rdg_01shotsrecenttext000004",
+                    "title": "Draft summary of workshop minutes and action items",
+                    "kind": "speak",
+                    "created_at": older_1.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "voice": "OpenAI",
+                    "speakers": 1,
+                    "has_audio": False,
+                    "audio_seconds": None,
+                },
+                {
+                    "id": "rdg_01shotsrecentopena00005",
+                    "title": "Short field report from the eastern weather station",
+                    "kind": "speak",
+                    "created_at": older_2.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "voice": "OpenAI",
+                    "speakers": 1,
+                    "has_audio": True,
+                    "audio_seconds": 142.0,
+                },
+            ],
+        },
+        rfh,
+    )
+
+stub_recent_fari = os.path.join(work_dir, "stub-recent-fari.sh")
+with open(stub_recent_fari, "w", encoding="utf-8") as sfh:
+    sfh.write(
+        "#!/bin/sh\n"
+        'if [ "$1" = "readings" ]; then\n'
+        f'  cat "{recent_json_path}"\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [ "$1" = "settings" ] && [ "$2" = "snapshot" ]; then\n'
+        f'  cat "{cat_json}"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+os.chmod(stub_recent_fari, 0o755)
+
+proc, sock = start_session("compose-recent", "open", recent_size, fari_bin=stub_recent_fari)
+try:
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        st = send_ipc(sock, {"verb": "status"})
+        if st.get("recent_state") == "ready" and st.get("recent_count", 0) == 5:
+            break
+        time.sleep(0.02)
+    for skin in skins:
+        for theme in themes:
+            send_ipc(sock, {"verb": "skin", "arg": skin})
+            send_ipc(sock, {"verb": "theme", "arg": theme})
+            send_ipc(sock, {"verb": "recent", "arg": "expand"})
+            send_ipc(sock, {"verb": "recent_hover", "arg": "0"})
+            exp_path = os.path.join(out_dir, f"compose-recent-{skin}-{theme}.png")
+            send_ipc(sock, {"verb": "dump", "arg": exp_path})
+            count += 1
+            send_ipc(sock, {"verb": "recent_hover", "arg": "-1"})
+            send_ipc(sock, {"verb": "recent", "arg": "collapse"})
+            coll_path = os.path.join(out_dir, f"compose-recent-collapsed-{skin}-{theme}.png")
+            send_ipc(sock, {"verb": "dump", "arg": coll_path})
+            count += 1
+finally:
+    stop_session(proc, sock)
+
 # 2. Picker open view across skins x themes.
-proc, sock = start_session("picker", "open", picker_size)
+proc, sock = start_session("picker", "open", picker_size, fari_bin=stub_empty_fari)
 try:
     send_ipc(sock, {"verb": "set_text", "text": "The harbour was still."})
     for skin in skins:
@@ -561,6 +688,10 @@ with open(stub_fari, "w", encoding="utf-8") as sfh:
         "fi\n"
         'if [ "$1" = "storage" ]; then\n'
         """  printf '{"schema":"fari.result/1","ok":true,"result":{"root":"/home/user/.local/share/fari/library","root_source":"default","library":{"bytes":46137344,"readings":54,"takes":61},"audio_cache":{"bytes":169869312,"entries":120,"max_bytes":2147483648},"prep_cache":{"bytes":6291456,"entries":42,"max_bytes":268435456},"total_bytes":222298112,"keep":"everything","logs_keep":true,"prune_audio_days":0}}\\n'\n"""
+        "  exit 0\n"
+        "fi\n"
+        'if [ "$1" = "readings" ]; then\n'
+        """  printf '{"schema":"fari.result/1","ok":true,"result":[]}\\n'\n"""
         "  exit 0\n"
         "fi\n"
         "exit 0\n"

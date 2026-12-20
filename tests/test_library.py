@@ -665,3 +665,231 @@ def test_old_subcommands_and_settings_keys_are_rejected(tmp_path):
 
     with pytest.raises(ValueError, match="unknown configuration section: artifacts"):
         config.set_setting("artifacts.retain", "false", path=tmp_path / "settings.toml")
+
+
+# ---------------------------------------------------------------------------
+# L10: readings JSON fields (has_audio, voice, speakers, timeline fallback) & overlay replay
+# ---------------------------------------------------------------------------
+
+
+def test_readings_json_recent_fields_and_timeline_fallback(tmp_path, capsys):
+    proj = tmp_path / "recent-lib"
+    library.init_root(proj)
+
+    t1 = datetime(2026, 12, 18, 9, 0, 0, tzinfo=UTC)
+    t2 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+    t3 = datetime(2026, 12, 19, 14, 0, 0, tzinfo=UTC)
+    t4 = datetime(2026, 12, 20, 3, 56, 0, tzinfo=UTC)
+
+    # 1. Text-only reading (no audio file on any take) using OpenAI route, default 1 speaker.
+    r_text = library.create_reading(
+        proj,
+        kind="speak",
+        source="text",
+        title_text="Workshop summary",
+        source_text="Workshop summary body",
+        created_at=t1,
+    )
+    tk_text = library.create_take(
+        r_text,
+        script_id=None,
+        keep="text",
+        settings={"speech": {"route": "openai:gpt-4o-mini-tts"}},
+        synthesizer={"route": "openai:gpt-4o-mini-tts"},
+        audio_meta=None,
+        source="text",
+        title_text="Workshop summary",
+        created_at=t1,
+    )
+    tk_text.phase("complete")
+
+    # 2. Migrated-style region reading: audio_seconds missing in manifest, timeline.jsonl present, no route.
+    r_region = library.create_reading(
+        proj,
+        kind="region",
+        source="region",
+        title_text="Field checklist",
+        source_text="Field checklist body",
+        created_at=t2,
+    )
+    tk_region = library.create_take(
+        r_region,
+        script_id=None,
+        keep="everything",
+        settings={},
+        synthesizer={"sample_rate": 24000},
+        audio_meta={"format": "wav"},
+        source="region",
+        title_text="Field checklist",
+        created_at=t2,
+    )
+    _write_wav(tk_region.artifact("audio", "audio.wav"), frames=b"\x01\x02" * 400)
+    (tk_region.path / "timeline.jsonl").write_text(
+        json.dumps({"start_sample": 0, "end_sample": 240000, "text": "Part one"}) + "\n"
+        + json.dumps({"start_sample": 240000, "end_sample": 1152000, "text": "Part two"}) + "\n",
+        encoding="utf-8",
+    )
+    tk_region.phase("complete")  # intentionally no audio_seconds in manifest
+
+    # 3. Reading with older audio take + newer text-only take: has_audio is True, voice from newest take.
+    r_mixed = library.create_reading(
+        proj,
+        kind="speak",
+        source="text",
+        title_text="Ferry schedule notes",
+        source_text="Ferry schedule notes",
+        created_at=t3,
+    )
+    tk_old = library.create_take(
+        r_mixed,
+        script_id=None,
+        keep="everything",
+        settings={"speech": {"route": "local:kokoro"}},
+        synthesizer={"route": "local:kokoro"},
+        audio_meta={"format": "wav"},
+        source="text",
+        title_text="Ferry schedule notes",
+        created_at=t3,
+    )
+    _write_wav(tk_old.artifact("audio", "audio.wav"), frames=b"\x03\x04" * 400)
+    tk_old.phase("complete", audio_seconds=12.5)
+    tk_new = library.create_take(
+        r_mixed,
+        script_id=None,
+        keep="text",
+        settings={"speech": {"route": "openrouter:gemini-3.8-flash-lite-tts"}},
+        synthesizer={"route": "openrouter:gemini-3.8-flash-lite-tts"},
+        audio_meta=None,
+        source="text",
+        title_text="Ferry schedule notes",
+        created_at=t3.replace(minute=5),
+    )
+    tk_new.phase("complete", audio_seconds=14.0)
+
+    # 4. Multi-speaker Gemini Flash reading with frozen cast of 3 speakers and audio file.
+    r_multi = library.create_reading(
+        proj,
+        kind="speak",
+        source="text",
+        title_text="Harbour weather bulletin",
+        source_text="Harbour weather bulletin",
+        created_at=t4,
+    )
+    tk_multi = library.create_take(
+        r_multi,
+        script_id=None,
+        keep="everything",
+        settings={"speech": {"route": "gemini:gemini-3.8-flash-tts"}},
+        synthesizer={"route": "gemini:gemini-3.8-flash-tts", "sample_rate": 24000},
+        audio_meta={"format": "wav"},
+        source="text",
+        title_text="Harbour weather bulletin",
+        cast={
+            "Narrator": {"family": "gemini", "voice": "Kore"},
+            "Mara": {"family": "gemini", "voice": "Aoede"},
+            "Torin": {"family": "gemini", "voice": "Puck"},
+        },
+        created_at=t4,
+    )
+    _write_wav(tk_multi.artifact("audio", "audio.wav"), frames=b"\x05\x06" * 400)
+    tk_multi.phase("complete", audio_seconds=339.0)
+
+    parser = cli.build_parser(tmp_path / "config.toml")
+    cfg = copy.deepcopy(config.DEFAULTS)
+    args = parser.parse_args(["--root", str(proj), "readings", "--json", "--limit", "5"])
+    assert args.handler(args, cfg) == 0
+    rows = json.loads(capsys.readouterr().out)["result"]
+    assert [r["id"] for r in rows] == [r_multi.id, r_mixed.id, r_region.id, r_text.id]
+
+    assert rows[0]["has_audio"] is True
+    assert rows[0]["voice"] == "Gemini Flash"
+    assert rows[0]["speakers"] == 3
+    assert rows[0]["audio_seconds"] == pytest.approx(339.0)
+
+    assert rows[1]["has_audio"] is True
+    assert rows[1]["voice"] == "Gemini Flash Lite"
+    assert rows[1]["speakers"] == 1
+    assert rows[1]["audio_seconds"] == pytest.approx(14.0)
+
+    assert rows[2]["has_audio"] is True
+    assert rows[2]["kind"] == "region"
+    assert rows[2]["voice"] == ""
+    assert rows[2]["speakers"] == 1
+    assert rows[2]["audio_seconds"] == pytest.approx(48.0)  # 1152000 / 24000 from timeline.jsonl
+
+    assert rows[3]["has_audio"] is False
+    assert rows[3]["voice"] == "OpenAI"
+    assert rows[3]["speakers"] == 1
+    assert rows[3]["audio_seconds"] is None
+
+
+def test_replay_overlay_fd_plumbing_streams_pcm_and_status(tmp_path):
+    proj = tmp_path / "replay-fd-lib"
+    library.init_root(proj)
+    t1 = datetime(2026, 12, 20, 8, 0, 0, tzinfo=UTC)
+    r1 = library.create_reading(
+        proj,
+        kind="speak",
+        source="text",
+        title_text="Harbour bulletin",
+        source_text="Harbour bulletin text.",
+        created_at=t1,
+    )
+    tk = library.create_take(
+        r1,
+        script_id=None,
+        keep="everything",
+        settings={"speech": {"route": "local:kokoro"}},
+        synthesizer={"route": "local:kokoro", "sample_rate": 24000},
+        audio_meta={"format": "wav"},
+        source="text",
+        title_text="Harbour bulletin",
+        created_at=t1,
+    )
+    pcm_payload = b"\x01\x02" * 600
+    _write_wav(tk.artifact("audio", "audio.wav"), frames=pcm_payload)
+    (tk.path / "speech.txt").write_text("Harbour bulletin text.\n", encoding="utf-8")
+    tk.phase("complete", audio_seconds=0.025)
+
+    st_r, st_w = os.pipe()
+    pcm_r, pcm_w = os.pipe()
+    try:
+        parser = cli.build_parser(tmp_path / "config.toml")
+        cfg = copy.deepcopy(config.DEFAULTS)
+        args = parser.parse_args(
+            ["--root", str(proj), "replay", r1.id, "--status-fd", str(st_w), "--pcm-fd", str(pcm_w)]
+        )
+        emitter = cli.status_mod.StatusEmitter.from_fd(st_w)
+        args._status_emitter = emitter
+        try:
+            rc = args.handler(args, cfg)
+        finally:
+            emitter.close()
+        assert rc == 0
+
+        status_raw = os.read(st_r, 65536).decode("utf-8")
+        events = [json.loads(line) for line in status_raw.splitlines() if line.strip()]
+        kinds = [ev["event"] for ev in events]
+        assert "accepted" in kinds
+        assert "text" in kinds
+        assert "first_audio" in kinds
+        assert "playing" in kinds
+        assert "complete" in kinds
+        text_ev = next(ev for ev in events if ev["event"] == "text")
+        assert text_ev["title"] == "Harbour bulletin"
+        assert "Harbour bulletin text." in text_ev["text"]
+
+        pcm_bytes = b""
+        while True:
+            chunk = os.read(pcm_r, 65536)
+            if not chunk:
+                break
+            pcm_bytes += chunk
+        assert pcm_bytes.startswith(b"FARIPCM1")
+        assert pcm_payload in pcm_bytes
+    finally:
+        for fd in (st_r, pcm_r):
+            try:
+                os.close(fd)
+            except OSError:
+                pass

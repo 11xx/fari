@@ -34,10 +34,10 @@ build/test_gui_asan: pcm_stream.c pcm_stream.h skin.c skin.h ui_layout.c ui_layo
 test: all build/test_gui build/test_gui_asan
 	@tmp=$$(mktemp -d /tmp/fari-test-gui-XXXXXX); \
 	trap 'rm -rf "$$tmp"' EXIT; \
-	mkdir -p "$$tmp/runtime" && chmod 700 "$$tmp/runtime"; \
-	FARI_DAEMON_ENABLED=0 XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" XDG_CACHE_HOME="$$tmp/cache" XDG_RUNTIME_DIR="$$tmp/runtime" FARI_UI_BIN=./build/fari-ui ./build/test_gui && \
-	FARI_DAEMON_ENABLED=0 XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" XDG_CACHE_HOME="$$tmp/cache" XDG_RUNTIME_DIR="$$tmp/runtime" ASAN_OPTIONS=detect_leaks=1 ./build/test_gui_asan && \
-	FARI_DAEMON_ENABLED=0 XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" XDG_CACHE_HOME="$$tmp/cache" XDG_RUNTIME_DIR="$$tmp/runtime" ./build/fari-ui --check-headless
+	mkdir -p "$$tmp/runtime" "$$tmp/data" && chmod 700 "$$tmp/runtime"; \
+	FARI_DAEMON_ENABLED=0 XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" XDG_CACHE_HOME="$$tmp/cache" XDG_DATA_HOME="$$tmp/data" XDG_RUNTIME_DIR="$$tmp/runtime" FARI_UI_BIN=./build/fari-ui ./build/test_gui && \
+	FARI_DAEMON_ENABLED=0 XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" XDG_CACHE_HOME="$$tmp/cache" XDG_DATA_HOME="$$tmp/data" XDG_RUNTIME_DIR="$$tmp/runtime" ASAN_OPTIONS=detect_leaks=1 ./build/test_gui_asan && \
+	FARI_DAEMON_ENABLED=0 XDG_STATE_HOME="$$tmp/state" XDG_CONFIG_HOME="$$tmp/config" XDG_CACHE_HOME="$$tmp/cache" XDG_DATA_HOME="$$tmp/data" XDG_RUNTIME_DIR="$$tmp/runtime" ./build/fari-ui --check-headless
 
 shots: all
 	FARI_UI_BIN=./build/fari-ui ./tools/shots.sh
