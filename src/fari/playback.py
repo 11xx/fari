@@ -38,6 +38,8 @@ UI_SETTINGS_KEYS: tuple[str, ...] = (
     "speech.fallback_route",
     "speech.local_fallback",
     "speech.sound_effects",
+    "speech.horizon_seconds",
+    "speech.max_in_flight",
     "routing.zdr",
     "routing.training",
     "routing.max_cost_usd",

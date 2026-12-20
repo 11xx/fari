@@ -626,6 +626,8 @@ def test_snapshot_settings_object_reports_values_origins_and_config_values(tmp_p
         "speech.fallback_route",
         "speech.local_fallback",
         "speech.sound_effects",
+        "speech.horizon_seconds",
+        "speech.max_in_flight",
         "routing.zdr",
         "routing.training",
         "routing.max_cost_usd",
@@ -636,6 +638,8 @@ def test_snapshot_settings_object_reports_values_origins_and_config_values(tmp_p
     assert settings["prep.enabled"] == {"value": True, "origin": "settings", "config_value": False}
     assert settings["speech.local_fallback"] == {"value": False, "origin": "settings", "config_value": True}
     assert settings["speech.sound_effects"] == {"value": False, "origin": "default", "config_value": False}
+    assert settings["speech.horizon_seconds"] == {"value": 90.0, "origin": "default", "config_value": 90.0}
+    assert settings["speech.max_in_flight"] == {"value": 3, "origin": "default", "config_value": 3}
     assert settings["routing.max_cost_usd"] == {"value": 0.05, "origin": "settings", "config_value": 0.25}
 
     # Direct config.toml values
@@ -668,4 +672,59 @@ def test_snapshot_settings_object_reports_values_origins_and_config_values(tmp_p
         "config_value": True,
     }
     assert cli_snap["settings"]["routing.zdr"]["origin"] == "env"
+
+
+def test_speech_parallel_rendering_settings_validation_and_snapshot(tmp_path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("[speech]\nhorizon_seconds = 120.0\nmax_in_flight = 4\n", encoding="utf-8")
+    settings_file = tmp_path / "state" / "fari" / "settings.toml"
+    env = _isolated_env(
+        tmp_path,
+        FARI_CONFIG=str(cfg_path),
+        FARI_SETTINGS=str(settings_file),
+    )
+
+    loaded, _ = config.load(cfg_path, env)
+    assert loaded["speech"]["horizon_seconds"] == 120.0
+    assert loaded["speech"]["max_in_flight"] == 4
+
+    for valid in ("1", "2", "3", "4"):
+        key, val, _ = config.set_setting(
+            "speech.max_in_flight", valid, path=settings_file, environ=env, config_path=cfg_path
+        )
+        assert key == "speech.max_in_flight"
+        assert val == int(valid)
+
+    for bad in ("0", "5", "-1", "true", "two"):
+        with pytest.raises(ValueError):
+            config.set_setting(
+                "speech.max_in_flight", bad, path=settings_file, environ=env, config_path=cfg_path
+            )
+
+    with pytest.raises(ValueError, match="non-negative"):
+        config.set_setting(
+            "speech.horizon_seconds", "-10", path=settings_file, environ=env, config_path=cfg_path
+        )
+
+    config.set_setting(
+        "speech.horizon_seconds", "60", path=settings_file, environ=env, config_path=cfg_path
+    )
+    config.set_setting(
+        "speech.max_in_flight", "2", path=settings_file, environ=env, config_path=cfg_path
+    )
+    loaded2, _ = config.load(cfg_path, env)
+    snap = playback.build_ui_snapshot(
+        loaded2, config_path=cfg_path, settings_path=settings_file, environ=env
+    )
+    assert snap["settings"]["speech.horizon_seconds"] == {
+        "value": 60.0,
+        "origin": "settings",
+        "config_value": 120.0,
+    }
+    assert snap["settings"]["speech.max_in_flight"] == {
+        "value": 2,
+        "origin": "settings",
+        "config_value": 4,
+    }
+
 

@@ -117,6 +117,9 @@
 # For cloud routes, how far synthesis may run ahead of the playhead, in seconds.
 # horizon_seconds = 90.0
 
+# For cloud routes, how many synthesis requests run at once (1 to 4).
+# max_in_flight = 3
+
 # Show the player window (artwork, controls, elapsed time), and the artwork it
 # shows; empty uses the artwork shipped with fari.
 # window = true

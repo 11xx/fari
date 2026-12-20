@@ -77,6 +77,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "wait": True,
         "linger": "600",
         "horizon_seconds": 90.0,
+        # Maximum concurrent synthesis requests for non-local, non-streaming cloud routes (1 to 4).
+        "max_in_flight": 3,
         # A window gives the speech somewhere to be: artwork, controls, and an
         # elapsed-time readout. Callers that speak in the background turn it off.
         "window": True,
@@ -273,14 +275,19 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
             raise ValueError(f"{name} must be a number, not {value!r}") from None
         if not math.isfinite(num):
             raise ValueError(f"{name} must be a finite number, not {value!r}")
+        if section == "speech" and key == "horizon_seconds" and num < 0.0:
+            raise ValueError(f"{name} must be non-negative, not {value!r}")
         return num
     if isinstance(default, int):
         if isinstance(value, bool):
             raise ValueError(f"{name} must be a whole number, not {value!r}")
         try:
-            return int(str(value), 10) if not isinstance(value, int) else value
+            num_int = int(str(value), 10) if not isinstance(value, int) else value
         except (TypeError, ValueError):
             raise ValueError(f"{name} must be a whole number, not {value!r}") from None
+        if section == "speech" and key == "max_in_flight" and not (1 <= num_int <= 4):
+            raise ValueError(f"{name} must be between 1 and 4, not {value!r}")
+        return num_int
     if isinstance(value, (dict, list)):
         raise ValueError(f"{name} must be text, not {value!r}")
     return str(value)
