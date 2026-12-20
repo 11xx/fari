@@ -173,7 +173,7 @@ Content-free usage receipts (`${XDG_DATA_HOME:-~/.local/share}/fari/usage.jsonl`
 summarized with `fari usage`) and run telemetry
 (`${XDG_STATE_HOME:-~/.local/state}/fari/telemetry.jsonl`, inspected with
 `fari logs`) are controlled independently by `[logs] keep` (default `true`).
-External embedders import from `fari.api`.
+External embedders import from `fari.api`; see [doc/contracts.md](doc/contracts.md) for the stable v1 machine interface contract.
 
 Each take manifest (`take.json`) freezes the resolved `cast` and merged
 `lexicon` (with its `sha256:` digest) along with synthesizer metadata, timings,

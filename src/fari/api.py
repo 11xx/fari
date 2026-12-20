@@ -1,7 +1,7 @@
 """Public embedding and provider-contract API for ``fari``.
 
-API status: experimental. The contract request, result, and error shapes may
-change until the machine interface is frozen and versioned.
+API status: stable (version 1). See ``doc/contracts.md`` for the v1 scope and
+compatibility policy.
 
 External callers such as Emacs integrations and scripts import from
 ``fari.api`` rather than reaching into internal synthesis or preparation
@@ -38,7 +38,8 @@ from .errors import (
 from .pipeline import Result, speak
 from .script import Segment
 
-API_STATUS = "experimental"
+API_STATUS = "stable"
+API_VERSION = 1
 
 
 def validate_speak_request(request: Mapping[str, Any]) -> dict[str, Any]:
@@ -100,6 +101,7 @@ def usage_summary(path: Path | None = None) -> dict[str, Any]:
 
 __all__ = [
     "API_STATUS",
+    "API_VERSION",
     "AUTHENTICATION",
     "CANCELLED",
     "COST_LIMIT",

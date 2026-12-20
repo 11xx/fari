@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from fari import api, cli, cli_output, config, contract, credentials, errors, library, pipeline, policy, protocol, usage
+from fari import api, cli, cli_output, config, contract, credentials, errors, export, library, pipeline, policy, protocol, usage
 from fari.adapters.fixture import FixtureAdapter
 from fari.adapters.http_transport import (
     HttpRequestError,
@@ -706,8 +706,12 @@ def test_concurrent_identical_requests_yield_one_synthesis_and_one_in_progress(m
 
 
 def test_python_api_exports_and_matches_cli_result(tmp_path):
-    assert api.API_STATUS == "experimental"
-    assert "experimental" in (api.__doc__ or "").lower()
+    assert api.API_STATUS == "stable"
+    assert api.API_VERSION == 1
+    api_doc = (api.__doc__ or "").lower()
+    assert "stable" in api_doc
+    assert "doc/contracts.md" in api_doc
+    assert "experimental" not in api_doc
     assert api.FariError is errors.FariError
     for name in (
         "INVALID_REQUEST",
@@ -812,3 +816,202 @@ def test_schema_files_match_python_validator_and_errors():
     assert res_props["keep"]["enum"] == list(contract.KEEP_VALUES)
     assert set(res_props["usage"]["properties"].keys()) == contract.USAGE_FIELDS
     assert set(res_props["usage"]["required"]) == contract.USAGE_FIELDS
+
+
+# ---------------------------------------------------------------------------
+# 7. Version 1 freeze guard (permits additive growth, rejects breaking edits)
+# ---------------------------------------------------------------------------
+
+
+def test_v1_contract_freeze_guard():
+    # Status and version constants
+    assert api.API_STATUS == "stable"
+    assert api.API_VERSION == 1
+
+    # Schema identifiers
+    assert cli_output.RESULT_SCHEMA == "fari.result/1"
+    assert contract.SPEAK_REQUEST_SCHEMA == "fari.speak-request/1"
+    assert export.STEMS_SCHEMA == "fari.stems/1"
+    assert {"flac", "wav", "opus"} <= set(export.EXPORT_FORMATS)
+
+    # Frozen v1 error-code to exit-status map (new codes must reuse an existing exit status)
+    frozen_exit_codes: dict[str, int] = {
+        "invalid_request": 2,
+        "invalid_configuration": 2,
+        "unsupported_schema": 2,
+        "authentication": 3,
+        "throttled": 3,
+        "provider_failed": 4,
+        "partial": 4,
+        "idempotency_conflict": 5,
+        "dependency": 6,
+        "storage": 6,
+        "cost_limit": 6,
+        "cancelled": 130,
+        "internal": 1,
+    }
+    frozen_exit_statuses = frozenset(frozen_exit_codes.values())
+
+    for code, exit_status in frozen_exit_codes.items():
+        assert errors.EXIT_CODES.get(code) == exit_status, f"v1 exit status changed for {code!r}"
+        assert api.EXIT_CODES.get(code) == exit_status, f"api.EXIT_CODES changed for {code!r}"
+        assert code in errors.ERROR_CODES, f"v1 error code removed from errors.ERROR_CODES: {code!r}"
+        assert code in api.ERROR_CODES, f"v1 error code removed from api.ERROR_CODES: {code!r}"
+
+    for code, exit_status in errors.EXIT_CODES.items():
+        assert exit_status in frozen_exit_statuses, (
+            f"error code {code!r} uses exit status {exit_status}, outside v1 exit statuses {sorted(frozen_exit_statuses)}"
+        )
+
+    # Frozen v1 JSON Schema files under src/fari/schemas/
+    schemas_dir = Path(contract.__file__).resolve().parent / "schemas"
+    present_files = {p.name for p in schemas_dir.glob("*.json")}
+    assert {"result-1.json", "speak-request-1.json", "speak-result-1.json"} <= present_files
+
+    result_schema = json.loads((schemas_dir / "result-1.json").read_text(encoding="utf-8"))
+    req_schema = json.loads((schemas_dir / "speak-request-1.json").read_text(encoding="utf-8"))
+    res_schema = json.loads((schemas_dir / "speak-result-1.json").read_text(encoding="utf-8"))
+
+    for schema_doc in (result_schema, req_schema, res_schema):
+        assert schema_doc["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+
+    # result-1.json
+    branches = result_schema["oneOf"]
+    ok_branch = next(b for b in branches if b["properties"]["ok"].get("const") is True)
+    err_branch = next(b for b in branches if b["properties"]["ok"].get("const") is False)
+    assert ok_branch["properties"]["schema"]["const"] == "fari.result/1"
+    assert err_branch["properties"]["schema"]["const"] == "fari.result/1"
+    assert {"schema", "ok", "result"} <= set(ok_branch["required"])
+    assert {"schema", "ok", "result"} <= set(ok_branch["properties"])
+    assert {"schema", "ok", "error"} <= set(err_branch["required"])
+    assert {"schema", "ok", "error"} <= set(err_branch["properties"])
+
+    err_obj = err_branch["properties"]["error"]
+    assert {"code", "message", "retryable", "scope"} <= set(err_obj["required"])
+    assert {
+        "code",
+        "message",
+        "retryable",
+        "scope",
+        "resume",
+        "operation",
+        "take_id",
+        "detail",
+    } <= set(err_obj["properties"])
+    assert set(frozen_exit_codes) <= set(err_obj["properties"]["code"]["enum"])
+    assert {"run", "item"} <= set(err_obj["properties"]["scope"]["enum"])
+
+    # speak-request-1.json: no new required request fields, no removed v1 properties
+    assert set(req_schema["required"]) == {"schema"}
+    assert req_schema["properties"]["schema"]["const"] == "fari.speak-request/1"
+    one_of_required = [set(branch.get("required", [])) for branch in req_schema["oneOf"]]
+    assert {"text"} in one_of_required and {"text_file"} in one_of_required
+    frozen_request_props = frozenset(
+        {
+            "schema",
+            "text",
+            "text_file",
+            "caller",
+            "operation_key",
+            "tags",
+            "root",
+            "keep",
+            "route",
+            "voice",
+            "setup",
+            "expression",
+            "speed",
+            "prep",
+            "clip",
+            "play",
+        }
+    )
+    assert frozen_request_props <= set(req_schema["properties"])
+    dep_req = req_schema.get("dependentRequired", {})
+    assert dep_req.get("operation_key") == ["caller"]
+    for prop in frozen_request_props - {"operation_key"}:
+        assert prop not in dep_req, f"v1 request field {prop!r} gained a breaking dependentRequired"
+    prep_schema = req_schema["properties"]["prep"]
+    assert {"enabled", "entry"} <= set(prep_schema["properties"])
+    assert set(prep_schema.get("required", [])) == set()
+    assert {"everything", "text", "nothing"} <= set(req_schema["properties"]["keep"]["enum"])
+    assert {"clean", "speakers", "directed"} <= set(req_schema["properties"]["expression"]["enum"])
+
+    # speak-result-1.json: all v1 result keys remain required, additive keys permitted
+    frozen_result_required = frozenset(
+        {
+            "reading_id",
+            "take_id",
+            "script_id",
+            "root",
+            "take_path",
+            "audio_path",
+            "audio_seconds",
+            "outcome",
+            "route",
+            "fallbacks",
+            "notices",
+            "usage",
+            "cached_segments",
+            "keep",
+            "caller",
+            "operation_key",
+            "tags",
+            "request_digest",
+            "replayed",
+        }
+    )
+    assert frozen_result_required <= set(res_schema["required"])
+    assert frozen_result_required <= set(res_schema["properties"])
+    usage_schema = res_schema["properties"]["usage"]
+    frozen_usage_required = frozenset({"synth_usd", "prep_usd", "total_usd", "chars"})
+    assert frozen_usage_required <= set(usage_schema["required"])
+    assert frozen_usage_required <= set(usage_schema["properties"])
+    assert {"complete", "stopped"} <= set(res_schema["properties"]["outcome"]["enum"])
+    assert {"everything", "text", "nothing"} <= set(res_schema["properties"]["keep"]["enum"])
+
+    # Public fari.api exports (additive exports allowed; removals fail)
+    frozen_contract_api_names = frozenset(
+        {
+            "API_STATUS",
+            "API_VERSION",
+            "AUTHENTICATION",
+            "CANCELLED",
+            "COST_LIMIT",
+            "DEPENDENCY",
+            "ERROR_CODES",
+            "EXIT_CODES",
+            "FariError",
+            "IDEMPOTENCY_CONFLICT",
+            "INTERNAL",
+            "INVALID_CONFIGURATION",
+            "INVALID_REQUEST",
+            "PARTIAL",
+            "PROVIDER_FAILED",
+            "STORAGE",
+            "THROTTLED",
+            "UNSUPPORTED_SCHEMA",
+            "speak",
+            "speak_request",
+            "validate_speak_request",
+        }
+    )
+    frozen_embedding_api_names = frozenset(
+        {
+            "CancelToken",
+            "Result",
+            "Segment",
+            "default_config",
+            "load_config",
+            "prep_available",
+            "prep_backends",
+            "synth_interpreter",
+            "synth_socket_path",
+            "usage_summary",
+        }
+    )
+    frozen_api_names = frozen_contract_api_names | frozen_embedding_api_names
+    exported = set(api.__all__)
+    assert frozen_api_names <= exported, f"missing v1 fari.api exports: {sorted(frozen_api_names - exported)}"
+    for name in frozen_api_names:
+        assert hasattr(api, name), f"fari.api missing attribute {name!r}"

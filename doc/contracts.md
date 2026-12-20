@@ -1,14 +1,48 @@
 # Machine and Provider Contracts
 
-Status: **experimental**. The machine interface (envelope, speak request,
-speak result, error codes, and Python API `fari.api`) is experimental and may
-change until the contract is frozen and versioned.
+Status: **stable (version 1)**. The machine interface defined in this document
+is version 1 (`fari.api.API_STATUS == "stable"`, `fari.api.API_VERSION == 1`).
 
 JSON Schema reference documents live under `src/fari/schemas/`:
 
 - `result-1.json`: CLI `--json` envelope (`fari.result/1`)
 - `speak-request-1.json`: speak request document (`fari.speak-request/1`)
 - `speak-result-1.json`: speak result payload
+
+## Compatibility
+
+Within a `/1` schema, only additive changes are allowed:
+
+- new optional request fields with defaults that preserve existing behavior;
+- new result keys;
+- new error `scope` values or optional error fields;
+- new error codes, only when each maps to an existing exit status.
+
+Consumers must ignore unknown keys.
+
+Any removal, rename, type change, change in meaning, new required request
+field, change to an existing error code's exit status, or removal of a
+`fari.api` name listed in this document requires a new schema version (`/2`),
+with `/1` still accepted for requests until a documented removal.
+
+## Scope
+
+Covered by the v1 contract:
+
+- the `fari.result/1` CLI envelope (shape, one compact UTF-8 JSON line on stdout, and error object fields);
+- error codes and their exit statuses;
+- `fari.speak-request/1` and the speak result payload;
+- request digests and caller/operation-key replay semantics, including the concurrency guarantee;
+- the Python API `fari.api` (the names listed under Python API below);
+- the export result payload and the `fari.stems/1` manifest.
+
+Not covered by the v1 contract:
+
+- result payloads of other `--json` commands that this document does not describe (they still use the `fari.result/1` envelope, while their payload fields carry no compatibility promise);
+- hidden or internal flags (for example `fari replay --status-fd`/`--pcm-fd` and `fari start --synth-only`);
+- the `fari-ui` binary and its socket;
+- on-disk library manifests;
+- the `fari-script/1` editing text format.
 
 ## CLI Result Envelope (`fari.result/1`)
 
@@ -158,7 +192,7 @@ conflict.
 
 ## Python API (`fari.api`)
 
-`fari.api` exports `API_STATUS = "experimental"` along with:
+`fari.api` exports `API_STATUS = "stable"` and `API_VERSION = 1` along with:
 
 - `validate_speak_request(request) -> dict`: validates a request mapping and returns the normalized dict.
 - `speak_request(request, *, config=None) -> dict`: executes a speak request with the same validation, digest, replay, and result shape as `fari speak --request`, raising `fari.api.FariError` on failure.
