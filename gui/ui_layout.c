@@ -487,11 +487,10 @@ fari_compose_layout fari_layout_compose(const fari_skin *skin, float s, float wi
                                    fmaxf(16.0f, text_h - 2.0f * m.field_pad_y)};
     }
 
-    float prep_w = fminf(prep_chip_width(skin, s), inner_w * 0.5f);
+    float prep_w = fminf(prep_chip_width(skin, s), inner_w * 0.45f);
     float route_w = fmaxf(60.0f, inner_w - prep_w - gap);
     L.route_picker = (fari_rect){m.pad_x, chips_y, route_w, m.chip_h};
     L.prep_toggle = (fari_rect){m.pad_x + route_w + gap, chips_y, prep_w, m.chip_h};
-    L.prep_menu = (fari_rect){0};
     if ((fari_switch_style)m.toggle == FARI_SWITCH_IOS) {
         float sw_w = fminf(prep_w * 0.55f, 46.0f * s + 12.0f * s);
         L.prep_switch = (fari_rect){L.prep_toggle.x + prep_w - sw_w, chips_y, sw_w, m.chip_h};
@@ -622,14 +621,12 @@ void fari_picker_build(const fari_route_catalog *cat, const char *filter, const 
     out->content_h = y;
 }
 
-static fari_picker_layout layout_picker(const fari_skin *skin, float s, float card_w, float card_h, float content_h,
-                                        float room_above, float room_below, fari_rect anchor, bool with_search) {
+fari_picker_layout fari_layout_picker(const fari_skin *skin, float s, float card_w, float card_h, float content_h,
+                                      float room_above, float room_below, fari_rect anchor) {
     skin = skin_or_default(skin);
     fari_skin_metrics m = metrics_for(skin, s);
     fari_picker_layout L = {0};
-    float search_h = with_search ? m.search_h : 0.0f;
-    float search_gap = with_search ? m.search_gap : 0.0f;
-    float chrome = 2.0f * m.menu_pad + search_h + search_gap;
+    float chrome = 2.0f * m.menu_pad + m.search_h + m.search_gap;
     float desired = chrome + fmaxf(content_h, m.row_h);
     float min_h = chrome + fminf(desired - chrome, 2.0f * m.row_h);
     float x = 0.0f;
@@ -653,24 +650,10 @@ static fari_picker_layout layout_picker(const fari_skin *skin, float s, float ca
         y = L.above ? -(m.menu_gap + panel_h) : (card_h + m.menu_gap);
     }
     L.panel = (fari_rect){x, y, w, panel_h};
-    L.search = (fari_rect){x + m.menu_pad, y + m.menu_pad, fmaxf(20.0f, w - 2.0f * m.menu_pad), search_h};
-    float list_y = L.search.y + search_h + search_gap;
+    L.search = (fari_rect){x + m.menu_pad, y + m.menu_pad, fmaxf(20.0f, w - 2.0f * m.menu_pad), m.search_h};
+    float list_y = L.search.y + m.search_h + m.search_gap;
     L.list = (fari_rect){x + m.menu_pad, list_y, L.search.w, fmaxf(0.0f, y + panel_h - m.menu_pad - list_y)};
     return L;
-}
-
-fari_picker_layout fari_layout_picker(const fari_skin *skin, float s, float card_w, float card_h, float content_h,
-                                      float room_above, float room_below, fari_rect anchor) {
-    return layout_picker(skin, s, card_w, card_h, content_h, room_above, room_below, anchor, true);
-}
-
-fari_picker_layout fari_layout_prep_picker(const fari_skin *skin, float s, float card_w, float card_h,
-                                           float content_h, float room_above, float room_below, fari_rect anchor) {
-    return layout_picker(skin, s, card_w, card_h, content_h, room_above, room_below, anchor, false);
-}
-
-float fari_prep_models_button_w(float s) {
-    return 26.0f * s;
 }
 
 int32_t fari_prep_find(const fari_route_catalog *cat, const char *backend) {
@@ -683,77 +666,6 @@ int32_t fari_prep_find(const fari_route_catalog *cat, const char *backend) {
         }
     }
     return -1;
-}
-
-void fari_prep_picker_build(const fari_route_catalog *cat, int32_t sub, const fari_skin *skin, float s,
-                            fari_picker_model *out) {
-    if (out == NULL) {
-        return;
-    }
-    *out = (fari_picker_model){0};
-    if (cat == NULL || cat->prep_count == 0U) {
-        return;
-    }
-    skin = skin_or_default(skin);
-    fari_skin_metrics m = metrics_for(skin, s);
-    float y = 0.0f;
-    if (sub >= 0 && (size_t)sub < cat->prep_count) {
-        const fari_prep_item *it = &cat->prep_items[sub];
-        out->entries[out->count++] = (fari_picker_entry){
-            .kind = FARI_PICKER_BACK,
-            .first = 1U,
-            .index = (uint16_t)sub,
-            .y = y,
-            .h = m.row_h,
-        };
-        y += m.row_h;
-        for (size_t i = 0U; i < it->model_count && out->count < (size_t)FARI_MAX_PICKER_ENTRIES; ++i) {
-            out->entries[out->count++] = (fari_picker_entry){
-                .kind = FARI_PICKER_ITEM,
-                .index = (uint16_t)i,
-                .y = y,
-                .h = m.row_h,
-            };
-            y += m.row_h;
-            out->item_count += 1U;
-        }
-        out->content_h = y;
-        return;
-    }
-    /* Groups in order of first appearance; the snapshot already orders items by group. */
-    bool done[FARI_MAX_PREP_ITEMS] = {false};
-    bool first_group = true;
-    for (size_t g = 0U; g < cat->prep_count; ++g) {
-        if (done[g]) {
-            continue;
-        }
-        const char *gname = cat->prep_items[g].group;
-        float gh = m.group_h + ((!first_group && m.group_rules) ? m.group_gap : 0.0f);
-        out->entries[out->count++] = (fari_picker_entry){
-            .kind = FARI_PICKER_GROUP,
-            .first = first_group ? 1U : 0U,
-            .index = (uint16_t)g,
-            .y = y,
-            .h = gh,
-        };
-        y += gh;
-        first_group = false;
-        for (size_t i = g; i < cat->prep_count && out->count < (size_t)FARI_MAX_PICKER_ENTRIES; ++i) {
-            if (done[i] || strcmp(cat->prep_items[i].group, gname) != 0) {
-                continue;
-            }
-            done[i] = true;
-            out->entries[out->count++] = (fari_picker_entry){
-                .kind = FARI_PICKER_ITEM,
-                .index = (uint16_t)i,
-                .y = y,
-                .h = m.row_h,
-            };
-            y += m.row_h;
-            out->item_count += 1U;
-        }
-    }
-    out->content_h = y;
 }
 
 int32_t fari_picker_entry_at(const fari_picker_model *model, float list_y) {
@@ -1410,21 +1322,7 @@ static fari_hit_result hit_picker(const fari_hit_ctx *c, float px, float py, boo
     }
     if (c->model != NULL && fari_rect_contains(c->picker->list, px, py)) {
         int32_t e = fari_picker_entry_at(c->model, py - c->picker->list.y + c->picker_scroll);
-        if (e >= 0 && c->picker_prep) {
-            const fari_picker_entry *pe = &c->model->entries[e];
-            if (pe->kind == FARI_PICKER_BACK) {
-                return hit(FARI_HIT_PREP_BACK, (int32_t)pe->index);
-            }
-            if (pe->kind == FARI_PICKER_ITEM) {
-                bool scroll = c->model->content_h > c->picker->list.h + 1.0f;
-                float right = c->picker->list.x + c->picker->list.w - (scroll ? 8.0f * c->scale : 0.0f);
-                bool has_models = pe->index < 32U && (c->prep_models & (1U << pe->index)) != 0U;
-                if (c->prep_sub < 0 && has_models && px >= right - fari_prep_models_button_w(c->scale)) {
-                    return hit(FARI_HIT_PREP_MODELS, (int32_t)pe->index);
-                }
-                return hit(FARI_HIT_PREP_ITEM, (int32_t)pe->index);
-            }
-        } else if (e >= 0 && c->model->entries[e].kind == FARI_PICKER_ITEM) {
+        if (e >= 0 && c->model->entries[e].kind == FARI_PICKER_ITEM) {
             return hit(FARI_HIT_ROUTE_ITEM, (int32_t)c->model->entries[e].index);
         }
     }
@@ -1600,7 +1498,7 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
                 L.route_picker.h,
             };
             if (fari_rect_contains(chip_row, px, py)) {
-                return hit(c->picker_prep ? FARI_HIT_PREP_MENU : FARI_HIT_ROUTE_PICKER, -1);
+                return hit(FARI_HIT_ROUTE_PICKER, -1);
             }
         }
         if (fari_rect_contains(L.route_picker, px, py)) {

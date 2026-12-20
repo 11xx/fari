@@ -2718,57 +2718,26 @@ static void test_prep_picker_catalog_rows_and_hits(void) {
     assert(!cat.prep_items[1].available && strcmp(cat.prep_items[1].reason, "needs a Gemini API key") == 0);
     assert(fari_prep_find(&cat, "antigravity") == 2 && fari_prep_find(&cat, "codex") == -1);
 
-    /* Backend list: two groups in snapshot order; model list: a heading row, then the models. */
-    fari_picker_model top = {0};
-    fari_prep_picker_build(&cat, -1, studio, 1.0f, &top);
-    assert(top.item_count == 3U && top.count == 5U);
-    assert(top.entries[0].kind == FARI_PICKER_GROUP && top.entries[3].kind == FARI_PICKER_GROUP);
-    assert(top.entries[4].kind == FARI_PICKER_ITEM && top.entries[4].index == 2U);
-    fari_picker_model sub = {0};
-    fari_prep_picker_build(&cat, 0, studio, 1.0f, &sub);
-    assert(sub.count == 3U && sub.item_count == 2U && sub.entries[0].kind == FARI_PICKER_BACK);
-
-    /* The prep chip has no dropdown segment anymore: switch toggles prep, label opens Settings at Prep. */
-    fari_compose_layout cl = fari_layout_compose(studio, 1.0f, 460.0f, 240.0f, false);
-    assert(cl.prep_menu.w == 0.0f && cl.prep_switch.w > 0.0f && cl.prep_label.w > 0.0f);
-    fari_hit_ctx hc = {.mode = FARI_MODE_COMPOSE, .skin = studio, .scale = 1.0f, .width = 460.0f, .height = 240.0f,
-                       .prep_sub = -1};
-    fari_hit_result h = fari_hit_test(&hc, cl.prep_switch.x + cl.prep_switch.w * 0.5f, cl.prep_switch.y + 4.0f);
-    assert(h.kind == FARI_HIT_PREP_TOGGLE);
-    h = fari_hit_test(&hc, cl.prep_label.x + cl.prep_label.w * 0.5f, cl.prep_label.y + 4.0f);
-    assert(h.kind == FARI_HIT_PREP_SETTINGS);
-    for (float px = cl.prep_toggle.x + 1.0f; px < cl.prep_toggle.x + cl.prep_toggle.w; px += 4.0f) {
-        assert(fari_hit_test(&hc, px, cl.prep_toggle.y + cl.prep_toggle.h * 0.5f).kind != FARI_HIT_PREP_MENU);
+    /* The prep chip has only the switch and label (no dropdown segment); model chip width is restored. */
+    for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+        fari_skin_metrics m = fari_skin_metrics_scaled(&sk->metrics, 1.0f);
+        float inner_w = 460.0f - 2.0f * m.pad_x;
+        fari_compose_layout cl = fari_layout_compose(sk, 1.0f, 460.0f, 240.0f, false);
+        assert(cl.prep_switch.w > 0.0f && cl.prep_label.w > 0.0f);
+        assert(cl.prep_toggle.w <= inner_w * 0.45f + 0.01f);
+        assert(cl.route_picker.w >= inner_w * 0.55f - 8.0f - 0.01f);
+        fari_hit_ctx hc = {.mode = FARI_MODE_COMPOSE, .skin = sk, .scale = 1.0f, .width = 460.0f, .height = 240.0f};
+        fari_hit_result h = fari_hit_test(&hc, cl.prep_switch.x + cl.prep_switch.w * 0.5f, cl.prep_switch.y + 4.0f);
+        assert(h.kind == FARI_HIT_PREP_TOGGLE);
+        h = fari_hit_test(&hc, cl.prep_label.x + cl.prep_label.w * 0.5f, cl.prep_label.y + 4.0f);
+        assert(h.kind == FARI_HIT_PREP_SETTINGS);
+        for (float px = cl.prep_toggle.x + 1.0f; px < cl.prep_toggle.x + cl.prep_toggle.w; px += 4.0f) {
+            fari_hit_kind k = fari_hit_test(&hc, px, cl.prep_toggle.y + cl.prep_toggle.h * 0.5f).kind;
+            assert(k == FARI_HIT_PREP_TOGGLE || k == FARI_HIT_PREP_SETTINGS);
+        }
     }
-
-    /* Open backend list below the row: the trailing control of a multi-model row opens its models. */
-    fari_rect row = {cl.route_picker.x, cl.route_picker.y, cl.prep_toggle.x + cl.prep_toggle.w - cl.route_picker.x,
-                     cl.route_picker.h};
-    fari_picker_layout pl = fari_layout_prep_picker(studio, 1.0f, 460.0f, 240.0f, top.content_h, 40.0f, 600.0f, row);
-    assert(!pl.above && pl.search.h == 0.0f);
-    hc.picker_open = true;
-    hc.picker = &pl;
-    hc.model = &top;
-    hc.picker_prep = true;
-    hc.prep_models = 1U; /* only item 0 offers several models */
-    float y_item0 = pl.list.y + top.entries[1].y + top.entries[1].h * 0.5f;
-    h = fari_hit_test(&hc, pl.list.x + pl.list.w - 4.0f, y_item0);
-    assert(h.kind == FARI_HIT_PREP_MODELS && h.item_index == 0);
-    h = fari_hit_test(&hc, pl.list.x + 40.0f, y_item0);
-    assert(h.kind == FARI_HIT_PREP_ITEM && h.item_index == 0);
-    float y_item2 = pl.list.y + top.entries[4].y + top.entries[4].h * 0.5f;
-    h = fari_hit_test(&hc, pl.list.x + pl.list.w - 4.0f, y_item2);
-    assert(h.kind == FARI_HIT_PREP_ITEM && h.item_index == 2);
-
-    /* Inside the model list the heading leads back and model rows pick a model. */
-    fari_picker_layout sl = fari_layout_prep_picker(studio, 1.0f, 460.0f, 240.0f, sub.content_h, 40.0f, 600.0f, row);
-    hc.picker = &sl;
-    hc.model = &sub;
-    hc.prep_sub = 0;
-    h = fari_hit_test(&hc, sl.list.x + 40.0f, sl.list.y + sub.entries[0].h * 0.5f);
-    assert(h.kind == FARI_HIT_PREP_BACK && h.item_index == 0);
-    h = fari_hit_test(&hc, sl.list.x + sl.list.w - 4.0f, sl.list.y + sub.entries[2].y + 4.0f);
-    assert(h.kind == FARI_HIT_PREP_ITEM && h.item_index == 1);
+    (void)studio;
 }
 
 static int run_offscreen_cmd(const char *wayland_val, char *const argv[]) {
@@ -3020,7 +2989,6 @@ static void test_widened_chip_gap_hit_testing(void) {
             .scale = 1.0f,
             .width = 460.0f,
             .height = 240.0f,
-            .prep_sub = -1,
         };
         assert(fari_hit_test(&hc, gap_x, row_y).kind == FARI_HIT_DRAG);
         hc.picker_open = true;
@@ -3028,20 +2996,11 @@ static void test_widened_chip_gap_hit_testing(void) {
 
         /* Widened route chip: gap and both chips resolve to FARI_HIT_ROUTE_PICKER (pointer cursor). */
         hc.chip_widened = true;
-        hc.picker_prep = false;
         fari_hit_result h = fari_hit_test(&hc, gap_x, row_y);
         assert(h.kind == FARI_HIT_ROUTE_PICKER);
         assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_POINTER);
         assert(fari_hit_test(&hc, cl.prep_toggle.x + 6.0f, row_y).kind == FARI_HIT_ROUTE_PICKER);
         assert(fari_hit_test(&hc, cl.prep_toggle.x + cl.prep_toggle.w - 4.0f, row_y).kind == FARI_HIT_ROUTE_PICKER);
-
-        /* Widened prep chip: gap and both chips resolve to FARI_HIT_PREP_MENU (pointer cursor). */
-        hc.picker_prep = true;
-        h = fari_hit_test(&hc, gap_x, row_y);
-        assert(h.kind == FARI_HIT_PREP_MENU);
-        assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_POINTER);
-        assert(fari_hit_test(&hc, cl.route_picker.x + 12.0f, row_y).kind == FARI_HIT_PREP_MENU);
-        assert(fari_hit_test(&hc, cl.prep_toggle.x + 6.0f, row_y).kind == FARI_HIT_PREP_MENU);
     }
 }
 
@@ -3090,15 +3049,8 @@ static void test_live_picker_bounds_catalog_shrink_and_reset(void) {
     fputs("{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\",\"default_prep\":\"none\","
           "\"prep_on_backend\":\"openrouter\",\"prep_default_backend\":\"openrouter\","
           "\"prep_default_model\":\"deepseek/flash\","
-          "\"prep_items\":["
-          "{\"backend\":\"openrouter\",\"name\":\"DeepSeek Flash\",\"short\":\"DS Flash\",\"provider\":\"OpenRouter\","
-          "\"group\":\"API\",\"available\":true,\"model\":\"deepseek/flash\","
-          "\"models\":[{\"id\":\"deepseek/flash\",\"name\":\"DeepSeek Flash\",\"short\":\"DS Flash\"},"
-          "{\"id\":\"openai/gpt-oss-20b\",\"name\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\"}]}"
-          "],"
           "\"items\":["
-          "{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"},"
-          "{\"kind\":\"route\",\"id\":\"local:piper\",\"route\":\"local:piper\",\"name\":\"Piper\"}"
+          "{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}"
           "]}\n",
           cf);
     fclose(cf);
@@ -3132,57 +3084,25 @@ static void test_live_picker_bounds_catalog_shrink_and_reset(void) {
     assert(strstr(resp, "\"mode\": \"compose\"") != NULL);
     assert(strstr(resp, "\"skin\": \"studio\"") != NULL);
     assert(strstr(resp, "\"picker_open\": false") != NULL);
-    assert(strstr(resp, "\"prep_sub\": -1") != NULL);
 
-    /* IPC reset with the default skin already active still closes an open dropdown. */
+    /* IPC reset with the default skin already active still closes an open route dropdown. */
     assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"open\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"picker_open\": true") != NULL);
     assert(send_ipc(sock_path, "{\"verb\": \"reset\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"skin\": \"studio\"") != NULL);
     assert(strstr(resp, "\"picker_open\": false") != NULL);
 
+    /* Legacy prep dropdown picker args are ignored. */
     assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"prep\"}\n", resp, sizeof resp));
-    assert(strstr(resp, "\"picker_open\": true") != NULL);
-    assert(strstr(resp, "\"picker_prep\": true") != NULL);
-    assert(send_ipc(sock_path, "{\"verb\": \"reset\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"picker_open\": false") != NULL);
-    assert(strstr(resp, "\"prep_sub\": -1") != NULL);
-
-    /* Out-of-bounds, empty-model, and non-numeric prep_sub values are rejected. */
-    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"prep\"}\n", resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"open\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"picker_open\": true") != NULL);
-    assert(strstr(resp, "\"prep_sub\": -1") != NULL);
-    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"models:99\"}\n", resp, sizeof resp));
-    assert(strstr(resp, "\"prep_sub\": -1") != NULL);
-    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"models:2\"}\n", resp, sizeof resp));
-    assert(strstr(resp, "\"prep_sub\": -1") != NULL);
-    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"models:abc\"}\n", resp, sizeof resp));
-    assert(strstr(resp, "\"prep_sub\": -1") != NULL);
 
-    /* Valid sub opens models; out-of-range choose is ignored. */
-    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"models:1\"}\n", resp, sizeof resp));
-    assert(strstr(resp, "\"prep_sub\": 1") != NULL);
-    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"choose:99\"}\n", resp, sizeof resp));
-    assert(strstr(resp, "\"picker_open\": true") != NULL);
-    assert(strstr(resp, "\"prep_sub\": 1") != NULL);
-    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"choose:-1\"}\n", resp, sizeof resp));
-    assert(strstr(resp, "\"picker_open\": true") != NULL);
-    assert(strstr(resp, "\"prep_sub\": 1") != NULL);
-
-    /* Shrinking the catalog invalidates prep_sub == 1 and resets it to -1 while keeping the picker valid. */
+    /* Shrinking the route catalog to a single route closes the open route picker cleanly. */
     char open_req[256];
     snprintf(open_req, sizeof open_req, "{\"verb\": \"open\", \"catalog_json\": \"%s\"}\n", cat_small);
     assert(send_ipc(sock_path, open_req, resp, sizeof resp));
-    assert(strstr(resp, "\"picker_open\": true") != NULL);
-    assert(strstr(resp, "\"prep_sub\": -1") != NULL);
-
-    /* Choosing a valid model after rebuild succeeds and closes the picker. */
-    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"models:0\"}\n", resp, sizeof resp));
-    assert(strstr(resp, "\"prep_sub\": 0") != NULL);
-    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"choose:1\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"picker_open\": false") != NULL);
-    assert(strstr(resp, "\"prep_enabled\": true") != NULL);
-    assert(strstr(resp, "\"prep_backend\": \"openrouter\"") != NULL);
 
     assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
     int wstatus = 0;
@@ -3332,10 +3252,12 @@ static void test_prep_choice_invokes_settings_cli_and_ignores_ui_state(void) {
     assert(strstr(resp, "\"prep_backend\": \"openrouter\"") != NULL);
     assert(strstr(resp, "\"prep_model\": \"deepseek/flash\"") != NULL);
 
-    /* Open prep dropdown and choose index 1 (groq). */
-    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"prep\"}\n", resp, sizeof resp));
-    assert(strstr(resp, "\"picker_prep\": true") != NULL);
-    assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"choose:1\"}\n", resp, sizeof resp));
+    /* Choose groq entry and enable prep through the Settings IPC verbs. */
+    assert(send_ipc(sock_path,
+                    "{\"verb\": \"settings_set\", \"arg\": \"prep.entry\", \"value\": \"groq:openai/gpt-oss-20b\"}\n",
+                    resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\": \"settings_set\", \"arg\": \"prep.enabled\", \"value\": \"true\"}\n", resp,
+                    sizeof resp));
     assert(strstr(resp, "\"prep_enabled\": true") != NULL);
     assert(strstr(resp, "\"prep_backend\": \"groq\"") != NULL);
     assert(strstr(resp, "\"prep_model\": \"openai/gpt-oss-20b\"") != NULL);

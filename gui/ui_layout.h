@@ -130,10 +130,6 @@ typedef enum fari_hit_kind {
     FARI_HIT_PICKER_PANEL,
     FARI_HIT_PREP_TOGGLE,
     FARI_HIT_PREP_SETTINGS, /* clicking the model label on the compose prep chip opens Settings at Prep */
-    FARI_HIT_PREP_MENU,   /* split segment on the prep chip: opens the prep backend dropdown */
-    FARI_HIT_PREP_ITEM,   /* prep dropdown row: a backend, or a model inside the model list */
-    FARI_HIT_PREP_MODELS, /* trailing control on a backend row: opens that backend's model list */
-    FARI_HIT_PREP_BACK,   /* heading of the model list: returns to the backend list */
     /* Playback controls */
     FARI_HIT_WAVEFORM,
     FARI_HIT_BTN_PLAY_PAUSE,
@@ -248,7 +244,6 @@ typedef struct fari_compose_layout {
     fari_rect prep_toggle; /* whole prep chip */
     fari_rect prep_switch; /* switch hit region inside the prep chip */
     fari_rect prep_label;  /* model label hit region inside the prep chip: opens Settings at Prep */
-    fari_rect prep_menu;   /* legacy split segment (zero-width once Settings replaces the dropdown) */
     fari_rect btn_speak;
     fari_rect btn_region;
     fari_rect btn_scroll;
@@ -257,7 +252,6 @@ typedef struct fari_compose_layout {
 typedef enum fari_picker_entry_kind {
     FARI_PICKER_GROUP = 0,
     FARI_PICKER_ITEM = 1,
-    FARI_PICKER_BACK = 2, /* model list heading that leads back to the backend list */
 } fari_picker_entry_kind;
 
 /* One row of the model picker list; y is relative to the top of the list content. */
@@ -455,10 +449,7 @@ typedef struct fari_hit_ctx {
     const fari_picker_layout *picker;
     const fari_picker_model *model;
     float picker_scroll;
-    bool picker_prep;      /* the open dropdown lists prep backends rather than speech models */
     bool chip_widened;     /* the open dropdown's chip covers the entire chip row */
-    int32_t prep_sub;      /* prep item whose models are listed, or -1 for the backend list */
-    uint32_t prep_models;  /* bit i set when prep item i offers more than one model */
     /* Settings view state */
     fari_settings_tab settings_tab;
     fari_settings_sub settings_sub;
@@ -672,15 +663,6 @@ void fari_picker_build(const fari_route_catalog *cat, const char *filter, const 
  * room ROOM_* beyond the row's edges. Without an anchor it spans the card outside its edges. */
 fari_picker_layout fari_layout_picker(const fari_skin *skin, float s, float card_w, float card_h, float content_h,
                                       float room_above, float room_below, fari_rect anchor);
-/* Prep dropdown rows: the backend list grouped like the model picker when SUB is negative,
- * otherwise a heading row followed by the models of prep item SUB. */
-void fari_prep_picker_build(const fari_route_catalog *cat, int32_t sub, const fari_skin *skin, float s,
-                            fari_picker_model *out);
-/* fari_layout_picker without the search field, for the prep dropdown. */
-fari_picker_layout fari_layout_prep_picker(const fari_skin *skin, float s, float card_w, float card_h,
-                                           float content_h, float room_above, float room_below, fari_rect anchor);
-/* Width of the trailing model-list control on a prep backend row. */
-float fari_prep_models_button_w(float s);
 /* Index of the prep item for BACKEND, or -1. */
 int32_t fari_prep_find(const fari_route_catalog *cat, const char *backend);
 /* Entry under list-relative y (scrolled), or -1. */

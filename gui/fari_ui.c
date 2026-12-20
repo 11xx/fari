@@ -393,8 +393,6 @@ typedef struct player_app {
     bool picker_anim_active;
     char picker_filter[FARI_PICKER_FILTER_BYTES];
     size_t picker_cursor;
-    bool picker_prep; /* the dropdown lists prep backends rather than speech models */
-    int32_t prep_sub; /* prep item whose models the dropdown lists, or -1 for the backend list */
     float picker_scroll;
     fari_picker_model picker_model;
     fari_picker_layout picker_layout;
@@ -928,17 +926,9 @@ static void reconcile_picker_after_catalog(player_app *app) {
         if (app->menu_surface != NULL) {
             picker_force_close(app);
         }
-        app->prep_sub = -1;
         return;
     }
-    if (app->picker_prep && app->prep_sub >= 0 &&
-        ((size_t)app->prep_sub >= app->catalog.prep_count ||
-         app->catalog.prep_items[app->prep_sub].model_count == 0U)) {
-        app->prep_sub = -1;
-        app->picker_scroll = 0.0f;
-    }
-    if ((app->picker_prep && app->catalog.prep_count == 0U) ||
-        (!app->picker_prep && app->catalog.count <= 1U)) {
+    if (app->catalog.count <= 1U) {
         picker_force_close(app);
     } else {
         picker_rebuild(app, false);
@@ -2212,23 +2202,8 @@ static void picker_ensure_cursor_visible(player_app *app) {
 /* Entry index of the row that stands for the current choice in the open dropdown. */
 static size_t picker_selected_entry(const player_app *app) {
     const fari_picker_model *pm = &app->picker_model;
-    size_t want = (size_t)-1;
-    if (!app->picker_prep) {
-        want = app->selected_idx;
-    } else if (app->prep_sub < 0) {
-        int32_t i = fari_prep_find(&app->catalog, active_prep_backend(app));
-        want = (i >= 0) ? (size_t)i : (size_t)-1;
-    } else if ((size_t)app->prep_sub < app->catalog.prep_count) {
-        const fari_prep_item *it = &app->catalog.prep_items[app->prep_sub];
-        const char *id = (active_prep_item(app) == it) ? active_prep_model(app) : it->model;
-        for (size_t m = 0U; id != NULL && m < it->model_count; ++m) {
-            if (strcmp(it->models[m].id, id) == 0) {
-                want = m;
-            }
-        }
-    }
     for (size_t i = 0U; i < pm->count; ++i) {
-        if (pm->entries[i].kind == FARI_PICKER_ITEM && (size_t)pm->entries[i].index == want) {
+        if (pm->entries[i].kind == FARI_PICKER_ITEM && (size_t)pm->entries[i].index == app->selected_idx) {
             return i;
         }
     }
@@ -2237,11 +2212,7 @@ static size_t picker_selected_entry(const player_app *app) {
 
 static void picker_rebuild(player_app *app, bool snap_to_selected) {
     sync_skin_state(app);
-    if (app->picker_prep) {
-        fari_prep_picker_build(&app->catalog, app->prep_sub, app->skin, app->ui_scale, &app->picker_model);
-    } else {
-        fari_picker_build(&app->catalog, app->picker_filter, app->skin, app->ui_scale, &app->picker_model);
-    }
+    fari_picker_build(&app->catalog, app->picker_filter, app->skin, app->ui_scale, &app->picker_model);
     float max_picker_h = (float)app->output_h * 0.60f;
     fari_compose_layout cl = fari_layout_compose(app->skin, app->ui_scale, (float)app->geom.width,
                                                  (float)app->geom.height, app->has_audio);
@@ -2252,15 +2223,9 @@ static void picker_rebuild(player_app *app, bool snap_to_selected) {
     float room_above = fminf(max_picker_h, fmaxf(0.0f, row_top - (float)FARI_VIEWPORT_MARGIN));
     float room_below =
         fminf(max_picker_h, fmaxf(0.0f, (float)app->output_h - (float)FARI_VIEWPORT_MARGIN - (row_top + row.h)));
-    if (app->picker_prep) {
-        app->picker_layout = fari_layout_prep_picker(app->skin, app->ui_scale, (float)app->geom.width,
-                                                     (float)app->geom.height, app->picker_model.content_h, room_above,
-                                                     room_below, row);
-    } else {
-        app->picker_layout = fari_layout_picker(app->skin, app->ui_scale, (float)app->geom.width,
-                                                (float)app->geom.height, app->picker_model.content_h, room_above,
-                                                room_below, row);
-    }
+    app->picker_layout = fari_layout_picker(app->skin, app->ui_scale, (float)app->geom.width,
+                                            (float)app->geom.height, app->picker_model.content_h, room_above,
+                                            room_below, row);
 
     size_t first_item = app->picker_model.count;
     for (size_t i = 0U; i < app->picker_model.count; ++i) {
@@ -2393,13 +2358,10 @@ static void picker_set_open(player_app *app, bool open) {
     if (app->mode != FARI_MODE_COMPOSE) {
         open = false;
     }
-    if (open && (app->picker_prep ? app->catalog.prep_count == 0U : app->catalog.count <= 1U)) {
+    if (open && app->catalog.count <= 1U) {
         open = false;
     }
     bool was_open = app->picker_open;
-    if (open && !was_open) {
-        app->prep_sub = -1;
-    }
     app->picker_open = open;
     app->picker_filter[0] = '\0';
     app->picker_scroll = 0.0f;
@@ -2432,7 +2394,6 @@ static void picker_set_open(player_app *app, bool open) {
 /* Closes the dropdown at once, without the morph, for mode, skin and surface changes. */
 static void picker_force_close(player_app *app) {
     app->picker_open = false;
-    app->prep_sub = -1;
     app->picker_filter[0] = '\0';
     app->picker_scroll = 0.0f;
     menu_close(app);
@@ -2462,78 +2423,8 @@ static void picker_move_cursor(player_app *app, int delta) {
     }
 }
 
-/* Opens the dropdown of the given kind, or closes the open one. Asking for the other kind
- * while one is open closes it first, so one click never leaves the wrong list up. */
-static void picker_toggle_kind(player_app *app, bool prep) {
-    if (app->picker_open) {
-        picker_set_open(app, false);
-        return;
-    }
-    if (app->menu_surface != NULL && app->picker_prep != prep) {
-        /* The other list is still morphing closed; drop it so the new one opens from the start. */
-        picker_force_close(app);
-    }
-    app->picker_prep = prep;
-    picker_set_open(app, true);
-}
-
-/* Shows the model list of prep item SUB inside the open dropdown, or the backend list when SUB
- * is negative. */
-static void prep_show_models(player_app *app, int32_t sub) {
-    if (!app->picker_open || !app->picker_prep) {
-        return;
-    }
-    if (sub >= 0 && ((size_t)sub >= app->catalog.prep_count || app->catalog.prep_items[sub].model_count == 0U)) {
-        return;
-    }
-    app->prep_sub = (sub >= 0) ? sub : -1;
-    app->picker_scroll = 0.0f;
-    picker_rebuild(app, true);
-    app->needs_redraw = true;
-}
-
-/* Makes BACKEND with MODEL the prep choice and persists it through `fari settings set`. */
-static void prep_choose(player_app *app, size_t item_idx, const char *model) {
-    if (item_idx >= app->catalog.prep_count || !app->catalog.prep_items[item_idx].available) {
-        return;
-    }
-    const fari_prep_item *it = &app->catalog.prep_items[item_idx];
-    const char *chosen_model = (model != NULL && model[0] != '\0') ? model : it->model;
-    char entry_id[160];
-    snprintf(entry_id, sizeof entry_id, "%s:%s", it->backend, chosen_model);
-    snprintf(app->catalog.prep_entry, sizeof app->catalog.prep_entry, "%s", entry_id);
-    snprintf(app->catalog.prep_on_backend, sizeof app->catalog.prep_on_backend, "%s", it->backend);
-    snprintf(app->catalog.prep_default_backend, sizeof app->catalog.prep_default_backend, "%s", it->backend);
-    snprintf(app->catalog.prep_default_model, sizeof app->catalog.prep_default_model, "%s", chosen_model);
-    snprintf(app->catalog.default_prep, sizeof app->catalog.default_prep, "%s", it->backend);
-    app->explicit_prep = false;
-    app->prep_enabled = true;
-    picker_set_open(app, false);
-    queue_settings_set(app, "prep.entry", entry_id);
-    queue_settings_set(app, "prep.enabled", "true");
-    app->needs_redraw = true;
-}
-
-/* A click on a prep row: a backend keeps the model already chosen for it, a model row picks
- * that model for the listed backend. */
-static void prep_commit_entry(player_app *app, size_t index) {
-    if (app->prep_sub >= 0) {
-        size_t sub = (size_t)app->prep_sub;
-        if (sub < app->catalog.prep_count && index < app->catalog.prep_items[sub].model_count) {
-            prep_choose(app, sub, app->catalog.prep_items[sub].models[index].id);
-        }
-        return;
-    }
-    if (index >= app->catalog.prep_count) {
-        return;
-    }
-    const fari_prep_item *it = &app->catalog.prep_items[index];
-    const char *cur_be = active_prep_backend(app);
-    const char *cur_model = active_prep_model(app);
-    const char *model =
-        (cur_be != NULL && strcmp(it->backend, cur_be) == 0 && cur_model != NULL && cur_model[0] != '\0') ? cur_model
-                                                                                                          : it->model;
-    prep_choose(app, index, model);
+static void picker_toggle(player_app *app) {
+    picker_set_open(app, !app->picker_open);
 }
 
 static void picker_commit_item(player_app *app, size_t catalog_idx) {
@@ -4086,30 +3977,13 @@ static void handle_ipc_client(player_app *app, int fd) {
     } else if (strcmp(verb, "picker") == 0) {
         if (app->mode == FARI_MODE_COMPOSE) {
             if (!has_arg || strcmp(arg, "toggle") == 0) {
-                picker_toggle_kind(app, false);
-            } else if (strcmp(arg, "open") == 0 || strcmp(arg, "prep") == 0) {
-                bool want_prep = (strcmp(arg, "prep") == 0);
-                if (app->picker_open && app->picker_prep != want_prep) {
-                    picker_force_close(app);
-                }
+                picker_toggle(app);
+            } else if (strcmp(arg, "open") == 0) {
                 if (!app->picker_open) {
-                    picker_toggle_kind(app, want_prep);
+                    picker_set_open(app, true);
                 }
             } else if (strcmp(arg, "close") == 0) {
                 picker_set_open(app, false);
-            } else if (strncmp(arg, "models:", 7U) == 0 && app->picker_open && app->picker_prep) {
-                char *end = NULL;
-                long sub = strtol(arg + 7, &end, 10);
-                if (end != arg + 7 && *end == '\0' && sub >= -1 && sub <= INT32_MAX) {
-                    prep_show_models(app, (int32_t)sub);
-                }
-            } else if (strncmp(arg, "choose:", 7U) == 0 && app->picker_open && app->picker_prep) {
-                char *end = NULL;
-                errno = 0;
-                unsigned long idx = strtoul(arg + 7, &end, 10);
-                if (arg[7] != '-' && end != arg + 7 && *end == '\0' && errno == 0) {
-                    prep_commit_entry(app, (size_t)idx);
-                }
             }
             char filt[FARI_PICKER_FILTER_BYTES] = "";
             if (app->picker_open && extract_json_string(req, "filter", filt, sizeof filt)) {
@@ -4234,7 +4108,6 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"job_state\": \"%s\", \"job_running\": %s, \"job_stage\": \"%s\", "
                      "\"job_error_class\": \"%s\", \"job_error\": \"%s\", \"notice\": \"%s\", "
                      "\"route\": \"%s\", \"prep_enabled\": %s, \"prep_backend\": \"%s\", \"prep_model\": \"%s\", "
-                     "\"picker_prep\": %s, \"prep_sub\": %d, "
                      "\"theme_mode\": \"%s\", \"dark_theme\": %s, \"scale_num\": %u, "
                      "\"pixel_w\": %d, \"pixel_h\": %d, \"margin_left\": %d, \"margin_top\": %d, "
                      "\"width\": %u, \"height\": %u, \"output_name\": \"%s\", "
@@ -4252,7 +4125,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      app->has_audio ? "true" : "false", fari_job_state_name(app->job.state),
                      app->job.pid > 0 ? "true" : "false", esc_stage, esc_err_cls, esc_err_msg, esc_notice, esc_route,
                      app->prep_enabled ? "true" : "false", esc_prep, esc_prep_model,
-                     app->picker_prep ? "true" : "false", (int)app->prep_sub, player_theme_mode_name(app->theme.theme_mode),
+                     player_theme_mode_name(app->theme.theme_mode),
                      app->theme.dark_theme ? "true" : "false", scale_num, tpw, tph, app->geom.margin_left,
                      app->geom.margin_top, app->geom.width, app->geom.height, esc_output, app->surface_left,
                      app->surface_top, app->surface_w, app->surface_h, app->last_frame_ms,
@@ -4647,9 +4520,7 @@ static fari_hit_result hit_test_app(const player_app *app, float w, float h, flo
         .picker = app->picker_open ? &app->picker_layout : NULL,
         .model = app->picker_open ? &app->picker_model : NULL,
         .picker_scroll = app->picker_scroll,
-        .picker_prep = app->picker_prep,
         .chip_widened = app->picker_open && app->menu_surface != NULL,
-        .prep_sub = app->prep_sub,
         .settings_tab = app->settings_tab,
         .settings_sub = app->settings_sub,
         .settings_show_hidden = app->settings_show_hidden,
@@ -4661,11 +4532,6 @@ static fari_hit_result hit_test_app(const player_app *app, float w, float h, flo
         .settings_prov_count = app->providers.count,
         .catalog = &app->catalog,
     };
-    for (size_t i = 0U; i < app->catalog.prep_count && i < 32U; ++i) {
-        if (app->catalog.prep_items[i].model_count > 1U) {
-            ctx.prep_models |= 1U << i;
-        }
-    }
     return fari_hit_test(&ctx, px, py);
 }
 
@@ -4974,9 +4840,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             app->needs_redraw = true;
         }
         if (app->picker_open && hit.kind != FARI_HIT_ROUTE_ITEM && hit.kind != FARI_HIT_ROUTE_PICKER &&
-            hit.kind != FARI_HIT_PICKER_SEARCH && hit.kind != FARI_HIT_PICKER_PANEL &&
-            hit.kind != FARI_HIT_PREP_MENU && hit.kind != FARI_HIT_PREP_ITEM && hit.kind != FARI_HIT_PREP_MODELS &&
-            hit.kind != FARI_HIT_PREP_BACK) {
+            hit.kind != FARI_HIT_PICKER_SEARCH && hit.kind != FARI_HIT_PICKER_PANEL) {
             picker_set_open(app, false);
             if (hit.kind == FARI_HIT_NONE) {
                 return;
@@ -5042,21 +4906,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             }
             break;
         case FARI_HIT_ROUTE_PICKER:
-            picker_toggle_kind(app, false);
-            break;
-        case FARI_HIT_PREP_MENU:
-            picker_toggle_kind(app, true);
-            break;
-        case FARI_HIT_PREP_ITEM:
-            if (hit.item_index >= 0) {
-                prep_commit_entry(app, (size_t)hit.item_index);
-            }
-            break;
-        case FARI_HIT_PREP_MODELS:
-            prep_show_models(app, hit.item_index);
-            break;
-        case FARI_HIT_PREP_BACK:
-            prep_show_models(app, -1);
+            picker_toggle(app);
             break;
         case FARI_HIT_ROUTE_ITEM:
             if (hit.item_index >= 0) {
@@ -5406,9 +5256,7 @@ static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
 
     if (ev->key == USH_KEY_ESCAPE) {
         if (app->mode == FARI_MODE_COMPOSE) {
-            if (app->picker_open && app->picker_prep && app->prep_sub >= 0) {
-                prep_show_models(app, -1);
-            } else if (app->picker_open) {
+            if (app->picker_open) {
                 picker_set_open(app, false);
             } else if (app->has_audio) {
                 morph_to_mode(app, FARI_MODE_PLAYBACK);
@@ -5532,23 +5380,11 @@ static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
                        app->picker_model.entries[app->picker_cursor].kind == FARI_PICKER_ITEM;
         size_t cursor_index = on_item ? (size_t)app->picker_model.entries[app->picker_cursor].index : 0U;
         if (ev->key == USH_KEY_ENTER) {
-            if (on_item && app->picker_prep) {
-                prep_commit_entry(app, cursor_index);
-            } else if (on_item) {
+            if (on_item) {
                 picker_commit_item(app, cursor_index);
             } else {
                 picker_set_open(app, false);
             }
-            return;
-        }
-        if (app->picker_prep) {
-            if (ev->key == USH_KEY_RIGHT && on_item && app->prep_sub < 0 && cursor_index < app->catalog.prep_count &&
-                app->catalog.prep_items[cursor_index].model_count > 1U) {
-                prep_show_models(app, (int32_t)cursor_index);
-            } else if ((ev->key == USH_KEY_LEFT || ev->key == USH_KEY_BACKSPACE) && app->prep_sub >= 0) {
-                prep_show_models(app, -1);
-            }
-            /* The prep list has no search field, so typed text goes nowhere. */
             return;
         }
         if (ev->key == USH_KEY_BACKSPACE) {
@@ -5583,7 +5419,7 @@ static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
             return;
         }
         if ((ev->mods & USH_MOD_CTRL) != 0U && ev->utf8_len == 1U && (ev->utf8[0] == 'k' || ev->utf8[0] == 'K')) {
-            picker_toggle_kind(app, false);
+            picker_toggle(app);
             return;
         }
         sync_skin_state(app);
@@ -6267,167 +6103,6 @@ static void format_latency(int32_t ms, char *out, size_t cap) {
     }
 }
 
-/* Rows of the prep dropdown: backends grouped like the model list, each with its model's name,
- * provider and privacy tag and, when it offers several models, a trailing control that opens
- * its model list in place. The model list starts with a heading row that leads back. */
-static void draw_prep_list(const player_app *app, draw_ctx *d, fari_rect list) {
-    const fari_palette *p = &app->pal;
-    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
-    float s = app->ui_scale;
-    uint16_t list_clip = push_clip(d, list);
-    bool needs_scroll = app->picker_model.content_h > list.h + 1.0f;
-    float row_right_inset = needs_scroll ? 8.0f * s : 0.0f;
-    const fari_prep_item *active = active_prep_item(app);
-    const char *active_model = active_prep_model(app);
-    fari_select_style sst = (fari_select_style)m.select;
-
-    for (size_t i = 0U; i < app->picker_model.count; ++i) {
-        const fari_picker_entry *e = &app->picker_model.entries[i];
-        float ry = list.y + e->y - app->picker_scroll;
-        if (ry + e->h < list.y || ry > list.y + list.h) {
-            continue;
-        }
-        fari_rect row = {list.x, ry + 1.0f, fmaxf(20.0f, list.w - row_right_inset), fmaxf(12.0f, e->h - 2.0f)};
-        if (e->kind == FARI_PICKER_GROUP) {
-            if (e->index >= app->catalog.prep_count) {
-                continue;
-            }
-            const fari_prep_item *rep = &app->catalog.prep_items[e->index];
-            float gy = ry;
-            if (!e->first && m.group_rules) {
-                push_fill(d, (fari_rect){list.x + 14.0f * s, ry + 3.0f * s, fmaxf(10.0f, list.w - 28.0f * s), 1.0f},
-                          0.0f, p->divider, list_clip);
-                gy += m.group_gap;
-            }
-            char gbuf[48];
-            snprintf(gbuf, sizeof gbuf, "%s%s", app->theme.skin == FARI_SKIN_CONSOLE ? "# " : "", rep->group);
-            fari_rect gbox = {list.x + m.row_pad_x, gy + 4.0f * s, fmaxf(20.0f, list.w - 2.0f * m.row_pad_x),
-                              fmaxf(12.0f, e->h - (gy - ry) - 6.0f * s)};
-            push_text_font(app, d, gbox, gbuf, app->skin->type.group, p->group, list_clip, 0, true);
-            continue;
-        }
-        if (e->kind == FARI_PICKER_BACK) {
-            if (e->index >= app->catalog.prep_count) {
-                continue;
-            }
-            const fari_prep_item *it = &app->catalog.prep_items[e->index];
-            bool hov = (app->hover_hit.kind == FARI_HIT_PREP_BACK);
-            if (hov) {
-                push_fill(d, row, m.row_radius, p->hover, list_clip);
-            }
-            draw_icon_chevron_left(d, (fari_rect){row.x + m.row_pad_x - 4.0f * s, row.y, 18.0f * s, row.h}, s,
-                                   p->chevron, list_clip);
-            char head[80];
-            snprintf(head, sizeof head, "%s models", it->provider[0] != '\0' ? it->provider : it->backend);
-            push_text_font(app, d,
-                           (fari_rect){row.x + m.row_pad_x + 18.0f * s, row.y, fmaxf(20.0f, row.w - 2.0f * m.row_pad_x),
-                                       row.h},
-                           head, app->skin->type.row_name, p->row_name, list_clip, 0, true);
-            continue;
-        }
-
-        bool sub = app->prep_sub >= 0;
-        if (sub ? ((size_t)app->prep_sub >= app->catalog.prep_count ||
-                   e->index >= app->catalog.prep_items[app->prep_sub].model_count)
-                : (e->index >= app->catalog.prep_count)) {
-            continue;
-        }
-        const fari_prep_item *it = sub ? &app->catalog.prep_items[app->prep_sub] : &app->catalog.prep_items[e->index];
-        const char *name = it->name;
-        const char *subtitle = it->provider;
-        bool is_sel = false;
-        bool enabled = it->available;
-        if (sub) {
-            const fari_prep_model *pm = &it->models[e->index];
-            name = pm->name;
-            subtitle = pm->id;
-            const char *cur = (it == active) ? active_model : it->model;
-            is_sel = (cur != NULL && strcmp(cur, pm->id) == 0);
-        } else {
-            is_sel = (it == active);
-            const char *cur = (it == active) ? active_model : NULL;
-            if (cur == NULL && strcmp(it->backend, app->catalog.prep_default_backend) == 0 &&
-                app->catalog.prep_default_model[0] != '\0') {
-                cur = app->catalog.prep_default_model;
-            }
-            const fari_prep_model *pm = prep_item_model(it, cur);
-            if (pm != NULL) {
-                name = pm->name;
-            }
-            if (!enabled && it->reason[0] != '\0') {
-                subtitle = it->reason;
-            }
-        }
-        bool is_cursor = (i == app->picker_cursor);
-        bool is_hov = (app->hover_hit.kind == FARI_HIT_PREP_ITEM && app->hover_hit.item_index == (int32_t)e->index);
-        bool models_hov =
-            (!sub && app->hover_hit.kind == FARI_HIT_PREP_MODELS && app->hover_hit.item_index == (int32_t)e->index);
-
-        if (enabled) {
-            if (sst == FARI_SELECT_CHECK) {
-                if (is_hov || is_cursor) {
-                    push_fill(d, row, m.row_radius, p->hover, list_clip);
-                }
-            } else if (is_sel) {
-                push_gradient(d, row, m.row_radius, p->sel_top, p->sel_bottom, 90.0f, list_clip);
-                if ((p->sel_border >> 24U) > 0U) {
-                    push_border(d, row, m.row_radius, 1.0f, p->sel_border, list_clip);
-                }
-            } else if (is_hov || is_cursor) {
-                push_fill(d, row, m.row_radius, p->hover, list_clip);
-            }
-        }
-        if (is_sel) {
-            draw_icon_check(d, row.x + 19.0f * s, row.y + row.h * 0.5f, s * 0.95f, p->sel_mark, list_clip);
-        }
-
-        float right_limit = row.x + row.w - m.row_pad_x;
-        if (!sub && it->model_count > 1U) {
-            float bw = fari_prep_models_button_w(s);
-            fari_rect mb = {row.x + row.w - bw, row.y, bw, row.h};
-            if (models_hov) {
-                push_fill(d, (fari_rect){mb.x + 2.0f * s, mb.y + 3.0f * s, mb.w - 4.0f * s, mb.h - 6.0f * s},
-                          m.row_radius, p->hover, list_clip);
-            }
-            push_fill(d, (fari_rect){mb.x, row.y + row.h * 0.25f, 1.0f, row.h * 0.5f}, 0.0f, p->divider, list_clip);
-            draw_icon_chevron_right(d, mb, s, enabled ? p->chevron : p->text3, list_clip);
-            right_limit = mb.x - 8.0f * s;
-        }
-        if (!sub && it->badge[0] != '\0') {
-            float tw = measure_text_logical_w(app, d, it->badge, app->skin->type.tag) + 2.0f * m.tag_pad_x + 4.0f * s;
-            fari_rect tbox = {right_limit - tw, row.y + (row.h - m.tag_h) * 0.5f, tw, m.tag_h};
-            if (m.tag == FARI_TAG_OUTLINE || m.tag == FARI_TAG_PILL) {
-                push_fill(d, tbox, m.tag_radius, p->free_fill, list_clip);
-                push_border(d, tbox, m.tag_radius, 1.0f, p->free_border, list_clip);
-            }
-            push_text_font(app, d, tbox, it->badge, app->skin->type.tag, p->free_text, list_clip, 1, true);
-            right_limit = tbox.x - 8.0f * s;
-        }
-
-        float name_x = row.x + m.row_pad_x + fmaxf(m.row_lead, 20.0f * s);
-        uint32_t name_col = enabled ? p->row_name : p->text3;
-        uint32_t sub_col = enabled ? p->row_sub : p->text3;
-        float avail_w = fmaxf(20.0f, right_limit - name_x);
-        push_text_font(app, d, (fari_rect){name_x, row.y + 5.0f * s, avail_w, 19.0f * s}, name,
-                       app->skin->type.row_name, name_col, list_clip, 0, true);
-        if (subtitle[0] != '\0') {
-            float sub_y = row.y + row.h * 0.5f + 1.0f * s;
-            push_text_font(app, d,
-                           (fari_rect){name_x, sub_y, avail_w, fmaxf(12.0f, row.y + row.h - sub_y - 3.0f * s)},
-                           subtitle, app->skin->type.row_sub, sub_col, list_clip, 0, true);
-        }
-    }
-
-    if (needs_scroll) {
-        float track_h = list.h - 4.0f * s;
-        float thumb_h = fmaxf(24.0f * s, track_h * (list.h / app->picker_model.content_h));
-        float max_s = fmaxf(1.0f, app->picker_model.content_h - list.h);
-        float thumb_y = list.y + 2.0f * s + (app->picker_scroll / max_s) * (track_h - thumb_h);
-        push_fill(d, (fari_rect){list.x + list.w - 4.0f * s, thumb_y, 3.0f * s, thumb_h}, -1.0f,
-                  blend_alpha(p->text2, 110U), list_clip);
-    }
-}
-
 static void draw_picker_panel(const player_app *app, draw_ctx *d, bool with_card) {
     if (app->picker_layout.panel.h <= 0.0f) {
         return;
@@ -6441,10 +6116,6 @@ static void draw_picker_panel(const player_app *app, draw_ctx *d, bool with_card
 
     if (with_card) {
         draw_surface_card(app, d, panel, m.menu_radius, p->menu_fill, p->menu_fill, 0U, 0U);
-    }
-    if (app->picker_prep) {
-        draw_prep_list(app, d, list);
-        return;
     }
 
     /* Search field: it holds keyboard focus while the dropdown is open, so it shows a focus ring
@@ -6710,7 +6381,7 @@ static void draw_route_chip(player_app *app, draw_ctx *d, const fari_compose_lay
     const fari_palette *p = &app->pal;
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     float s = app->ui_scale;
-    bool open = app->picker_open && !app->picker_prep;
+    bool open = app->picker_open;
     const fari_route_item *sel = current_route_item(app);
     bool route_hov = (app->hover_hit.kind == FARI_HIT_ROUTE_PICKER);
     if (morph) {
@@ -6751,13 +6422,11 @@ static void draw_route_chip(player_app *app, draw_ctx *d, const fari_compose_lay
 
 /* Prep chip: the on/off switch and the "Prep" legend with the active model's short name in
  * small type underneath; clicking the label opens Settings at the Prep tab. */
-static void draw_prep_chip(player_app *app, draw_ctx *d, const fari_compose_layout *L, fari_rect shape, bool morph,
-                           float widen, float grow) {
+static void draw_prep_chip(player_app *app, draw_ctx *d, const fari_compose_layout *L) {
     const fari_palette *p = &app->pal;
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     float s = app->ui_scale;
     fari_rect chip = L->prep_toggle;
-    bool open = app->picker_open && app->picker_prep;
     const char *prep_be = active_prep_backend(app);
     bool prep_disabled = (prep_be == NULL);
     bool prep_on = (!prep_disabled && app->prep_enabled);
@@ -6766,25 +6435,14 @@ static void draw_prep_chip(player_app *app, draw_ctx *d, const fari_compose_layo
     bool label_hov = (app->hover_hit.kind == FARI_HIT_PREP_SETTINGS);
     float cr = resolve_rad(chip, m.chip_radius);
 
-    if (morph) {
-        push_morph_chip(app, d, shape, m.chip_radius, widen, grow);
-    } else {
-        uint32_t pfill = open ? p->chip_open_fill
-                              : (chip_hov ? brighten_hover(p->chip_fill, app->theme.dark_theme) : p->chip_fill);
-        if (open && (p->chip_open_ring >> 24U) > 0U && app->theme.skin != FARI_SKIN_STUDIO) {
-            fari_rect ring = {chip.x - 2.0f, chip.y - 2.0f, chip.w + 4.0f, chip.h + 4.0f};
-            push_border(d, ring, m.chip_radius > 0.0f ? m.chip_radius + 2.0f : m.chip_radius, 2.0f, p->chip_open_ring,
-                        0U);
-        }
-        push_fill(d, chip, m.chip_radius, pfill, 0U);
-        if (app->theme.skin == FARI_SKIN_LIQUID && (p->btn_hi >> 24U) > 0U) {
-            float inset = fminf(cr, chip.w * 0.25f);
-            push_fill(d, (fari_rect){chip.x + inset, chip.y + 1.0f, fmaxf(2.0f, chip.w - 2.0f * inset), 1.0f}, 0.0f,
-                      p->btn_hi, 0U);
-        }
-        push_border(d, chip, m.chip_radius, m.border_w > 0.0f ? m.border_w : 1.0f,
-                    open ? p->chip_open_border : p->chip_border, 0U);
+    uint32_t pfill = chip_hov ? brighten_hover(p->chip_fill, app->theme.dark_theme) : p->chip_fill;
+    push_fill(d, chip, m.chip_radius, pfill, 0U);
+    if (app->theme.skin == FARI_SKIN_LIQUID && (p->btn_hi >> 24U) > 0U) {
+        float inset = fminf(cr, chip.w * 0.25f);
+        push_fill(d, (fari_rect){chip.x + inset, chip.y + 1.0f, fmaxf(2.0f, chip.w - 2.0f * inset), 1.0f}, 0.0f,
+                  p->btn_hi, 0U);
     }
+    push_border(d, chip, m.chip_radius, m.border_w > 0.0f ? m.border_w : 1.0f, p->chip_border, 0U);
 
     float pcy = chip.y + chip.h * 0.5f;
     uint32_t plbl_col = prep_disabled ? p->text3 : (label_hov ? p->accent : p->chip_name);
@@ -6956,32 +6614,20 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
         }
     }
 
-    /* Chip row. The chip whose dropdown is out widens over the other one and squares the
-     * corners it shares with the list card, so chip and card read as one shape: the model chip
-     * widens right over the prep chip, the prep chip widens left over the model chip. */
+    /* Chip row. When the route dropdown is open, the model chip widens right over the prep chip
+     * and squares the corners it shares with the list card so chip and card read as one shape. */
     bool morphing = (app->menu_surface != NULL && app->picker_t > 0.0f);
     float widen = morphing ? picker_widen(app->picker_t) : 0.0f;
     float grow = morphing ? picker_grow(app->picker_t) : 0.0f;
     /* The covered chip is left out once the widening chip hides it, so its text never shows
      * through the near-opaque fill. */
     bool covered = widen >= 0.999f;
-    if (morphing && app->picker_prep) {
-        if (!covered) {
-            draw_route_chip(app, d, &L, L.route_picker, false, 0.0f, 0.0f);
-        }
-        fari_rect shape = L.prep_toggle;
-        float left = L.prep_toggle.x - (L.prep_toggle.x - L.route_picker.x) * widen;
-        shape.w += shape.x - left;
-        shape.x = left;
-        draw_prep_chip(app, d, &L, shape, true, widen, grow);
-    } else {
-        if (!covered) {
-            draw_prep_chip(app, d, &L, L.prep_toggle, false, 0.0f, 0.0f);
-        }
-        fari_rect chip = L.route_picker;
-        chip.w += (L.prep_toggle.x + L.prep_toggle.w - chip.x - chip.w) * widen;
-        draw_route_chip(app, d, &L, chip, morphing, widen, grow);
+    if (!covered) {
+        draw_prep_chip(app, d, &L);
     }
+    fari_rect chip = L.route_picker;
+    chip.w += (L.prep_toggle.x + L.prep_toggle.w - chip.x - chip.w) * widen;
+    draw_route_chip(app, d, &L, chip, morphing, widen, grow);
 
     /* Action buttons */
     const char *kbd_speak = m.kbd_hints ? (m.lowercase ? "C-ret" : "Ctrl Enter") : NULL;
@@ -10065,7 +9711,6 @@ static void close_overlay_ui(player_app *app) {
     app->menu_ctx = NULL;
     app->menu_drawn_scale = 0U;
     app->picker_open = false;
-    app->prep_sub = -1;
     app->picker_t = 0.0f;
     app->picker_anim_active = false;
     app->picker_layout = (fari_picker_layout){0};
