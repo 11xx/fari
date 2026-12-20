@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
@@ -39,6 +39,7 @@ class GeminiTTSAdapter:
         self.style = style
         self.cast = cast or {}
         self._client = client or PersistentHttpsClient(spec.base_url, timeout=timeout)
+        self.on_retry: Callable[[BaseException], None] | None = None
         self.last_usage: dict[str, Any] = {}
         self.last_cost_usd: float | None = None
 
@@ -151,6 +152,7 @@ class GeminiTTSAdapter:
         self.last_cost_usd = None
 
         def _stream() -> Iterator[bytes]:
+            self._client.on_retry = self.on_retry
             try:
                 with self._client.request_stream(
                     "POST",

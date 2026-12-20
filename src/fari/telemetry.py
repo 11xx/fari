@@ -128,6 +128,37 @@ class TelemetryEvent:
         return record
 
 
+@dataclass(frozen=True)
+class SpeechFallbackEvent:
+    """One content-free speech route fallback switch record."""
+
+    surface: str
+    from_route: str
+    to_route: str
+    reason: str
+    chunk_index: int
+    prep_backend: str = "none"
+    run_id: str | None = None
+    timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+
+    def to_dict(self, *, extra_secrets: Iterable[str] = ()) -> dict[str, Any]:
+        return {
+            "schema": SCHEMA,
+            "event": "speech_fallback",
+            "timestamp": self.timestamp,
+            "run_id": self.run_id,
+            "surface": self.surface if self.surface in VALID_SURFACES else "cli",
+            "route": self.to_route or "unknown",
+            "from": self.from_route,
+            "to": self.to_route,
+            "reason": redact_message(self.reason, extra_secrets=extra_secrets),
+            "chunk_index": int(self.chunk_index),
+            "prep_backend": self.prep_backend or "none",
+            "outcome": "speech_fallback",
+            "exit_code": 0,
+        }
+
+
 def _rotate_locked(target: Path, max_backups: int) -> None:
     if max_backups <= 0:
         target.unlink(missing_ok=True)
@@ -144,7 +175,7 @@ def _rotate_locked(target: Path, max_backups: int) -> None:
 
 
 def record(
-    event: TelemetryEvent,
+    event: TelemetryEvent | SpeechFallbackEvent,
     *,
     path: Path | None = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
@@ -268,6 +299,21 @@ def format_event(entry: dict[str, Any]) -> str:
     ts = _parse_timestamp(entry.get("timestamp"))
     stamp = ts.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if ts is not None else str(entry.get("timestamp", "-"))
     surface = str(entry.get("surface", "-"))
+    if entry.get("event") == "speech_fallback":
+        parts = [
+            stamp,
+            f"{surface:<7}",
+            "fallback ",
+            f"{entry.get('from', '-')} -> {entry.get('to', '-')}",
+            f"chunk={entry.get('chunk_index', 0)}",
+        ]
+        run_id = entry.get("run_id")
+        if run_id:
+            parts.append(f"run={run_id}")
+        reason = entry.get("reason")
+        if reason:
+            parts.append(str(reason))
+        return "  ".join(parts)
     outcome = str(entry.get("outcome", "-"))
     exit_code = entry.get("exit_code", "-")
     route = str(entry.get("route", "-"))

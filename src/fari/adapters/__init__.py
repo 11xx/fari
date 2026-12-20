@@ -35,8 +35,10 @@ def resolve(
         local_spec = (
             route_catalog.get(LOCAL_ROUTE)
             if route_catalog is not None
-            else catalog.load_catalog().get(LOCAL_ROUTE)
+            else None
         )
+        if local_spec is None:
+            local_spec = catalog.load_catalog().get(LOCAL_ROUTE)
         resolved_speech = dict(speech)
         if local_spec is not None:
             resolved_speech["gen_voice"] = catalog.resolve_route_voice(local_spec, speech)

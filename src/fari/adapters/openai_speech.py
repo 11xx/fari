@@ -98,6 +98,7 @@ class OpenAISpeechAdapter:
         self._client = client or PersistentHttpsClient(spec.base_url, timeout=timeout)
         self._zdr_fetcher = zdr_fetcher
         self._zdr_verified = False
+        self.on_retry: Callable[[BaseException], None] | None = None
         self.last_usage: dict[str, Any] = {}
         self.last_cost_usd: float | None = None
 
@@ -202,6 +203,7 @@ class OpenAISpeechAdapter:
         def _stream() -> Iterator[bytes]:
             total_bytes = 0
             carry = b""
+            self._client.on_retry = self.on_retry
             try:
                 with self._client.request_stream(
                     "POST",

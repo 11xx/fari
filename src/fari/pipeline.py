@@ -8,7 +8,11 @@ earlier audio is still playing.
 
 from __future__ import annotations
 
+import http.client
 import itertools
+import socket
+import ssl
+import threading
 import time
 from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -99,6 +103,7 @@ class Result:
             "synthesis": self.synth_source,
             "notices": list(self.notices),
             "preparation": preparation_report(self.preparations),
+            "segments": [{"id": seg.id, "route": seg.route} for seg in self.segments],
         }
 
 
@@ -527,6 +532,274 @@ def _summarize_prep_outcome(results: list[prep.Preparation]) -> tuple[str, bool]
     return "", fallback_used
 
 
+def _availability_failure_reason(error: BaseException) -> str | None:
+    """Return a short reason if ``error`` is a speech availability failure, else ``None``.
+
+    Policy refusals (privacy, ZDR, training, cost preflight), cancellation,
+    client request errors (HTTP 400), and plausibility failures never fall back.
+    """
+    if isinstance(error, (KeyboardInterrupt, InterruptedError)):
+        return None
+    if isinstance(
+        error,
+        (
+            policy.PolicyError,
+            policy.CostLimitError,
+            policy.PrepayExhaustedError,
+            policy.PlausibilityError,
+        ),
+    ):
+        return None
+    if isinstance(error, credentials.MissingCredentialError):
+        return "no API key configured"
+    if isinstance(error, QuotaExhaustedError):
+        return "quota exhausted"
+    if isinstance(error, RateLimitError):
+        return "rate limited"
+    if isinstance(error, HttpRequestError):
+        if error.status in (401, 403):
+            return f"rejected API key (HTTP {error.status})"
+        if error.status == 400:
+            lower = (error.reason or str(error)).lower()
+            if (
+                "api key not valid" in lower
+                or "api_key_invalid" in lower
+                or "invalid api key" in lower
+            ):
+                return "rejected API key (HTTP 400)"
+        if error.status in (404, 410):
+            return f"provider route unavailable (HTTP {error.status})"
+        if error.status == 408:
+            return "request timed out (HTTP 408)"
+        if 500 <= error.status < 600:
+            return f"provider error (HTTP {error.status})"
+        return None
+    if isinstance(error, TimeoutError):
+        return "request timed out"
+    if isinstance(
+        error,
+        (
+            ConnectionError,
+            http.client.HTTPException,
+            ssl.SSLError,
+            socket.gaierror,
+            socket.herror,
+        ),
+    ):
+        return "network error"
+    if isinstance(error, OSError) and not isinstance(
+        error,
+        (FileNotFoundError, PermissionError, IsADirectoryError, NotADirectoryError),
+    ):
+        return "network error"
+    return None
+
+
+def _fallback_notice(to_route: str, reason: str) -> str:
+    return f"Continuing on {to_route}: {reason}"
+
+
+def _safe_record_fallback_telemetry(
+    *,
+    surface: str,
+    from_route: str,
+    to_route: str,
+    reason: str,
+    chunk_index: int,
+    prep_backend: str,
+    run_id: str | None = None,
+    extra_secrets: tuple[str, ...] = (),
+) -> None:
+    try:
+        telemetry.record(
+            telemetry.SpeechFallbackEvent(
+                surface=surface,
+                from_route=from_route,
+                to_route=to_route,
+                reason=reason,
+                chunk_index=chunk_index,
+                prep_backend=prep_backend,
+                run_id=run_id,
+            ),
+            extra_secrets=extra_secrets,
+        )
+    except OSError:
+        pass
+
+
+@dataclass
+class _RouteState:
+    route: str
+    adapter: Adapter
+    spec: catalog.RouteSpec
+    cost_guard: policy.CostGuard
+    policy_label: str
+    identity: dict[str, Any]
+    model_id: str
+    model_revision: str
+    voice_name: str
+    lang_code: str
+    gen_speed: float
+    render_params: dict[str, Any]
+    chunks_rendered: int = 0
+    chars_rendered: int = 0
+    audio_bytes_rendered: int = 0
+
+
+def _route_cfg(base_cfg: dict[str, Any], route_id: str) -> dict[str, Any]:
+    copied = deepcopy(base_cfg)
+    copied["speech"]["route"] = route_id
+    return copied
+
+
+def _is_local_route_id(
+    route_id: str,
+    route_catalog: dict[str, catalog.RouteSpec],
+) -> bool:
+    if route_id == adapters.LOCAL_ROUTE or route_id in adapters.FIXTURE_ROUTES:
+        return True
+    spec = route_catalog.get(route_id)
+    return spec is not None and spec.is_local
+
+
+def _build_fallback_candidates(
+    primary_route: str,
+    speech_cfg: dict[str, Any],
+    route_catalog: dict[str, catalog.RouteSpec],
+) -> list[str]:
+    """Return ordered fallback route ids after ``primary_route``.
+
+    Local primary routes never fall back to cloud routes.
+    """
+    if _is_local_route_id(primary_route, route_catalog):
+        return []
+    candidates: list[str] = []
+    cloud_fb = str(speech_cfg.get("fallback_route", "") or "").strip()
+    if cloud_fb and cloud_fb != primary_route:
+        candidates.append(cloud_fb)
+    if bool(speech_cfg.get("local_fallback", True)):
+        if adapters.LOCAL_ROUTE != primary_route and adapters.LOCAL_ROUTE not in candidates:
+            candidates.append(adapters.LOCAL_ROUTE)
+    return candidates
+
+
+def _close_adapter_quietly(adapter: Adapter | None) -> None:
+    if adapter is None:
+        return
+    close_fn = getattr(adapter, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def _prepare_route_state(
+    route_id: str,
+    configuration: dict[str, Any],
+    *,
+    priv_policy: policy.PrivacyPolicy,
+    opening: str,
+    now_date: date,
+    max_cost_usd: float,
+    est_chars: int,
+    extra_usd: float,
+    loaded_catalog: dict[str, catalog.RouteSpec],
+    use_explicit_catalog: bool,
+    clip: tuple[str, float] | None = None,
+    verify_live_zdr: bool = False,
+    existing_adapter: Adapter | None = None,
+) -> tuple[_RouteState, list[str]]:
+    """Resolve, privacy-check, and cost-preflight one synthesis route."""
+    cand_cfg = _route_cfg(configuration, route_id)
+    if existing_adapter is not None:
+        adapter = existing_adapter
+    elif use_explicit_catalog:
+        adapter = adapters.resolve(
+            cand_cfg, kokoro_builder=synth.build, route_catalog=loaded_catalog
+        )
+    else:
+        adapter = adapters.resolve(cand_cfg, kokoro_builder=synth.build)
+    try:
+        spec = _route_spec_for(adapter, loaded_catalog)
+        cred = getattr(adapter, "credential", None)
+        tier_warning = getattr(cred, "tier_warning", None)
+        known_balance = getattr(cred, "known_balance_usd", None)
+        if known_balance is not None and known_balance < 0:
+            known_balance = None
+
+        tier_claims = spec.privacy_for_tier(adapter.declared_tier(), today=now_date)
+        effective_raw = adapter.privacy_claims()
+        synth_claims = catalog.PrivacyClaims(
+            training_claim=str(effective_raw.get("training", tier_claims.training_claim)),
+            retention_claim=str(effective_raw.get("retention", tier_claims.retention_claim)),
+            retention_days=effective_raw.get("retention_days", tier_claims.retention_days),
+            observed_on=tier_claims.observed_on,
+            sources=tier_claims.sources,
+        )
+        synth_policy_label = policy.check_privacy(
+            stage="synth",
+            route_name=adapter.route,
+            claims=synth_claims,
+            policy=priv_policy,
+            is_local=spec.is_local,
+            text_sample=opening,
+            today=now_date,
+            tier_warning=tier_warning,
+        )
+        if verify_live_zdr:
+            zdr_fn = getattr(adapter, "verify_live_zdr", None)
+            if callable(zdr_fn):
+                zdr_fn()
+
+        route_est_chars = est_chars
+        if clip is not None and clip[0] == "chars":
+            route_est_chars = min(route_est_chars, int(clip[1]))
+        elif clip is not None and clip[0] == "seconds":
+            route_est_chars = min(
+                route_est_chars, max(1, int(round(clip[1] * spec.chars_per_second)))
+            )
+        cost_guard = policy.CostGuard(
+            route=spec,
+            max_cost_usd=max_cost_usd,
+            known_balance_usd=known_balance,
+            today=now_date,
+            free_tier=adapter.cost_basis() == "free-tier",
+        )
+        cost_guard.check_preflight(route_est_chars, extra_usd=extra_usd)
+
+        identity = adapter.identity()
+        speech_cfg = cand_cfg["speech"]
+        model_id = str(identity.get("model", adapter.route))
+        state = _RouteState(
+            route=adapter.route,
+            adapter=adapter,
+            spec=spec,
+            cost_guard=cost_guard,
+            policy_label=synth_policy_label,
+            identity=identity,
+            model_id=model_id,
+            model_revision=model_id.partition("@")[2],
+            voice_name=str(identity.get("voice", speech_cfg["gen_voice"])),
+            lang_code=str(identity.get("lang", speech_cfg["gen_lang"])),
+            gen_speed=float(identity.get("gen_speed", speech_cfg["gen_speed"])),
+            render_params=adapter.render_params(),
+        )
+        route_notices: list[str] = []
+        if spec.promo_expired(now_date) and spec.promotion is not None:
+            route_notices.append(
+                f"promotion for {spec.route} ended {spec.promotion.last_day.isoformat()}; "
+                "using standard pricing without changing route or voice"
+            )
+        if tier_warning and not spec.is_local:
+            route_notices.append(tier_warning)
+        return state, route_notices
+    except BaseException:
+        if existing_adapter is None:
+            _close_adapter_quietly(adapter)
+        raise
+
+
 def speak(
     source_text: str | Iterable[str],
     configuration: dict[str, Any],
@@ -585,62 +858,75 @@ def speak(
         )
 
         daemon = resolved_cfg["daemon"]
+        use_explicit_catalog = route_catalog is not None
         loaded_catalog = catalog.load_catalog() if route_catalog is None else route_catalog
-        if route_catalog is None:
-            adapter = adapters.resolve(resolved_cfg, kokoro_builder=synth.build)
-        else:
-            adapter = adapters.resolve(
-                resolved_cfg, kokoro_builder=synth.build, route_catalog=loaded_catalog
-            )
-        requested_route = adapter.route
-        spec = _route_spec_for(adapter, loaded_catalog)
-        cred = getattr(adapter, "credential", None)
-        tier_warning = getattr(cred, "tier_warning", None)
-        known_balance = getattr(cred, "known_balance_usd", None)
-        if known_balance is not None and known_balance < 0:
-            known_balance = None
-
-        tier_claims = spec.privacy_for_tier(adapter.declared_tier(), today=now_date)
-        effective_raw = adapter.privacy_claims()
-        synth_claims = catalog.PrivacyClaims(
-            training_claim=str(effective_raw.get("training", tier_claims.training_claim)),
-            retention_claim=str(effective_raw.get("retention", tier_claims.retention_claim)),
-            retention_days=effective_raw.get("retention_days", tier_claims.retention_days),
-            observed_on=tier_claims.observed_on,
-            sources=tier_claims.sources,
-        )
-        synth_policy_label = policy.check_privacy(
-            stage="synth",
-            route_name=adapter.route,
-            claims=synth_claims,
-            policy=priv_policy,
-            is_local=spec.is_local,
-            text_sample=opening,
-            today=now_date,
-            tier_warning=tier_warning,
-        )
-
         max_cost_usd = float(resolved_cfg.get("routing", {}).get("max_cost_usd", 0.25))
-        cost_guard = policy.CostGuard(
-            route=spec,
-            max_cost_usd=max_cost_usd,
-            known_balance_usd=known_balance,
-            today=now_date,
-            free_tier=adapter.cost_basis() == "free-tier",
-        )
-        est_chars = len(stream_source) if isinstance(stream_source, str) else len(opening)
+        raw_est_chars = len(stream_source) if isinstance(stream_source, str) else len(opening)
+        prep_est_chars = raw_est_chars
         if clip is not None and clip[0] == "chars":
-            est_chars = min(est_chars, int(clip[1]))
-        elif clip is not None and clip[0] == "seconds":
-            est_chars = min(est_chars, max(1, int(round(clip[1] * spec.chars_per_second))))
+            prep_est_chars = min(prep_est_chars, int(clip[1]))
         prep_est_usd = max(
             (
-                prep.estimate_prep_usd(name, est_chars, declared_tier=decision.declared_tier)
+                prep.estimate_prep_usd(name, prep_est_chars, declared_tier=decision.declared_tier)
                 for name, decision in prep_policies.items()
             ),
             default=0.0,
         )
-        cost_guard.check_preflight(est_chars, extra_usd=prep_est_usd)
+
+        primary_route = requested_route
+        fallback_candidates = _build_fallback_candidates(
+            primary_route, resolved_cfg["speech"], loaded_catalog
+        )
+        preflight_switches: list[tuple[str, str, str]] = []
+        preflight_notices: list[str] = []
+        try:
+            active_state, route_notices = _prepare_route_state(
+                primary_route,
+                resolved_cfg,
+                priv_policy=priv_policy,
+                opening=opening,
+                now_date=now_date,
+                max_cost_usd=max_cost_usd,
+                est_chars=raw_est_chars,
+                extra_usd=prep_est_usd,
+                loaded_catalog=loaded_catalog,
+                use_explicit_catalog=use_explicit_catalog,
+                clip=clip,
+            )
+            preflight_notices.extend(route_notices)
+        except BaseException as primary_err:
+            avail_reason = _availability_failure_reason(primary_err)
+            if avail_reason is None or not fallback_candidates:
+                raise
+            activated: _RouteState | None = None
+            while fallback_candidates:
+                cand_route = fallback_candidates.pop(0)
+                is_local_cand = _is_local_route_id(cand_route, loaded_catalog)
+                try:
+                    cand_state, cand_notices = _prepare_route_state(
+                        cand_route,
+                        resolved_cfg,
+                        priv_policy=priv_policy,
+                        opening=opening,
+                        now_date=now_date,
+                        max_cost_usd=max_cost_usd,
+                        est_chars=raw_est_chars,
+                        extra_usd=prep_est_usd,
+                        loaded_catalog=loaded_catalog,
+                        use_explicit_catalog=use_explicit_catalog,
+                        clip=clip,
+                        verify_live_zdr=not is_local_cand,
+                    )
+                except BaseException:
+                    continue
+                activated = cand_state
+                preflight_notices.extend(cand_notices)
+                preflight_switches.append((primary_route, cand_state.route, avail_reason))
+                break
+            if activated is None:
+                raise primary_err
+            active_state = activated
+        requested_route = active_state.route
     except BaseException as error:
         timings.completed = timings.mark()
         outcome, exit_code, err_cls, err_msg = _classify_error(error, requested_route)
@@ -680,27 +966,18 @@ def speak(
     if status is not None:
         status.emit(
             "accepted",
-            route=adapter.route,
+            route=active_state.route,
             prep_backend=requested_prep,
             surface=resolved_surface,
         )
-
-    preflight_notices: list[str] = []
-    if spec.promo_expired(now_date) and spec.promotion is not None:
-        preflight_notices.append(
-            f"promotion for {spec.route} ended {spec.promotion.last_day.isoformat()}; "
-            "using standard pricing without changing route or voice"
-        )
-    if tier_warning and not spec.is_local:
-        preflight_notices.append(tier_warning)
 
     # Start before chunking and file setup. Only routes backed by a resident
     # local daemon incur pre-warming; cloud and fixture routes never touch it.
     pcm_fd_handed_off = True
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="fari-prewarm") as pool:
         warming = None
-        if adapter.use_daemon and daemon["enabled"] and float(daemon["idle_timeout"]) > 0:
-            warming = pool.submit(adapter.ping)
+        if active_state.adapter.use_daemon and daemon["enabled"] and float(daemon["idle_timeout"]) > 0:
+            warming = pool.submit(active_state.adapter.ping)
         return _speak(
             stream_source,
             opening,
@@ -709,12 +986,17 @@ def speak(
             play,
             destination,
             retain_source,
-            adapter,
-            spec,
-            cost_guard,
-            synth_policy_label,
+            active_state,
             prep_policies,
             preflight_notices,
+            preflight_switches,
+            fallback_candidates,
+            primary_route,
+            loaded_catalog,
+            use_explicit_catalog,
+            priv_policy,
+            now_date,
+            max_cost_usd,
             warming,
             timings,
             cancel or CancelToken(),
@@ -751,12 +1033,17 @@ def _speak(
     play: bool | None,
     destination: Path | None,
     retain_source: bool,
-    adapter: Adapter,
-    spec: catalog.RouteSpec,
-    cost_guard: policy.CostGuard,
-    synth_policy_label: str,
+    initial_state: _RouteState,
     prep_policies: dict[str, _PrepBackendPolicy],
     preflight_notices: list[str],
+    preflight_switches: list[tuple[str, str, str]],
+    fallback_candidates: list[str],
+    primary_route: str,
+    loaded_catalog: dict[str, catalog.RouteSpec],
+    use_explicit_catalog: bool,
+    priv_policy: policy.PrivacyPolicy,
+    now_date: date,
+    max_cost_usd: float,
     warming: Future[bool] | None,
     timings: Timings,
     cancel: CancelToken,
@@ -771,18 +1058,27 @@ def _speak(
     prep_config = configuration["prep"]
     speech_config = configuration["speech"]
     artifact_config = configuration["artifacts"]
+    daemon_config = configuration["daemon"]
     should_play = speech_config["play"] if play is None else play
+    local_fallback = bool(speech_config.get("local_fallback", True))
     is_streaming = not isinstance(stream_source, str)
     source_chars = [len(stream_source) if isinstance(stream_source, str) else 0]
 
+    active = initial_state
+    cost_guard = active.cost_guard
+    used_routes: list[_RouteState] = [active]
+    tried_routes: set[str] = {primary_route, active.route}
+    remaining_candidates = list(fallback_candidates)
+    speech_fallbacks: list[dict[str, Any]] = []
+
     chunk_limit = int(prep_config["chunk_chars"])
     first_limit = int(prep_config["first_chunk_chars"])
-    if not spec.is_local:
+    if not active.spec.is_local:
         if chunk_limit == configlib.DEFAULTS["prep"]["chunk_chars"]:
-            chunk_limit = spec.chunk_chars
+            chunk_limit = active.spec.chunk_chars
         if first_limit == configlib.DEFAULTS["prep"]["first_chunk_chars"]:
-            first_limit = spec.first_chunk_chars
-        chunk_limit = min(chunk_limit, spec.max_chars)
+            first_limit = active.spec.first_chunk_chars
+        chunk_limit = min(chunk_limit, active.spec.max_chars)
         first_limit = min(first_limit, chunk_limit)
 
     spans: list[tuple[int, int] | None] = []
@@ -798,7 +1094,7 @@ def _speak(
     else:
         initial_chunk_count = None
 
-    sample_rate = adapter.sample_rate
+    sample_rate = active.adapter.sample_rate
     max_audio_bytes: int | None = None
     if clip is not None and clip[0] == "seconds":
         max_samples = int(round(clip[1] * sample_rate))
@@ -811,7 +1107,7 @@ def _speak(
 
     audio_format, downgrade = audio.retained_format(str(artifact_config["audio_format"]))
     run: artifacts.Run | artifacts.NullRun
-    identity = adapter.identity()
+    identity = active.identity
     if destination is not None:
         # An embedding caller keeps its own record of the run, so this one
         # writes its files into the caller's directory and claims no manifest.
@@ -863,14 +1159,8 @@ def _speak(
     timeline_writer = script.TimelineWriter(timeline_path)
     frames_written = 0
     clip_hit = False
-    model_id = str(identity.get("model", adapter.route))
-    model_revision = model_id.partition("@")[2]
-    voice_name = str(identity.get("voice", speech_config["gen_voice"]))
-    lang_code = str(identity.get("lang", speech_config["gen_lang"]))
-    gen_speed = float(identity.get("gen_speed", speech_config["gen_speed"]))
     gen_device = str(speech_config["gen_device"])
     style_text = str(speech_config.get("style", ""))
-    render_params = adapter.render_params()
     outcome = "complete"
     telemetry_error: BaseException | None = None
     prep_emitted = False
@@ -878,12 +1168,95 @@ def _speak(
     first_audio_emitted = False
     playing_emitted = False
     extra_secrets: list[str] = []
-    cred_obj = getattr(adapter, "credential", None)
+    cred_obj = getattr(active.adapter, "credential", None)
     if cred_obj is not None and getattr(cred_obj, "secret", None):
         extra_secrets.append(str(cred_obj.secret))
     for decision in prep_policies.values():
         if decision.api_key:
             extra_secrets.append(str(decision.api_key))
+
+    retry_warm_lock = threading.Lock()
+    retry_warm_started = False
+    retry_warm_pool: ThreadPoolExecutor | None = None
+    retry_warm_adapter: Adapter | None = None
+    retry_warm_future: Future[bool] | None = None
+    local_daemon_warmed = warming is not None
+
+    def _warm_local_daemon(_error: BaseException | None = None) -> None:
+        nonlocal retry_warm_started, retry_warm_pool, retry_warm_adapter, retry_warm_future
+        if not local_fallback or not daemon_config["enabled"] or float(daemon_config["idle_timeout"]) <= 0:
+            return
+        with retry_warm_lock:
+            if retry_warm_started:
+                return
+            retry_warm_started = True
+            try:
+                local_cfg = _route_cfg(configuration, adapters.LOCAL_ROUTE)
+                if use_explicit_catalog:
+                    local_ad = adapters.resolve(
+                        local_cfg, kokoro_builder=synth.build, route_catalog=loaded_catalog
+                    )
+                else:
+                    local_ad = adapters.resolve(local_cfg, kokoro_builder=synth.build)
+            except Exception:
+                return
+            retry_warm_adapter = local_ad
+            if not getattr(local_ad, "use_daemon", False):
+                return
+            retry_warm_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fari-retry-warm")
+
+            def _ping() -> bool:
+                try:
+                    return bool(local_ad.ping())
+                except Exception:
+                    return False
+
+            retry_warm_future = retry_warm_pool.submit(_ping)
+
+    def _attach_retry_warmup(state: _RouteState) -> None:
+        if state.spec.is_local or not local_fallback:
+            return
+        if hasattr(state.adapter, "on_retry"):
+            try:
+                setattr(state.adapter, "on_retry", _warm_local_daemon)
+            except Exception:
+                pass
+
+    _attach_retry_warmup(active)
+
+    run_id_early = run.manifest.get("id") if isinstance(run, artifacts.Run) else None
+
+    def _record_switch(from_route: str, to_route: str, reason: str, chunk_index: int) -> None:
+        notice = _fallback_notice(to_route, reason)
+        notices.append(notice)
+        speech_fallbacks.append(
+            {
+                "from": from_route,
+                "to": to_route,
+                "reason": reason,
+                "chunk_index": chunk_index,
+            }
+        )
+        if status is not None:
+            status.emit(
+                "notice",
+                route=to_route,
+                from_route=from_route,
+                reason=reason,
+                message=notice,
+                chunk_index=chunk_index,
+            )
+        _safe_record_fallback_telemetry(
+            surface=surface,
+            from_route=from_route,
+            to_route=to_route,
+            reason=reason,
+            chunk_index=chunk_index,
+            prep_backend=prep_backend,
+            run_id=run_id_early,
+            extra_secrets=tuple(extra_secrets),
+        )
+
     try:
         caller_cancel.register_closer(run_cancel.cancel)
         with ExitStack() as stack:
@@ -933,7 +1306,7 @@ def _speak(
                         catalog_json = None
                 player_opts.update(
                     sample_rate=sample_rate,
-                    route=adapter.route,
+                    route=active.route,
                     setup=str(configuration.get("routing", {}).get("setup", "")),
                     run_path=directory,
                     timeline_path=timeline_path,
@@ -949,6 +1322,8 @@ def _speak(
                         if status is not None
                         else player_status
                     )
+            for pf_from, pf_to, pf_reason in preflight_switches:
+                _record_switch(pf_from, pf_to, pf_reason, 0)
             sink = audio.open_sink(
                 audio_path,
                 audio_format,
@@ -963,7 +1338,7 @@ def _speak(
             def _wait_synthesis_horizon() -> None:
                 if (
                     player is None
-                    or spec.is_local
+                    or active.spec.is_local
                     or horizon_seconds <= 0.0
                     or run_cancel.is_cancelled
                 ):
@@ -979,7 +1354,7 @@ def _speak(
                     time.sleep(0.1)
 
             prepared_iter = iter(prepared_stream)
-            use_lookahead = not spec.is_local and not is_streaming
+            use_lookahead = not active.spec.is_local and not is_streaming
             lookahead_pool = (
                 ThreadPoolExecutor(max_workers=1, thread_name_prefix="fari-synth-ahead")
                 if use_lookahead
@@ -993,53 +1368,176 @@ def _speak(
                 stack.callback(lookahead_pool.shutdown, wait=False, cancel_futures=True)
                 stack.callback(lambda: None if completed_loop else run_cancel.cancel())
 
-            def _make_segment(idx: int, prep_item: prep.Preparation) -> tuple[script.Segment, SynthesisRequest]:
+            def _remaining_chars_estimate(current_text: str) -> int:
+                if not is_streaming:
+                    rendered = sum(st.chars_rendered for st in used_routes)
+                    return max(len(current_text), source_chars[0] - rendered)
+                return len(current_text)
+
+            def _spent_usd_total() -> float:
+                synth_spent = sum(st.cost_guard.actual_synth_usd for st in used_routes)
+                return synth_spent + cost_guard.actual_prep_usd + cost_guard.reserved_prep_usd
+
+            def _switch_to_fallback(
+                reason: str,
+                chunk_index: int,
+                current_text: str,
+                *,
+                local_only: bool = False,
+            ) -> bool:
+                nonlocal active, use_lookahead, retry_warm_adapter, retry_warm_future, local_daemon_warmed
+                if active.spec.is_local:
+                    return False
+                from_route = active.route
+                rem_chars = _remaining_chars_estimate(current_text)
+                remaining_budget = max(0.0, max_cost_usd - _spent_usd_total())
+
+                if local_only:
+                    if not local_fallback or adapters.LOCAL_ROUTE in tried_routes:
+                        return False
+                    candidates_to_try = [adapters.LOCAL_ROUTE]
+                    remaining_candidates[:] = [
+                        r for r in remaining_candidates if r != adapters.LOCAL_ROUTE
+                    ]
+                else:
+                    candidates_to_try = []
+                    while remaining_candidates:
+                        cand = remaining_candidates.pop(0)
+                        if cand not in tried_routes:
+                            candidates_to_try.append(cand)
+                    if not candidates_to_try:
+                        return False
+
+                while candidates_to_try:
+                    cand_route = candidates_to_try.pop(0)
+                    if cand_route in tried_routes:
+                        continue
+                    is_local_cand = _is_local_route_id(cand_route, loaded_catalog)
+                    reused_adapter: Adapter | None = None
+                    warm_fut: Future[bool] | None = None
+                    if cand_route == adapters.LOCAL_ROUTE:
+                        with retry_warm_lock:
+                            reused_adapter = retry_warm_adapter
+                            warm_fut = retry_warm_future
+                            retry_warm_adapter = None
+                            retry_warm_future = None
+                    try:
+                        new_state, route_notices = _prepare_route_state(
+                            cand_route,
+                            configuration,
+                            priv_policy=priv_policy,
+                            opening=opening_text,
+                            now_date=now_date,
+                            max_cost_usd=remaining_budget,
+                            est_chars=rem_chars,
+                            extra_usd=0.0,
+                            loaded_catalog=loaded_catalog,
+                            use_explicit_catalog=use_explicit_catalog,
+                            clip=clip,
+                            verify_live_zdr=not is_local_cand,
+                            existing_adapter=reused_adapter,
+                        )
+                    except BaseException:
+                        _close_adapter_quietly(reused_adapter)
+                        tried_routes.add(cand_route)
+                        continue
+                    if new_state.route in tried_routes:
+                        _close_adapter_quietly(new_state.adapter)
+                        tried_routes.add(cand_route)
+                        continue
+                    if warm_fut is not None:
+                        local_daemon_warmed = True
+                        try:
+                            if not warm_fut.result():
+                                new_state.adapter.use_daemon = False
+                        except Exception:
+                            new_state.adapter.use_daemon = False
+                    # Put any untried remaining candidates back so a cloud fallback
+                    # can still fall back to Kokoro if it later fails.
+                    if not local_only:
+                        remaining_candidates[:0] = candidates_to_try
+                    active = new_state
+                    used_routes.append(new_state)
+                    tried_routes.add(cand_route)
+                    tried_routes.add(new_state.route)
+                    new_cred = getattr(new_state.adapter, "credential", None)
+                    if new_cred is not None and getattr(new_cred, "secret", None):
+                        extra_secrets.append(str(new_cred.secret))
+                    _attach_retry_warmup(new_state)
+                    if new_state.spec.is_local:
+                        use_lookahead = False
+                    notices.extend(route_notices)
+                    _record_switch(from_route, new_state.route, reason, chunk_index)
+                    return True
+                return False
+
+            def _make_segment(
+                idx: int,
+                prep_item: prep.Preparation,
+                state: _RouteState | None = None,
+            ) -> tuple[script.Segment, SynthesisRequest]:
+                st = active if state is None else state
                 span = spans[idx - 1] if idx - 1 < len(spans) else None
                 seg = script.Segment(
                     id=f"seg-{idx:04d}",
                     render_key=script.render_key(
-                        route=adapter.route,
-                        model=model_id,
-                        model_revision=model_revision,
-                        sample_rate=sample_rate,
-                        lang=lang_code,
-                        voice_spec=voice_name,
-                        render_params=render_params,
+                        route=st.route,
+                        model=st.model_id,
+                        model_revision=st.model_revision,
+                        sample_rate=st.adapter.sample_rate,
+                        lang=st.lang_code,
+                        voice_spec=st.voice_name,
+                        render_params=st.render_params,
                         style=style_text,
                         cues=(),
                         text=prep_item.text,
                     ),
                     text=prep_item.text,
                     speaker="narrator",
-                    lang=lang_code,
+                    lang=st.lang_code,
                     style=style_text,
                     cues=(),
                     kind=script.DEFAULT_KIND,
                     source_span=span,
+                    route=st.route,
                 )
                 req = SynthesisRequest(
                     segments=(seg,),
-                    voice=voice_name,
-                    lang=lang_code,
-                    speed=gen_speed,
+                    voice=st.voice_name,
+                    lang=st.lang_code,
+                    speed=st.gen_speed,
                     device=gen_device,
                     style=style_text,
                 )
                 return seg, req
 
-            pending_next: tuple[int, prep.Preparation, script.Segment, Future[tuple[list[bytes], float | None]]] | None = None
+            pending_next: tuple[
+                int,
+                prep.Preparation,
+                script.Segment,
+                Future[tuple[list[bytes], float | None]],
+                _RouteState,
+            ] | None = None
+            queued_prep: tuple[int, prep.Preparation] | None = None
             index = 0
             try:
                 while True:
                     if run_cancel.is_cancelled:
                         break
+                    prefetched_state: _RouteState | None = None
                     if pending_next is not None:
-                        index, prepared, segment, future = pending_next
+                        index, prepared, segment, future, prefetched_state = pending_next
                         pending_next = None
+                        request: SynthesisRequest | None = None
+                    elif queued_prep is not None:
+                        index, prepared = queued_prep
+                        queued_prep = None
+                        future = None
+                        segment, request = _make_segment(index, prepared)
                     else:
                         if status is not None and not prep_emitted and prep_backend != "none":
                             prep_emitted = True
-                            status.emit("prepping", route=adapter.route, prep_backend=prep_backend)
+                            status.emit("prepping", route=active.route, prep_backend=prep_backend)
                         try:
                             prepared = next(prepared_iter)
                         except StopIteration:
@@ -1051,7 +1549,7 @@ def _speak(
                     if timings.first_prepared is None:
                         timings.first_prepared = timings.mark()
                         if warming is not None and not warming.result():
-                            adapter.use_daemon = False
+                            active.adapter.use_daemon = False
                     results.append(prepared)
                     text = prepared.text.strip()
                     if text and speech_file is not None:
@@ -1064,6 +1562,7 @@ def _speak(
                         script.write_script(script_path, segments)
 
                     start_sample = frames_written // SAMPLE_WIDTH
+                    start_bytes = frames_written
                     if status is not None and text:
                         # The player shows what is actually spoken (post-prep) and lights the
                         # passage under the playhead, so each chunk carries its first sample.
@@ -1075,138 +1574,230 @@ def _speak(
                             text=text[:TEXT_EVENT_CHARS],
                             title=prepared.title if index == 1 else None,
                         )
-                    chunk_cost: float | None = None
-                    chunk_cost_recorded = False
-                    if future is not None:
-                        try:
-                            prefetched_frames, chunk_cost = future.result()
-                        except InterruptedError:
-                            if run_cancel.is_cancelled:
-                                break
-                            raise
-                        prefetched_seconds = (
-                            sum(len(f) for f in prefetched_frames) // SAMPLE_WIDTH
-                        ) / sample_rate
-                        if chunk_cost is not None:
-                            cost_guard.record_actual(float(chunk_cost))
-                        elif adapter.cost_basis() == "metered":
-                            cost_guard.record_actual(
-                                spec.actual_usd(
-                                    chars=len(segment.text), audio_seconds=prefetched_seconds
-                                )
-                            )
-                        chunk_cost_recorded = True
-                        frame_iter: Iterable[bytes] = prefetched_frames
-                        frame_ctx = None
-                    else:
-                        _wait_synthesis_horizon()
-                        if run_cancel.is_cancelled or (player is not None and player.stopped):
-                            break
-                        cost_guard.check_before_chunk(len(segment.text))
-                        if status is not None and not synth_emitted:
-                            synth_emitted = True
-                            status.emit("synthesizing", route=adapter.route, prep_backend=prep_backend)
-                        frame_ctx = adapter.frames(request, run_cancel)
-                        frame_iter = ()
 
-                    def _emit_frames(stream_frames: Iterable[bytes]) -> None:
+                    def _emit_frames(
+                        stream_frames: Iterable[bytes],
+                        *,
+                        src_rate: int,
+                        route_state: _RouteState,
+                    ) -> None:
                         nonlocal frames_written, clip_hit, first_audio_emitted, playing_emitted
-                        for frame in stream_frames:
+                        resampler = (
+                            playback_mod.PcmResampler(src_rate, sample_rate)
+                            if src_rate != sample_rate
+                            else None
+                        )
+
+                        def _write_out(out_frame: bytes) -> bool:
+                            nonlocal frames_written, clip_hit, first_audio_emitted, playing_emitted
+                            if not out_frame:
+                                return False
                             if max_audio_bytes is not None:
                                 remaining_bytes = max_audio_bytes - frames_written
                                 if remaining_bytes <= 0:
                                     clip_hit = True
                                     run_cancel.cancel()
-                                    break
-                                if len(frame) >= remaining_bytes:
-                                    frame = frame[: remaining_bytes - (remaining_bytes % SAMPLE_WIDTH)]
+                                    return True
+                                if len(out_frame) >= remaining_bytes:
+                                    out_frame = out_frame[
+                                        : remaining_bytes - (remaining_bytes % SAMPLE_WIDTH)
+                                    ]
                                     clip_hit = True
-                            if frame:
+                            if out_frame:
                                 if timings.first_audio is None:
                                     timings.first_audio = timings.mark()
                                     if status is not None and not first_audio_emitted:
                                         first_audio_emitted = True
                                         status.emit(
                                             "first_audio",
-                                            route=adapter.route,
+                                            route=route_state.route,
                                             first_audio_seconds=round(timings.first_audio, 3),
                                         )
-                                frames_written += len(frame)
+                                frames_written += len(out_frame)
+                                route_state.audio_bytes_rendered += len(out_frame)
                                 if player is not None:
-                                    player.write(frame)
+                                    player.write(out_frame)
                                     if status is not None and not playing_emitted and not player.stopped:
                                         playing_emitted = True
                                         status.emit(
                                             "playing",
-                                            route=adapter.route,
+                                            route=route_state.route,
                                             sample_rate=sample_rate,
                                         )
                                 if sink is not None:
-                                    sink.write(frame)
-                            if clip_hit:
+                                    sink.write(out_frame)
+                            if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
                                 run_cancel.cancel()
-                                break
-                            if player is not None and player.stopped:
-                                run_cancel.cancel()
-                                break
-                            if run_cancel.is_cancelled:
-                                break
+                                return True
+                            return False
 
-                    def _maybe_prefetch_next() -> None:
-                        nonlocal pending_next
+                        for raw_frame in stream_frames:
+                            out = resampler.process(raw_frame) if resampler is not None else raw_frame
+                            if _write_out(out):
+                                return
+                            if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
+                                return
+                        if resampler is not None:
+                            _write_out(resampler.flush())
+
+                    def _maybe_prefetch_next() -> tuple[
+                        BaseException | None,
+                        tuple[int, str, policy.CostLimitError] | None,
+                    ]:
+                        nonlocal pending_next, queued_prep
                         if (
-                            lookahead_pool is None
+                            not use_lookahead
+                            or lookahead_pool is None
                             or pending_next is not None
+                            or queued_prep is not None
                             or clip_hit
                             or run_cancel.is_cancelled
                             or (player is not None and player.stopped)
                         ):
-                            return
+                            return None, None
                         _wait_synthesis_horizon()
                         if run_cancel.is_cancelled or (player is not None and player.stopped):
-                            return
+                            return None, None
                         try:
                             nxt_prep = next(prepared_iter)
                         except StopIteration:
-                            return
+                            return None, None
                         nxt_index = index + 1
                         nxt_seg, nxt_req = _make_segment(nxt_index, nxt_prep)
-                        cost_guard.check_before_chunk(len(nxt_seg.text))
-                        nxt_future = lookahead_pool.submit(_fetch_cloud_chunk, adapter, nxt_req, run_cancel)
-                        pending_next = (nxt_index, nxt_prep, nxt_seg, nxt_future)
-
-                    deferred_prefetch_error: BaseException | None = None
-                    if frame_ctx is not None:
                         try:
-                            with frame_ctx as stream:
-                                _emit_frames(stream)
+                            active.cost_guard.check_before_chunk(len(nxt_seg.text))
+                        except policy.CostLimitError as err:
+                            if local_fallback and not active.spec.is_local:
+                                queued_prep = (nxt_index, nxt_prep)
+                                return None, (nxt_index, nxt_seg.text, err)
+                            return err, None
+                        except policy.PrepayExhaustedError as err:
+                            return err, None
+                        nxt_future = lookahead_pool.submit(
+                            _fetch_cloud_chunk, active.adapter, nxt_req, run_cancel
+                        )
+                        pending_next = (nxt_index, nxt_prep, nxt_seg, nxt_future, active)
+                        return None, None
+
+                    chunk_cost: float | None = None
+                    chunk_cost_recorded = False
+                    deferred_prefetch_error: BaseException | None = None
+                    deferred_cost_fallback: tuple[int, str, policy.CostLimitError] | None = None
+                    used_direct = False
+                    chunk_cancelled = False
+
+                    while True:
+                        if future is not None:
+                            assert prefetched_state is not None
+                            try:
+                                prefetched_frames, chunk_cost = future.result()
+                            except InterruptedError:
+                                if run_cancel.is_cancelled:
+                                    chunk_cancelled = True
+                                    break
+                                raise
+                            except BaseException as err:
+                                avail_reason = _availability_failure_reason(err)
+                                if avail_reason is not None and _switch_to_fallback(
+                                    avail_reason, index, segment.text
+                                ):
+                                    segment, request = _make_segment(index, prepared)
+                                    segments[-1] = segment
+                                    if script_path is not None:
+                                        script.write_script(script_path, segments)
+                                    future = None
+                                    prefetched_state = None
+                                    continue
+                                raise
+                            prefetched_rate = prefetched_state.adapter.sample_rate
+                            prefetched_seconds = (
+                                sum(len(f) for f in prefetched_frames) // SAMPLE_WIDTH
+                            ) / prefetched_rate
+                            if chunk_cost is not None:
+                                prefetched_state.cost_guard.record_actual(float(chunk_cost))
+                            elif prefetched_state.adapter.cost_basis() == "metered":
+                                prefetched_state.cost_guard.record_actual(
+                                    prefetched_state.spec.actual_usd(
+                                        chars=len(segment.text),
+                                        audio_seconds=prefetched_seconds,
+                                    )
+                                )
+                            chunk_cost_recorded = True
+                            deferred_prefetch_error, deferred_cost_fallback = _maybe_prefetch_next()
+                            _emit_frames(
+                                prefetched_frames,
+                                src_rate=prefetched_rate,
+                                route_state=prefetched_state,
+                            )
+                            break
+
+                        _wait_synthesis_horizon()
+                        if run_cancel.is_cancelled or (player is not None and player.stopped):
+                            chunk_cancelled = True
+                            break
+                        try:
+                            active.cost_guard.check_before_chunk(len(segment.text))
+                        except policy.CostLimitError:
+                            if local_fallback and _switch_to_fallback(
+                                "cost ceiling reached", index, segment.text, local_only=True
+                            ):
+                                segment, request = _make_segment(index, prepared)
+                                segments[-1] = segment
+                                if script_path is not None:
+                                    script.write_script(script_path, segments)
+                                continue
+                            raise
+                        if status is not None and not synth_emitted:
+                            synth_emitted = True
+                            status.emit("synthesizing", route=active.route, prep_backend=prep_backend)
+                        assert request is not None
+                        used_direct = True
+                        try:
+                            with active.adapter.frames(request, run_cancel) as stream:
+                                _emit_frames(
+                                    stream,
+                                    src_rate=active.adapter.sample_rate,
+                                    route_state=active,
+                                )
                         except InterruptedError:
                             if not run_cancel.is_cancelled:
                                 raise
-                        chunk_cost = getattr(adapter, "last_cost_usd", None)
-                    else:
-                        try:
-                            _maybe_prefetch_next()
-                        except (policy.CostLimitError, policy.PrepayExhaustedError) as err:
-                            # Play the already-fetched, already-paid current chunk first,
-                            # then raise the ceiling error before advancing to the next chunk.
-                            deferred_prefetch_error = err
-                        _emit_frames(frame_iter)
+                        except BaseException as err:
+                            avail_reason = _availability_failure_reason(err)
+                            if avail_reason is not None and _switch_to_fallback(
+                                avail_reason, index, segment.text
+                            ):
+                                segment, request = _make_segment(index, prepared)
+                                segments[-1] = segment
+                                if script_path is not None:
+                                    script.write_script(script_path, segments)
+                                continue
+                            raise
+                        chunk_cost = getattr(active.adapter, "last_cost_usd", None)
+                        break
+
+                    if chunk_cancelled:
+                        break
 
                     end_sample = frames_written // SAMPLE_WIDTH
                     seg_seconds = (end_sample - start_sample) / sample_rate
+                    seg_state = prefetched_state if prefetched_state is not None else active
+                    seg_state.chunks_rendered += 1
+                    seg_state.chars_rendered += len(segment.text)
                     if not chunk_cost_recorded:
                         if chunk_cost is not None:
-                            cost_guard.record_actual(float(chunk_cost))
-                        elif adapter.cost_basis() == "metered":
-                            cost_guard.record_actual(
-                                spec.actual_usd(chars=len(segment.text), audio_seconds=seg_seconds)
+                            seg_state.cost_guard.record_actual(float(chunk_cost))
+                        elif seg_state.adapter.cost_basis() == "metered":
+                            seg_state.cost_guard.record_actual(
+                                seg_state.spec.actual_usd(
+                                    chars=len(segment.text), audio_seconds=seg_seconds
+                                )
                             )
-                    if not spec.is_local and not clip_hit and not run_cancel.is_cancelled:
+                    if not seg_state.spec.is_local and not clip_hit and not run_cancel.is_cancelled:
                         policy.check_audio_plausibility(
                             segment.text,
                             seg_seconds,
-                            spec.chars_per_second,
+                            seg_state.spec.chars_per_second,
                         )
                     if end_sample > start_sample:
                         timeline_writer.append(
@@ -1219,26 +1810,43 @@ def _speak(
                                 speaker=segment.speaker,
                                 kind=segment.kind,
                                 source_span=segment.source_span,
+                                route=segment.route,
                             )
                         )
                     if deferred_prefetch_error is not None:
                         raise deferred_prefetch_error
+                    if deferred_cost_fallback is not None:
+                        nxt_idx, nxt_text, cost_err = deferred_cost_fallback
+                        if not _switch_to_fallback(
+                            "cost ceiling reached", nxt_idx, nxt_text, local_only=True
+                        ):
+                            raise cost_err
                     if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
                         break
-                    if frame_ctx is not None:
-                        _maybe_prefetch_next()
+                    if used_direct:
+                        pref_err, pref_cost_fb = _maybe_prefetch_next()
+                        if pref_err is not None:
+                            raise pref_err
+                        if pref_cost_fb is not None:
+                            nxt_idx, nxt_text, cost_err = pref_cost_fb
+                            if not _switch_to_fallback(
+                                "cost ceiling reached", nxt_idx, nxt_text, local_only=True
+                            ):
+                                raise cost_err
                 completed_loop = True
             finally:
                 if pending_next is not None:
-                    _, _, p_seg, p_fut = pending_next
+                    _, _, p_seg, p_fut, p_state = pending_next
                     if p_fut.done() and not p_fut.cancelled() and p_fut.exception() is None:
                         p_frames, p_cost = p_fut.result()
                         if p_cost is not None:
-                            cost_guard.record_actual(float(p_cost))
-                        elif adapter.cost_basis() == "metered":
-                            p_sec = (sum(len(f) for f in p_frames) // SAMPLE_WIDTH) / sample_rate
-                            cost_guard.record_actual(
-                                spec.actual_usd(chars=len(p_seg.text), audio_seconds=p_sec)
+                            p_state.cost_guard.record_actual(float(p_cost))
+                        elif p_state.adapter.cost_basis() == "metered":
+                            p_sec = (
+                                sum(len(f) for f in p_frames) // SAMPLE_WIDTH
+                            ) / p_state.adapter.sample_rate
+                            p_state.cost_guard.record_actual(
+                                p_state.spec.actual_usd(chars=len(p_seg.text), audio_seconds=p_sec)
                             )
         if not clip_hit and ((player is not None and player.stopped) or run_cancel.is_cancelled):
             outcome = "stopped"
@@ -1246,7 +1854,12 @@ def _speak(
         outcome = "interrupted"
         telemetry_error = error
         run_cancel.cancel()
-        run.phase("interrupted", audio_seconds=_seconds(frames_written, sample_rate))
+        run.phase(
+            "interrupted",
+            audio_seconds=_seconds(frames_written, sample_rate),
+            segments=[{"id": seg.id, "route": seg.route} for seg in segments],
+            **({"speech_fallbacks": speech_fallbacks} if speech_fallbacks else {}),
+        )
         raise
     except BaseException as error:
         outcome = "failed"
@@ -1255,43 +1868,59 @@ def _speak(
         run.fail(error)
         raise
     finally:
-        close_adapter = getattr(adapter, "close", None)
-        if callable(close_adapter):
-            try:
-                close_adapter()
-            except Exception:
-                pass
+        for st in used_routes:
+            _close_adapter_quietly(st.adapter)
+        with retry_warm_lock:
+            unused_warm = retry_warm_adapter
+            retry_warm_adapter = None
+            warm_pool = retry_warm_pool
+            retry_warm_pool = None
+        _close_adapter_quietly(unused_warm)
+        if warm_pool is not None:
+            warm_pool.shutdown(wait=False, cancel_futures=True)
         run_id = run.manifest.get("id") if isinstance(run, artifacts.Run) else None
-        seconds_so_far = _seconds(frames_written, sample_rate)
-        key_fp_fn = getattr(adapter, "key_fingerprint", None)
-        receipt = usage.Receipt(
-            stage="synth",
-            route=adapter.route,
-            model=model_id,
-            key_fingerprint=key_fp_fn() if callable(key_fp_fn) else None,
-            declared_tier=adapter.declared_tier(),
-            privacy_claims=adapter.privacy_claims(),
-            policy_satisfied=synth_policy_label,
-            cost_basis=adapter.cost_basis(),
-            estimated_units={"chars": source_chars[0]},
-            actual_units={
-                "chars": sum(len(s.text) for s in segments),
-                "audio_seconds": round(seconds_so_far, 3),
-            },
-            estimated_usd=round(cost_guard.estimated_synth_usd, 6),
-            actual_usd=round(cost_guard.actual_synth_usd, 6),
-            run_id=run_id,
-            ephemeral=directory is None,
-            outcome=outcome,
-        )
-        try:
-            usage.record(receipt)
-        except OSError as ledger_error:
-            if adapter.cost_basis() == "metered":
-                if outcome in {"complete", "stopped"}:
-                    raise
-            else:
-                notices.append(f"could not record usage receipt: {ledger_error}")
+        receipt_states = [
+            st
+            for st in used_routes
+            if st.chunks_rendered > 0
+            or st.audio_bytes_rendered > 0
+            or st.cost_guard.actual_synth_usd > 0.0
+        ]
+        if not receipt_states:
+            receipt_states = [active]
+        for st in receipt_states:
+            st_seconds = _seconds(st.audio_bytes_rendered, sample_rate)
+            key_fp_fn = getattr(st.adapter, "key_fingerprint", None)
+            receipt = usage.Receipt(
+                stage="synth",
+                route=st.route,
+                model=st.model_id,
+                key_fingerprint=key_fp_fn() if callable(key_fp_fn) else None,
+                declared_tier=st.adapter.declared_tier(),
+                privacy_claims=st.adapter.privacy_claims(),
+                policy_satisfied=st.policy_label,
+                cost_basis=st.adapter.cost_basis(),
+                estimated_units={
+                    "chars": source_chars[0] if len(receipt_states) == 1 else st.chars_rendered
+                },
+                actual_units={
+                    "chars": st.chars_rendered,
+                    "audio_seconds": round(st_seconds, 3),
+                },
+                estimated_usd=round(st.cost_guard.estimated_synth_usd, 6),
+                actual_usd=round(st.cost_guard.actual_synth_usd, 6),
+                run_id=run_id,
+                ephemeral=directory is None,
+                outcome=outcome,
+            )
+            try:
+                usage.record(receipt)
+            except OSError as ledger_error:
+                if st.adapter.cost_basis() == "metered":
+                    if outcome in {"complete", "stopped"}:
+                        raise
+                else:
+                    notices.append(f"could not record usage receipt: {ledger_error}")
         _record_prep_receipts(
             results,
             run_id=run_id,
@@ -1302,12 +1931,12 @@ def _speak(
         )
         if telemetry_error is not None:
             timings.completed = timings.mark()
-            t_outcome, t_exit, t_cls, t_msg = _classify_error(telemetry_error, adapter.route)
+            t_outcome, t_exit, t_cls, t_msg = _classify_error(telemetry_error, active.route)
             if status is not None:
                 event_name = "refused" if t_outcome == "refused" else "failed"
                 status.emit(
                     event_name,
-                    route=adapter.route,
+                    route=active.route,
                     prep_backend=prep_backend,
                     run_id=run_id,
                     error_class=t_cls,
@@ -1319,7 +1948,7 @@ def _speak(
                 err_prep_entry = prep_targets[0].entry_id
             _safe_record_telemetry(
                 surface=surface,
-                route=adapter.route,
+                route=active.route,
                 prep_backend=prep_backend,
                 outcome=t_outcome,
                 exit_code=t_exit,
@@ -1335,7 +1964,7 @@ def _speak(
                 setattr(telemetry_error, "_fari_telemetry_recorded", True)
             except Exception:
                 pass
-    if warming is not None and adapter.source == "oneshot":
+    if local_daemon_warmed and active.adapter.source == "oneshot":
         notices.append(
             "the synthesis daemon was unavailable. Using a fresh process can delay speech. "
             "Check `fari daemon status` for the log location."
@@ -1348,21 +1977,27 @@ def _speak(
     if isinstance(run, artifacts.Run) and run.manifest["settings"].get("chunks") is None:
         run.manifest["settings"]["chunks"] = len(segments)
     run_prep_entry, run_prep_fallback_used = _summarize_prep_outcome(results)
+    manifest_extra: dict[str, Any] = {
+        "segments": [{"id": seg.id, "route": seg.route} for seg in segments],
+    }
+    if speech_fallbacks:
+        manifest_extra["speech_fallbacks"] = speech_fallbacks
     run.phase(
         "stopped" if stopped else "complete",
         completed_at=datetime.now(UTC).isoformat(),
         timings=timings.report(),
         audio_seconds=round(seconds, 3),
-        synthesis=adapter.source,
+        synthesis=active.adapter.source,
         preparation=preparation_report(results),
         prep_entry=run_prep_entry,
         prep_fallback_used=run_prep_fallback_used,
+        **manifest_extra,
     )
     result = Result(
         speech=speech,
         run_path=directory,
         timings=timings,
-        synth_source=adapter.source,
+        synth_source=active.adapter.source,
         preparations=results,
         audio_seconds=seconds,
         notices=notices,
@@ -1378,7 +2013,7 @@ def _speak(
     if status is not None:
         status.emit(
             "complete",
-            route=adapter.route,
+            route=active.route,
             prep_backend=prep_backend,
             run_id=run_id,
             audio_seconds=round(seconds, 3),
@@ -1386,7 +2021,7 @@ def _speak(
         )
     _safe_record_telemetry(
         surface=surface,
-        route=adapter.route,
+        route=active.route,
         prep_backend=prep_backend,
         outcome="stopped" if stopped else "complete",
         exit_code=0,

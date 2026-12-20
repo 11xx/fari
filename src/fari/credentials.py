@@ -15,6 +15,10 @@ from pathlib import Path
 from typing import Any, Mapping
 
 
+class MissingCredentialError(ValueError):
+    """Raised when no API key is configured for a cloud provider."""
+
+
 @dataclass(frozen=True)
 class ResolvedCredential:
     provider: str
@@ -94,7 +98,9 @@ def resolve_credential(
         hints = list(env_vars)
         if auth_host:
             hints.append(f"~/.authinfo ({auth_host})")
-        raise ValueError(f"no API key configured for {provider}; set {' or '.join(hints)}")
+        raise MissingCredentialError(
+            f"no API key configured for {provider}; set {' or '.join(hints)}"
+        )
 
     fp = fingerprint(secret)
     entry_label, entry = lookup_key_entry(keys_config, provider, auth_host)

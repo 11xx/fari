@@ -22,6 +22,7 @@ STATUS_EVENTS = frozenset(
         "first_audio",
         "playing",
         "text",
+        "notice",
         "complete",
         "failed",
     }

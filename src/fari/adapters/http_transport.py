@@ -8,7 +8,7 @@ import socket
 import ssl
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -178,6 +178,7 @@ class PersistentHttpsClient:
         self.port = parsed.port or (443 if self.scheme == "https" else 80)
         self.base_path = parsed.path.rstrip("/")
         self.timeout = timeout
+        self.on_retry: Callable[[BaseException], None] | None = None
         self._lock = threading.Lock()
         self._idle: list[http.client.HTTPConnection] = []
         self._active: set[http.client.HTTPConnection] = set()
@@ -238,8 +239,10 @@ class PersistentHttpsClient:
         body: bytes | None = None,
         cancel: CancelToken | None = None,
         max_retries: int = 1,
+        on_retry: Callable[[BaseException], None] | None = None,
     ) -> Iterator[tuple[HttpResponseHead, http.client.HTTPResponse]]:
         full_path = f"{self.base_path}{path}" if path.startswith("/") else f"{self.base_path}/{path}"
+        retry_hook = on_retry if on_retry is not None else self.on_retry
         attempt = 0
         conn: http.client.HTTPConnection | None = None
         response: http.client.HTTPResponse | None = None
@@ -275,6 +278,11 @@ class PersistentHttpsClient:
                         isinstance(err, RateLimitError)
                         or (isinstance(err, HttpRequestError) and err.retriable)
                     ):
+                        if retry_hook is not None:
+                            try:
+                                retry_hook(err)
+                            except Exception:
+                                pass
                         delay = (
                             err.retry_after
                             if isinstance(err, RateLimitError) and err.retry_after
@@ -289,7 +297,7 @@ class PersistentHttpsClient:
                 http.client.BadStatusLine,
                 ConnectionResetError,
                 BrokenPipeError,
-            ):
+            ) as err:
                 if cancel is not None and closer is not None:
                     cancel.unregister_closer(closer)
                 if conn is not None:
@@ -298,6 +306,11 @@ class PersistentHttpsClient:
                 if cancel is not None and cancel.is_cancelled:
                     raise InterruptedError("HTTP request cancelled") from None
                 if attempt <= max_retries:
+                    if retry_hook is not None:
+                        try:
+                            retry_hook(err)
+                        except Exception:
+                            pass
                     continue
                 raise
             except OSError:

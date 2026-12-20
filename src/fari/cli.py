@@ -85,6 +85,8 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
         },
         "speech": {
             "route": args.route,
+            "fallback_route": args.fallback_route,
+            "local_fallback": args.local_fallback,
             "clip": args.clip,
             "style": args.style,
             "gen_voice": args.gen_voice,
@@ -553,6 +555,8 @@ def _collect_cli_overrides(
         },
         "speech": {
             "route": args.route,
+            "fallback_route": args.fallback_route,
+            "local_fallback": args.local_fallback,
             "clip": args.clip,
             "style": args.style,
             "gen_voice": args.gen_voice,
@@ -1113,6 +1117,27 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
         help=about("speech", "route", "synthesis route from catalog.toml (default stays local:kokoro)"),
     )
     generation.add_argument(
+        "--fallback-route",
+        dest="fallback_route",
+        metavar="ROUTE",
+        help=about(
+            "speech",
+            "fallback_route",
+            "optional cloud fallback route tried on availability failures before local Kokoro",
+        ),
+    )
+    generation.add_argument(
+        "--local-fallback",
+        dest="local_fallback",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=about(
+            "speech",
+            "local_fallback",
+            "fall back to local Kokoro on availability failures or mid-reading cost ceilings",
+        ),
+    )
+    generation.add_argument(
         "--style",
         metavar="TEXT",
         help=about("speech", "style", "delivery style hint for cloud routes that support style"),
@@ -1541,6 +1566,19 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         rp.add_argument("--overlay", action=argparse.BooleanOptionalAction, default=None)
         rp.add_argument("--refuse-gaps", action="store_true", help="refuse capture if tracking gaps occurred")
         rp.add_argument("--route", dest="region_route", help="explicit synthesis route override for region")
+        rp.add_argument(
+            "--fallback-route",
+            dest="fallback_route",
+            metavar="ROUTE",
+            help="optional cloud fallback route tried on availability failures before local Kokoro",
+        )
+        rp.add_argument(
+            "--local-fallback",
+            dest="local_fallback",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="fall back to local Kokoro on availability failures or mid-reading cost ceilings",
+        )
         rp.add_argument("--setup", dest="region_setup", help="explicit named setup override for region")
         rp.add_argument(
             "--prep",
@@ -1646,7 +1684,7 @@ def _speech_defaults() -> dict[str, Any]:
     return {
         "prep_enabled": None, "prep_backend": None, "prep_model": None, "unwrap": None,
         "chunk_chars": None, "first_chunk_chars": None, "prep_max_in_flight": None,
-        "setup": None, "route": None, "style": None, "clip": None, "gen_voice": None,
+        "setup": None, "route": None, "fallback_route": None, "local_fallback": None, "style": None, "clip": None, "gen_voice": None,
         "gen_speed": None, "gen_lang": None, "gen_device": None,
         "speed": None, "player": None, "linger": None, "window": None, "cover": None,
         "max_cost": None, "zdr": None, "allow_training": False,

@@ -81,6 +81,7 @@ class Segment:
     cues: tuple[str, ...] = ()
     kind: str = DEFAULT_KIND
     source_span: tuple[int, int] | None = None
+    route: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -93,6 +94,8 @@ class Segment:
             "cues": list(self.cues),
             "kind": self.kind,
         }
+        if self.route:
+            record["route"] = self.route
         if self.source_span is not None:
             record["source_span"] = [self.source_span[0], self.source_span[1]]
         return record
@@ -115,6 +118,7 @@ class Segment:
             cues=tuple(str(c) for c in data.get("cues", ())),
             kind=str(data.get("kind", DEFAULT_KIND)),
             source_span=span,
+            route=str(data.get("route", "")),
         )
 
 
@@ -144,6 +148,7 @@ class TimelineEntry:
     speaker: str = "narrator"
     kind: str = DEFAULT_KIND
     source_span: tuple[int, int] | None = None
+    route: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -158,6 +163,8 @@ class TimelineEntry:
             "speaker": self.speaker,
             "kind": self.kind,
         }
+        if self.route:
+            record["route"] = self.route
         if self.source_span is not None:
             record["source_span"] = [self.source_span[0], self.source_span[1]]
         return record

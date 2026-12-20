@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import json
+import math
 import os
 import secrets
 import shutil
@@ -125,6 +126,77 @@ def resample_s16le_mono(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
     if sys.byteorder != "little":
         dst.byteswap()
     return dst.tobytes()
+
+
+class PcmResampler:
+    """Streaming linear resampler for mono signed 16-bit PCM across rate boundaries."""
+
+    def __init__(self, src_rate: int, dst_rate: int) -> None:
+        if src_rate <= 0 or dst_rate <= 0:
+            raise ValueError(f"sample rates must be positive: {src_rate} -> {dst_rate}")
+        self.src_rate = int(src_rate)
+        self.dst_rate = int(dst_rate)
+        self._carry = b""
+        self._prev: int | None = None
+        self._in_offset = 0
+        self._out_index = 0
+
+    def process(self, pcm: bytes) -> bytes:
+        if not pcm:
+            return b""
+        if self.src_rate == self.dst_rate:
+            return pcm
+        data = self._carry + pcm
+        rem = len(data) % SAMPLE_WIDTH
+        if rem:
+            self._carry = data[-rem:]
+            data = data[:-rem]
+        else:
+            self._carry = b""
+        if not data:
+            return b""
+        src = array.array("h")
+        src.frombytes(data)
+        if sys.byteorder != "little":
+            src.byteswap()
+        n = len(src)
+        dst = array.array("h")
+        src_rate = self.src_rate
+        dst_rate = self.dst_rate
+        in_offset = self._in_offset
+        out_index = self._out_index
+        prev = self._prev
+        while True:
+            local_pos = (out_index * src_rate) / dst_rate - in_offset
+            if local_pos > n - 1:
+                break
+            idx = math.floor(local_pos)
+            frac = local_pos - idx
+            s0 = prev if idx < 0 else src[idx]
+            s1 = src[idx + 1] if idx + 1 < n else s0
+            assert s0 is not None and s1 is not None
+            val = int(round(s0 + (s1 - s0) * frac))
+            dst.append(max(-32768, min(32767, val)))
+            out_index += 1
+        self._prev = src[-1]
+        self._in_offset = in_offset + n
+        self._out_index = out_index
+        if sys.byteorder != "little":
+            dst.byteswap()
+        return dst.tobytes()
+
+    def flush(self) -> bytes:
+        if self.src_rate == self.dst_rate or self._prev is None:
+            self._carry = b""
+            return b""
+        dst = array.array("h")
+        while self._out_index * self.src_rate < self._in_offset * self.dst_rate:
+            dst.append(self._prev)
+            self._out_index += 1
+        self._carry = b""
+        if sys.byteorder != "little":
+            dst.byteswap()
+        return dst.tobytes()
 
 
 def encode_pcm_header(

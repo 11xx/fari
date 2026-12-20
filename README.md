@@ -291,6 +291,20 @@ and saved favorites in `${XDG_CONFIG_HOME:-~/.config}/fari/favorites.toml`).
   `--max-cost` ceiling, record every run in the standalone usage ledger
   (`fari usage`), stop immediately on HTTP 402 without retrying, and check
   synthesized audio duration plausibility.
+- Cloud speech fallback follows a three-step chain: the primary route, an
+  optional cloud fallback (`[speech] fallback_route` / `--fallback-route`),
+  and local Kokoro last (`[speech] local_fallback = true`, disable with
+  `--no-local-fallback`). Only availability failures trigger fallback
+  (network errors, timeouts, HTTP 5xx, rate limits after retries, quota
+  exhaustion, missing or rejected keys, or 404); privacy and preflight cost
+  refusals never fall through. A cloud fallback must pass the same privacy
+  and cost preflight itself, or it is skipped. Once a reading switches routes,
+  remaining chunks stay on the working route, sample rates are resampled to
+  the run's PCM rate, and the next reading starts on the primary again. If a
+  mid-reading cost ceiling is reached with `local_fallback = true`, the rest
+  of the reading continues on local Kokoro with a notice. Each switch emits a
+  notice, a `speech_fallback` telemetry event, and per-segment route records
+  in the run manifest.
 
 ## Dependencies
 

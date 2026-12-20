@@ -69,6 +69,16 @@
 # runs on this computer and never sends text anywhere.
 # route = "local:kokoro"
 
+# Optional cloud fallback route tried when the primary cloud route hits an
+# availability failure (network, timeout, 5xx, rate limit after retries,
+# quota exhausted, missing or rejected key, or 404). Must pass the same
+# privacy and cost preflight itself, or it is skipped.
+# fallback_route = ""
+
+# Fall back to local Kokoro last when cloud routes are unavailable or when
+# routing.max_cost_usd is reached mid-reading.
+# local_fallback = true
+
 # Bound a run for auditioning: a duration ("60s", "1.5m") or characters ("800c").
 # clip = ""
 

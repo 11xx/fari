@@ -51,6 +51,10 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         # Synthesis route. Built-in default stays local so callers that build
         # from DEFAULTS never send text off the machine unexpectedly.
         "route": "local:kokoro",
+        # Optional cloud fallback route tried on availability failures before local Kokoro.
+        "fallback_route": "",
+        # Fall back to local Kokoro on availability failures or mid-reading cost ceilings.
+        "local_fallback": True,
         "clip": "",
         "style": "",
         # Generation: what Kokoro is asked for. `gen_speed` is its own rate,
