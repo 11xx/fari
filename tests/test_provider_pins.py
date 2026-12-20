@@ -126,7 +126,7 @@ def test_prep_providers_filters_zdr_sorts_by_estimated_time_and_caches(
     assert secret not in captured.out
     assert secret not in captured.err
 
-    rows = json.loads(captured.out)
+    rows = json.loads(captured.out)["result"]
     assert [r["tag"] for r in rows] == ["modal/fast", "relace/prime", "nostats/zdr"]
     assert all(r["zdr"] is True for r in rows)
     assert all(r["tag"] != "nonzdr/fast" for r in rows)
@@ -207,7 +207,7 @@ def test_pin_and_unpin_roundtrip_settings_snapshot_and_validation(
     # Valid pin writes through settings.toml and never touches config.toml.
     pin_args = parser.parse_args(["prep", "pin", ENTRY_ID, "modal/fast", "--json"])
     assert pin_args.handler(pin_args, cfg) == 0
-    pin_out = json.loads(capsys.readouterr().out)
+    pin_out = json.loads(capsys.readouterr().out)["result"]
     assert pin_out["entry"] == ENTRY_ID
     assert pin_out["pin"]["tag"] == "modal/fast"
     assert pin_out["pin"]["prompt_usd_per_mtok"] == pytest.approx(0.015)
@@ -243,14 +243,14 @@ def test_pin_and_unpin_roundtrip_settings_snapshot_and_validation(
 
     entries_json = parser.parse_args(["prep", "entries", "--json"])
     assert entries_json.handler(entries_json, reloaded) == 0
-    rows = {r["id"]: r for r in json.loads(capsys.readouterr().out)}
+    rows = {r["id"]: r for r in json.loads(capsys.readouterr().out)["result"]}
     assert rows[ENTRY_ID]["pin"]["tag"] == "modal/fast"
     assert rows["groq:qwen/qwen3.8-27b"]["pin"] is None
 
     # Unpin removes pin fields while preserving hidden=true, still never touching config.toml.
     unpin_args = parser.parse_args(["prep", "unpin", ENTRY_ID, "--json"])
     assert unpin_args.handler(unpin_args, reloaded) == 0
-    unpin_out = json.loads(capsys.readouterr().out)
+    unpin_out = json.loads(capsys.readouterr().out)["result"]
     assert unpin_out == {"entry": ENTRY_ID, "unpinned": True}
 
     raw_after = tomllib.loads(settings_file.read_text(encoding="utf-8"))

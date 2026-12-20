@@ -1,0 +1,814 @@
+"""Contract tests for the fari CLI result envelope, error codes, speak requests, replay, API, and schemas."""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from fari import api, cli, cli_output, config, contract, credentials, errors, library, pipeline, policy, protocol, usage
+from fari.adapters.fixture import FixtureAdapter
+from fari.adapters.http_transport import (
+    HttpRequestError,
+    MissingPermissionError,
+    QuotaExhaustedError,
+    RateLimitError,
+)
+
+
+def _isolated_env(tmp_path: Path, *, root: Path | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    for k in list(env):
+        if k.startswith("FARI_"):
+            env.pop(k, None)
+    env["XDG_DATA_HOME"] = str(tmp_path / "xdg-data")
+    env["XDG_CONFIG_HOME"] = str(tmp_path / "xdg-config")
+    env["XDG_STATE_HOME"] = str(tmp_path / "xdg-state")
+    env["XDG_CACHE_HOME"] = str(tmp_path / "xdg-cache")
+    env["AUTHINFO"] = str(tmp_path / "authinfo-missing")
+    if root is not None:
+        env["FARI_ROOT"] = str(root)
+    return env
+
+
+def _run_fari(
+    argv: list[str],
+    env: dict[str, str],
+    *,
+    stdin: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "fari", *argv],
+        input=stdin,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+def _parse_single_line_envelope(stdout: str) -> dict[str, Any]:
+    lines = stdout.splitlines()
+    assert len(lines) == 1, f"expected exactly 1 JSON line on stdout, got {len(lines)}: {stdout!r}"
+    doc = json.loads(lines[0])
+    assert isinstance(doc, dict)
+    assert doc["schema"] == "fari.result/1"
+    assert isinstance(doc["ok"], bool)
+    if doc["ok"]:
+        assert set(doc.keys()) == {"schema", "ok", "result"}
+    else:
+        assert set(doc.keys()) == {"schema", "ok", "error"}
+        err = doc["error"]
+        assert isinstance(err["code"], str) and err["code"] in errors.EXIT_CODES
+        assert isinstance(err["message"], str)
+        assert isinstance(err["retryable"], bool)
+        assert err["scope"] in {"run", "item"}
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# 1. Envelope across representative CLI commands
+# ---------------------------------------------------------------------------
+
+
+def test_envelope_success_and_error_across_representative_commands(tmp_path):
+    proj = tmp_path / "proj"
+    env = _isolated_env(tmp_path)
+
+    # init --json
+    r_init = _run_fari(["init", str(proj), "--json"], env)
+    assert r_init.returncode == 0, r_init.stderr
+    d_init = _parse_single_line_envelope(r_init.stdout)
+    assert d_init["ok"] is True
+    assert d_init["result"]["root"] == str(proj)
+    assert d_init["result"]["created"] is True
+
+    # speak --json (without --request) -> returns speak-result/1 shape
+    r_speak = _run_fari(
+        ["--root", str(proj), "speak", "--route", "fixture:silence", "--no-play", "--json", "Hello world."],
+        env,
+    )
+    assert r_speak.returncode == 0, r_speak.stderr
+    d_speak = _parse_single_line_envelope(r_speak.stdout)
+    assert d_speak["ok"] is True
+    res = d_speak["result"]
+    assert set(res.keys()) == contract.SPEAK_RESULT_FIELDS
+    assert res["reading_id"].startswith("reading_")
+    assert res["take_id"].startswith("take_")
+    assert res["script_id"].startswith("script_")
+    assert res["root"] == str(proj)
+    assert res["audio_path"] is not None and Path(res["audio_path"]).is_file()
+    assert res["outcome"] == "complete"
+    assert res["route"] == "fixture:silence"
+    assert res["replayed"] is False
+    assert res["caller"] is None
+    assert res["operation_key"] is None
+    assert res["tags"] == {}
+    assert res["request_digest"] is None
+
+    # readings --json
+    r_readings = _run_fari(["--root", str(proj), "readings", "--json"], env)
+    assert r_readings.returncode == 0, r_readings.stderr
+    d_readings = _parse_single_line_envelope(r_readings.stdout)
+    assert d_readings["ok"] is True
+    assert isinstance(d_readings["result"], list) and len(d_readings["result"]) == 1
+    assert d_readings["result"][0]["caller"] is None
+    assert d_readings["result"][0]["tags"] == {}
+
+    # library info --json
+    r_lib = _run_fari(["--root", str(proj), "library", "info", "--json"], env)
+    assert r_lib.returncode == 0, r_lib.stderr
+    d_lib = _parse_single_line_envelope(r_lib.stdout)
+    assert d_lib["ok"] is True
+    assert d_lib["result"]["readings"] == 1
+
+    # cache info --json
+    r_cache = _run_fari(["cache", "info", "--json"], env)
+    assert r_cache.returncode == 0, r_cache.stderr
+    d_cache = _parse_single_line_envelope(r_cache.stdout)
+    assert d_cache["ok"] is True
+    assert "audio" in d_cache["result"] and "prep" in d_cache["result"]
+
+    # models --json
+    r_models = _run_fari(["models", "--json"], env)
+    assert r_models.returncode == 0, r_models.stderr
+    d_models = _parse_single_line_envelope(r_models.stdout)
+    assert d_models["ok"] is True
+    assert isinstance(d_models["result"], list) and len(d_models["result"]) > 0
+
+    # voices --route local:kokoro --json
+    r_voices = _run_fari(["voices", "--route", "local:kokoro", "--json"], env)
+    assert r_voices.returncode == 0, r_voices.stderr
+    d_voices = _parse_single_line_envelope(r_voices.stdout)
+    assert d_voices["ok"] is True
+    assert d_voices["result"]["route"] == "local:kokoro"
+
+    # status --json
+    r_status = _run_fari(["status", "--json"], env)
+    assert r_status.returncode == 0, r_status.stderr
+    d_status = _parse_single_line_envelope(r_status.stdout)
+    assert d_status["ok"] is True
+    assert "resident" in d_status["result"] and "synth" in d_status["result"]
+
+    # settings show --json
+    r_settings = _run_fari(["settings", "show", "--json"], env)
+    assert r_settings.returncode == 0, r_settings.stderr
+    d_settings = _parse_single_line_envelope(r_settings.stdout)
+    assert d_settings["ok"] is True
+    assert isinstance(d_settings["result"], dict)
+
+    # Error envelopes: invalid CLI argument under --json -> ok: false, exit 2
+    r_bad_arg = _run_fari(["speak", "--json", "--not-a-real-flag"], env)
+    assert r_bad_arg.returncode == 2
+    d_bad_arg = _parse_single_line_envelope(r_bad_arg.stdout)
+    assert d_bad_arg["ok"] is False
+    assert d_bad_arg["error"]["code"] == errors.INVALID_REQUEST
+
+    # Error envelope on subcommand validation failure -> ok: false, exit 2
+    r_bad_voices = _run_fari(["voices", "--json"], env)
+    assert r_bad_voices.returncode == 2
+    d_bad_voices = _parse_single_line_envelope(r_bad_voices.stdout)
+    assert d_bad_voices["ok"] is False
+    assert d_bad_voices["error"]["code"] == errors.INVALID_REQUEST
+
+    # Error envelope on uninitialized explicit --root -> ok: false, exit 2
+    r_bad_root = _run_fari(["--root", str(tmp_path / "missing-root"), "library", "info", "--json"], env)
+    assert r_bad_root.returncode == 2
+    d_bad_root = _parse_single_line_envelope(r_bad_root.stdout)
+    assert d_bad_root["ok"] is False
+    assert d_bad_root["error"]["code"] == errors.INVALID_CONFIGURATION
+
+
+# ---------------------------------------------------------------------------
+# 2. Exit-code and retryable mapping for injected exceptions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_exit", "expected_code", "expected_retryable"),
+    [
+        (credentials.MissingCredentialError("no key configured"), 3, errors.AUTHENTICATION, False),
+        (MissingPermissionError("missing tts", permission="tts"), 3, errors.AUTHENTICATION, False),
+        (HttpRequestError(401, "unauthorized"), 3, errors.AUTHENTICATION, False),
+        (RateLimitError("slow down"), 3, errors.THROTTLED, True),
+        (QuotaExhaustedError("quota depleted"), 3, errors.THROTTLED, True),
+        (policy.CostLimitError("exceeds ceiling"), 6, errors.COST_LIMIT, False),
+        (policy.PrepayExhaustedError("balance zero"), 6, errors.COST_LIMIT, False),
+        (HttpRequestError(503, "upstream down", retriable=True), 4, errors.PROVIDER_FAILED, True),
+        (protocol.SynthesisError("engine failed"), 4, errors.PROVIDER_FAILED, False),
+        (errors.PartialAudioError("dropped mid-stream", retryable=True), 4, errors.PARTIAL, True),
+        (KeyboardInterrupt(), 130, errors.CANCELLED, False),
+        (OSError(errno.EACCES, "permission denied"), 6, errors.STORAGE, False),
+        (OSError(errno.ENOSPC, "no space left on device"), 6, errors.STORAGE, True),
+        (errors.DependencyError("ffmpeg is required"), 6, errors.DEPENDENCY, False),
+        (errors.FariError(errors.IDEMPOTENCY_CONFLICT, "conflict"), 5, errors.IDEMPOTENCY_CONFLICT, False),
+        (RuntimeError("unexpected boom"), 1, errors.INTERNAL, False),
+    ],
+)
+def test_exit_code_mapping_via_cli_main(
+    monkeypatch, capsys, exc, expected_exit, expected_code, expected_retryable
+):
+    def _boom(*_a, **_k):
+        raise exc
+
+    monkeypatch.setattr(pipeline, "speak", _boom)
+
+    # With --json: one-line envelope on stdout and exact exit code.
+    monkeypatch.setattr(sys, "argv", ["fari", "speak", "--no-play", "--json", "hello"])
+    with pytest.raises(SystemExit) as exited:
+        cli.main()
+    assert exited.value.code == expected_exit
+    captured = capsys.readouterr()
+    env_doc = _parse_single_line_envelope(captured.out)
+    assert env_doc["ok"] is False
+    assert env_doc["error"]["code"] == expected_code
+    assert env_doc["error"]["retryable"] is expected_retryable
+
+    # Without --json: exact same exit code, no traceback unless --debug.
+    monkeypatch.setattr(sys, "argv", ["fari", "speak", "--no-play", "hello"])
+    with pytest.raises(SystemExit) as exited_human:
+        cli.main()
+    assert exited_human.value.code == expected_exit
+    captured_human = capsys.readouterr()
+    assert captured_human.out == ""
+    assert "Traceback" not in captured_human.err
+
+
+def test_partial_audio_produced_then_provider_failure_maps_to_partial(monkeypatch, tmp_path):
+    proj = tmp_path / "proj"
+    library.init_root(proj)
+
+    orig_frames = FixtureAdapter.frames
+    calls = {"n": 0}
+
+    def _failing_second_chunk(self, request, cancel=None):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise HttpRequestError(503, "upstream dropped mid-reading", retriable=True, route=self.route)
+        return orig_frames(self, request, cancel)
+
+    monkeypatch.setattr(FixtureAdapter, "frames", _failing_second_chunk)
+
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["local_fallback"] = False
+    cfg["speech"]["play"] = False
+    cfg["prep"]["enabled"] = False
+    cfg["prep"]["first_chunk_chars"] = 30
+    cfg["prep"]["chunk_chars"] = 30
+
+    long_text = "First sentence is long enough to fill chunk one. Second sentence triggers the failure."
+    with pytest.raises(api.FariError) as exc_info:
+        api.speak_request(
+            {
+                "schema": "fari.speak-request/1",
+                "text": long_text,
+                "root": str(proj),
+                "route": "fixture:silence",
+            },
+            config=cfg,
+        )
+    err = exc_info.value
+    assert err.code == errors.PARTIAL
+    assert err.exit_code == 4
+    assert err.retryable is True
+    assert "take_id" in err.extra
+
+
+# ---------------------------------------------------------------------------
+# 3. Request validation & mixed CLI forms
+# ---------------------------------------------------------------------------
+
+
+def test_request_validation_refuses_invalid_inputs(tmp_path):
+    base = {"schema": "fari.speak-request/1", "text": "Hello."}
+
+    # Unknown top-level field
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({**base, "bogus": 123})
+    assert exc.value.code == errors.INVALID_REQUEST
+
+    # Unknown nested prep field
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({**base, "prep": {"enabled": False, "extra": True}})
+    assert exc.value.code == errors.INVALID_REQUEST
+
+    # Unsupported schema version
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({"schema": "fari.speak-request/99", "text": "Hello."})
+    assert exc.value.code == errors.UNSUPPORTED_SCHEMA
+    assert exc.value.exit_code == 2
+
+    # Duplicate JSON key (top-level and nested)
+    with pytest.raises(errors.FariError) as exc:
+        contract.parse_speak_request_json('{"schema":"fari.speak-request/1","text":"a","text":"b"}')
+    assert exc.value.code == errors.INVALID_REQUEST
+    assert "duplicate" in exc.value.message.lower()
+
+    with pytest.raises(errors.FariError) as exc:
+        contract.parse_speak_request_json(
+            '{"schema":"fari.speak-request/1","text":"a","tags":{"k":"1","k":"2"}}'
+        )
+    assert exc.value.code == errors.INVALID_REQUEST
+
+    # Both text and text_file
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({**base, "text_file": "/tmp/foo.txt"})
+    assert exc.value.code == errors.INVALID_REQUEST
+
+    # Neither text nor text_file
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({"schema": "fari.speak-request/1"})
+    assert exc.value.code == errors.INVALID_REQUEST
+
+    # operation_key without caller
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({**base, "operation_key": "op-1"})
+    assert exc.value.code == errors.INVALID_REQUEST
+
+    # keep=nothing with operation_key
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request(
+            {**base, "caller": "app", "operation_key": "op-1", "keep": "nothing"}
+        )
+    assert exc.value.code == errors.INVALID_REQUEST
+
+    # Bad caller / bad operation_key
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({**base, "caller": "BAD_CALLER"})
+    assert exc.value.code == errors.INVALID_REQUEST
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({**base, "caller": "app", "operation_key": "line1\nline2"})
+    assert exc.value.code == errors.INVALID_REQUEST
+
+    # Bad tags: uppercase key, too long value, >32 entries, non-string value
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({**base, "tags": {"BadKey": "v"}})
+    assert exc.value.code == errors.INVALID_REQUEST
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({**base, "tags": {"ok": "x" * 257}})
+    assert exc.value.code == errors.INVALID_REQUEST
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({**base, "tags": {f"k{i}": "v" for i in range(33)}})
+    assert exc.value.code == errors.INVALID_REQUEST
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({**base, "tags": {"ok": 42}})
+    assert exc.value.code == errors.INVALID_REQUEST
+
+    # Wrong enum / type
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({**base, "keep": "forever"})
+    assert exc.value.code == errors.INVALID_REQUEST
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({**base, "expression": "shouty"})
+    assert exc.value.code == errors.INVALID_REQUEST
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({**base, "play": "false"})
+    assert exc.value.code == errors.INVALID_REQUEST
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({**base, "speed": True})
+    assert exc.value.code == errors.INVALID_REQUEST
+
+    # Valid normalized request defaults play=False and tags={} and is idempotent
+    norm = api.validate_speak_request(base)
+    assert norm["play"] is False
+    assert norm["tags"] == {}
+    assert "caller" not in norm
+    assert "operation_key" not in norm
+    assert api.validate_speak_request(norm) == norm
+
+
+def test_request_cli_mixed_forms_refused(tmp_path):
+    env = _isolated_env(tmp_path)
+    req_file = tmp_path / "req.json"
+    req_file.write_text(
+        json.dumps({"schema": "fari.speak-request/1", "text": "Hello.", "route": "fixture:silence"}),
+        encoding="utf-8",
+    )
+
+    mixed_cases = [
+        (["speak", "--request", str(req_file), "--json", "extra", "words"], "positional"),
+        (["speak", "--request", str(req_file), "--json", "--file", str(req_file)], "--input"),
+        (["speak", "--request", str(req_file), "--json", "-i", str(req_file)], "--input"),
+        (["speak", "--request", str(req_file), "--json", "--route", "fixture:tone"], "--route"),
+        (["speak", "--request", str(req_file), "--json", "--prep"], "--prep"),
+        (["speak", "--request", str(req_file), "--json", "--no-play"], "--no-play"),
+        (["speak", "--request", str(req_file), "--json", "--voice", "af_heart"], "--voice"),
+    ]
+    for argv, expected_mention in mixed_cases:
+        proc = _run_fari(argv, env)
+        assert proc.returncode == 2, f"argv={argv}: {proc.stdout} {proc.stderr}"
+        doc = _parse_single_line_envelope(proc.stdout)
+        assert doc["ok"] is False
+        assert doc["error"]["code"] == errors.INVALID_REQUEST
+        assert expected_mention in doc["error"]["message"]
+
+
+def test_request_digest_normalizes_text_file_and_ignores_play_and_tags(tmp_path):
+    text_path = tmp_path / "input.txt"
+    text_path.write_text("Same spoken content.", encoding="utf-8")
+
+    n1 = api.validate_speak_request(
+        {
+            "schema": "fari.speak-request/1",
+            "text": "Same spoken content.",
+            "caller": "reader",
+            "operation_key": "k1",
+            "route": "fixture:silence",
+            "play": False,
+            "tags": {"a": "1"},
+        }
+    )
+    n2 = api.validate_speak_request(
+        {
+            "schema": "fari.speak-request/1",
+            "text_file": str(text_path),
+            "caller": "reader",
+            "operation_key": "k1",
+            "route": "fixture:silence",
+            "play": True,
+            "tags": {"b": "2", "c": "3"},
+        }
+    )
+    d1 = contract.compute_request_digest(n1, resolved_text="Same spoken content.")
+    d2 = contract.compute_request_digest(n2, resolved_text=text_path.read_text(encoding="utf-8"))
+    assert d1 == d2
+    assert d1.startswith("sha256:")
+
+
+# ---------------------------------------------------------------------------
+# 4. Caller tags, readings --caller, and operation-key replay
+# ---------------------------------------------------------------------------
+
+
+def test_caller_tags_persisted_and_filtered_by_readings_caller(tmp_path):
+    proj = tmp_path / "proj"
+    library.init_root(proj)
+    env = _isolated_env(tmp_path, root=proj)
+
+    req_a = {
+        "schema": "fari.speak-request/1",
+        "text": "Reading for alpha caller.",
+        "caller": "alpha.app",
+        "tags": {"doc": "ch1", "env": "test"},
+        "route": "fixture:silence",
+        "root": str(proj),
+    }
+    req_b = {
+        "schema": "fari.speak-request/1",
+        "text": "Reading for beta caller.",
+        "caller": "beta-app",
+        "tags": {"doc": "ch2"},
+        "route": "fixture:silence",
+        "root": str(proj),
+    }
+
+    r_a = _run_fari(["speak", "--request", "-", "--json"], env, stdin=json.dumps(req_a))
+    assert r_a.returncode == 0, r_a.stderr
+    res_a = _parse_single_line_envelope(r_a.stdout)["result"]
+
+    r_b = _run_fari(["speak", "--request", "-", "--json"], env, stdin=json.dumps(req_b))
+    assert r_b.returncode == 0, r_b.stderr
+    res_b = _parse_single_line_envelope(r_b.stdout)["result"]
+
+    # Check reading.json and take.json persist caller and tags.
+    reading_doc = json.loads((proj / "readings" / res_a["reading_id"] / "reading.json").read_text("utf-8"))
+    take_doc = json.loads((Path(res_a["take_path"]) / "take.json").read_text("utf-8"))
+    assert reading_doc["caller"] == "alpha.app"
+    assert reading_doc["tags"] == {"doc": "ch1", "env": "test"}
+    assert take_doc["caller"] == "alpha.app"
+    assert take_doc["tags"] == {"doc": "ch1", "env": "test"}
+
+    # Filter via `fari readings --caller alpha.app --json`.
+    filtered = _run_fari(["readings", "--caller", "alpha.app", "--json"], env)
+    assert filtered.returncode == 0, filtered.stderr
+    rows = _parse_single_line_envelope(filtered.stdout)["result"]
+    assert len(rows) == 1
+    assert rows[0]["id"] == res_a["reading_id"]
+    assert rows[0]["caller"] == "alpha.app"
+    assert rows[0]["tags"] == {"doc": "ch1", "env": "test"}
+
+    # Delete SQLite index and verify rebuild preserves caller & tags filtering.
+    (proj / "library.sqlite3").unlink()
+    filtered2 = _run_fari(["readings", "--caller", "beta-app", "--json"], env)
+    assert filtered2.returncode == 0, filtered2.stderr
+    rows2 = _parse_single_line_envelope(filtered2.stdout)["result"]
+    assert len(rows2) == 1
+    assert rows2[0]["id"] == res_b["reading_id"]
+    assert rows2[0]["caller"] == "beta-app"
+    assert rows2[0]["tags"] == {"doc": "ch2"}
+
+
+def test_operation_replay_conflict_retry_and_index_rebuild(monkeypatch, tmp_path):
+    proj = tmp_path / "proj"
+    library.init_root(proj)
+
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["play"] = False
+    cfg["prep"]["enabled"] = False
+
+    synth_calls = {"count": 0}
+    orig_frames = FixtureAdapter.frames
+
+    def _counting_frames(self, request, cancel=None):
+        synth_calls["count"] += 1
+        return orig_frames(self, request, cancel)
+
+    monkeypatch.setattr(FixtureAdapter, "frames", _counting_frames)
+
+    req = {
+        "schema": "fari.speak-request/1",
+        "text": "Deterministic replay test.",
+        "caller": "client-one",
+        "operation_key": "op-replay-1",
+        "tags": {"batch": "1"},
+        "root": str(proj),
+        "route": "fixture:silence",
+        "keep": "everything",
+        "play": False,
+    }
+
+    # 1. First call synthesizes and writes one usage receipt.
+    first = api.speak_request(req, config=cfg)
+    assert first["replayed"] is False
+    assert first["caller"] == "client-one"
+    assert first["operation_key"] == "op-replay-1"
+    assert first["request_digest"].startswith("sha256:")
+    assert synth_calls["count"] == 1
+    usage_after_first = usage.read_all()
+    assert len(usage_after_first) == 1
+
+    take_manifest = json.loads((Path(first["take_path"]) / "take.json").read_text("utf-8"))
+    assert take_manifest["operation"] == {
+        "caller": "client-one",
+        "key": "op-replay-1",
+        "request_digest": first["request_digest"],
+    }
+    assert take_manifest["receipt"] == first
+
+    # 2. Identical request (even with play=True and changed tags) replays with 0 adapter calls & 0 new usage.
+    replay_req = {**req, "play": True, "tags": {"batch": "2"}}
+    second = api.speak_request(replay_req, config=cfg)
+    assert second["replayed"] is True
+    assert {k: v for k, v in second.items() if k != "replayed"} == {
+        k: v for k, v in first.items() if k != "replayed"
+    }
+    assert synth_calls["count"] == 1
+    assert len(usage.read_all()) == 1
+
+    # 3. Deleting SQLite index between calls still replays from authoritative manifests.
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{proj / 'library.sqlite3'}{suffix}").unlink(missing_ok=True)
+    third = api.speak_request(req, config=cfg)
+    assert third["replayed"] is True
+    assert third["take_id"] == first["take_id"]
+    assert synth_calls["count"] == 1
+
+    # 4. Changed text with same (caller, operation_key) gives idempotency_conflict (exit 5) naming bound take.
+    conflict_req = {**req, "text": "Different text entirely."}
+    with pytest.raises(api.FariError) as conflict_exc:
+        api.speak_request(conflict_req, config=cfg)
+    assert conflict_exc.value.code == errors.IDEMPOTENCY_CONFLICT
+    assert conflict_exc.value.exit_code == 5
+    assert conflict_exc.value.retryable is False
+    assert conflict_exc.value.extra.get("take_id") == first["take_id"]
+    assert first["take_id"] in conflict_exc.value.message
+
+    # Also verify exit 5 via CLI with --json.
+    env = _isolated_env(tmp_path, root=proj)
+    proc_conflict = _run_fari(["speak", "--request", "-", "--json"], env, stdin=json.dumps(conflict_req))
+    assert proc_conflict.returncode == 5
+    doc_conflict = _parse_single_line_envelope(proc_conflict.stdout)
+    assert doc_conflict["ok"] is False
+    assert doc_conflict["error"]["code"] == errors.IDEMPOTENCY_CONFLICT
+    assert doc_conflict["error"]["take_id"] == first["take_id"]
+
+
+def test_operation_replay_retries_after_failed_attempt_in_same_reading(monkeypatch, tmp_path):
+    proj = tmp_path / "proj"
+    library.init_root(proj)
+
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["local_fallback"] = False
+    cfg["speech"]["play"] = False
+    cfg["prep"]["enabled"] = False
+
+    attempts = {"n": 0}
+    orig_frames = FixtureAdapter.frames
+
+    def _fail_first(self, request, cancel=None):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise protocol.SynthesisError("transient failure on attempt 1")
+        return orig_frames(self, request, cancel)
+
+    monkeypatch.setattr(FixtureAdapter, "frames", _fail_first)
+
+    req = {
+        "schema": "fari.speak-request/1",
+        "text": "Retry after failure.",
+        "caller": "retrier",
+        "operation_key": "op-retry-1",
+        "root": str(proj),
+        "route": "fixture:silence",
+    }
+
+    with pytest.raises(api.FariError) as err1:
+        api.speak_request(req, config=cfg)
+    assert err1.value.code == errors.PROVIDER_FAILED
+
+    readings_after_fail = library.list_readings(proj)
+    assert len(readings_after_fail) == 1
+    failed_reading_id = readings_after_fail[0]["id"]
+    failed_take_id = readings_after_fail[0]["latest_take_id"]
+    assert readings_after_fail[0]["state"] == "failed"
+
+    # Second attempt reuses the same reading, creates a new take, and moves binding.
+    ok_res = api.speak_request(req, config=cfg)
+    assert ok_res["replayed"] is False
+    assert ok_res["reading_id"] == failed_reading_id
+    assert ok_res["take_id"] != failed_take_id
+    assert attempts["n"] == 2
+
+    # Third call replays the succeeded take, even after reindex.
+    library.reindex(proj)
+    replayed = api.speak_request(req, config=cfg)
+    assert replayed["replayed"] is True
+    assert replayed["take_id"] == ok_res["take_id"]
+    assert attempts["n"] == 2
+
+
+def test_concurrent_identical_requests_yield_one_synthesis_and_one_in_progress(monkeypatch, tmp_path):
+    proj = tmp_path / "proj"
+    library.init_root(proj)
+
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["play"] = False
+    cfg["prep"]["enabled"] = False
+
+    entered = threading.Event()
+    release = threading.Event()
+    synth_calls = {"count": 0}
+    orig_frames = FixtureAdapter.frames
+
+    def _blocking_frames(self, request, cancel=None):
+        synth_calls["count"] += 1
+        entered.set()
+        release.wait(timeout=5.0)
+        return orig_frames(self, request, cancel)
+
+    monkeypatch.setattr(FixtureAdapter, "frames", _blocking_frames)
+
+    req = {
+        "schema": "fari.speak-request/1",
+        "text": "Concurrent operation request.",
+        "caller": "conc-client",
+        "operation_key": "op-conc-1",
+        "root": str(proj),
+        "route": "fixture:silence",
+    }
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut1 = pool.submit(api.speak_request, req, config=cfg)
+        assert entered.wait(timeout=5.0), "first request did not enter synthesis"
+
+        # Second identical request arrives while first is still synthesizing.
+        with pytest.raises(api.FariError) as exc_info:
+            api.speak_request(req, config=cfg)
+
+        release.set()
+        res1 = fut1.result(timeout=5.0)
+
+    conflict = exc_info.value
+    assert conflict.code == errors.IDEMPOTENCY_CONFLICT
+    assert conflict.exit_code == 5
+    assert conflict.retryable is True
+    assert conflict.extra.get("detail") == "in_progress"
+    assert conflict.extra.get("take_id") == res1["take_id"]
+    assert res1["replayed"] is False
+    assert synth_calls["count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 5. Python API parity with CLI
+# ---------------------------------------------------------------------------
+
+
+def test_python_api_exports_and_matches_cli_result(tmp_path):
+    assert api.API_STATUS == "experimental"
+    assert "experimental" in (api.__doc__ or "").lower()
+    assert api.FariError is errors.FariError
+    for name in (
+        "INVALID_REQUEST",
+        "INVALID_CONFIGURATION",
+        "UNSUPPORTED_SCHEMA",
+        "AUTHENTICATION",
+        "THROTTLED",
+        "PROVIDER_FAILED",
+        "PARTIAL",
+        "IDEMPOTENCY_CONFLICT",
+        "DEPENDENCY",
+        "STORAGE",
+        "COST_LIMIT",
+        "CANCELLED",
+        "INTERNAL",
+    ):
+        assert hasattr(api, name)
+    assert api.speak is pipeline.speak
+
+    proj = tmp_path / "proj"
+    library.init_root(proj)
+    env = _isolated_env(tmp_path, root=proj)
+
+    req = {
+        "schema": "fari.speak-request/1",
+        "text": "API and CLI parity.",
+        "caller": "parity-client",
+        "operation_key": "op-parity-1",
+        "tags": {"source": "unit"},
+        "root": str(proj),
+        "route": "fixture:silence",
+        "keep": "text",
+    }
+
+    # Execute via CLI first.
+    proc = _run_fari(["speak", "--request", "-", "--json"], env, stdin=json.dumps(req))
+    assert proc.returncode == 0, proc.stderr
+    cli_res = _parse_single_line_envelope(proc.stdout)["result"]
+    assert cli_res["audio_path"] is None
+    assert cli_res["keep"] == "text"
+    assert cli_res["replayed"] is False
+
+    # Replay via Python API: identical receipt modulo replayed=True.
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["play"] = False
+    api_res = api.speak_request(req, config=cfg)
+    assert api_res["replayed"] is True
+    assert {k: v for k, v in api_res.items() if k != "replayed"} == {
+        k: v for k, v in cli_res.items() if k != "replayed"
+    }
+
+    # Fresh run via Python API has exact same keys and structure.
+    req2 = {**req, "operation_key": "op-parity-2"}
+    api_fresh = api.speak_request(req2, config=cfg)
+    assert set(api_fresh.keys()) == set(cli_res.keys()) == contract.SPEAK_RESULT_FIELDS
+    assert api_fresh["replayed"] is False
+
+
+# ---------------------------------------------------------------------------
+# 6. JSON Schema parity (no jsonschema dependency)
+# ---------------------------------------------------------------------------
+
+
+def test_schema_files_match_python_validator_and_errors():
+    schemas_dir = Path(contract.__file__).resolve().parent / "schemas"
+    result_schema = json.loads((schemas_dir / "result-1.json").read_text(encoding="utf-8"))
+    req_schema = json.loads((schemas_dir / "speak-request-1.json").read_text(encoding="utf-8"))
+    res_schema = json.loads((schemas_dir / "speak-result-1.json").read_text(encoding="utf-8"))
+
+    # result-1.json parity
+    assert len(result_schema["oneOf"]) == 2
+    ok_branch, err_branch = result_schema["oneOf"]
+    assert ok_branch["properties"]["schema"]["const"] == cli_output.RESULT_SCHEMA
+    assert err_branch["properties"]["schema"]["const"] == cli_output.RESULT_SCHEMA
+    err_props = err_branch["properties"]["error"]["properties"]
+    assert set(err_props["code"]["enum"]) == set(errors.ERROR_CODES)
+    assert set(err_props["scope"]["enum"]) == set(errors.SCOPES)
+    required_err_keys = set(err_branch["properties"]["error"]["required"])
+    assert required_err_keys == {"code", "message", "retryable", "scope"}
+    assert set(err_props.keys()) - required_err_keys == errors.ERROR_EXTRA_KEYS
+
+    # speak-request-1.json parity
+    req_props = req_schema["properties"]
+    assert set(req_props.keys()) == contract.SPEAK_REQUEST_FIELDS
+    assert req_props["schema"]["const"] == contract.SPEAK_REQUEST_SCHEMA
+    assert req_props["keep"]["enum"] == list(contract.KEEP_VALUES)
+    assert req_props["expression"]["enum"] == list(contract.EXPRESSION_VALUES)
+    assert set(req_props["prep"]["properties"].keys()) == contract.PREP_FIELDS
+    assert req_props["caller"]["pattern"] == contract.CALLER_PATTERN
+    assert req_props["operation_key"]["maxLength"] == contract.MAX_OPERATION_KEY_LEN
+    assert req_props["tags"]["maxProperties"] == contract.MAX_TAGS
+    assert list(req_props["tags"]["patternProperties"].keys()) == [contract.TAG_KEY_PATTERN]
+    tag_val_schema = req_props["tags"]["patternProperties"][contract.TAG_KEY_PATTERN]
+    assert tag_val_schema["maxLength"] == contract.MAX_TAG_VALUE_LEN
+
+    # speak-result-1.json parity
+    res_props = res_schema["properties"]
+    assert set(res_props.keys()) == contract.SPEAK_RESULT_FIELDS
+    assert set(res_schema["required"]) == contract.SPEAK_RESULT_FIELDS
+    assert res_props["outcome"]["enum"] == list(contract.OUTCOME_VALUES)
+    assert res_props["keep"]["enum"] == list(contract.KEEP_VALUES)
+    assert set(res_props["usage"]["properties"].keys()) == contract.USAGE_FIELDS
+    assert set(res_props["usage"]["required"]) == contract.USAGE_FIELDS

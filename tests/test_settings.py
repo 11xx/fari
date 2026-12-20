@@ -173,7 +173,7 @@ def test_config_explain_json_reports_all_layers_and_config_value(tmp_path):
         env=env,
     )
     assert proc.returncode == 0, proc.stderr
-    data = json.loads(proc.stdout)
+    data = json.loads(proc.stdout)["result"]
 
     assert data["paths"]["config"] == str(cfg_path)
     assert data["paths"]["settings"] == str(settings_file)
@@ -217,7 +217,7 @@ def test_config_explain_json_reports_all_layers_and_config_value(tmp_path):
     # Without CLI flags, verify pure config origin too.
     proc2 = _run_fari(["config", "explain", "--json"], env=env)
     assert proc2.returncode == 0, proc2.stderr
-    vals2 = json.loads(proc2.stdout)["values"]
+    vals2 = json.loads(proc2.stdout)["result"]["values"]
     assert vals2["speech.gen_voice"] == {
         "value": "bf_emma",
         "origin": "config",
@@ -242,7 +242,7 @@ def test_settings_set_unset_show_roundtrip_and_validation(tmp_path):
     # Empty show before any writes.
     show0 = _run_fari(["settings", "show", "--json"], env=env)
     assert show0.returncode == 0
-    assert json.loads(show0.stdout) == {}
+    assert json.loads(show0.stdout)["result"] == {}
     assert not settings_file.exists()
 
     # Invalid key or value before file exists fails non-zero and creates nothing.
@@ -273,13 +273,13 @@ def test_settings_set_unset_show_roundtrip_and_validation(tmp_path):
 
     show1 = _run_fari(["settings", "show", "--json"], env=env)
     assert show1.returncode == 0
-    assert json.loads(show1.stdout) == {
+    assert json.loads(show1.stdout)["result"] == {
         "prep": {"enabled": True, "backend": "groq"},
         "speech": {"speed": 1.75, "voices": {"local:kokoro": "bf_emma"}},
     }
     show_toml = _run_fari(["settings", "show"], env=env)
     assert show_toml.returncode == 0
-    assert tomllib.loads(show_toml.stdout) == json.loads(show1.stdout)
+    assert tomllib.loads(show_toml.stdout) == json.loads(show1.stdout)["result"]
 
     # Cached UI snapshot reflects the new settings immediately.
     snap_path = tmp_path / "cache" / "fari" / "ui-catalog.json"
@@ -303,7 +303,7 @@ def test_settings_set_unset_show_roundtrip_and_validation(tmp_path):
     assert u2.returncode == 0, u2.stderr
     exp = _run_fari(["config", "explain", "--json"], env=env)
     assert exp.returncode == 0, exp.stderr
-    vals = json.loads(exp.stdout)["values"]
+    vals = json.loads(exp.stdout)["result"]["values"]
     assert vals["prep.backend"] == {
         "value": "gemini",
         "origin": "config",
@@ -510,7 +510,7 @@ def test_prep_entries_roundtrip_cli_verbs_and_fari_prep_entries_json(tmp_path):
     # `fari prep entries --json` reflects merged curated + config custom + settings custom and flags.
     listed = _run_fari(["prep", "entries", "--json"], env=env)
     assert listed.returncode == 0, listed.stderr
-    rows = {row["id"]: row for row in json.loads(listed.stdout)}
+    rows = {row["id"]: row for row in json.loads(listed.stdout)["result"]}
     assert rows[curated_id]["origin"] == "curated"
     assert rows[curated_id]["hidden"] is True
     assert rows[curated_id]["enabled"] is False

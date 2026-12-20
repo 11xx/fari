@@ -340,7 +340,7 @@ def test_http_error_one_line_and_debug_traceback(monkeypatch, capsys, tmp_path):
     )
     with pytest.raises(SystemExit) as exc:
         cli.main()
-    assert exc.value.code == 1
+    assert exc.value.code == 4
     out_err = capsys.readouterr()
     assert out_err.out == ""
     lines = [ln for ln in out_err.err.splitlines() if ln.strip()]
@@ -358,7 +358,7 @@ def test_http_error_one_line_and_debug_traceback(monkeypatch, capsys, tmp_path):
     )
     with pytest.raises(SystemExit) as exc_dbg:
         cli.main()
-    assert exc_dbg.value.code == 1
+    assert exc_dbg.value.code == 4
     dbg_err = capsys.readouterr().err
     assert "Traceback (most recent call last):" in dbg_err
     assert "HttpRequestError" in dbg_err
@@ -490,7 +490,7 @@ def test_fari_logs_since_failures_and_json_cli(tmp_path, capsys):
 
     args_json = parser.parse_args(["logs", "--since", "1h", "--failures", "--json"])
     assert args_json.handler(args_json, cfg) == 0
-    parsed = json.loads(capsys.readouterr().out)
+    parsed = json.loads(capsys.readouterr().out)["result"]
     assert [row["outcome"] for row in parsed] == ["refused", "failed"]
     assert [row["surface"] for row in parsed] == ["overlay", "region"]
 

@@ -621,7 +621,7 @@ def test_fari_sfx_builds_request_and_refuses_without_capability(tmp_path, monkey
             assert wf.getsampwidth() == 2
             assert wf.getframerate() == 24000
             assert wf.getnframes() == 24000
-        stdout_json = json.loads(capsys.readouterr().out)
+        stdout_json = json.loads(capsys.readouterr().out)["result"]
         assert stdout_json["path"] == str(out_wav)
         assert stdout_json["audio_seconds"] == pytest.approx(1.0)
         receipts = usage.read_all()

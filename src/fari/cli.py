@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import contextvars
 import json
 import os
 import re
@@ -25,8 +27,11 @@ from . import (
     cache,
     casting,
     catalog,
+    cli_output,
     config,
+    contract,
     credentials,
+    errors,
     jobs,
     library,
     pipeline,
@@ -157,8 +162,85 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
         configured["speech"]["voices"] = voices_map
 
 
+_JSON_PARSE_ERRORS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "fari_json_parse_errors",
+    default=False,
+)
+
+
+@contextlib.contextmanager
+def _json_parse_errors(enabled: bool) -> Iterator[None]:
+    token = _JSON_PARSE_ERRORS.set(enabled)
+    try:
+        yield
+    finally:
+        _JSON_PARSE_ERRORS.reset(token)
+
+
+def _argv_wants_json(argv: list[str]) -> bool:
+    for tok in argv:
+        if tok == "--":
+            return False
+        if tok == "--json":
+            return True
+    return False
+
+
+def _request_conflicts(args: argparse.Namespace) -> list[str]:
+    conflicts: list[str] = []
+    if getattr(args, "words", None):
+        conflicts.append("positional text")
+    if getattr(args, "input", None) is not None:
+        conflicts.append("--input/--file")
+    if getattr(args, "source", None) is not None:
+        conflicts.append("--source")
+    flag_checks: tuple[tuple[str, str, bool], ...] = (
+        ("prep_enabled", "--prep/--no-prep", False),
+        ("prep_backend", "--prep-backend", False),
+        ("prep_model", "--prep-model", False),
+        ("unwrap", "--unwrap/--no-unwrap", False),
+        ("chunk_chars", "--chunk-chars", False),
+        ("first_chunk_chars", "--first-chunk-chars", False),
+        ("prep_max_in_flight", "--prep-max-in-flight", False),
+        ("setup", "--setup", False),
+        ("route", "--route", False),
+        ("fallback_route", "--fallback-route", False),
+        ("local_fallback", "--local-fallback/--no-local-fallback", False),
+        ("expression", "--expression", False),
+        ("style", "--style", False),
+        ("clip", "--clip", False),
+        ("gen_voice", "--voice/--gen-voice", False),
+        ("gen_speed", "--gen-speed", False),
+        ("gen_lang", "--lang/--gen-lang", False),
+        ("gen_device", "--device/--gen-device", False),
+        ("speed", "--speed/--player-speed", False),
+        ("player", "--player", False),
+        ("linger", "--linger", False),
+        ("window", "--window/--no-window", False),
+        ("cover", "--cover", False),
+        ("max_cost", "--max-cost", False),
+        ("zdr", "--zdr/--no-zdr", False),
+        ("allow_training", "--allow-training", True),
+        ("allow_subscription_prep", "--allow-subscription-prep", True),
+        ("public_preview", "--public-preview", True),
+        ("keep", "--keep", False),
+        ("opus_bitrate", "--opus-bitrate", False),
+        ("no_play", "--no-play", True),
+        ("detach", "--detach", True),
+        ("no_daemon", "--no-daemon", True),
+    )
+    for attr, label, is_bool_flag in flag_checks:
+        val = getattr(args, attr, None)
+        if is_bool_flag:
+            if bool(val):
+                conflicts.append(label)
+        elif val is not None:
+            conflicts.append(label)
+    return conflicts
+
+
 def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
-    source_text = " ".join(args.words) if args.words else stream_input(args.input)
+    request_path = getattr(args, "request", None)
     emitter = getattr(args, "_status_emitter", None)
     status_fd = getattr(args, "status_fd", None)
     owned_emitter = False
@@ -166,10 +248,47 @@ def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> in
         emitter = status_mod.StatusEmitter.from_fd(status_fd)
         owned_emitter = True
     try:
+        if request_path is not None:
+            conflicts = _request_conflicts(args)
+            if conflicts:
+                joined = ", ".join(conflicts)
+                raise errors.FariError(
+                    errors.INVALID_REQUEST,
+                    f"--request cannot be combined with {joined}",
+                )
+            req = contract.load_speak_request_file(request_path)
+            receipt = contract.execute_speak_request(
+                req,
+                configuration=configured,
+                cli_root=getattr(args, "root", None),
+                status=emitter,
+                surface=getattr(args, "surface", None),
+                pcm_fd=getattr(args, "pcm_fd", None),
+            )
+            if args.json:
+                cli_output.emit_success(receipt)
+            else:
+                if not receipt.get("replayed"):
+                    for fb in receipt.get("fallbacks") or ():
+                        if isinstance(fb, dict) and fb.get("stage") == "prep" and fb.get("reason"):
+                            one_line = " ".join(str(fb["reason"]).split())
+                            print(
+                                f"fari: preparation failed, using deterministic text: {one_line}",
+                                file=sys.stderr,
+                            )
+                    for message in receipt.get("notices") or ():
+                        print(f"fari: {message}", file=sys.stderr)
+                if receipt.get("take_path") is not None:
+                    print(receipt["take_path"])
+            return 0
+
+        input_source = "-" if args.input is None else args.input
+        source_label = "text" if args.source is None else args.source
+        source_text = " ".join(args.words) if args.words else stream_input(input_source)
         result = pipeline.speak(
             source_text,
             configured,
-            source=args.source,
+            source=source_label,
             status=emitter,
             surface=getattr(args, "surface", None),
             pcm_fd=getattr(args, "pcm_fd", None),
@@ -185,17 +304,7 @@ def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> in
     for message in result.notices:
         print(f"fari: {message}", file=sys.stderr)
     if args.json:
-        payload: dict[str, Any] = {
-            "run": str(result.run_path) if result.run_path else None,
-            "synthesis": result.synth_source,
-            "audio_seconds": round(result.audio_seconds, 3),
-            **result.timings.report(),
-        }
-        if result.reading_id is not None:
-            payload["reading_id"] = result.reading_id
-        if result.take_id is not None:
-            payload["take_id"] = result.take_id
-        print(json.dumps(payload, indent=2))
+        cli_output.emit_success(result.speak_result())
     elif result.run_path is not None:
         print(result.run_path)
     return 0
@@ -221,7 +330,7 @@ def init_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) ->
         }
         if "keep" in manifest and manifest["keep"] is not None:
             payload["keep"] = manifest["keep"]
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        cli_output.emit_success(payload)
         return 0
     verb = "initialized" if created else "already initialized"
     print(f"{verb} {manifest['project_id']} at {target}")
@@ -231,9 +340,13 @@ def init_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) ->
 def readings_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
     """List readings in the resolved root, newest first."""
     resolved = library.resolve_root(getattr(args, "root", None))
-    summaries = library.list_readings(resolved.path, limit=args.limit)
+    summaries = library.list_readings(
+        resolved.path,
+        limit=args.limit,
+        caller=getattr(args, "caller", None),
+    )
     if args.json:
-        print(json.dumps(summaries, indent=2, ensure_ascii=False))
+        cli_output.emit_success(summaries)
         return 0
     for summary in summaries:
         count = summary["take_count"]
@@ -252,7 +365,7 @@ def library_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]])
     if action == "reindex":
         report = library.reindex(resolved.path)
         if args.json:
-            print(json.dumps(report, indent=2, ensure_ascii=False))
+            cli_output.emit_success(report)
             return 0
         print(
             f"reindexed {report['readings']} readings, {report['takes']} takes "
@@ -262,7 +375,7 @@ def library_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]])
     if action == "info":
         info = library.library_info(resolved)
         if args.json:
-            print(json.dumps(info, indent=2, ensure_ascii=False))
+            cli_output.emit_success(info)
             return 0
         print(f"root: {info['root']} ({info['source']})")
         print(f"project_id: {info['project_id'] or 'uninitialized'}")
@@ -280,7 +393,7 @@ def cache_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -
     if action == "info":
         info = cache.cache_info(cache_cfg)
         if args.json:
-            print(json.dumps(info, indent=2, ensure_ascii=False))
+            cli_output.emit_success(info)
             return 0
         print(f"enabled: {str(info['enabled']).lower()}")
         a = info["audio"]
@@ -299,7 +412,7 @@ def cache_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -
         clear_prep = True if not (only_audio or only_prep) else only_prep
         report = cache.clear_cache(audio=clear_audio, prep=clear_prep)
         if args.json:
-            print(json.dumps(report, indent=2, ensure_ascii=False))
+            cli_output.emit_success(report)
             return 0
         if clear_audio:
             a = report["audio"]
@@ -352,12 +465,11 @@ def _has_wayland_display() -> bool:
 def show_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     """Show the floating overlay in Compose mode (waking the resident when running)."""
     if not _has_wayland_display():
-        print(
-            "fari: no Wayland display (WAYLAND_DISPLAY is unset); "
+        raise errors.FariError(
+            errors.INVALID_CONFIGURATION,
+            "no Wayland display (WAYLAND_DISPLAY is unset); "
             "use `fari speak` to read text or `fari --help` for commands.",
-            file=sys.stderr,
         )
-        return 2
     playback_mod.launch_ui("open", configured)
     return 0
 
@@ -381,8 +493,7 @@ def start_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -
             conn.close()
         synthesizer = synth.build(configured["speech"], daemon_cfg)
         if not synthesizer.ping():
-            print("fari: the synthesis daemon did not start", file=sys.stderr)
-            return 1
+            raise errors.FariError(errors.DEPENDENCY, "the synthesis daemon did not start")
         synth_res = {
             "enabled": True,
             "action": "already_running" if was_listening else "started",
@@ -396,18 +507,15 @@ def start_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -
         }
 
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "resident": {
-                        "action": resident_res["action"],
-                        "socket": resident_res["socket"],
-                    },
-                    "synth": synth_res,
+        cli_output.emit_success(
+            {
+                "ok": True,
+                "resident": {
+                    "action": resident_res["action"],
+                    "socket": resident_res["socket"],
                 },
-                indent=2,
-            )
+                "synth": synth_res,
+            }
         )
         return 0
 
@@ -432,32 +540,28 @@ def stop_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) ->
             reason = "resident overlay is currently playing"
         else:
             reason = "resident overlay has an active job"
-        print(
-            f"fari: refusing to stop: {reason}; pass --force to stop anyway",
-            file=sys.stderr,
+        raise errors.FariError(
+            errors.INTERNAL,
+            f"refusing to stop: {reason}; pass --force to stop anyway",
         )
-        return 1
 
     res_stop = playback_mod.stop_resident_ui()
     synth_stopped = synth.stop()
     synth_path = synth.socket_path()
 
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "resident": {
-                        "stopped": bool(res_stop["stopped"]),
-                        "socket": res_stop["socket"],
-                    },
-                    "synth": {
-                        "stopped": bool(synth_stopped),
-                        "socket": str(synth_path),
-                    },
+        cli_output.emit_success(
+            {
+                "ok": True,
+                "resident": {
+                    "stopped": bool(res_stop["stopped"]),
+                    "socket": res_stop["socket"],
                 },
-                indent=2,
-            )
+                "synth": {
+                    "stopped": bool(synth_stopped),
+                    "socket": str(synth_path),
+                },
+            }
         )
         return 0
 
@@ -487,7 +591,7 @@ def status_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         "synth": synth_info,
     }
     if args.json:
-        print(json.dumps(payload, indent=2))
+        cli_output.emit_success(payload)
         return 0
 
     if resident_info["running"]:
@@ -519,7 +623,7 @@ def logs_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) ->
         failures_only=args.failures,
     )
     if args.json:
-        print(json.dumps(entries, indent=2, ensure_ascii=False))
+        cli_output.emit_success(entries)
         return 0
     if not entries:
         print("no matching telemetry events" if (args.since or args.failures) else "no telemetry events recorded")
@@ -534,7 +638,7 @@ def usage_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -
     entries = usage.read_all()
     summary = usage.summarize(entries)
     if args.json:
-        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        cli_output.emit_success(summary)
         return 0
     if not summary["groups"]:
         print("no usage receipts recorded yet")
@@ -582,7 +686,7 @@ def models_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
             }
         )
     if args.json:
-        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        cli_output.emit_success(rows)
         return 0
     for row in rows:
         priv = row["privacy"]
@@ -706,18 +810,14 @@ def voices_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
             route_override=args.route,
         )
         if args.json:
-            print(
-                json.dumps(
-                    {
-                        "family": casting.route_family(spec),
-                        "route": spec.route,
-                        "voice": canonical,
-                        "audio_seconds": round(result.audio_seconds, 3),
-                        "synthesis": result.synth_source,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                )
+            cli_output.emit_success(
+                {
+                    "family": casting.route_family(spec),
+                    "route": spec.route,
+                    "voice": canonical,
+                    "audio_seconds": round(result.audio_seconds, 3),
+                    "synthesis": result.synth_source,
+                }
             )
         return 0
 
@@ -761,7 +861,7 @@ def voices_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     if spec.voice_ids:
         payload["voice_ids"] = spec.voice_id_map()
     if args.json:
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        cli_output.emit_success(payload)
         return 0
     print(f"route: {spec.route}")
     print(f"default voice: {spec.default_voice or 'unset'}")
@@ -778,7 +878,7 @@ def voices_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
 
 def _print_job_summary(job: jobs.JobRecord, *, as_json: bool) -> None:
     if as_json:
-        print(json.dumps(job.to_dict(), indent=2))
+        cli_output.emit_success(job.to_dict())
         return
     counts = ", ".join(f"{k}={v}" for k, v in sorted(job.segment_counts().items()))
     print(f"{job.job_id}  {job.status:10}  {job.route}  [{counts}]  reserved=${job.reserved_ceiling_usd:.4f} settled=${job.settled_usd:.4f}")
@@ -808,7 +908,7 @@ def batch_status_cmd(args: argparse.Namespace, configured: dict[str, dict[str, A
         return 0
     entries = jobs.list_indexed_jobs()
     if args.json:
-        print(json.dumps(entries, indent=2))
+        cli_output.emit_success(entries)
         return 0
     if not entries:
         print("no batch jobs recorded")
@@ -978,15 +1078,14 @@ def settings_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     action = getattr(args, "settings_action", None)
     if action is None:
         if not _has_wayland_display():
-            print(
-                "fari: no Wayland display (WAYLAND_DISPLAY is unset); "
+            raise errors.FariError(
+                errors.INVALID_CONFIGURATION,
+                "no Wayland display (WAYLAND_DISPLAY is unset); "
                 "use `fari settings show`, `fari settings set`, or `fari --help`.",
-                file=sys.stderr,
             )
-            return 2
         result = playback_mod.launch_ui("settings", configured)
         if getattr(args, "json", False):
-            print(json.dumps(result, indent=2, ensure_ascii=False))
+            cli_output.emit_success(result)
         return 0
     if action == "snapshot":
         snap = playback_mod.build_ui_snapshot(configured, config_path=args.config_path)
@@ -1012,7 +1111,7 @@ def settings_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     if action == "show":
         raw, target = config.show_settings()
         if getattr(args, "json", False):
-            print(json.dumps(raw, indent=2, ensure_ascii=False))
+            cli_output.emit_success(raw)
             return 0
         if target.exists():
             text = target.read_text(encoding="utf-8").rstrip("\n")
@@ -1055,7 +1154,7 @@ def prep_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
             for row in rows
         ]
         if args.json:
-            print(json.dumps(enriched, indent=2, ensure_ascii=False))
+            cli_output.emit_success(enriched)
             return 0
         for row in enriched:
             states: list[str] = []
@@ -1086,7 +1185,7 @@ def prep_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         )
         rows = [ep.to_dict() for ep in endpoints]
         if args.json:
-            print(json.dumps(rows, indent=2, ensure_ascii=False))
+            cli_output.emit_success(rows)
             return 0
         if not endpoints:
             print(f"no ZDR endpoints found for {model}")
@@ -1145,7 +1244,7 @@ def prep_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         reloaded, _ = config.load(args.config_path)
         playback_mod.refresh_ui_snapshot(reloaded, config_path=args.config_path)
         if args.json:
-            print(json.dumps({"entry": entry.id, "pin": pin.to_dict()}, indent=2, ensure_ascii=False))
+            cli_output.emit_success({"entry": entry.id, "pin": pin.to_dict()})
             return 0
         promo = _format_promo(pin.discount, matched.overrides)
         promo_note = f", {promo}" if promo != "-" else ""
@@ -1161,7 +1260,7 @@ def prep_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         reloaded, _ = config.load(args.config_path)
         playback_mod.refresh_ui_snapshot(reloaded, config_path=args.config_path)
         if args.json:
-            print(json.dumps({"entry": entry_id, "unpinned": removed}, indent=2, ensure_ascii=False))
+            cli_output.emit_success({"entry": entry_id, "unpinned": removed})
             return 0
         print(f"unpinned {entry_id}" if removed else f"{entry_id} had no pin")
         return 0
@@ -1176,7 +1275,7 @@ def config_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     cli_overrides = _collect_cli_overrides(configured, args)
     report = config.explain(args.config_path, os.environ, cli_overrides=cli_overrides)
     if args.json:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        cli_output.emit_success(report)
         return 0
     print(f"config:   {report['paths']['config']}")
     print(f"settings: {report['paths']['settings']}")
@@ -1197,7 +1296,7 @@ def control_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     """Send a control verb (pause|resume|toggle|seek|speed|replay|stop|status) to the active player."""
     result = playback_mod.control_active_session(args.verb, args.arg)
     if args.json:
-        print(json.dumps(result, indent=2))
+        cli_output.emit_success(result)
     else:
         pos = result.get("time_pos")
         paused = result.get("paused")
@@ -1250,22 +1349,12 @@ def sfx_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         keys_config=configured.get("keys", {}),
     )
 
-    try:
-        raw_audio, notice = elevenlabs_adapter.generate_sound_effect(
-            prompt,
-            cred,
-            duration_seconds=args.seconds,
-            output_format=output_format,
-        )
-    except http_transport.MissingPermissionError as err:
-        err_notice = getattr(err, "notice", None)
-        if err_notice:
-            print(f"fari: {err_notice}", file=sys.stderr)
-        elif err.already_recorded:
-            print(f"fari: {err.reason}", file=sys.stderr)
-        else:
-            print(f"fari: {http_transport.format_http_error(err)}", file=sys.stderr)
-        return 1
+    raw_audio, notice = elevenlabs_adapter.generate_sound_effect(
+        prompt,
+        cred,
+        duration_seconds=args.seconds,
+        output_format=output_format,
+    )
 
     if notice:
         print(f"fari: {notice}", file=sys.stderr)
@@ -1309,17 +1398,14 @@ def sfx_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
             pass
 
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "path": str(out_path),
-                    "format": output_format,
-                    "bytes": len(raw_audio),
-                    "audio_seconds": audio_seconds,
-                    "credential_source": cred.source,
-                },
-                indent=2,
-            )
+        cli_output.emit_success(
+            {
+                "path": str(out_path),
+                "format": output_format,
+                "bytes": len(raw_audio),
+                "audio_seconds": audio_seconds,
+                "credential_source": cred.source,
+            }
         )
     else:
         print(out_path)
@@ -1541,6 +1627,11 @@ class Parser(argparse.ArgumentParser):
 
     def format_help(self) -> str:
         return paint(super().format_help())
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        if _JSON_PARSE_ERRORS.get():
+            raise errors.FariError(errors.INVALID_REQUEST, message)
+        super().error(message)
 
     def parse_known_args(self, args=None, namespace=None):  # type: ignore[override]
         raw = list(sys.argv[1:]) if args is None else list(args)
@@ -1966,10 +2057,17 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     )
     say.add_argument("words", nargs="*", help="text to speak; omit to read --input")
     say.add_argument(
-        "-i", "--input", default="-", metavar="FILE", help="file to read, or - for stdin [-]"
+        "-i", "--input", "--file", dest="input", default=None, metavar="FILE",
+        help="file to read, or - for stdin [-]",
     )
-    say.add_argument("--source", default="text", help="label recorded in the manifest [text]")
-    say.add_argument("--json", action="store_true", help="report timings and the run as JSON")
+    say.add_argument(
+        "--request",
+        default=None,
+        metavar="FILE",
+        help="JSON fari.speak-request/1 file, or - for stdin (exclusive with text and speech/prep flags)",
+    )
+    say.add_argument("--source", default=None, help="label recorded in the manifest [text]")
+    say.add_argument("--json", action="store_true", help="emit one fari.result/1 JSON envelope")
     say.add_argument("--debug", action="store_true", default=argparse.SUPPRESS, help="show full Python tracebacks on errors")
     say.add_argument("--status-fd", type=int, default=None, help=argparse.SUPPRESS)
     say.add_argument("--pcm-fd", type=int, default=None, help=argparse.SUPPRESS)
@@ -2007,6 +2105,7 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         formatter_class=Help,
     )
     listing.add_argument("--limit", type=int, default=None, metavar="N", help="maximum readings to show")
+    listing.add_argument("--caller", default=None, metavar="NAME", help="filter readings by caller id")
     listing.add_argument("--json", action="store_true", help="list readings as JSON")
     listing.set_defaults(handler=readings_cmd, **_speech_defaults())
 
@@ -2441,6 +2540,7 @@ def _speech_defaults() -> dict[str, Any]:
         "allow_subscription_prep": False, "public_preview": False,
         "keep": None, "opus_bitrate": None,
         "no_play": False, "detach": False, "no_daemon": False,
+        "request": None,
     }  # fmt: skip
 
 
@@ -2496,18 +2596,27 @@ def _emit_cli_failure(
 def main() -> None:
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGHUP, interrupt)
-    preliminary = argparse.ArgumentParser(add_help=False)
-    preliminary.add_argument("--config", type=Path)
-    preliminary.add_argument("--root", default=None)
-    preliminary.add_argument("--debug", action="store_true", default=False)
-    known, _ = preliminary.parse_known_args()
-    debug = bool(known.debug)
+    raw_argv = list(sys.argv[1:])
+    want_json = _argv_wants_json(raw_argv)
+    debug = "--debug" in raw_argv
     arguments: argparse.Namespace | None = None
     configured: dict[str, Any] | None = None
     emitter: status_mod.StatusEmitter | None = None
+    in_config_load = False
     try:
+        preliminary = Parser(add_help=False)
+        preliminary.add_argument("--config", type=Path)
+        preliminary.add_argument("--root", default=None)
+        preliminary.add_argument("--debug", action="store_true", default=False)
+        with _json_parse_errors(want_json):
+            known, _ = preliminary.parse_known_args(raw_argv)
+        debug = bool(known.debug)
+        in_config_load = True
         configured, config_path = config.load(known.config)
-        arguments = build_parser(config_path, configured).parse_args()
+        in_config_load = False
+        with _json_parse_errors(want_json):
+            arguments = build_parser(config_path, configured).parse_args(raw_argv)
+        want_json = want_json or bool(getattr(arguments, "json", False))
         debug = debug or bool(getattr(arguments, "debug", False))
         if getattr(arguments, "command", None) not in {
             None,
@@ -2527,47 +2636,36 @@ def main() -> None:
         if status_fd is not None:
             emitter = status_mod.StatusEmitter.from_fd(status_fd)
             arguments._status_emitter = emitter
-        if getattr(arguments, "command", None) != "config":
+        if getattr(arguments, "command", None) != "config" and getattr(arguments, "request", None) is None:
             apply_overrides(configured, arguments)
         raise SystemExit(arguments.handler(arguments, configured))
-    except KeyboardInterrupt as error:
+    except SystemExit:
+        raise
+    except BaseException as error:
+        active_route = (
+            str(
+                getattr(arguments, "route", None)
+                or (configured or {}).get("speech", {}).get("route", "")
+            )
+            or None
+        )
+        fari_err = errors.from_exception(
+            error,
+            route=active_route,
+            config_context=in_config_load,
+        )
         _emit_cli_failure(error, arguments, configured, emitter)
-        raise SystemExit(130) from None
-    except subprocess.CalledProcessError as error:
-        _emit_cli_failure(error, arguments, configured, emitter)
-        raise SystemExit(error.returncode or 1) from None
-    except (
-        http_transport.HttpRequestError,
-        http_transport.RateLimitError,
-        http_transport.QuotaExhaustedError,
-    ) as error:
-        _emit_cli_failure(error, arguments, configured, emitter)
-        if debug:
+        if want_json:
+            cli_output.emit_error(fari_err)
+        elif isinstance(error, KeyboardInterrupt):
+            pass
+        elif debug:
             traceback.print_exc(file=sys.stderr)
+        elif isinstance(error, (protocol.SynthesisError, policy.PrepayExhaustedError, policy.PlausibilityError)):
+            print(f"fari: synthesis failed: {fari_err.message}", file=sys.stderr)
         else:
-            print(f"fari: {http_transport.format_http_error(error)}", file=sys.stderr)
-        raise SystemExit(1) from None
-    except (protocol.SynthesisError, policy.PrepayExhaustedError, policy.PlausibilityError) as error:
-        _emit_cli_failure(error, arguments, configured, emitter)
-        if debug:
-            traceback.print_exc(file=sys.stderr)
-        else:
-            print(f"fari: synthesis failed: {error}", file=sys.stderr)
-        raise SystemExit(1) from None
-    except (OSError, ValueError, policy.PolicyError, policy.CostLimitError) as error:
-        _emit_cli_failure(error, arguments, configured, emitter)
-        if debug:
-            traceback.print_exc(file=sys.stderr)
-        else:
-            print(f"fari: {error}", file=sys.stderr)
-        raise SystemExit(2) from None
-    except Exception as error:
-        _emit_cli_failure(error, arguments, configured, emitter)
-        if debug:
-            traceback.print_exc(file=sys.stderr)
-        else:
-            print(f"fari: {type(error).__name__}: {' '.join(str(error).split())}", file=sys.stderr)
-        raise SystemExit(1) from None
+            print(f"fari: {fari_err.message}", file=sys.stderr)
+        raise SystemExit(fari_err.exit_code) from None
     finally:
         if emitter is not None:
             emitter.close()

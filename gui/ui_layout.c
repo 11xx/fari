@@ -3941,6 +3941,21 @@ bool fari_providers_parse_json(const char *json, fari_or_provider *out, size_t c
         return false;
     }
     const char *start = skip_ws(json);
+    if (*start == '{') {
+        const char *obj_end = find_matching_brace(start);
+        if (obj_end == NULL) {
+            return false;
+        }
+        bool ok_val = false;
+        if (extract_direct_bool(start, obj_end, "ok", &ok_val) && !ok_val) {
+            return false;
+        }
+        const char *res = find_obj_field(start, obj_end, "result");
+        if (res == NULL || *res != '[') {
+            return false;
+        }
+        start = res;
+    }
     if (*start != '[') {
         return false;
     }

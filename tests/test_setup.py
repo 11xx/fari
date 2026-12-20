@@ -253,7 +253,7 @@ def test_doctor_and_status_report_private_synthesis(archive, tmp_path, monkeypat
     settings["speech"]["play"] = False
     settings["prep"].update(enabled=False, backend="")
     assert cli.status_cmd(args, settings) == 0
-    status = json.loads(capsys.readouterr().out)
+    status = json.loads(capsys.readouterr().out)["result"]
     assert status["synth"]["listening"] is False
     assert status["synth"]["runtime"]["onnxruntime"] == "1.0"
     assert status["synth"]["runtime"]["ORT_DISABLE_TELEMETRY"] == "1"

@@ -158,7 +158,7 @@ def test_init_creates_marker_is_idempotent_allows_non_empty_and_json_shape(tmp_p
     parser = cli.build_parser(tmp_path / "config.toml")
     args = parser.parse_args(["init", str(project_dir), "--json"])
     assert args.handler(args, copy.deepcopy(config.DEFAULTS)) == 0
-    first = json.loads(capsys.readouterr().out)
+    first = json.loads(capsys.readouterr().out)["result"]
     assert first["created"] is True
     assert first["root"] == str(project_dir)
     ids.parse_id(first["project_id"], prefix="project")
@@ -175,7 +175,7 @@ def test_init_creates_marker_is_idempotent_allows_non_empty_and_json_shape(tmp_p
     # Idempotent second call via --root.
     args2 = parser.parse_args(["--root", str(project_dir), "init", "--json"])
     assert args2.handler(args2, copy.deepcopy(config.DEFAULTS)) == 0
-    second = json.loads(capsys.readouterr().out)
+    second = json.loads(capsys.readouterr().out)["result"]
     assert second["created"] is False
     assert second["project_id"] == first["project_id"]
 
@@ -204,7 +204,7 @@ def test_init_concurrent_threads_and_processes_produce_single_project_id(tmp_pat
         futs = [pool.submit(_run_cli, ["init", str(proc_target), "--json"], env=env) for _ in range(2)]
         procs = [f.result() for f in futs]
     assert all(p.returncode == 0 for p in procs)
-    parsed = [json.loads(p.stdout) for p in procs]
+    parsed = [json.loads(p.stdout)["result"] for p in procs]
     assert len({item["project_id"] for item in parsed}) == 1
     assert sorted(item["created"] for item in parsed) == [False, True]
 
@@ -606,17 +606,17 @@ def test_index_rebuilds_after_deletion_bad_schema_and_corruption_and_cli_matches
 
     args_readings = parser.parse_args(["--root", str(proj), "readings", "--json", "--limit", "1"])
     assert args_readings.handler(args_readings, cfg) == 0
-    r_json = json.loads(capsys.readouterr().out)
+    r_json = json.loads(capsys.readouterr().out)["result"]
     assert len(r_json) == 1 and r_json[0]["id"] == r2.id
 
     args_info = parser.parse_args(["--root", str(proj), "library", "info", "--json"])
     assert args_info.handler(args_info, cfg) == 0
-    info_json = json.loads(capsys.readouterr().out)
+    info_json = json.loads(capsys.readouterr().out)["result"]
     assert info_json["readings"] == 2 and info_json["takes"] == 3 and info_json["source"] == "flag"
 
     args_reindex = parser.parse_args(["--root", str(proj), "library", "reindex", "--json"])
     assert args_reindex.handler(args_reindex, cfg) == 0
-    reindex_json = json.loads(capsys.readouterr().out)
+    reindex_json = json.loads(capsys.readouterr().out)["result"]
     assert reindex_json["readings"] == 2 and reindex_json["takes"] == 3
 
     # Replay by reading ID plays tk1a (the newest take of r1 that actually kept audio, skipping text-only tk1b).

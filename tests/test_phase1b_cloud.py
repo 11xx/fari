@@ -637,12 +637,12 @@ def test_nested_setups_cast_keys_favorites_and_cli_models_voices(tmp_path, capsy
     parser = cli.build_parser(cfg_path, loaded)
     args_m = parser.parse_args(["models", "--json", "--zdr"])
     assert cli.models_cmd(args_m, loaded) == 0
-    models_json = json.loads(capsys.readouterr().out)
+    models_json = json.loads(capsys.readouterr().out)["result"]
     assert all(m["privacy"]["retention"] == "zero" for m in models_json)
 
     args_v = parser.parse_args(["voices", "--route", "openrouter:gemini-3.8-flash-lite-tts", "--json"])
     assert cli.voices_cmd(args_v, loaded) == 0
-    voices_json = json.loads(capsys.readouterr().out)
+    voices_json = json.loads(capsys.readouterr().out)["result"]
     assert "Kore" in voices_json["voices"]
 
 

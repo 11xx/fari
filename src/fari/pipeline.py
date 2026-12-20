@@ -32,8 +32,10 @@ from . import (
     casting,
     catalog,
     config as configlib,
+    contract,
     credentials,
     dialects,
+    errors,
     ids,
     library,
     playback as playback_mod,
@@ -104,10 +106,58 @@ class Result:
     take_id: str | None = None
     script_id: str | None = None
     cached_segment_ids: frozenset[str] = field(default_factory=frozenset)
+    route: str = ""
+    root: Path | None = None
+    audio_path: Path | None = None
+    keep: str = "everything"
+    usage_totals: dict[str, Any] = field(
+        default_factory=lambda: {
+            "synth_usd": 0.0,
+            "prep_usd": 0.0,
+            "total_usd": 0.0,
+            "chars": 0,
+        }
+    )
+    speech_fallbacks: list[dict[str, Any]] = field(default_factory=list)
+    caller: str | None = None
+    operation_key: str | None = None
+    tags: dict[str, str] = field(default_factory=dict)
+    request_digest: str | None = None
+    replayed: bool = False
 
     @property
     def fallbacks(self) -> list[str]:
         return [p.error for p in self.preparations if p.error]
+
+    def speak_result(self) -> dict[str, Any]:
+        """Return the ``fari.speak-result/1`` payload for this run."""
+        kept_audio = (
+            self.audio_path
+            if (self.audio_path is not None and self.audio_path.is_file())
+            else None
+        )
+        return contract.build_speak_result(
+            reading_id=self.reading_id,
+            take_id=self.take_id,
+            script_id=self.script_id,
+            root=self.root,
+            take_path=self.run_path,
+            audio_path=kept_audio,
+            audio_seconds=self.audio_seconds,
+            outcome="stopped" if self.stopped else "complete",
+            route=self.route or self.synth_source,
+            speech_fallbacks=self.speech_fallbacks,
+            prep_fallbacks=self.fallbacks,
+            notices=self.notices,
+            usage_totals=self.usage_totals,
+            cached_segments=len(self.cached_segment_ids),
+            keep=self.keep,
+            caller=self.caller,
+            operation_key=self.operation_key,
+            tags=self.tags,
+            request_digest=self.request_digest,
+            replayed=self.replayed,
+        )
 
     def report(self) -> dict[str, Any]:
         """The run's outcome, shaped for an embedding program's manifest."""
@@ -544,21 +594,18 @@ def _classify_error(
 ) -> tuple[str, int, str, str]:
     """Return ``(outcome, exit_code, error_class, one_line_message)`` for telemetry & status."""
     err_class = type(error).__name__
+    fari_err = errors.from_exception(error, route=route)
     if isinstance(error, KeyboardInterrupt):
-        return "interrupted", 130, err_class, "interrupted"
-    if isinstance(error, (policy.PolicyError, policy.CostLimitError)):
-        return "refused", 2, err_class, " ".join(str(error).split())
-    if isinstance(error, policy.PrepayExhaustedError):
-        return "refused", 1, err_class, " ".join(str(error).split())
+        return "interrupted", fari_err.exit_code, err_class, "interrupted"
+    if isinstance(error, (policy.PolicyError, policy.CostLimitError, policy.PrepayExhaustedError)):
+        return "refused", fari_err.exit_code, err_class, fari_err.message
     if isinstance(error, (HttpRequestError, RateLimitError, QuotaExhaustedError)):
-        if route and not getattr(error, "route", None):
-            error.route = route
-        return "failed", 1, err_class, format_http_error(error, route)
+        return "failed", fari_err.exit_code, err_class, fari_err.message
     if isinstance(error, (protocol.SynthesisError, policy.PlausibilityError)):
-        return "failed", 1, err_class, " ".join(str(error).split())
+        return "failed", fari_err.exit_code, err_class, fari_err.message
     if isinstance(error, (OSError, ValueError)):
-        return "failed", 2, err_class, " ".join(str(error).split())
-    return "failed", 1, err_class, " ".join(str(error).split())
+        return "failed", fari_err.exit_code, err_class, fari_err.message
+    return "failed", fari_err.exit_code, err_class, fari_err.message
 
 
 def _safe_record_telemetry(
@@ -990,6 +1037,11 @@ def speak(
     keep: str | None = None,
     kind: str = "speak",
     reading: library.Reading | None = None,
+    existing_take: library.Take | None = None,
+    caller: str | None = None,
+    operation_key: str | None = None,
+    tags: dict[str, str] | None = None,
+    request_digest: str | None = None,
 ) -> Result:
     """Speak ``source_text`` (string or stream), returning once synthesis completes.
 
@@ -1142,6 +1194,11 @@ def speak(
             active_state = activated
         requested_route = active_state.route
     except BaseException as error:
+        if existing_take is not None and existing_take.manifest.get("phase") in library.LIVE_PHASES:
+            if isinstance(error, KeyboardInterrupt):
+                existing_take.phase("interrupted")
+            else:
+                existing_take.fail(error)
         timings.completed = timings.mark()
         outcome, exit_code, err_cls, err_msg = _classify_error(error, requested_route)
         if status is not None:
@@ -1253,6 +1310,11 @@ def speak(
                 resolved_keep=resolved_keep,
                 kind=kind,
                 existing_reading=reading,
+                existing_take=existing_take,
+                caller=caller,
+                operation_key=operation_key,
+                tags=tags,
+                request_digest=request_digest,
                 project_lexicon=project_lexicon,
                 keep_logs=keep_logs,
             )
@@ -1446,6 +1508,11 @@ def _speak(
     resolved_keep: str = "everything",
     kind: str = "speak",
     existing_reading: library.Reading | None = None,
+    existing_take: library.Take | None = None,
+    caller: str | None = None,
+    operation_key: str | None = None,
+    tags: dict[str, str] | None = None,
+    request_digest: str | None = None,
     project_lexicon: dict[str, str] | None = None,
     keep_logs: bool = True,
 ) -> Result:
@@ -1575,32 +1642,56 @@ def _speak(
             if (retain_source and not is_streaming and isinstance(stream_source, str))
             else None
         )
-        if existing_reading is not None:
-            active_reading = existing_reading
-            if initial_source_text is not None:
+        if existing_take is not None:
+            active_reading = existing_take.reading
+            if initial_source_text is not None and not active_reading.source_path.is_file():
                 active_reading.source_path.write_text(initial_source_text, encoding="utf-8")
                 active_reading.set_source_digest(library.text_digest(initial_source_text))
+            script_dir = active_reading.add_script(active_script_id, parent=None)
+            audio_meta = _audio(audio_format, opus_bitrate) if audio_format is not None else None
+            lex_words = {str(k): str(v) for k, v in sorted(proj_lexicon.items())}
+            existing_take.manifest["script_id"] = active_script_id
+            existing_take.manifest["keep"] = resolved_keep
+            existing_take.manifest["settings"] = _settings(configuration, initial_chunk_count)
+            existing_take.manifest["synthesizer"] = identity
+            existing_take.manifest["audio"] = audio_meta
+            existing_take.manifest["lexicon"] = {
+                "words": lex_words,
+                "digest": library.lexicon_digest(lex_words),
+            }
+            existing_take.write_manifest()
+            take = existing_take
         else:
-            active_reading = library.create_reading(
-                lib_root,
-                kind=kind,
+            if existing_reading is not None:
+                active_reading = existing_reading
+                if initial_source_text is not None:
+                    active_reading.source_path.write_text(initial_source_text, encoding="utf-8")
+                    active_reading.set_source_digest(library.text_digest(initial_source_text))
+            else:
+                active_reading = library.create_reading(
+                    lib_root,
+                    kind=kind,
+                    source=source,
+                    title_text=library.title(opening_text),
+                    source_text=initial_source_text,
+                    caller=caller,
+                    tags=tags,
+                )
+            script_dir = active_reading.add_script(active_script_id, parent=None)
+            audio_meta = _audio(audio_format, opus_bitrate) if audio_format is not None else None
+            take = library.create_take(
+                active_reading,
+                script_id=active_script_id,
+                keep=resolved_keep,
+                settings=_settings(configuration, initial_chunk_count),
+                synthesizer=identity,
+                audio_meta=audio_meta,
                 source=source,
                 title_text=library.title(opening_text),
-                source_text=initial_source_text,
+                lexicon=proj_lexicon,
+                caller=caller,
+                tags=tags,
             )
-        script_dir = active_reading.add_script(active_script_id, parent=None)
-        audio_meta = _audio(audio_format, opus_bitrate) if audio_format is not None else None
-        take = library.create_take(
-            active_reading,
-            script_id=active_script_id,
-            keep=resolved_keep,
-            settings=_settings(configuration, initial_chunk_count),
-            synthesizer=identity,
-            audio_meta=audio_meta,
-            source=source,
-            title_text=library.title(opening_text),
-            lexicon=proj_lexicon,
-        )
         run = take
         directory = take.path
         if retain_source:
@@ -3707,6 +3798,13 @@ def _speak(
     except BaseException as error:
         outcome = "failed"
         telemetry_error = error
+        if frames_written > 0:
+            try:
+                setattr(error, "_fari_partial_audio", True)
+                if isinstance(run, library.Take):
+                    setattr(error, "_fari_take_id", run.id)
+            except Exception:
+                pass
         run_cancel.cancel()
         merged_lex = library.merge_lexicon(run_brief.lexicon if expressive_mode else {}, proj_lexicon)
         run.phase(
@@ -3910,6 +4008,31 @@ def _speak(
             "digest": library.lexicon_digest(merged_lex),
         },
     }
+    actual_audio_path = (
+        audio_path if (audio_path is not None and audio_path.is_file()) else None
+    )
+    speak_receipt = contract.build_speak_result(
+        reading_id=active_reading.id if active_reading is not None else None,
+        take_id=run_id,
+        script_id=active_script_id,
+        root=lib_root,
+        take_path=directory,
+        audio_path=actual_audio_path,
+        audio_seconds=seconds,
+        outcome="stopped" if stopped else "complete",
+        route=active.route,
+        speech_fallbacks=speech_fallbacks,
+        prep_fallbacks=[p.error for p in results if p.error],
+        notices=notices,
+        usage_totals=usage_totals,
+        cached_segments=len(cached_segment_ids),
+        keep=resolved_keep,
+        caller=caller,
+        operation_key=operation_key,
+        tags=tags,
+        request_digest=request_digest,
+        replayed=False,
+    )
     run.phase(
         "stopped" if stopped else "complete",
         completed_at=library.utc_iso(),
@@ -3919,6 +4042,7 @@ def _speak(
         preparation=preparation_report(results),
         prep_entry=run_prep_entry,
         prep_fallback_used=run_prep_fallback_used,
+        receipt=speak_receipt,
         **manifest_extra,
     )
     result = Result(
@@ -3937,6 +4061,17 @@ def _speak(
         take_id=run_id,
         script_id=active_script_id,
         cached_segment_ids=frozenset(cached_segment_ids),
+        route=active.route,
+        root=lib_root,
+        audio_path=actual_audio_path,
+        keep=resolved_keep,
+        usage_totals=usage_totals,
+        speech_fallbacks=list(speech_fallbacks),
+        caller=caller,
+        operation_key=operation_key,
+        tags=dict(tags or {}),
+        request_digest=request_digest,
+        replayed=False,
     )
     # Synthesis outruns playback by roughly sevenfold, so the pipeline finishes
     # with most of the audio still unheard. Waiting keeps a foreground command

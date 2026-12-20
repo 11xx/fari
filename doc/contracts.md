@@ -1,0 +1,166 @@
+# Machine and Provider Contracts
+
+Status: **experimental**. The machine interface (envelope, speak request,
+speak result, error codes, and Python API `fari.api`) is experimental and may
+change until the contract is frozen and versioned.
+
+JSON Schema reference documents live under `src/fari/schemas/`:
+
+- `result-1.json`: CLI `--json` envelope (`fari.result/1`)
+- `speak-request-1.json`: speak request document (`fari.speak-request/1`)
+- `speak-result-1.json`: speak result payload
+
+## CLI Result Envelope (`fari.result/1`)
+
+Every CLI subcommand invoked with `--json` writes exactly one compact UTF-8
+JSON line to stdout.
+
+On success:
+
+```json
+{"schema":"fari.result/1","ok":true,"result":{}}
+```
+
+On failure:
+
+```json
+{"schema":"fari.result/1","ok":false,"error":{"code":"invalid_request","message":"...","retryable":false,"scope":"run"}}
+```
+
+The `error` object always carries `code`, `message`, `retryable` (boolean),
+and `scope` (`"run"` or `"item"`). Depending on the failure, it may also carry
+optional fields:
+
+- `resume`: resumption hint or identifier when applicable
+- `operation`: operation key associated with the failure
+- `take_id`: bound or partial take TypeID
+- `detail`: machine-readable sub-code (for example `"in_progress"` on a concurrent operation conflict)
+
+Without `--json`, human output and stderr messages remain human-readable, and
+process exit status still follows the exit status table below. Streaming
+side-channel outputs that are not one JSON value (such as `fari speak --status-fd`)
+are unaffected.
+
+## Error Codes and Exit Status
+
+`fari.errors.FariError` and centralized exception mapping define every exit
+code:
+
+| Exit | Codes | Covered conditions |
+| --- | --- | --- |
+| 0 | (success) | Command succeeded |
+| 2 | `invalid_request`, `invalid_configuration`, `unsupported_schema` | Argument or request validation errors, config/settings/policy/library root errors, unknown document schema versions |
+| 3 | `authentication`, `throttled` | Missing or rejected API keys, missing scoped permissions, HTTP 401/403, rate limits (HTTP 429) or quota exhaustion |
+| 4 | `provider_failed`, `partial` | Provider or HTTP errors after fallbacks, synthesis or plausibility failures, failures after partial audio was already produced |
+| 5 | `idempotency_conflict` | Operation-key digest mismatch or concurrent in-progress duplicate |
+| 6 | `dependency`, `storage`, `cost_limit` | Missing external binary, interpreter, or runtime asset; filesystem errors; spend ceiling or prepay balance exhaustion |
+| 130 | `cancelled` | SIGINT/SIGTERM/SIGHUP or cooperative cancellation |
+| 1 | `internal` | Any unmapped error (single-line message only; traceback only with `--debug`) |
+
+`retryable` is `true` for:
+
+- `throttled`
+- transient `provider_failed` or `partial` errors (timeouts, 5xx, network errors)
+- `storage` errors with an `ENOSPC` or `EDQUOT` cause
+- `idempotency_conflict` with `detail: "in_progress"`
+
+## Speak Requests (`fari.speak-request/1`)
+
+`fari speak --request FILE` (or `--request -` for stdin) reads a single JSON
+object declaring `"schema": "fari.speak-request/1"`.
+
+Accepted fields:
+
+- `schema` (required): `"fari.speak-request/1"`. Any other string fails with `unsupported_schema`.
+- `text` or `text_file` (required, mutually exclusive): non-empty inline text or a UTF-8 file path.
+- `caller` (optional): string matching `^[a-z0-9][a-z0-9._-]{0,63}$`. Required when `operation_key` is set.
+- `operation_key` (optional): 1 to 128 printable single-line characters.
+- `tags` (optional): object mapping string keys matching `^[a-z0-9_.-]{1,64}$` to strings up to 256 characters, at most 32 entries. Default `{}`.
+- `root` (optional): library root path.
+- `keep` (optional): `"everything"`, `"text"`, or `"nothing"`. `"nothing"` is refused when `operation_key` is set (whether explicitly requested or resolved from project/user configuration).
+- `route` (optional): synthesis route identifier.
+- `voice` (optional): voice identifier for the selected route.
+- `setup` (optional): named `[setups.<name>]` bundle.
+- `expression` (optional): `"clean"`, `"speakers"`, or `"directed"`.
+- `speed` (optional): positive finite playback speed multiplier.
+- `prep` (optional): object with optional boolean `enabled` and string `entry`.
+- `clip` (optional): duration or character bound (for example `"60s"`, `"800c"`).
+- `play` (optional): boolean, default `false`.
+
+Validation refuses unknown fields, duplicate JSON keys at any object depth,
+wrong types, and unknown enum values with `invalid_request` (exit 2).
+
+`--request` is mutually exclusive with positional text, `-i` / `--input` /
+`--file`, `--source`, and all speech, preparation, routing, privacy, playback,
+retention, and daemon flags. Mixing `--request` with any of them fails with
+`invalid_request` naming the conflicting options.
+
+## Speak Result
+
+Both `fari speak --json` (with or without `--request`) and
+`fari.api.speak_request()` return the same result object:
+
+- `reading_id`, `take_id`, `script_id`: TypeIDs, or `null` when nothing is persisted (`keep: "nothing"`).
+- `root`: resolved library root path, or `null`.
+- `take_path`: directory of the take, or `null`.
+- `audio_path`: path to the retained audio file, or `null` when no audio is kept.
+- `audio_seconds`: rounded audio duration in seconds.
+- `outcome`: `"complete"` or `"stopped"`.
+- `route`: synthesis route identifier used for the run.
+- `fallbacks`: list of structured speech or preparation fallback records.
+- `notices`: list of human-readable notice strings.
+- `usage`: `{"synth_usd", "prep_usd", "total_usd", "chars"}`.
+- `cached_segments`: integer count of segments served from the audio cache.
+- `keep`: effective retention level (`"everything"`, `"text"`, or `"nothing"`).
+- `caller`: caller string or `null`.
+- `operation_key`: operation key string or `null`.
+- `tags`: string-to-string tag map.
+- `request_digest`: canonical request digest (`"sha256:<hex>"`) for request-driven runs, or `null` for plain CLI runs.
+- `replayed`: boolean, `true` when returned from an existing operation-key receipt.
+
+## Request Digests
+
+A request digest is `"sha256:"` followed by the lowercase hex SHA-256 of the
+canonical JSON (UTF-8, sorted keys, compact `","` and `":"` separators) of the
+validated normalized request with:
+
+- `text_file` replaced by `"text"` containing the file's UTF-8 contents;
+- schema defaults filled in;
+- `play` and `tags` excluded (they do not change synthesized output).
+
+## Caller Tags and Operation-Key Replay
+
+`caller` and `tags` are stored in both `reading.json` and `take.json`.
+`fari readings --caller NAME` filters readings by caller, and `fari readings --json`
+includes `caller` and `tags` on every reading entry.
+
+When `operation_key` is set on a speak request:
+
+- The take manifest records `operation: {"caller", "key", "request_digest"}` when the take is created, and records `receipt` (the speak result) when the take reaches `complete` or `stopped`.
+- The expendable SQLite index (`library.sqlite3`) maintains `operations(caller, key, request_digest, take_id, PRIMARY KEY(caller, key))`, rebuilt from manifests whenever the index is missing, outdated, or corrupt. Manifests remain authoritative.
+- Replay lookup runs only when `operation_key` is present, keeping the plain first-audio path free of lock and index overhead.
+
+When a request arrives with an existing `(caller, operation_key)`:
+
+1. **Different request digest:** fails with `idempotency_conflict` (exit 5, `retryable: false`), naming the bound `take_id`.
+2. **Same digest, bound take `complete` or `stopped`:** returns the take's stored `receipt` with `replayed: true`. No synthesis, playback (even if `play: true`), or usage receipt write occurs.
+3. **Same digest, bound take `failed`, `interrupted`, or `abandoned`:** runs again as a new take inside the same reading and moves the `(caller, operation_key)` binding to the new take.
+4. **Same digest, bound take in progress (`created` or `speaking` with live PID):** fails with `idempotency_conflict` (exit 5, `retryable: true`, `detail: "in_progress"`), naming the active `take_id`.
+
+### Concurrency
+
+Operation-key lookup and initial take reservation run under an exclusive
+`fcntl.flock` lock on `<root>/fari.lock`. Because the operation binding is
+written inside that lock when the take is created, two concurrent identical
+requests cannot both synthesize: the first reserves and synthesizes the take,
+while the second observes the in-progress take and receives an `in_progress`
+conflict.
+
+## Python API (`fari.api`)
+
+`fari.api` exports `API_STATUS = "experimental"` along with:
+
+- `validate_speak_request(request) -> dict`: validates a request mapping and returns the normalized dict.
+- `speak_request(request, *, config=None) -> dict`: executes a speak request with the same validation, digest, replay, and result shape as `fari speak --request`, raising `fari.api.FariError` on failure.
+- `FariError` and the error code constants (`INVALID_REQUEST`, `INVALID_CONFIGURATION`, `UNSUPPORTED_SCHEMA`, `AUTHENTICATION`, `THROTTLED`, `PROVIDER_FAILED`, `PARTIAL`, `IDEMPOTENCY_CONFLICT`, `DEPENDENCY`, `STORAGE`, `COST_LIMIT`, `CANCELLED`, `INTERNAL`, `ERROR_CODES`, `EXIT_CODES`).
+- `speak`: direct `pipeline.speak` re-export for embedding callers.

@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "fari CLI result envelope version 1",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["schema", "ok", "result"],
+      "properties": {
+        "schema": {
+          "const": "fari.result/1"
+        },
+        "ok": {
+          "const": true
+        },
+        "result": {}
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": ["schema", "ok", "error"],
+      "properties": {
+        "schema": {
+          "const": "fari.result/1"
+        },
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "type": "object",
+          "required": ["code", "message", "retryable", "scope"],
+          "properties": {
+            "code": {
+              "type": "string",
+              "enum": [
+                "invalid_request",
+                "invalid_configuration",
+                "unsupported_schema",
+                "authentication",
+                "throttled",
+                "provider_failed",
+                "partial",
+                "idempotency_conflict",
+                "dependency",
+                "storage",
+                "cost_limit",
+                "cancelled",
+                "internal"
+              ]
+            },
+            "message": {
+              "type": "string"
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "scope": {
+              "type": "string",
+              "enum": ["run", "item"]
+            },
+            "resume": {
+              "type": "string"
+            },
+            "operation": {
+              "type": "string"
+            },
+            "take_id": {
+              "type": "string"
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  ]
+}

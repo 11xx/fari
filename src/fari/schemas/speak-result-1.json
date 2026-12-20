@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "fari speak result version 1",
+  "type": "object",
+  "required": [
+    "reading_id",
+    "take_id",
+    "script_id",
+    "root",
+    "take_path",
+    "audio_path",
+    "audio_seconds",
+    "outcome",
+    "route",
+    "fallbacks",
+    "notices",
+    "usage",
+    "cached_segments",
+    "keep",
+    "caller",
+    "operation_key",
+    "tags",
+    "request_digest",
+    "replayed"
+  ],
+  "properties": {
+    "reading_id": {
+      "type": ["string", "null"]
+    },
+    "take_id": {
+      "type": ["string", "null"]
+    },
+    "script_id": {
+      "type": ["string", "null"]
+    },
+    "root": {
+      "type": ["string", "null"]
+    },
+    "take_path": {
+      "type": ["string", "null"]
+    },
+    "audio_path": {
+      "type": ["string", "null"]
+    },
+    "audio_seconds": {
+      "type": "number",
+      "minimum": 0
+    },
+    "outcome": {
+      "type": "string",
+      "enum": ["complete", "stopped"]
+    },
+    "route": {
+      "type": "string"
+    },
+    "fallbacks": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "notices": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "usage": {
+      "type": "object",
+      "required": ["synth_usd", "prep_usd", "total_usd", "chars"],
+      "properties": {
+        "synth_usd": {
+          "type": "number",
+          "minimum": 0
+        },
+        "prep_usd": {
+          "type": "number",
+          "minimum": 0
+        },
+        "total_usd": {
+          "type": "number",
+          "minimum": 0
+        },
+        "chars": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "cached_segments": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "keep": {
+      "type": "string",
+      "enum": ["everything", "text", "nothing"]
+    },
+    "caller": {
+      "type": ["string", "null"]
+    },
+    "operation_key": {
+      "type": ["string", "null"]
+    },
+    "tags": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "request_digest": {
+      "type": ["string", "null"]
+    },
+    "replayed": {
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": false
+}

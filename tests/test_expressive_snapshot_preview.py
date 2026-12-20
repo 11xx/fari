@@ -244,7 +244,7 @@ def test_voices_preview_runs_single_ephemeral_request_for_kokoro_and_cloud(tmp_p
     args = parser.parse_args(["voices", "preview", "kokoro", "bf_emma", "--no-play", "--json"])
     cli.apply_overrides(cfg, args)
     assert cli.voices_cmd(args, cfg) == 0
-    out = json.loads(capsys.readouterr().out)
+    out = json.loads(capsys.readouterr().out)["result"]
     assert out["family"] == "kokoro"
     assert out["route"] == "local:kokoro"
     assert out["voice"] == "bf_emma"

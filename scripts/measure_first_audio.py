@@ -128,7 +128,8 @@ def run_trial(
             err_lines = " ".join((proc.stderr or proc.stdout).split())
             raise RuntimeError(f"fari speak failed (exit {proc.returncode}): {err_lines}")
 
-        payload = json.loads(proc.stdout)
+        raw_payload = json.loads(proc.stdout)
+        payload = raw_payload.get("result", raw_payload) if isinstance(raw_payload, dict) else {}
         telemetry_rows = _read_jsonl(xdg_state / "fari" / "telemetry.jsonl")
         usage_rows = _read_jsonl(xdg_data / "fari" / "usage.jsonl")
 

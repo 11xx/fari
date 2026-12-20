@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "fari speak request version 1",
+  "type": "object",
+  "required": ["schema"],
+  "oneOf": [
+    {
+      "required": ["text"],
+      "not": {
+        "required": ["text_file"]
+      }
+    },
+    {
+      "required": ["text_file"],
+      "not": {
+        "required": ["text"]
+      }
+    }
+  ],
+  "dependentRequired": {
+    "operation_key": ["caller"]
+  },
+  "properties": {
+    "schema": {
+      "const": "fari.speak-request/1"
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1
+    },
+    "text_file": {
+      "type": "string",
+      "minLength": 1
+    },
+    "caller": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "operation_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "tags": {
+      "type": "object",
+      "maxProperties": 32,
+      "patternProperties": {
+        "^[a-z0-9_.-]{1,64}$": {
+          "type": "string",
+          "maxLength": 256
+        }
+      },
+      "additionalProperties": false
+    },
+    "root": {
+      "type": "string",
+      "minLength": 1
+    },
+    "keep": {
+      "type": "string",
+      "enum": ["everything", "text", "nothing"]
+    },
+    "route": {
+      "type": "string",
+      "minLength": 1
+    },
+    "voice": {
+      "type": "string",
+      "minLength": 1
+    },
+    "setup": {
+      "type": "string",
+      "minLength": 1
+    },
+    "expression": {
+      "type": "string",
+      "enum": ["clean", "speakers", "directed"]
+    },
+    "speed": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "prep": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "entry": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "clip": {
+      "type": "string"
+    },
+    "play": {
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "additionalProperties": false
+}

@@ -192,7 +192,7 @@ def test_public_api_and_cli_usage(tmp_path, monkeypatch, capsys):
 
     args = cli.build_parser(config.default_path()).parse_args(["usage", "--json"])
     assert cli.usage_cmd(args, cfg) == 0
-    out = json.loads(capsys.readouterr().out)
+    out = json.loads(capsys.readouterr().out)["result"]
     assert out["calls"] == 1
     assert out["groups"][0]["route"] == "fixture:silence"
 

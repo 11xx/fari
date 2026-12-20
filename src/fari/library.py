@@ -25,7 +25,7 @@ from . import ids
 PROJECT_SCHEMA = "fari.project/1"
 READING_SCHEMA = "fari.reading/1"
 TAKE_SCHEMA = "fari.take/1"
-INDEX_SCHEMA_VERSION = 1
+INDEX_SCHEMA_VERSION = 2
 
 KEEP_LEVELS: tuple[str, ...] = ("everything", "text", "nothing")
 READING_KINDS: frozenset[str] = frozenset({"speak", "region", "batch"})
@@ -53,7 +53,9 @@ CREATE TABLE readings (
     kind TEXT NOT NULL,
     created_at TEXT NOT NULL,
     source_digest TEXT NOT NULL,
-    latest_take_id TEXT
+    latest_take_id TEXT,
+    caller TEXT,
+    tags_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE takes (
@@ -68,8 +70,17 @@ CREATE TABLE takes (
     bytes INTEGER NOT NULL
 );
 
+CREATE TABLE operations (
+    caller TEXT NOT NULL,
+    key TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    take_id TEXT NOT NULL,
+    PRIMARY KEY (caller, key)
+);
+
 CREATE INDEX takes_by_reading ON takes (reading_id, created_at);
 CREATE INDEX readings_by_created ON readings (created_at);
+CREATE INDEX readings_by_caller ON readings (caller, created_at);
 """
 
 
@@ -661,12 +672,59 @@ class Reading:
         return str(self.manifest.get("created_at", ""))
 
     @property
+    def caller(self) -> str | None:
+        val = self.manifest.get("caller")
+        return str(val) if isinstance(val, str) and val else None
+
+    @property
+    def tags(self) -> dict[str, str]:
+        raw = self.manifest.get("tags")
+        if not isinstance(raw, Mapping):
+            return {}
+        return {str(k): str(v) for k, v in raw.items()}
+
+    @property
+    def operation(self) -> dict[str, str] | None:
+        raw = self.manifest.get("operation")
+        if not isinstance(raw, Mapping):
+            return None
+        caller = raw.get("caller")
+        key = raw.get("key")
+        digest = raw.get("request_digest")
+        if (
+            isinstance(caller, str)
+            and caller
+            and isinstance(key, str)
+            and key
+            and isinstance(digest, str)
+            and digest
+        ):
+            return {
+                "caller": caller,
+                "key": key,
+                "request_digest": digest,
+            }
+        return None
+
+    @property
     def source(self) -> str:
         return str(self.manifest.get("source", ""))
 
     @property
     def source_digest(self) -> str:
         return str(self.manifest.get("source_digest", ""))
+
+    @property
+    def caller(self) -> str | None:
+        val = self.manifest.get("caller")
+        return str(val) if isinstance(val, str) and val else None
+
+    @property
+    def tags(self) -> dict[str, str]:
+        raw = self.manifest.get("tags")
+        if not isinstance(raw, Mapping):
+            return {}
+        return {str(k): str(v) for k, v in raw.items()}
 
     @property
     def source_path(self) -> Path:
@@ -768,6 +826,41 @@ class Take:
     @property
     def created_at(self) -> str:
         return str(self.manifest.get("created_at", ""))
+
+    @property
+    def caller(self) -> str | None:
+        val = self.manifest.get("caller")
+        return str(val) if isinstance(val, str) and val else None
+
+    @property
+    def tags(self) -> dict[str, str]:
+        raw = self.manifest.get("tags")
+        if not isinstance(raw, Mapping):
+            return {}
+        return {str(k): str(v) for k, v in raw.items()}
+
+    @property
+    def operation(self) -> dict[str, str] | None:
+        raw = self.manifest.get("operation")
+        if not isinstance(raw, Mapping):
+            return None
+        caller = raw.get("caller")
+        key = raw.get("key")
+        digest = raw.get("request_digest")
+        if (
+            isinstance(caller, str)
+            and caller
+            and isinstance(key, str)
+            and key
+            and isinstance(digest, str)
+            and digest
+        ):
+            return {
+                "caller": caller,
+                "key": key,
+                "request_digest": digest,
+            }
+        return None
 
     @property
     def state(self) -> str:
@@ -923,6 +1016,8 @@ def create_reading(
     title_text: str,
     source_text: str | None = None,
     created_at: datetime | None = None,
+    caller: str | None = None,
+    tags: Mapping[str, str] | None = None,
     environ: Mapping[str, str] | None = None,
     update_index: bool = True,
 ) -> Reading:
@@ -936,6 +1031,7 @@ def create_reading(
     reading_dir = root / "readings" / reading_id
     reading_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     digest = text_digest(source_text) if source_text is not None else text_digest("")
+    clean_tags = {str(k): str(v) for k, v in sorted((tags or {}).items())}
     manifest: dict[str, Any] = {
         "schema": READING_SCHEMA,
         "id": reading_id,
@@ -945,6 +1041,8 @@ def create_reading(
         "kind": kind,
         "source": source,
         "source_digest": digest,
+        "caller": caller,
+        "tags": clean_tags,
         "scripts": [],
         "takes": [],
     }
@@ -968,6 +1066,9 @@ def create_take(
     cast: dict[str, dict[str, str]] | None = None,
     lexicon: Mapping[str, str] | None = None,
     created_at: datetime | None = None,
+    caller: str | None = None,
+    tags: Mapping[str, str] | None = None,
+    operation: Mapping[str, str] | None = None,
     extra_fields: Mapping[str, Any] | None = None,
     update_index: bool = True,
     update_latest: bool = True,
@@ -981,6 +1082,7 @@ def create_take(
     take_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     lex_words = {str(k): str(v) for k, v in sorted((lexicon or {}).items())}
+    clean_tags = {str(k): str(v) for k, v in sorted((tags or {}).items())}
     manifest: dict[str, Any] = {
         "schema": TAKE_SCHEMA,
         "id": take_id,
@@ -992,6 +1094,8 @@ def create_take(
         "created_at": utc_iso(moment),
         "pid": os.getpid(),
         "phase": "created",
+        "caller": caller,
+        "tags": clean_tags,
         "settings": settings,
         "synthesizer": synthesizer,
         "audio": audio_meta,
@@ -1005,6 +1109,12 @@ def create_take(
         },
         "artifacts": {},
     }
+    if operation is not None:
+        manifest["operation"] = {
+            "caller": str(operation["caller"]),
+            "key": str(operation["key"]),
+            "request_digest": str(operation["request_digest"]),
+        }
     if extra_fields:
         manifest.update(extra_fields)
 
@@ -1029,19 +1139,57 @@ def _index_path(root: Path) -> Path:
     return root / INDEX_FILE
 
 
+_ROOT_LOCK_GUARD = threading.Lock()
+_ROOT_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+_ROOT_LOCK_STATE = threading.local()
+
+
+def _thread_lock_for(root_key: Path) -> threading.Lock:
+    with _ROOT_LOCK_GUARD:
+        lock = _ROOT_THREAD_LOCKS.get(root_key)
+        if lock is None:
+            lock = threading.Lock()
+            _ROOT_THREAD_LOCKS[root_key] = lock
+        return lock
+
+
 @contextlib.contextmanager
-def _root_lock(root: Path):
-    lock_path = root / LOCK_FILE
-    root.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o666)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+def root_lock(root: Path):
+    """Hold an exclusive ``fcntl.flock`` on ``<root>/fari.lock`` (re-entrant per thread)."""
+    root_key = _resolved_spelling(_absolute(root))
+    depths: dict[Path, int] = getattr(_ROOT_LOCK_STATE, "depths", None) or {}
+    _ROOT_LOCK_STATE.depths = depths
+    if depths.get(root_key, 0) > 0:
+        depths[root_key] += 1
         try:
             yield
         finally:
+            depths[root_key] -= 1
+        return
+
+    tlock = _thread_lock_for(root_key)
+    tlock.acquire()
+    fd: int | None = None
+    try:
+        lock_path = root / LOCK_FILE
+        root.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o666)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise LibraryError(f"{lock_path}: expected a regular lock file")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        depths[root_key] = 1
+        try:
+            yield
+        finally:
+            depths[root_key] = 0
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
+        tlock.release()
+
+
+_root_lock = root_lock
 
 
 def _connect_sqlite(db_path: Path, *, wal: bool = True) -> sqlite3.Connection:
@@ -1062,11 +1210,15 @@ def _is_index_valid(conn: sqlite3.Connection) -> bool:
         if len(rows) != 1 or int(rows[0][0]) != INDEX_SCHEMA_VERSION:
             return False
         conn.execute(
-            "SELECT id, title, kind, created_at, source_digest, latest_take_id FROM readings LIMIT 1"
+            "SELECT id, title, kind, created_at, source_digest, latest_take_id, caller, tags_json "
+            "FROM readings LIMIT 1"
         ).fetchall()
         conn.execute(
             "SELECT id, reading_id, script_id, created_at, phase, keep, route, audio_seconds, bytes "
             "FROM takes LIMIT 1"
+        ).fetchall()
+        conn.execute(
+            "SELECT caller, key, request_digest, take_id FROM operations LIMIT 1"
         ).fetchall()
         return True
     except (sqlite3.Error, TypeError, ValueError):
@@ -1100,6 +1252,27 @@ def _scan_manifests(root: Path) -> tuple[list[Reading], list[Take]]:
     return readings_out, takes_out
 
 
+def _encode_tags(tags: Mapping[str, str]) -> str:
+    return json.dumps(
+        {str(k): str(v) for k, v in sorted(tags.items())},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+def _decode_tags(raw: object) -> dict[str, str]:
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(k): str(v) for k, v in parsed.items()}
+
+
 def _reading_row(reading: Reading, takes_for_reading: list[Take]) -> tuple[Any, ...]:
     latest_take_id: str | None = None
     if takes_for_reading:
@@ -1116,6 +1289,8 @@ def _reading_row(reading: Reading, takes_for_reading: list[Take]) -> tuple[Any, 
         reading.created_at,
         reading.source_digest,
         latest_take_id,
+        reading.caller,
+        _encode_tags(reading.tags),
     )
 
 
@@ -1157,8 +1332,8 @@ def reindex(root: Path, *, environ: Mapping[str, str] | None = None) -> dict[str
                     )
                     conn.executemany(
                         "INSERT OR REPLACE INTO readings "
-                        "(id, title, kind, created_at, source_digest, latest_take_id) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        "(id, title, kind, created_at, source_digest, latest_take_id, caller, tags_json) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         [_reading_row(r, takes_by_reading.get(r.id, [])) for r in readings_found],
                     )
                     conn.executemany(
@@ -1167,6 +1342,19 @@ def reindex(root: Path, *, environ: Mapping[str, str] | None = None) -> dict[str
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         [_take_row(t) for t in takes_found],
                     )
+                    ordered_takes = sorted(takes_found, key=lambda t: (t.created_at, t.id))
+                    op_rows = [
+                        (op["caller"], op["key"], op["request_digest"], t.id)
+                        for t in ordered_takes
+                        if (op := t.operation) is not None
+                    ]
+                    if op_rows:
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO operations "
+                            "(caller, key, request_digest, take_id) "
+                            "VALUES (?, ?, ?, ?)",
+                            op_rows,
+                        )
             finally:
                 conn.close()
             for suffix in ("-wal", "-shm"):
@@ -1241,15 +1429,18 @@ def upsert_reading(root: Path, reading: Reading) -> None:
     latest_id = row[5] or (existing[0] if existing is not None else None)
     with conn:
         conn.execute(
-            "INSERT INTO readings (id, title, kind, created_at, source_digest, latest_take_id) "
-            "VALUES (?, ?, ?, ?, ?, ?) "
+            "INSERT INTO readings "
+            "(id, title, kind, created_at, source_digest, latest_take_id, caller, tags_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET "
             "title = excluded.title, "
             "kind = excluded.kind, "
             "created_at = excluded.created_at, "
             "source_digest = excluded.source_digest, "
-            "latest_take_id = COALESCE(excluded.latest_take_id, readings.latest_take_id)",
-            (row[0], row[1], row[2], row[3], row[4], latest_id),
+            "latest_take_id = COALESCE(excluded.latest_take_id, readings.latest_take_id), "
+            "caller = excluded.caller, "
+            "tags_json = excluded.tags_json",
+            (row[0], row[1], row[2], row[3], row[4], latest_id, row[6], row[7]),
         )
 
 
@@ -1258,6 +1449,7 @@ def upsert_take(root: Path, take: Take) -> None:
     conn = _writer(root)
     trow = _take_row(take)
     rrow = _reading_row(take.reading, [take])
+    op = take.operation
     with conn:
         conn.execute(
             "INSERT INTO takes "
@@ -1278,15 +1470,64 @@ def upsert_take(root: Path, take: Take) -> None:
         ).fetchone()
         latest_id = str(newest[0]) if newest is not None else take.id
         conn.execute(
-            "INSERT INTO readings (id, title, kind, created_at, source_digest, latest_take_id) "
-            "VALUES (?, ?, ?, ?, ?, ?) "
+            "INSERT INTO readings "
+            "(id, title, kind, created_at, source_digest, latest_take_id, caller, tags_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET "
             "title = excluded.title, "
             "kind = excluded.kind, "
             "source_digest = excluded.source_digest, "
-            "latest_take_id = excluded.latest_take_id",
-            (rrow[0], rrow[1], rrow[2], rrow[3], rrow[4], latest_id),
+            "latest_take_id = excluded.latest_take_id, "
+            "caller = excluded.caller, "
+            "tags_json = excluded.tags_json",
+            (rrow[0], rrow[1], rrow[2], rrow[3], rrow[4], latest_id, rrow[6], rrow[7]),
         )
+        if op is not None:
+            conn.execute(
+                "INSERT INTO operations (caller, key, request_digest, take_id) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(caller, key) DO UPDATE SET "
+                "request_digest = excluded.request_digest, "
+                "take_id = excluded.take_id",
+                (op["caller"], op["key"], op["request_digest"], take.id),
+            )
+
+
+def find_operation_take(root: Path, caller: str, key: str) -> Take | None:
+    """Return the authoritative bound take for ``(caller, key)``, rebuilding SQLite if needed."""
+    if not os.path.lexists(root / MARKER):
+        return None
+    read_project_manifest(root)
+    for attempt in range(2):
+        conn = open_index(root)
+        try:
+            row = conn.execute(
+                "SELECT o.take_id, t.reading_id "
+                "FROM operations o "
+                "LEFT JOIN takes t ON t.id = o.take_id "
+                "WHERE o.caller = ? AND o.key = ?",
+                (caller, key),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        take_id = str(row["take_id"])
+        reading_id = str(row["reading_id"]) if row["reading_id"] else None
+        if reading_id is not None:
+            take_path = root / "readings" / reading_id / "takes" / take_id
+            if (take_path / "take.json").is_file():
+                try:
+                    take = Take.open_path(take_path, root=root)
+                except (OSError, ValueError, LibraryError):
+                    take = None
+                if take is not None:
+                    op = take.operation
+                    if op is not None and op["caller"] == caller and op["key"] == key:
+                        return take
+        if attempt == 0:
+            reindex(root)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1308,7 +1549,12 @@ def _live_state_for_take(root: Path, reading_id: str, take_id: str | None, phase
     return phase
 
 
-def list_readings(root: Path, *, limit: int | None = None) -> list[dict[str, Any]]:
+def list_readings(
+    root: Path,
+    *,
+    limit: int | None = None,
+    caller: str | None = None,
+) -> list[dict[str, Any]]:
     """List readings in ``root``, newest first, with take counts and latest take status."""
     if not os.path.lexists(root / MARKER):
         return []
@@ -1322,21 +1568,26 @@ def list_readings(root: Path, *, limit: int | None = None) -> list[dict[str, Any
                 r.kind,
                 r.created_at,
                 r.latest_take_id,
+                r.caller,
+                r.tags_json,
                 (SELECT COUNT(*) FROM takes t WHERE t.reading_id = r.id) AS take_count,
                 lt.phase AS latest_phase,
                 lt.audio_seconds AS latest_audio_seconds,
                 lt.route AS latest_route
             FROM readings r
             LEFT JOIN takes lt ON lt.id = r.latest_take_id
-            ORDER BY r.created_at DESC, r.id DESC
         """
-        params: tuple[Any, ...] = ()
+        params: list[Any] = []
+        if caller is not None:
+            sql += " WHERE r.caller = ?"
+            params.append(caller)
+        sql += " ORDER BY r.created_at DESC, r.id DESC"
         if limit is not None:
             if limit < 0:
                 raise ValueError(f"limit must be non-negative, not {limit}")
             sql += " LIMIT ?"
-            params = (limit,)
-        rows = conn.execute(sql, params).fetchall()
+            params.append(limit)
+        rows = conn.execute(sql, tuple(params)).fetchall()
     finally:
         conn.close()
 
@@ -1356,6 +1607,8 @@ def list_readings(root: Path, *, limit: int | None = None) -> list[dict[str, Any
                 "state": state,
                 "audio_seconds": row["latest_audio_seconds"],
                 "route": str(row["latest_route"] or ""),
+                "caller": str(row["caller"]) if row["caller"] else None,
+                "tags": _decode_tags(row["tags_json"]),
                 "path": str(root / "readings" / reading_id),
             }
         )

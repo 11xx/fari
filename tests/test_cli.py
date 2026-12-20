@@ -458,7 +458,7 @@ def test_a_synthesis_failure_is_one_line_naming_it(tmp_path, monkeypatch, capsys
     monkeypatch.setattr(sys, "argv", ["fari", "speak", "hi"])
     with pytest.raises(SystemExit) as ended:
         cli.main()
-    assert ended.value.code == 1
+    assert ended.value.code == 4
     assert capsys.readouterr().err == "fari: synthesis failed: ImportError: import numpy failed\n"
 
 

@@ -1318,7 +1318,7 @@ def test_cli_cache_info_clear_and_doctor(tmp_path, monkeypatch, capsys):
     # 1. `fari cache info --json`
     args_info = parser.parse_args(["cache", "info", "--json"])
     assert args_info.handler(args_info, cfg) == 0
-    info = json.loads(capsys.readouterr().out)
+    info = json.loads(capsys.readouterr().out)["result"]
     assert info["enabled"] is True
     assert info["audio"]["path"] == str(cache.audio_cache_dir())
     assert info["audio"]["entries"] == 1
@@ -1354,7 +1354,7 @@ def test_cli_cache_info_clear_and_doctor(tmp_path, monkeypatch, capsys):
     # 4. `fari cache clear --audio --json` clears only audio.
     args_clear_audio = parser.parse_args(["cache", "clear", "--audio", "--json"])
     assert args_clear_audio.handler(args_clear_audio, cfg) == 0
-    clr_a = json.loads(capsys.readouterr().out)
+    clr_a = json.loads(capsys.readouterr().out)["result"]
     assert clr_a["audio"]["cleared"] is True
     assert clr_a["audio"]["removed_entries"] == 1
     assert clr_a["prep"]["cleared"] is False
@@ -1365,7 +1365,7 @@ def test_cli_cache_info_clear_and_doctor(tmp_path, monkeypatch, capsys):
     cache.put_audio(akey, 24000, b"\x02\x00" * 1200)
     args_clear_prep = parser.parse_args(["cache", "clear", "--prep", "--json"])
     assert args_clear_prep.handler(args_clear_prep, cfg) == 0
-    clr_p = json.loads(capsys.readouterr().out)
+    clr_p = json.loads(capsys.readouterr().out)["result"]
     assert clr_p["audio"]["cleared"] is False
     assert clr_p["prep"]["cleared"] is True
     assert clr_p["prep"]["removed_entries"] == 1
@@ -1379,7 +1379,7 @@ def test_cli_cache_info_clear_and_doctor(tmp_path, monkeypatch, capsys):
     )
     args_clear_both = parser.parse_args(["cache", "clear", "--json"])
     assert args_clear_both.handler(args_clear_both, cfg) == 0
-    clr_both = json.loads(capsys.readouterr().out)
+    clr_both = json.loads(capsys.readouterr().out)["result"]
     assert clr_both["audio"]["cleared"] is True
     assert clr_both["prep"]["cleared"] is True
     assert clr_both["removed_entries"] == 2

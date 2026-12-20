@@ -3961,6 +3961,19 @@ static void test_settings_snapshot_prep_entries_providers_and_cost_step(void) {
     assert(fabs(provs[0].discount - 0.5) < 1e-6 && fabs(provs[0].estimated_seconds - 0.48) < 1e-6);
     assert(strcmp(provs[1].tag, "deepinfra") == 0 && provs[1].has_est_seconds && !provs[1].has_tps);
 
+    /* Enveloped fari.result/1 provider list parsing */
+    const char *env_prov_json =
+        "{\"schema\":\"fari.result/1\",\"ok\":true,\"result\":["
+        "{\"tag\":\"modal/fast\",\"provider_name\":\"Modal\",\"zdr\":true,"
+        "\"prompt_usd_per_mtok\":0.14,\"completion_usd_per_mtok\":0.28,\"discount\":0.5,"
+        "\"estimated_seconds\":0.48,\"throughput_tps\":220.0,\"estimated_cost_usd\":0.000238}]}";
+    size_t epcount = 0U;
+    assert(fari_providers_parse_json(env_prov_json, provs, 4U, &epcount));
+    assert(epcount == 1U && strcmp(provs[0].tag, "modal/fast") == 0);
+    const char *err_prov_json =
+        "{\"schema\":\"fari.result/1\",\"ok\":false,\"error\":{\"code\":\"authentication\",\"message\":\"no key\"}}";
+    assert(!fari_providers_parse_json(err_prov_json, provs, 4U, &epcount));
+
     /* Max cost stepping: 0.01 up to 0.10, then 0.05 */
     assert(fabs(fari_cost_step(0.00, 1) - 0.01) < 1e-6);
     assert(fabs(fari_cost_step(0.09, 1) - 0.10) < 1e-6);

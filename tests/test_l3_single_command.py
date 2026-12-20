@@ -407,7 +407,7 @@ def test_start_is_idempotent_and_warms_synth_when_enabled(tmp_path, isolated_run
 
     r1 = _run_fari(["start", "--json"], env)
     assert r1.returncode == 0, r1.stderr
-    p1 = json.loads(r1.stdout)
+    p1 = json.loads(r1.stdout)["result"]
     assert p1["ok"] is True
     assert p1["resident"]["action"] == "started"
     assert p1["synth"]["enabled"] is True
@@ -425,7 +425,7 @@ def test_start_is_idempotent_and_warms_synth_when_enabled(tmp_path, isolated_run
     # Second `fari start` is idempotent: exits 0 and spawns neither a second overlay nor a second synth.
     r2 = _run_fari(["start", "--json"], env)
     assert r2.returncode == 0, r2.stderr
-    p2 = json.loads(r2.stdout)
+    p2 = json.loads(r2.stdout)["result"]
     assert p2["ok"] is True
     assert p2["resident"]["action"] == "already_running"
     assert p2["synth"]["action"] == "already_running"
@@ -446,7 +446,7 @@ def test_start_synth_only_leaves_overlay_alone(tmp_path, isolated_runtime):
 
     result = _run_fari(["start", "--synth-only", "--json"], env)
     assert result.returncode == 0, result.stderr
-    payload = json.loads(result.stdout)
+    payload = json.loads(result.stdout)["result"]
     assert payload["resident"]["action"] == "skipped"
     assert payload["synth"]["action"] == "started"
     assert _read_jsonl(argv_log) == []
@@ -489,7 +489,7 @@ def test_stop_refuses_when_playing_or_job_running_unless_forced(tmp_path, isolat
     # With `--force`, `fari stop` stops both resident and synth.
     r_force = _run_fari(["stop", "--force", "--json"], env)
     assert r_force.returncode == 0, r_force.stderr
-    p_force = json.loads(r_force.stdout)
+    p_force = json.loads(r_force.stdout)["result"]
     assert p_force["resident"]["stopped"] is True
     assert p_force["synth"]["stopped"] is True
     assert not ui_sock.exists()
@@ -520,7 +520,7 @@ def test_status_json_and_human_shape(tmp_path, isolated_runtime):
     # Stopped state
     r_off = _run_fari(["status", "--json"], env)
     assert r_off.returncode == 0, r_off.stderr
-    off = json.loads(r_off.stdout)
+    off = json.loads(r_off.stdout)["result"]
     assert set(off.keys()) == {"resident", "synth"}
     assert set(off["resident"].keys()) == {"running", "socket", "mode", "job_state"}
     assert off["resident"]["running"] is False
@@ -533,7 +533,7 @@ def test_status_json_and_human_shape(tmp_path, isolated_runtime):
     assert _run_fari(["start"], env).returncode == 0
     r_on = _run_fari(["status", "--json"], env)
     assert r_on.returncode == 0, r_on.stderr
-    on = json.loads(r_on.stdout)
+    on = json.loads(r_on.stdout)["result"]
     assert on["resident"]["running"] is True
     assert on["resident"]["mode"] == "compose"
     assert on["resident"]["job_state"] == "idle"
