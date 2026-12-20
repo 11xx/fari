@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 import stat
 import tempfile
+import threading
 import tomllib
 from collections.abc import Callable, Mapping
 from copy import deepcopy
@@ -160,8 +161,13 @@ def lexicon_digest(words: Mapping[str, str]) -> str:
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
-    """Atomically write JSON to ``path`` via sibling temp file, fsync, and replace."""
+def write_json_atomic(path: Path, payload: Mapping[str, Any], *, durable: bool = False) -> None:
+    """Atomically write JSON to ``path`` via a sibling temp file and replace.
+
+    Readers always see a whole document. ``durable`` also fsyncs the data before
+    the replace; manifests rewritten many times per reading skip it, because the
+    cost lands before first audio and a take is rewritten again at completion.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     data = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     tmp_path: Path | None = None
@@ -176,7 +182,8 @@ def write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
             tmp_path = Path(handle.name)
             handle.write(data)
             handle.flush()
-            os.fsync(handle.fileno())
+            if durable:
+                os.fsync(handle.fileno())
         os.replace(tmp_path, path)
         tmp_path = None
     finally:
@@ -431,7 +438,7 @@ def init_root(
                 "project_id": ids.new_id("project", at=moment if clock is not None else None),
                 "created_at": utc_iso(moment),
             }
-            write_json_atomic(root / MARKER, manifest)
+            write_json_atomic(root / MARKER, manifest, durable=True)
             return manifest, True
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -832,7 +839,8 @@ class Take:
 
     def artifact(self, name: str, relpath: str) -> Path:
         self.manifest.setdefault("artifacts", {})[name] = relpath
-        self.write_manifest()
+        # The index holds no artifact columns, so only the manifest changes.
+        self.write_manifest(update_index=False)
         return (self.path / relpath).resolve()
 
     def phase(self, phase: str, **fields: Any) -> None:
@@ -1042,6 +1050,9 @@ def _connect_sqlite(db_path: Path, *, wal: bool = True) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout = 5000")
     if wal:
         conn.execute("PRAGMA journal_mode = WAL")
+        # In WAL mode NORMAL never corrupts the database; a power loss can drop
+        # only the latest commits, which a rebuild from the manifests restores.
+        conn.execute("PRAGMA synchronous = NORMAL")
     return conn
 
 
@@ -1191,69 +1202,91 @@ def open_index(root: Path) -> sqlite3.Connection:
     return _connect_sqlite(db_path, wal=True)
 
 
+_WRITERS = threading.local()
+
+
+def _writer(root: Path) -> sqlite3.Connection:
+    """A validated index connection kept open per thread for manifest upserts.
+
+    Closing the last connection checkpoints the WAL with an fsync, so a reading
+    that rewrites its manifests several times before first audio reuses one
+    connection. A rebuilt index file (new inode) gets a fresh connection.
+    """
+    db_path = _index_path(root)
+    cache: dict[Path, tuple[int, sqlite3.Connection]] = getattr(_WRITERS, "conns", None) or {}
+    _WRITERS.conns = cache
+    cached = cache.get(db_path)
+    try:
+        inode = db_path.stat().st_ino
+    except OSError:
+        inode = -1
+    if cached is not None and cached[0] == inode and inode != -1:
+        return cached[1]
+    if cached is not None:
+        cached[1].close()
+        cache.pop(db_path, None)
+    conn = open_index(root)
+    cache[db_path] = (db_path.stat().st_ino, conn)
+    return conn
+
+
 def upsert_reading(root: Path, reading: Reading) -> None:
     """Upsert one reading row in ``library.sqlite3``."""
-    conn = open_index(root)
-    try:
-        row = _reading_row(reading, [])
-        existing = conn.execute(
-            "SELECT latest_take_id FROM readings WHERE id = ?",
-            (reading.id,),
-        ).fetchone()
-        latest_id = row[5] or (existing[0] if existing is not None else None)
-        with conn:
-            conn.execute(
-                "INSERT INTO readings (id, title, kind, created_at, source_digest, latest_take_id) "
-                "VALUES (?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET "
-                "title = excluded.title, "
-                "kind = excluded.kind, "
-                "created_at = excluded.created_at, "
-                "source_digest = excluded.source_digest, "
-                "latest_take_id = COALESCE(excluded.latest_take_id, readings.latest_take_id)",
-                (row[0], row[1], row[2], row[3], row[4], latest_id),
-            )
-    finally:
-        conn.close()
+    conn = _writer(root)
+    row = _reading_row(reading, [])
+    existing = conn.execute(
+        "SELECT latest_take_id FROM readings WHERE id = ?",
+        (reading.id,),
+    ).fetchone()
+    latest_id = row[5] or (existing[0] if existing is not None else None)
+    with conn:
+        conn.execute(
+            "INSERT INTO readings (id, title, kind, created_at, source_digest, latest_take_id) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET "
+            "title = excluded.title, "
+            "kind = excluded.kind, "
+            "created_at = excluded.created_at, "
+            "source_digest = excluded.source_digest, "
+            "latest_take_id = COALESCE(excluded.latest_take_id, readings.latest_take_id)",
+            (row[0], row[1], row[2], row[3], row[4], latest_id),
+        )
 
 
 def upsert_take(root: Path, take: Take) -> None:
     """Upsert one take row and refresh its reading's ``latest_take_id``."""
-    conn = open_index(root)
-    try:
-        trow = _take_row(take)
-        rrow = _reading_row(take.reading, [take])
-        with conn:
-            conn.execute(
-                "INSERT INTO takes "
-                "(id, reading_id, script_id, created_at, phase, keep, route, audio_seconds, bytes) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET "
-                "script_id = excluded.script_id, "
-                "phase = excluded.phase, "
-                "keep = excluded.keep, "
-                "route = excluded.route, "
-                "audio_seconds = excluded.audio_seconds, "
-                "bytes = excluded.bytes",
-                trow,
-            )
-            newest = conn.execute(
-                "SELECT id FROM takes WHERE reading_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
-                (take.reading_id,),
-            ).fetchone()
-            latest_id = str(newest[0]) if newest is not None else take.id
-            conn.execute(
-                "INSERT INTO readings (id, title, kind, created_at, source_digest, latest_take_id) "
-                "VALUES (?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET "
-                "title = excluded.title, "
-                "kind = excluded.kind, "
-                "source_digest = excluded.source_digest, "
-                "latest_take_id = excluded.latest_take_id",
-                (rrow[0], rrow[1], rrow[2], rrow[3], rrow[4], latest_id),
-            )
-    finally:
-        conn.close()
+    conn = _writer(root)
+    trow = _take_row(take)
+    rrow = _reading_row(take.reading, [take])
+    with conn:
+        conn.execute(
+            "INSERT INTO takes "
+            "(id, reading_id, script_id, created_at, phase, keep, route, audio_seconds, bytes) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET "
+            "script_id = excluded.script_id, "
+            "phase = excluded.phase, "
+            "keep = excluded.keep, "
+            "route = excluded.route, "
+            "audio_seconds = excluded.audio_seconds, "
+            "bytes = excluded.bytes",
+            trow,
+        )
+        newest = conn.execute(
+            "SELECT id FROM takes WHERE reading_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+            (take.reading_id,),
+        ).fetchone()
+        latest_id = str(newest[0]) if newest is not None else take.id
+        conn.execute(
+            "INSERT INTO readings (id, title, kind, created_at, source_digest, latest_take_id) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET "
+            "title = excluded.title, "
+            "kind = excluded.kind, "
+            "source_digest = excluded.source_digest, "
+            "latest_take_id = excluded.latest_take_id",
+            (rrow[0], rrow[1], rrow[2], rrow[3], rrow[4], latest_id),
+        )
 
 
 # ---------------------------------------------------------------------------
