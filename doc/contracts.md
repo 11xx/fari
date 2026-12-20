@@ -11,19 +11,29 @@ JSON Schema reference documents live under `src/fari/schemas/`:
 
 ## Compatibility
 
-Within a `/1` schema, only additive changes are allowed:
+The contract is versioned, not held back. Breaking changes are allowed when
+they improve fari; each one is marked by a version bump instead of a
+transition period.
+
+Additive changes keep the current version:
 
 - new optional request fields with defaults that preserve existing behavior;
 - new result keys;
 - new error `scope` values or optional error fields;
-- new error codes, only when each maps to an existing exit status.
+- new error codes that map to an existing exit status.
 
 Consumers must ignore unknown keys.
 
-Any removal, rename, type change, change in meaning, new required request
-field, change to an existing error code's exit status, or removal of a
-`fari.api` name listed in this document requires a new schema version (`/2`),
-with `/1` still accepted for requests until a documented removal.
+A removal, rename, type change, change in meaning, new required request field,
+change to an existing error code's exit status, or removal of a `fari.api`
+name listed in this document bumps the affected schema to the next version
+(`/2`) and raises `fari.api.API_VERSION`. The previous version is dropped in
+the same change unless that change documents a reason to keep accepting it.
+The change that bumps a version states what a caller must change.
+
+The freeze guard test pins the current version's surface, so a breaking edit
+fails until the guard, the schema identifiers and `API_VERSION` are updated
+together.
 
 ## Scope
 

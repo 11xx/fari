@@ -819,7 +819,8 @@ def test_schema_files_match_python_validator_and_errors():
 
 
 # ---------------------------------------------------------------------------
-# 7. Version 1 freeze guard (permits additive growth, rejects breaking edits)
+# 7. Version 1 freeze guard (permits additive growth; a breaking edit updates
+#    this guard, the schema identifiers and API_VERSION together)
 # ---------------------------------------------------------------------------
 
 
