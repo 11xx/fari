@@ -514,6 +514,9 @@ def _safe_record_telemetry(
     error_message: str | None = None,
     prep_entry: str = "",
     prep_fallback_used: bool = False,
+    speech_max_in_flight: int | None = None,
+    speech_peak_in_flight: int | None = None,
+    speech_rate_limit_shrinks: int | None = None,
     extra_secrets: tuple[str, ...] = (),
 ) -> None:
     try:
@@ -530,6 +533,9 @@ def _safe_record_telemetry(
                 error_message=error_message,
                 prep_entry=prep_entry,
                 prep_fallback_used=prep_fallback_used,
+                speech_max_in_flight=speech_max_in_flight,
+                speech_peak_in_flight=speech_peak_in_flight,
+                speech_rate_limit_shrinks=speech_rate_limit_shrinks,
             ),
             extra_secrets=extra_secrets,
         )
@@ -1216,6 +1222,11 @@ def _speak(
     style_text = str(speech_config.get("style", ""))
     outcome = "complete"
     telemetry_error: BaseException | None = None
+    configured_max_in_flight = max(1, min(4, int(speech_config.get("max_in_flight", 3))))
+    use_render_window = not active.spec.is_local and not is_streaming
+    speech_max_in_flight = configured_max_in_flight if use_render_window else 1
+    peak_in_flight = 0
+    rate_limit_shrinks = 0
     prep_emitted = False
     synth_emitted = False
     first_audio_emitted = False
@@ -1451,7 +1462,6 @@ def _speak(
                 stack.callback(sink.close)
 
             horizon_seconds = float(speech_config.get("horizon_seconds", 90.0))
-            configured_max_in_flight = max(1, min(4, int(speech_config.get("max_in_flight", 3))))
 
             def _wait_synthesis_horizon() -> None:
                 if (
@@ -1472,10 +1482,6 @@ def _speak(
                     time.sleep(0.1)
 
             prepared_iter = iter(prepared_stream)
-            use_render_window = not active.spec.is_local and not is_streaming
-            speech_max_in_flight = configured_max_in_flight if use_render_window else 1
-            peak_in_flight = 0
-            rate_limit_shrinks = 0
             render_pool = (
                 ThreadPoolExecutor(
                     max_workers=configured_max_in_flight,
@@ -2388,6 +2394,9 @@ def _speak(
                 error_message=t_msg,
                 prep_entry=err_prep_entry,
                 prep_fallback_used=err_prep_fb,
+                speech_max_in_flight=speech_max_in_flight,
+                speech_peak_in_flight=peak_in_flight,
+                speech_rate_limit_shrinks=rate_limit_shrinks,
                 extra_secrets=tuple(extra_secrets),
             )
             try:
@@ -2459,6 +2468,9 @@ def _speak(
         stage_timings=timings.report(),
         prep_entry=run_prep_entry,
         prep_fallback_used=run_prep_fallback_used,
+        speech_max_in_flight=speech_max_in_flight,
+        speech_peak_in_flight=peak_in_flight,
+        speech_rate_limit_shrinks=rate_limit_shrinks,
         extra_secrets=tuple(extra_secrets),
     )
     return result

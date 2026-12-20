@@ -99,6 +99,9 @@ class TelemetryEvent:
     error_message: str | None = None
     prep_entry: str = ""
     prep_fallback_used: bool = False
+    speech_max_in_flight: int | None = None
+    speech_peak_in_flight: int | None = None
+    speech_rate_limit_shrinks: int | None = None
     event: str | None = None
     details: dict[str, Any] | None = None
     timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
@@ -123,6 +126,12 @@ class TelemetryEvent:
             "error_class": self.error_class,
             "exit_code": int(self.exit_code),
         }
+        if self.speech_max_in_flight is not None:
+            record["speech_max_in_flight"] = int(self.speech_max_in_flight)
+        if self.speech_peak_in_flight is not None:
+            record["speech_peak_in_flight"] = int(self.speech_peak_in_flight)
+        if self.speech_rate_limit_shrinks is not None:
+            record["speech_rate_limit_shrinks"] = int(self.speech_rate_limit_shrinks)
         if self.event:
             record["event"] = str(self.event)
         if self.details:

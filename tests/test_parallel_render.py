@@ -18,6 +18,7 @@ from fari import (
     pipeline,
     policy,
     status as status_mod,
+    telemetry,
     usage,
 )
 from fari.adapters.contract import CancelToken
@@ -737,3 +738,44 @@ def test_mid_window_availability_failure_cancels_remaining_and_reissues_on_fallb
     while 3 not in primary_ad.cancelled_chunks and time.monotonic() < deadline:
         time.sleep(0.01)
     assert 3 in primary_ad.cancelled_chunks
+
+
+def test_telemetry_records_max_in_flight_peak_and_rate_limit_shrinks(monkeypatch):
+    spec = _make_cloud_spec(chunk_chars=45, first_chunk_chars=45)
+    routes = {spec.route: spec, "local:kokoro": _local_spec()}
+    text = _chunks_text(6)
+
+    # 1. Parallel run with one 429 shrink.
+    ad = ControllableCloudAdapter(
+        spec,
+        delays={i: 0.03 for i in range(1, 7)},
+        fail_attempts={(2, 1): RateLimitError("HTTP 429 rate limited", retry_after=0.01)},
+        duration_seconds=1.5,
+    )
+    monkeypatch.setattr(adapters, "resolve", lambda *a, **k: ad)
+
+    cfg = api.default_config()
+    cfg["speech"]["route"] = spec.route
+    cfg["speech"]["play"] = False
+    cfg["speech"]["max_in_flight"] = 3
+
+    pipeline.speak(text, cfg, today=date(2026, 12, 18), route_catalog=routes)
+    run_events = [e for e in telemetry.read_events() if e.get("event") is None]
+    last = run_events[-1]
+    assert last["speech_max_in_flight"] == 3
+    assert last["speech_peak_in_flight"] == 3
+    assert last["speech_rate_limit_shrinks"] == 1
+
+    # 2. Local fixture route stays sequential (speech_max_in_flight == 1, shrinks == 0).
+    cfg_local = api.default_config()
+    cfg_local["speech"]["route"] = "fixture:silence"
+    cfg_local["speech"]["play"] = False
+    cfg_local["speech"]["max_in_flight"] = 4
+    monkeypatch.undo()
+    pipeline.speak("Local telemetry check.", cfg_local)
+    run_events2 = [e for e in telemetry.read_events() if e.get("event") is None]
+    last2 = run_events2[-1]
+    assert last2["speech_max_in_flight"] == 1
+    assert last2["speech_peak_in_flight"] == 1
+    assert last2["speech_rate_limit_shrinks"] == 0
+
