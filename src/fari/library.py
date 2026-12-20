@@ -12,15 +12,16 @@ import sqlite3
 import stat
 import tempfile
 import threading
+import time
 import tomllib
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import ids
+from . import ids, telemetry
 
 PROJECT_SCHEMA = "fari.project/1"
 READING_SCHEMA = "fari.reading/1"
@@ -1973,3 +1974,227 @@ def list_region_readings(root: Path) -> list[Reading]:
         except (OSError, ValueError, LibraryError):
             continue
     return found
+
+
+PRUNE_STAMP_FILE = "prune-audio.stamp"
+PRUNE_MIN_INTERVAL_SECONDS = 3600.0
+
+
+def is_default_root(path: Path, *, environ: Mapping[str, str] | None = None) -> bool:
+    """Return True when ``path`` resolves to the default library root."""
+    return _same_path(path, default_root(environ))
+
+
+def prune_stamp_path(environ: Mapping[str, str] | None = None) -> Path:
+    """Return ``$XDG_STATE_HOME/fari/prune-audio.stamp``."""
+    env = os.environ if environ is None else environ
+    raw = (env.get("XDG_STATE_HOME") or "").strip()
+    base = Path(raw).expanduser() if raw else (Path.home() / ".local" / "state")
+    return Path(os.path.abspath(str(base / "fari" / PRUNE_STAMP_FILE)))
+
+
+def _parse_utc_iso(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _take_audio_files(take: Take) -> list[Path]:
+    found: dict[str, Path] = {}
+    take_resolved = take.path.resolve()
+    artifacts = take.manifest.get("artifacts")
+    if isinstance(artifacts, dict):
+        rel_audio = artifacts.get("audio")
+        if isinstance(rel_audio, str) and rel_audio.strip():
+            cand = take.path / rel_audio
+            if _is_regular(cand):
+                try:
+                    cand.resolve().relative_to(take_resolved)
+                except ValueError:
+                    pass
+                else:
+                    found[cand.name] = cand
+    try:
+        for child in take.path.iterdir():
+            if child.name.startswith("audio.") and _is_regular(child):
+                found[child.name] = child
+    except OSError:
+        pass
+    return [found[name] for name in sorted(found)]
+
+
+def prune_audio(
+    resolved: ResolvedRoot,
+    *,
+    days: int,
+    dry_run: bool = False,
+    now: datetime | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Remove ``audio.*`` from default-library takes older than ``days``.
+
+    Refuses whenever ``resolved`` is not the default library root. Each pruned
+    take keeps its text, script, source, and any operation receipt; its
+    manifest transitions to ``keep: "text"`` with ``artifacts.audio`` removed
+    and ``pruned_at`` recorded, and the SQLite index is updated.
+    """
+    if not is_default_root(resolved.path, environ=environ):
+        raise LibraryError(
+            f"refusing to prune non-default library root {resolved.path} ({resolved.source}); "
+            "pruning only applies to the default library"
+        )
+    if isinstance(days, bool) or not isinstance(days, int) or days < 1:
+        raise ValueError(f"prune days must be >= 1, not {days!r}")
+
+    root = resolved.path
+    moment = datetime.now(UTC) if now is None else now.astimezone(UTC)
+    if not os.path.lexists(root / MARKER):
+        return {
+            "root": str(root),
+            "days": int(days),
+            "dry_run": bool(dry_run),
+            "pruned_takes": 0,
+            "reclaimed_bytes": 0,
+            "takes": [],
+        }
+
+    read_project_manifest(root)
+    cutoff = moment - timedelta(days=int(days))
+    _, takes = _scan_manifests(root)
+    pruned: list[dict[str, Any]] = []
+    total_reclaimed = 0
+
+    for take in takes:
+        if take.state in LIVE_PHASES:
+            continue
+        created_dt = _parse_utc_iso(take.created_at)
+        if created_dt is None:
+            try:
+                created_dt = datetime.fromtimestamp((take.path / "take.json").stat().st_mtime, tz=UTC)
+            except OSError:
+                continue
+        if created_dt >= cutoff:
+            continue
+
+        audio_files = _take_audio_files(take)
+        if not audio_files:
+            continue
+
+        take_bytes = 0
+        removed_names: list[str] = []
+        for audio_file in audio_files:
+            try:
+                size = audio_file.stat().st_size
+            except OSError:
+                continue
+            if not dry_run:
+                try:
+                    audio_file.unlink()
+                except FileNotFoundError:
+                    continue
+            take_bytes += size
+            removed_names.append(audio_file.name)
+
+        if not removed_names:
+            continue
+
+        if not dry_run:
+            take.manifest["keep"] = "text"
+            artifacts = take.manifest.get("artifacts")
+            if isinstance(artifacts, dict):
+                artifacts.pop("audio", None)
+            take.manifest["pruned_at"] = utc_iso(moment)
+            take.write_manifest(update_index=True)
+
+        total_reclaimed += take_bytes
+        pruned.append(
+            {
+                "take_id": take.id,
+                "reading_id": take.reading_id,
+                "reclaimed_bytes": take_bytes,
+                "removed_files": removed_names,
+            }
+        )
+
+    return {
+        "root": str(root),
+        "days": int(days),
+        "dry_run": bool(dry_run),
+        "pruned_takes": len(pruned),
+        "reclaimed_bytes": total_reclaimed,
+        "takes": pruned,
+    }
+
+
+def maybe_prune_default_library(
+    *,
+    days: int,
+    min_interval_seconds: float = PRUNE_MIN_INTERVAL_SECONDS,
+    keep_logs: bool = True,
+    surface: str = "cli",
+    route: str = "unknown",
+    run_id: str | None = None,
+    now: datetime | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Prune the default library at most once per ``min_interval_seconds``, logging to telemetry."""
+    if isinstance(days, bool) or not isinstance(days, int) or days < 1:
+        return None
+    stamp = prune_stamp_path(environ)
+    stamp.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = stamp.with_name(f".{stamp.name}.lock")
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        try:
+            moment = datetime.now(UTC) if now is None else now.astimezone(UTC)
+            now_ts = moment.timestamp() if now is not None else time.time()
+            try:
+                st = stamp.stat()
+            except FileNotFoundError:
+                st = None
+            if st is not None and (now_ts - st.st_mtime) < float(min_interval_seconds):
+                return None
+
+            tmp_stamp = stamp.with_name(f".{stamp.name}.{os.getpid()}.tmp")
+            try:
+                tmp_stamp.write_text(utc_iso(moment) + "\n", encoding="utf-8")
+                if now is not None:
+                    os.utime(tmp_stamp, (now_ts, now_ts))
+                os.replace(tmp_stamp, stamp)
+            except BaseException:
+                tmp_stamp.unlink(missing_ok=True)
+                raise
+
+            resolved = ResolvedRoot(default_root(environ), "default")
+            report = prune_audio(resolved, days=days, dry_run=False, now=moment, environ=environ)
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
+
+    if keep_logs:
+        try:
+            telemetry.record_library_prune(
+                days=days,
+                pruned_takes=int(report["pruned_takes"]),
+                reclaimed_bytes=int(report["reclaimed_bytes"]),
+                surface=surface,
+                route=route,
+                run_id=run_id,
+            )
+        except OSError:
+            pass
+    return report

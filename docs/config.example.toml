@@ -161,6 +161,11 @@
 # loss, about 10 MB an hour.
 # opus_bitrate = 24
 
+# Drop audio files from default-library takes older than N days (0 disables;
+# valid range 0 to 365). Text, scripts, and source stay; project roots are
+# never pruned.
+# prune_audio_days = 0
+
 # ---------------------------------------------------------------------------
 # [logs] Content-free usage and telemetry logs
 # ---------------------------------------------------------------------------

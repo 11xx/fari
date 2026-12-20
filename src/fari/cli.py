@@ -388,7 +388,94 @@ def library_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]])
         print(f"takes: {info['takes']}")
         print(f"bytes: {info['bytes']}")
         return 0
+    if action == "prune":
+        raw_days = getattr(args, "days", None)
+        if raw_days is not None:
+            days = int(raw_days)
+        else:
+            days = int(
+                configured.get("library", config.DEFAULTS["library"]).get(
+                    "prune_audio_days",
+                    config.DEFAULTS["library"]["prune_audio_days"],
+                )
+            )
+        if days <= 0:
+            raise ValueError(
+                "prune days must be >= 1; pass --days N or set library.prune_audio_days"
+            )
+        report = library.prune_audio(
+            resolved,
+            days=days,
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+        if args.json:
+            cli_output.emit_success(report)
+            return 0
+        verb = "would prune" if report["dry_run"] else "pruned"
+        print(
+            f"{verb} {report['pruned_takes']} takes, "
+            f"{report['reclaimed_bytes']} bytes from {report['root']} (older than {report['days']} days)"
+        )
+        return 0
     raise ValueError(f"unknown library action: {action}")
+
+
+def storage_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Report library and cache storage usage alongside retention settings."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    lib_info = library.library_info(resolved)
+    cinfo = cache.cache_info(configured.get("cache", config.DEFAULTS["cache"]))
+    lib_cfg = configured.get("library", config.DEFAULTS["library"])
+    logs_cfg = configured.get("logs", config.DEFAULTS["logs"])
+    lib_bytes = int(lib_info["bytes"])
+    audio_bytes = int(cinfo["audio"]["bytes"])
+    prep_bytes = int(cinfo["prep"]["bytes"])
+    report: dict[str, Any] = {
+        "root": str(lib_info["root"]),
+        "root_source": str(lib_info["source"]),
+        "library": {
+            "bytes": lib_bytes,
+            "readings": int(lib_info["readings"]),
+            "takes": int(lib_info["takes"]),
+        },
+        "audio_cache": {
+            "bytes": audio_bytes,
+            "entries": int(cinfo["audio"]["entries"]),
+            "max_bytes": int(cinfo["audio"]["max_bytes"]),
+        },
+        "prep_cache": {
+            "bytes": prep_bytes,
+            "entries": int(cinfo["prep"]["entries"]),
+            "max_bytes": int(cinfo["prep"]["max_bytes"]),
+        },
+        "total_bytes": lib_bytes + audio_bytes + prep_bytes,
+        "keep": str(lib_cfg.get("keep", config.DEFAULTS["library"]["keep"])),
+        "logs_keep": bool(logs_cfg.get("keep", config.DEFAULTS["logs"]["keep"])),
+        "prune_audio_days": int(
+            lib_cfg.get("prune_audio_days", config.DEFAULTS["library"]["prune_audio_days"])
+        ),
+    }
+    if args.json:
+        cli_output.emit_success(report)
+        return 0
+    print(f"root: {report['root']} ({report['root_source']})")
+    print(
+        f"library: {report['library']['bytes']} bytes "
+        f"({report['library']['readings']} readings, {report['library']['takes']} takes)"
+    )
+    print(
+        f"audio cache: {report['audio_cache']['bytes']} bytes "
+        f"({report['audio_cache']['entries']} entries, cap {report['audio_cache']['max_bytes']} bytes)"
+    )
+    print(
+        f"prep cache: {report['prep_cache']['bytes']} bytes "
+        f"({report['prep_cache']['entries']} entries, cap {report['prep_cache']['max_bytes']} bytes)"
+    )
+    print(f"total: {report['total_bytes']} bytes")
+    print(f"keep: {report['keep']}")
+    print(f"logs_keep: {str(report['logs_keep']).lower()}")
+    print(f"prune_audio_days: {report['prune_audio_days']}")
+    return 0
 
 
 def cache_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
@@ -2379,6 +2466,41 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     lib_reindex.add_argument("--json", action="store_true", help="emit reindex counts as JSON")
     lib_reindex.set_defaults(handler=library_cmd, **_speech_defaults())
 
+    lib_prune = lib_sub.add_parser(
+        "prune",
+        help="drop audio files from default-library takes older than N days",
+        description=(
+            "Remove audio files from takes in the default library older than N days, "
+            "keeping text, scripts, source, and operation receipts. Project roots are never pruned."
+        ),
+        formatter_class=Help,
+    )
+    lib_prune.add_argument(
+        "--days",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "age threshold in days "
+            f"[library.prune_audio_days: {settings['library']['prune_audio_days']}]"
+        ),
+    )
+    lib_prune.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="report takes that would be pruned without removing audio",
+    )
+    lib_prune.add_argument("--json", action="store_true", help="emit prune summary as JSON")
+    lib_prune.set_defaults(handler=library_cmd, **_speech_defaults())
+
+    storage_parser = subcommands.add_parser(
+        "storage",
+        help="report library and cache space usage alongside retention settings",
+        formatter_class=Help,
+    )
+    storage_parser.add_argument("--json", action="store_true", help="emit storage summary as JSON")
+    storage_parser.set_defaults(handler=storage_cmd, **_speech_defaults())
+
     again = subcommands.add_parser(
         "replay",
         help="play a retained take again, without synthesizing",
@@ -3038,6 +3160,7 @@ def main() -> None:
                 "library",
                 "readings",
                 "cache",
+                "storage",
                 "export",
             }
             and not (

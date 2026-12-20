@@ -45,7 +45,8 @@ typedef enum fari_settings_tab {
     FARI_SETTINGS_TAB_PREP = 1,
     FARI_SETTINGS_TAB_SPEECH = 2,
     FARI_SETTINGS_TAB_PRIVACY = 3,
-    FARI_SETTINGS_TAB_COUNT = 4,
+    FARI_SETTINGS_TAB_STORAGE = 4,
+    FARI_SETTINGS_TAB_COUNT = 5,
 } fari_settings_tab;
 
 typedef enum fari_settings_sub {
@@ -70,7 +71,10 @@ typedef enum fari_setting_key_id {
     FARI_SETKEY_ROUTING_ZDR = 9,
     FARI_SETKEY_ROUTING_TRAINING = 10,
     FARI_SETKEY_ROUTING_MAX_COST = 11,
-    FARI_SETKEY_COUNT = 12,
+    FARI_SETKEY_LIBRARY_KEEP = 12,
+    FARI_SETKEY_LOGS_KEEP = 13,
+    FARI_SETKEY_LIBRARY_PRUNE_AUDIO_DAYS = 14,
+    FARI_SETKEY_COUNT = 15,
 } fari_setting_key_id;
 
 typedef enum fari_job_state {
@@ -206,6 +210,13 @@ typedef enum fari_hit_kind {
     FARI_HIT_SETTINGS_TRAINING,
     FARI_HIT_SETTINGS_COST_DEC,
     FARI_HIT_SETTINGS_COST_INC,
+    FARI_HIT_SETTINGS_KEEP,
+    FARI_HIT_SETTINGS_LOGS_KEEP,
+    FARI_HIT_SETTINGS_CLEAR_AUDIO,
+    FARI_HIT_SETTINGS_CLEAR_PREP,
+    FARI_HIT_SETTINGS_PRUNE_TOGGLE,
+    FARI_HIT_SETTINGS_PRUNE_DEC,
+    FARI_HIT_SETTINGS_PRUNE_INC,
     /* Shared */
     FARI_HIT_BTN_CLOSE,
 } fari_hit_kind;
@@ -531,6 +542,76 @@ typedef struct fari_settings_privacy_layout {
     fari_rect kbd_hint;
 } fari_settings_privacy_layout;
 
+typedef enum fari_clear_target {
+    FARI_CLEAR_NONE = 0,
+    FARI_CLEAR_AUDIO = 1,
+    FARI_CLEAR_PREP = 2,
+} fari_clear_target;
+
+typedef enum fari_clear_action {
+    FARI_CLEAR_ACT_NONE = 0,
+    FARI_CLEAR_ACT_ARMED = 1,
+    FARI_CLEAR_ACT_CONFIRM = 2,
+} fari_clear_action;
+
+enum {
+    FARI_CLEAR_ARM_TIMEOUT_MS = 4000,
+    FARI_PRUNE_DAYS_MIN = 1,
+    FARI_PRUNE_DAYS_MAX = 365,
+    FARI_PRUNE_DAYS_DEFAULT = 30,
+};
+
+typedef struct fari_clear_arm_state {
+    fari_clear_target armed;
+    uint64_t armed_at_ms;
+} fari_clear_arm_state;
+
+typedef struct fari_storage_info {
+    bool valid;
+    char root[256];
+    char root_source[32];
+    uint64_t library_bytes;
+    uint64_t library_readings;
+    uint64_t library_takes;
+    uint64_t audio_cache_bytes;
+    uint64_t audio_cache_entries;
+    uint64_t audio_cache_max_bytes;
+    uint64_t prep_cache_bytes;
+    uint64_t prep_cache_entries;
+    uint64_t prep_cache_max_bytes;
+    uint64_t total_bytes;
+    char keep[16];
+    bool logs_keep;
+    int32_t prune_audio_days;
+} fari_storage_info;
+
+typedef struct fari_settings_storage_layout {
+    fari_rect keep_card;
+    fari_rect keep_group;
+    fari_rect keep_reset;
+    fari_rect keep_segs[3];
+    fari_rect keep_hint;
+    fari_rect logs_row;
+    fari_rect logs_reset;
+    fari_rect space_group;
+    fari_rect space_card;
+    fari_rect bar_track;
+    fari_rect row_lib;
+    fari_rect row_audio;
+    fari_rect row_prep;
+    fari_rect btn_clear_audio;
+    fari_rect btn_clear_prep;
+    fari_rect space_error;
+    fari_rect prune_row;
+    fari_rect prune_toggle;
+    fari_rect prune_dec;
+    fari_rect prune_val;
+    fari_rect prune_inc;
+    fari_rect prune_reset;
+    fari_rect kbd_hint;
+    float content_h;
+} fari_settings_storage_layout;
+
 struct fari_route_catalog;
 
 /* Everything hit testing needs about the visible overlay. */
@@ -560,6 +641,7 @@ typedef struct fari_hit_ctx {
     size_t settings_prov_count;
     int32_t settings_cast_family;
     const char *settings_cast_speaker;
+    fari_clear_target settings_clear_armed;
     const struct fari_route_catalog *catalog;
 } fari_hit_ctx;
 
@@ -649,6 +731,9 @@ typedef struct fari_settings_snapshot {
     fari_setting_bool routing_zdr;
     fari_setting_bool routing_training; /* true = "allow", false = "forbid" */
     fari_setting_double routing_max_cost_usd;
+    fari_setting_str library_keep;
+    fari_setting_bool logs_keep;
+    fari_setting_int library_prune_audio_days;
 } fari_settings_snapshot;
 
 typedef struct fari_prep_pin {
@@ -802,6 +887,7 @@ typedef struct fari_ui_state_store {
     bool choice_is_setup;
     char choice_route[96];
     char choice_setup[96];
+    int32_t prune_audio_days_last;
     fari_output_state entries[FARI_MAX_SAVED_OUTPUTS];
     size_t count;
 } fari_ui_state_store;
@@ -872,6 +958,8 @@ fari_rect fari_settings_voice_preview_rect(const fari_settings_voice_layout *L, 
                                            size_t voice_idx, float scroll);
 fari_settings_privacy_layout fari_layout_settings_privacy(const fari_skin *skin, float s, fari_rect body,
                                                           const fari_route_catalog *cat);
+fari_settings_storage_layout fari_layout_settings_storage(const fari_skin *skin, float s, fari_rect body,
+                                                          const fari_route_catalog *cat, fari_clear_target armed);
 /* Preferred playback pill size for SKIN at scale S. */
 void fari_playback_size(const fari_skin *skin, float s, uint32_t *w, uint32_t *h);
 /* Target compose card height from editor content height (logical px), clamped to [2, 7] lines plus
@@ -961,6 +1049,20 @@ double fari_cost_step(double current, int dir);
 double fari_horizon_step(double current, int dir);
 int32_t fari_in_flight_step(int32_t current, int dir);
 void fari_format_horizon(double seconds, char *out, size_t cap);
+/* Storage tab helpers: keep levels, byte formatting, bar math, clear arm state machine, prune stepper. */
+int32_t fari_keep_level_index(const char *val);
+const char *fari_keep_level_value(int32_t idx);
+const char *fari_keep_level_hint(int32_t idx);
+int32_t fari_prune_days_clamp(int32_t days);
+int32_t fari_prune_days_step(int32_t current, int dir);
+void fari_format_bytes(uint64_t bytes, char *out, size_t cap);
+void fari_storage_bar_shares(uint64_t library_bytes, uint64_t audio_bytes, uint64_t prep_bytes, float track_w,
+                             float min_share_px, float out_widths[3]);
+bool fari_storage_parse_json(const char *json, fari_storage_info *out, char *err_buf, size_t err_cap);
+fari_clear_action fari_clear_arm_press(fari_clear_arm_state *st, fari_clear_target target, uint64_t now_ms);
+bool fari_clear_arm_tick(fari_clear_arm_state *st, uint64_t now_ms);
+bool fari_clear_arm_disarm(fari_clear_arm_state *st);
+bool fari_clear_arm_is_armed(const fari_clear_arm_state *st, fari_clear_target target, uint64_t now_ms);
 int32_t fari_prep_entry_find(const fari_route_catalog *cat, const char *entry_id);
 bool fari_providers_parse_json(const char *json, fari_or_provider *out, size_t cap, size_t *out_count);
 bool fari_key_has_capability(const fari_key_record *key, const char *cap);

@@ -637,6 +637,9 @@ def test_snapshot_settings_object_reports_values_origins_and_config_values(tmp_p
         "routing.zdr",
         "routing.training",
         "routing.max_cost_usd",
+        "library.keep",
+        "logs.keep",
+        "library.prune_audio_days",
     }
     assert set(settings) == expected_keys
 

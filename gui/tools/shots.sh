@@ -180,7 +180,10 @@ cat >"$CAT_JSON" <<'EOF'
     "speech.max_in_flight": {"value": 3, "origin": "config", "config_value": 3},
     "routing.zdr": {"value": true, "origin": "default", "config_value": true},
     "routing.training": {"value": "forbid", "origin": "config", "config_value": "forbid"},
-    "routing.max_cost_usd": {"value": 0.05, "origin": "settings", "config_value": 0.25}
+    "routing.max_cost_usd": {"value": 0.05, "origin": "settings", "config_value": 0.25},
+    "library.keep": {"value": "everything", "origin": "default", "config_value": "everything"},
+    "logs.keep": {"value": true, "origin": "default", "config_value": true},
+    "library.prune_audio_days": {"value": 0, "origin": "default", "config_value": 0}
   },
   "cast": {
     "families": [
@@ -556,6 +559,10 @@ with open(stub_fari, "w", encoding="utf-8") as sfh:
         """  printf '[{"tag":"modal/fast","provider_name":"Modal","zdr":true,"prompt_usd_per_mtok":0.14,"completion_usd_per_mtok":0.28,"discount":0.5,"estimated_seconds":0.5,"throughput_tps":220.0,"estimated_cost_usd":0.00024},{"tag":"deepinfra","provider_name":"DeepInfra","zdr":true,"prompt_usd_per_mtok":0.20,"completion_usd_per_mtok":0.40,"discount":0.0,"estimated_seconds":0.8,"throughput_tps":140.0,"estimated_cost_usd":0.00034}]\\n'\n"""
         "  exit 0\n"
         "fi\n"
+        'if [ "$1" = "storage" ]; then\n'
+        """  printf '{"schema":"fari.result/1","ok":true,"result":{"root":"/home/user/.local/share/fari/library","root_source":"default","library":{"bytes":46137344,"readings":54,"takes":61},"audio_cache":{"bytes":169869312,"entries":120,"max_bytes":2147483648},"prep_cache":{"bytes":6291456,"entries":42,"max_bytes":268435456},"total_bytes":222298112,"keep":"everything","logs_keep":true,"prune_audio_days":0}}\\n'\n"""
+        "  exit 0\n"
+        "fi\n"
         "exit 0\n"
     )
 os.chmod(stub_fari, 0o755)
@@ -567,11 +574,29 @@ try:
         for theme in themes:
             send_ipc(sock, {"verb": "skin", "arg": skin})
             send_ipc(sock, {"verb": "theme", "arg": theme})
-            for tab in ("appearance", "prep", "speech", "privacy"):
+            for tab in ("appearance", "prep", "speech", "privacy", "storage"):
                 send_ipc(sock, {"verb": "settings_tab", "arg": tab})
+                if tab == "storage":
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        st = send_ipc(sock, {"verb": "status"})
+                        if st.get("settings_storage_state") == "ready":
+                            break
+                        time.sleep(0.02)
                 out_path = os.path.join(out_dir, f"settings-{tab}-{skin}-{theme}.png")
                 send_ipc(sock, {"verb": "dump", "arg": out_path})
                 count += 1
+                if tab == "storage" and ((skin == "liquid" and theme == "dark") or (skin == "studio" and theme == "light")):
+                    send_ipc(sock, {"verb": "settings_storage_arm", "arg": "audio"})
+                    armed_path = os.path.join(out_dir, f"settings-storage-armed-{skin}-{theme}.png")
+                    send_ipc(sock, {"verb": "dump", "arg": armed_path})
+                    count += 1
+                    send_ipc(sock, {"verb": "settings_storage_arm", "arg": "none"})
+                    send_ipc(sock, {"verb": "settings_set", "arg": "library.prune_audio_days", "value": "30"})
+                    prune_path = os.path.join(out_dir, f"settings-storage-prune-on-{skin}-{theme}.png")
+                    send_ipc(sock, {"verb": "dump", "arg": prune_path})
+                    count += 1
+                    send_ipc(sock, {"verb": "settings_set", "arg": "library.prune_audio_days", "value": "0"})
                 if tab == "appearance":
                     legacy_path = os.path.join(out_dir, f"customize-{skin}-{theme}.png")
                     send_ipc(sock, {"verb": "dump", "arg": legacy_path})

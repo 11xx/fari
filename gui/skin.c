@@ -76,6 +76,7 @@ static const fari_skin SKINS[FARI_SKIN_COUNT] = {
             .mark = A(0xF2B53B, 0.30), .mark_text = O(0xFFFFFF), .done_text = O(0x7f7b73),
             .tally = O(0xE9442F), .tally_text = O(0xFFFFFF), .tally_glow = A(0xE9442F, 0.60),
             .error = O(0xF07178), .warning = O(0xF5B971), .art_top = O(0xE9442F), .art_bottom = O(0xb53322),
+            .storage_lib = O(0x7FB4FF), .storage_audio = O(0xC2A3FF), .storage_prep = O(0xF2B53B),
         },
         .light = {
             .card_top = O(0xEEEFF1), .card_bottom = O(0xEEEFF1), .card_border = O(0xC9CDD2),
@@ -108,6 +109,7 @@ static const fari_skin SKINS[FARI_SKIN_COUNT] = {
             .mark = A(0xE0A31F, 0.30), .mark_text = O(0x1E2023), .done_text = O(0x8a8e94),
             .tally = O(0xE5402B), .tally_text = O(0xFFFFFF), .tally_glow = A(0xE5402B, 0.45),
             .error = O(0xC93748), .warning = O(0xB4690E), .art_top = O(0xE5402B), .art_bottom = O(0xb53322),
+            .storage_lib = O(0x2453B8), .storage_audio = O(0x673AB7), .storage_prep = O(0x996500),
         },
         .faces = {
             {"Archivo-Regular400.ttf", FARI_FONT_UI, 400}, {"Archivo-Regular500.ttf", FARI_FONT_UI, 500},
@@ -183,6 +185,7 @@ static const fari_skin SKINS[FARI_SKIN_COUNT] = {
             .mark = O(0xFFE27A), .mark_text = O(0x1C2436), .done_text = O(0x8A93A3),
             .tally = O(0x2D4BD8), .tally_text = O(0xFFFFFF), .tally_glow = NONE,
             .error = O(0xC93748), .warning = O(0xB4690E), .art_top = O(0x2D4BD8), .art_bottom = O(0x1f37a8),
+            .storage_lib = O(0x2544C4), .storage_audio = O(0x6A3AB8), .storage_prep = O(0x966100),
         },
         .dark = {
             .card_top = O(0x171D28), .card_bottom = O(0x171D28), .card_border = O(0x2A3242),
@@ -215,6 +218,7 @@ static const fari_skin SKINS[FARI_SKIN_COUNT] = {
             .mark = A(0xFFD666, 0.30), .mark_text = O(0xFFF1C9), .done_text = O(0x6F7A8E),
             .tally = O(0x7D97FF), .tally_text = O(0x0F1420), .tally_glow = NONE,
             .error = O(0xF07178), .warning = O(0xF5B971), .art_top = O(0x7D97FF), .art_bottom = O(0x4d63c9),
+            .storage_lib = O(0x7D97FF), .storage_audio = O(0xC69EFF), .storage_prep = O(0xF2BE54),
         },
         .faces = {
             {"InstrumentSans-400.ttf", FARI_FONT_UI, 400}, {"InstrumentSans-500.ttf", FARI_FONT_UI, 500},
@@ -290,6 +294,7 @@ static const fari_skin SKINS[FARI_SKIN_COUNT] = {
             .mark = A(0x5B4CFF, 0.18), .mark_text = O(0x15171C), .done_text = O(0x5b5f6c),
             .tally = O(0x5B4CFF), .tally_text = O(0xFFFFFF), .tally_glow = NONE,
             .error = O(0xC93748), .warning = O(0xB4690E), .art_top = O(0x6d60ff), .art_bottom = O(0x4b3df0),
+            .storage_lib = O(0x234EC2), .storage_audio = O(0x5B4CFF), .storage_prep = O(0x945F00),
         },
         .dark = {
             .card_top = A(0x1C1E2C, 0.55), .card_bottom = A(0x1C1E2C, 0.55), .card_border = A(0xFFFFFF, 0.16),
@@ -324,6 +329,7 @@ static const fari_skin SKINS[FARI_SKIN_COUNT] = {
             .mark = A(0x8a80ff, 0.25), .mark_text = O(0xFFFFFF), .done_text = O(0xb3b6c4),
             .tally = O(0x6d60ff), .tally_text = O(0xFFFFFF), .tally_glow = NONE,
             .error = O(0xF07178), .warning = O(0xF5B971), .art_top = O(0x6d60ff), .art_bottom = O(0x4b3df0),
+            .storage_lib = O(0x88B8FF), .storage_audio = O(0xC5A8FF), .storage_prep = O(0xFFCB66),
         },
         .faces = {
             {"BricolageGrotesque-400.ttf", FARI_FONT_UI, 400}, {"BricolageGrotesque-500.ttf", FARI_FONT_UI, 500},
@@ -399,6 +405,7 @@ static const fari_skin SKINS[FARI_SKIN_COUNT] = {
             .mark = A(0x0088FF, 0.16), .mark_text = O(0x000000), .done_text = A(0x3C3C43, 0.62),
             .tally = O(0x0088FF), .tally_text = O(0xFFFFFF), .tally_glow = NONE,
             .error = O(0xFF3B30), .warning = O(0xFF9500), .art_top = O(0x3aa0ff), .art_bottom = O(0x7a5cff),
+            .storage_lib = O(0x0066CC), .storage_audio = O(0x6B42C6), .storage_prep = O(0x9E6000),
         },
         .dark = {
             .card_top = A(0x1C1C1E, 0.62), .card_bottom = A(0x1C1C1E, 0.62), .card_border = A(0x000000, 0.55),
@@ -433,6 +440,7 @@ static const fari_skin SKINS[FARI_SKIN_COUNT] = {
             .mark = A(0x0091FF, 0.22), .mark_text = O(0xFFFFFF), .done_text = A(0xEBEBF5, 0.62),
             .tally = O(0x0091FF), .tally_text = O(0xFFFFFF), .tally_glow = NONE,
             .error = O(0xFF453A), .warning = O(0xFF9F0A), .art_top = O(0x3aa0ff), .art_bottom = O(0x7a5cff),
+            .storage_lib = O(0x7FB4FF), .storage_audio = O(0xB89EFF), .storage_prep = O(0xFFCF6E),
         },
         .faces = {
             {"Inter-400.ttf", FARI_FONT_UI, 400}, {"Inter-500.ttf", FARI_FONT_UI, 500},
@@ -505,6 +513,7 @@ static const fari_skin SKINS[FARI_SKIN_COUNT] = {
             .mark = A(0x7CC7FF, 0.20), .mark_text = O(0xE7ECF5), .done_text = O(0x6f7a90),
             .tally = O(0x8BD5A0), .tally_text = O(0x0f1622), .tally_glow = NONE,
             .error = O(0xF07178), .warning = O(0xE8B86A), .art_top = O(0x7CC7FF), .art_bottom = O(0x7CC7FF),
+            .storage_lib = O(0x7CC7FF), .storage_audio = O(0xC7A6FF), .storage_prep = O(0xE8B86A),
         },
         .light = {
             .card_top = O(0xF5F7FA), .card_bottom = O(0xF5F7FA), .card_border = O(0xC3CBD8),
@@ -537,6 +546,7 @@ static const fari_skin SKINS[FARI_SKIN_COUNT] = {
             .mark = A(0x0B63C1, 0.12), .mark_text = O(0x141B26), .done_text = O(0x6B7588),
             .tally = O(0x1F7A4A), .tally_text = O(0xFFFFFF), .tally_glow = NONE,
             .error = O(0xC93748), .warning = O(0x9A6400), .art_top = O(0x0B63C1), .art_bottom = O(0x0B63C1),
+            .storage_lib = O(0x0B56A8), .storage_audio = O(0x6538B5), .storage_prep = O(0x8F5B00),
         },
         .faces = {
             {"MartianMono-Narrow400.ttf", FARI_FONT_UI, 400}, {"MartianMono-Narrow500.ttf", FARI_FONT_UI, 500},

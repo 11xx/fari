@@ -275,6 +275,38 @@ def record_prep_pin_ended(
     )
 
 
+def record_library_prune(
+    *,
+    days: int,
+    pruned_takes: int,
+    reclaimed_bytes: int,
+    surface: str = "cli",
+    route: str = "unknown",
+    run_id: str | None = None,
+    path: Path | None = None,
+    extra_secrets: Iterable[str] = (),
+) -> Path:
+    """Record a content-free ``library_prune`` telemetry event."""
+    return record(
+        TelemetryEvent(
+            surface=surface,
+            route=route,
+            prep_backend="none",
+            outcome="library_prune",
+            exit_code=0,
+            run_id=run_id,
+            event="library_prune",
+            details={
+                "days": int(days),
+                "pruned_takes": int(pruned_takes),
+                "reclaimed_bytes": int(reclaimed_bytes),
+            },
+        ),
+        path=path,
+        extra_secrets=extra_secrets,
+    )
+
+
 def _parse_timestamp(raw: Any) -> datetime | None:
     if not isinstance(raw, str) or not raw:
         return None

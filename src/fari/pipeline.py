@@ -2067,6 +2067,38 @@ def _speak(
     synth_emitted = False
     first_audio_emitted = False
     playing_emitted = False
+    prune_audio_days = int(configuration.get("library", {}).get("prune_audio_days", 0))
+    auto_prune_eligible = (
+        destination is None
+        and prune_audio_days > 0
+        and lib_root is not None
+        and library.is_default_root(lib_root)
+    )
+    auto_prune_started = False
+    auto_prune_thread: threading.Thread | None = None
+
+    def _start_auto_prune(route_name: str) -> None:
+        nonlocal auto_prune_started, auto_prune_thread
+        if auto_prune_started or not auto_prune_eligible:
+            return
+        auto_prune_started = True
+        current_run_id = run.manifest.get("id") if isinstance(run, library.Take) else None
+
+        def _worker() -> None:
+            try:
+                library.maybe_prune_default_library(
+                    days=prune_audio_days,
+                    keep_logs=keep_logs,
+                    surface=surface,
+                    route=route_name,
+                    run_id=current_run_id,
+                )
+            except Exception:
+                pass
+
+        thread = threading.Thread(target=_worker, name="fari-auto-prune", daemon=True)
+        auto_prune_thread = thread
+        thread.start()
     extra_secrets: list[str] = []
     cred_obj = getattr(active.adapter, "credential", None)
     if cred_obj is not None and getattr(cred_obj, "secret", None):
@@ -2802,7 +2834,8 @@ def _speak(
                         ]
                         clip_hit = True
                 if out_frame:
-                    if timings.first_audio is None:
+                    is_first_audio = timings.first_audio is None
+                    if is_first_audio:
                         timings.first_audio = timings.mark()
                         if status is not None and not first_audio_emitted:
                             first_audio_emitted = True
@@ -2827,6 +2860,8 @@ def _speak(
                             )
                     if sink is not None:
                         sink.write(out_frame)
+                    if is_first_audio and auto_prune_eligible and not auto_prune_started:
+                        _start_auto_prune(route_state.route)
                 if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
                     run_cancel.cancel()
                     return True
@@ -4404,6 +4439,8 @@ def _speak(
         _close_adapter_quietly(unused_warm)
         if warm_pool is not None:
             warm_pool.shutdown(wait=False, cancel_futures=True)
+        if auto_prune_thread is not None:
+            auto_prune_thread.join(timeout=5.0)
         if work_dir is not None:
             shutil.rmtree(work_dir, ignore_errors=True)
         if audio_cache_dirty:

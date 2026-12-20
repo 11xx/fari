@@ -44,6 +44,9 @@ UI_SETTINGS_KEYS: tuple[str, ...] = (
     "routing.zdr",
     "routing.training",
     "routing.max_cost_usd",
+    "library.keep",
+    "logs.keep",
+    "library.prune_audio_days",
 )
 OPUS_VALID_RATES = frozenset({8000, 12000, 16000, 24000, 48000})
 

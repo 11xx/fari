@@ -149,6 +149,7 @@ typedef struct fari_palette {
     uint32_t tally, tally_text, tally_glow;
     uint32_t error, warning;
     uint32_t art_top, art_bottom;
+    uint32_t storage_lib, storage_audio, storage_prep;
 } fari_palette;
 
 typedef struct fari_skin {

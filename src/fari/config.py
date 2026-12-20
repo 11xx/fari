@@ -104,6 +104,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         # Kokoro speaks 24 kHz mono, which Opus carries at 24 kbps without
         # audible loss: about 10 MB an hour, where WAV takes 165 MB.
         "opus_bitrate": 24,
+        # Drop audio from default-library takes older than N days (0 disables; 1 to 365).
+        "prune_audio_days": 0,
     },
     "logs": {
         # Append content-free usage and telemetry records when true.
@@ -300,6 +302,8 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
             raise ValueError(f"{name} must be between 1 and 4, not {value!r}")
         if section == "library" and key == "opus_bitrate" and num_int <= 0:
             raise ValueError(f"{name} must be positive, not {value!r}")
+        if section == "library" and key == "prune_audio_days" and not (0 <= num_int <= 365):
+            raise ValueError(f"{name} must be between 0 and 365, not {value!r}")
         if section == "cache" and key in {"audio_max_mb", "prep_max_mb"} and num_int < 0:
             raise ValueError(f"{name} must be non-negative, not {value!r}")
         return num_int

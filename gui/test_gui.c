@@ -1815,8 +1815,12 @@ static void test_truncation_sweep_all_skins(void) {
             float cu_w = fminf((sk->metrics.select == FARI_SELECT_TALLY ? 484.0f : 460.0f) * s, (float)cub.max_w);
             float cu_h = fminf(420.0f * s, (float)cub.max_h);
             fari_customize_layout cu = fari_layout_customize(sk, s, cu_w, cu_h, true);
-            static const char *const tab_cap[FARI_SETTINGS_TAB_COUNT] = {"Appearance", "Prep", "Speech", "Privacy"};
-            static const char *const tab_low[FARI_SETTINGS_TAB_COUNT] = {"appearance", "prep", "speech", "privacy"};
+            static const char *const tab_cap[FARI_SETTINGS_TAB_COUNT] = {
+                "Appearance", "Prep", "Speech", "Privacy", "Storage",
+            };
+            static const char *const tab_low[FARI_SETTINGS_TAB_COUNT] = {
+                "appearance", "prep", "speech", "privacy", "storage",
+            };
             const char *const *tlabs = sk->metrics.lowercase ? tab_low : tab_cap;
             for (int at = 0; at < (int)FARI_SETTINGS_TAB_COUNT; ++at) {
                 fari_settings_header_layout sh =
@@ -1893,6 +1897,24 @@ static void test_truncation_sweep_all_skins(void) {
                 check_slot_fits(g, sk, s, "speech.expr_seg", elabs[ei], sk->type.button,
                                 sp_lay.expr_segs[ei].w - 8.0f * s, &failures);
             }
+
+            /* Storage tab truncation checks: Keep segmented control, armed Clear button, and day stepper. */
+            fari_settings_header_layout st_hdr =
+                fari_layout_settings_header(sk, s, cu_w, cu_h, FARI_SETTINGS_TAB_STORAGE, true, false);
+            fari_settings_storage_layout st_lay =
+                fari_layout_settings_storage(sk, s, st_hdr.body, cast_cat, FARI_CLEAR_AUDIO);
+            static const char *const keep_cap[3] = {"Keep nothing", "Keep text", "Keep everything"};
+            static const char *const keep_low[3] = {"keep nothing", "keep text", "keep everything"};
+            const char *const *klabs = sk->metrics.lowercase ? keep_low : keep_cap;
+            for (int ki = 0; ki < 3; ++ki) {
+                check_slot_fits(g, sk, s, "storage.keep_seg", klabs[ki], sk->type.button,
+                                st_lay.keep_segs[ki].w - 6.0f * s, &failures);
+            }
+            check_slot_fits(g, sk, s, "storage.clear_armed",
+                            sk->metrics.lowercase ? "clear 162 MB?" : "Clear 162 MB?", sk->type.tag,
+                            st_lay.btn_clear_audio.w - 6.0f * s, &failures);
+            check_slot_fits(g, sk, s, "storage.prune_val", "365 days", sk->type.chip_name,
+                            st_lay.prune_val.w - 4.0f * s, &failures);
             check_slot_fits(g, sk, s, "speech.cast_row", sk->metrics.lowercase ? "cast" : "Cast", sk->type.row_name,
                             sp_lay.cast_row.w - 40.0f * s, &failures);
 
@@ -5624,6 +5646,231 @@ static void test_settings_prep_inline_error_banner(void) {
     assert(L_err.list.y > L_ok.list.y);
 }
 
+static void test_settings_storage_helpers_layout_and_state_machine(void) {
+    /* 1. Storage JSON parsing: valid envelope, error envelope, malformed, and all-zero. */
+    const char *ok_json =
+        "{\"schema\":\"fari.result/1\",\"ok\":true,\"result\":{"
+        "\"root\":\"/home/user/.local/share/fari/library\",\"root_source\":\"default\","
+        "\"library\":{\"bytes\":46137344,\"readings\":54,\"takes\":61},"
+        "\"audio_cache\":{\"bytes\":169869312,\"entries\":120,\"max_bytes\":2147483648},"
+        "\"prep_cache\":{\"bytes\":6291456,\"entries\":42,\"max_bytes\":268435456},"
+        "\"total_bytes\":222298112,"
+        "\"keep\":\"everything\",\"logs_keep\":true,\"prune_audio_days\":30}}";
+    fari_storage_info info = {0};
+    char err[128] = "";
+    assert(fari_storage_parse_json(ok_json, &info, err, sizeof err));
+    assert(info.valid);
+    assert(err[0] == '\0');
+    assert(strcmp(info.root_source, "default") == 0);
+    assert(info.library_bytes == 46137344ULL);
+    assert(info.library_readings == 54ULL);
+    assert(info.library_takes == 61ULL);
+    assert(info.audio_cache_bytes == 169869312ULL);
+    assert(info.audio_cache_entries == 120ULL);
+    assert(info.audio_cache_max_bytes == 2147483648ULL);
+    assert(info.prep_cache_bytes == 6291456ULL);
+    assert(info.prep_cache_entries == 42ULL);
+    assert(info.prep_cache_max_bytes == 268435456ULL);
+    assert(info.total_bytes == 222298112ULL);
+    assert(strcmp(info.keep, "everything") == 0);
+    assert(info.logs_keep);
+    assert(info.prune_audio_days == 30);
+
+    const char *err_json =
+        "{\"schema\":\"fari.result/1\",\"ok\":false,\"error\":{\"code\":\"storage\",\"message\":\"disk unreadable\"}}";
+    assert(!fari_storage_parse_json(err_json, &info, err, sizeof err));
+    assert(strcmp(err, "disk unreadable") == 0);
+
+    assert(!fari_storage_parse_json("{invalid", &info, err, sizeof err));
+    assert(!fari_storage_parse_json("{\"ok\":true,\"result\":{}}", &info, err, sizeof err));
+
+    const char *zero_json =
+        "{\"schema\":\"fari.result/1\",\"ok\":true,\"result\":{"
+        "\"root\":\"/tmp/lib\",\"root_source\":\"default\","
+        "\"library\":{\"bytes\":0,\"readings\":0,\"takes\":0},"
+        "\"audio_cache\":{\"bytes\":0,\"entries\":0,\"max_bytes\":2147483648},"
+        "\"prep_cache\":{\"bytes\":0,\"entries\":0,\"max_bytes\":268435456},"
+        "\"total_bytes\":0,\"keep\":\"nothing\",\"logs_keep\":false,\"prune_audio_days\":0}}";
+    assert(fari_storage_parse_json(zero_json, &info, err, sizeof err));
+    assert(info.total_bytes == 0ULL);
+    assert(strcmp(info.keep, "nothing") == 0);
+    assert(!info.logs_keep);
+    assert(info.prune_audio_days == 0);
+
+    /* 2. Byte size formatting (B, KB, MB, GB; one decimal under 10). */
+    char sz[32];
+    fari_format_bytes(0ULL, sz, sizeof sz);
+    assert(strcmp(sz, "0 B") == 0);
+    fari_format_bytes(512ULL, sz, sizeof sz);
+    assert(strcmp(sz, "512 B") == 0);
+    fari_format_bytes(1024ULL, sz, sizeof sz);
+    assert(strcmp(sz, "1 KB") == 0);
+    fari_format_bytes(1536ULL, sz, sizeof sz);
+    assert(strcmp(sz, "1.5 KB") == 0);
+    fari_format_bytes(10ULL * 1024ULL, sz, sizeof sz);
+    assert(strcmp(sz, "10 KB") == 0);
+    fari_format_bytes(6ULL * 1024ULL * 1024ULL, sz, sizeof sz);
+    assert(strcmp(sz, "6 MB") == 0);
+    fari_format_bytes(6710886ULL, sz, sizeof sz); /* ~6.4 MB */
+    assert(strcmp(sz, "6.4 MB") == 0);
+    fari_format_bytes(44ULL * 1024ULL * 1024ULL, sz, sizeof sz);
+    assert(strcmp(sz, "44 MB") == 0);
+    fari_format_bytes(162ULL * 1024ULL * 1024ULL, sz, sizeof sz);
+    assert(strcmp(sz, "162 MB") == 0);
+    fari_format_bytes(212ULL * 1024ULL * 1024ULL, sz, sizeof sz);
+    assert(strcmp(sz, "212 MB") == 0);
+    fari_format_bytes(1610612736ULL, sz, sizeof sz); /* 1.5 GB */
+    assert(strcmp(sz, "1.5 GB") == 0);
+    fari_format_bytes(2ULL * 1024ULL * 1024ULL * 1024ULL, sz, sizeof sz);
+    assert(strcmp(sz, "2 GB") == 0);
+
+    /* 3. Stacked bar share math: all zero, single nonzero, minimum 3 px rule, sum == track_w. */
+    float shares[3] = {1.0f, 1.0f, 1.0f};
+    fari_storage_bar_shares(0ULL, 0ULL, 0ULL, 400.0f, 3.0f, shares);
+    assert(shares[0] == 0.0f && shares[1] == 0.0f && shares[2] == 0.0f);
+
+    fari_storage_bar_shares(0ULL, 500ULL, 0ULL, 400.0f, 3.0f, shares);
+    assert(shares[0] == 0.0f && fabsf(shares[1] - 400.0f) < 0.01f && shares[2] == 0.0f);
+
+    fari_storage_bar_shares(1000000ULL, 1000000ULL, 1ULL, 400.0f, 3.0f, shares);
+    assert(shares[2] >= 3.0f - 0.001f);
+    assert(shares[0] >= 3.0f && shares[1] >= 3.0f);
+    assert(fabsf((shares[0] + shares[1] + shares[2]) - 400.0f) < 0.05f);
+
+    fari_storage_bar_shares(1ULL, 1000000ULL, 1ULL, 400.0f, 3.0f, shares);
+    assert(shares[0] >= 3.0f - 0.001f && shares[2] >= 3.0f - 0.001f);
+    assert(fabsf((shares[0] + shares[1] + shares[2]) - 400.0f) < 0.05f);
+
+    fari_storage_bar_shares(44ULL * 1024ULL * 1024ULL, 162ULL * 1024ULL * 1024ULL, 6ULL * 1024ULL * 1024ULL,
+                            400.0f, 3.0f, shares);
+    assert(shares[0] > 70.0f && shares[1] > 280.0f && shares[2] > 10.0f);
+    assert(fabsf((shares[0] + shares[1] + shares[2]) - 400.0f) < 0.05f);
+
+    /* 4. Clear arm / confirm / disarm state machine and 4 s timer. */
+    fari_clear_arm_state arm = {0};
+    assert(!fari_clear_arm_is_armed(&arm, FARI_CLEAR_AUDIO, 1000U));
+    assert(fari_clear_arm_press(&arm, FARI_CLEAR_AUDIO, 1000U) == FARI_CLEAR_ACT_ARMED);
+    assert(fari_clear_arm_is_armed(&arm, FARI_CLEAR_AUDIO, 1000U));
+    assert(fari_clear_arm_is_armed(&arm, FARI_CLEAR_AUDIO, 4999U));
+    assert(!fari_clear_arm_is_armed(&arm, FARI_CLEAR_AUDIO, 5000U));
+    assert(!fari_clear_arm_tick(&arm, 4999U));
+    assert(fari_clear_arm_tick(&arm, 5000U));
+    assert(!fari_clear_arm_tick(&arm, 5001U));
+
+    assert(fari_clear_arm_press(&arm, FARI_CLEAR_AUDIO, 10000U) == FARI_CLEAR_ACT_ARMED);
+    assert(fari_clear_arm_press(&arm, FARI_CLEAR_AUDIO, 12500U) == FARI_CLEAR_ACT_CONFIRM);
+    assert(!fari_clear_arm_is_armed(&arm, FARI_CLEAR_AUDIO, 12500U));
+
+    /* Press after 4 s re-arms instead of confirming. */
+    assert(fari_clear_arm_press(&arm, FARI_CLEAR_PREP, 20000U) == FARI_CLEAR_ACT_ARMED);
+    assert(fari_clear_arm_press(&arm, FARI_CLEAR_PREP, 24500U) == FARI_CLEAR_ACT_ARMED);
+    assert(fari_clear_arm_is_armed(&arm, FARI_CLEAR_PREP, 25000U));
+
+    /* Switching targets arms the new target. */
+    assert(fari_clear_arm_press(&arm, FARI_CLEAR_AUDIO, 25000U) == FARI_CLEAR_ACT_ARMED);
+    assert(!fari_clear_arm_is_armed(&arm, FARI_CLEAR_PREP, 25000U));
+    assert(fari_clear_arm_is_armed(&arm, FARI_CLEAR_AUDIO, 25000U));
+
+    /* Explicit disarm. */
+    assert(fari_clear_arm_disarm(&arm));
+    assert(!fari_clear_arm_disarm(&arm));
+
+    /* 5. Stepper bounds (1 to 365, step 1). */
+    assert(fari_prune_days_clamp(-10) == 1);
+    assert(fari_prune_days_clamp(0) == 1);
+    assert(fari_prune_days_clamp(1) == 1);
+    assert(fari_prune_days_clamp(30) == 30);
+    assert(fari_prune_days_clamp(365) == 365);
+    assert(fari_prune_days_clamp(999) == 365);
+    assert(fari_prune_days_step(1, -1) == 1);
+    assert(fari_prune_days_step(1, 1) == 2);
+    assert(fari_prune_days_step(30, -1) == 29);
+    assert(fari_prune_days_step(30, 1) == 31);
+    assert(fari_prune_days_step(365, 1) == 365);
+    assert(fari_prune_days_step(365, -1) == 364);
+
+    /* 6. Keep level helpers and settings snapshot parsing. */
+    assert(fari_keep_level_index("nothing") == 0);
+    assert(fari_keep_level_index("text") == 1);
+    assert(fari_keep_level_index("everything") == 2);
+    assert(strcmp(fari_keep_level_value(0), "nothing") == 0);
+    assert(strcmp(fari_keep_level_value(1), "text") == 0);
+    assert(strcmp(fari_keep_level_value(2), "everything") == 0);
+
+    const char *snap_json =
+        "{\"default_route\":\"local:kokoro\",\"settings\":{"
+        "\"library.keep\":{\"value\":\"text\",\"origin\":\"settings\",\"config_value\":\"everything\"},"
+        "\"logs.keep\":{\"value\":false,\"origin\":\"settings\",\"config_value\":true},"
+        "\"library.prune_audio_days\":{\"value\":45,\"origin\":\"settings\",\"config_value\":0}"
+        "},\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]}";
+    fari_route_catalog *cat = calloc(1U, sizeof *cat);
+    assert(cat != NULL);
+    assert(fari_catalog_parse_json(snap_json, cat));
+    assert(strcmp(cat->settings.library_keep.value, "text") == 0);
+    assert(fari_setting_str_can_reset(&cat->settings.library_keep));
+    assert(!cat->settings.logs_keep.value);
+    assert(fari_setting_bool_can_reset(&cat->settings.logs_keep));
+    assert(cat->settings.library_prune_audio_days.value == 45);
+    assert(fari_setting_int_can_reset(&cat->settings.library_prune_audio_days));
+
+    /* 7. ui-state.json persistence of prune_audio_days_last. */
+    fari_ui_state_store st_save = {.prune_audio_days_last = 45};
+    assert(fari_ui_state_save(&st_save));
+    fari_ui_state_store st_load = {0};
+    fari_ui_state_load(&st_load);
+    assert(st_load.prune_audio_days_last == 45);
+    assert(fari_ui_state_reset(&st_load));
+    assert(st_load.prune_audio_days_last == (int32_t)FARI_PRUNE_DAYS_DEFAULT);
+
+    /* 8. Storage tab layout and hit testing across all skins. */
+    for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+        float w = (sk->metrics.select == FARI_SELECT_TALLY) ? 484.0f : 460.0f;
+        float h = 420.0f;
+        fari_settings_header_layout H =
+            fari_layout_settings_header(sk, 1.0f, w, h, FARI_SETTINGS_TAB_STORAGE, true, false);
+        fari_settings_storage_layout L =
+            fari_layout_settings_storage(sk, 1.0f, H.body, cat, FARI_CLEAR_AUDIO);
+        assert(L.btn_clear_audio.w > L.btn_clear_prep.w);
+
+        fari_hit_ctx ctx = {
+            .mode = FARI_MODE_SETTINGS,
+            .skin = sk,
+            .scale = 1.0f,
+            .width = w,
+            .height = h,
+            .has_back = true,
+            .settings_tab = FARI_SETTINGS_TAB_STORAGE,
+            .settings_clear_armed = FARI_CLEAR_AUDIO,
+            .catalog = cat,
+        };
+        for (int ki = 0; ki < 3; ++ki) {
+            fari_hit_result r =
+                fari_hit_test(&ctx, L.keep_segs[ki].x + L.keep_segs[ki].w * 0.5f,
+                              L.keep_segs[ki].y + L.keep_segs[ki].h * 0.5f);
+            assert(r.kind == FARI_HIT_SETTINGS_KEEP && r.item_index == ki);
+        }
+        fari_hit_result hr_logs = fari_hit_test(&ctx, L.logs_row.x + 20.0f, L.logs_row.y + L.logs_row.h * 0.5f);
+        assert(hr_logs.kind == FARI_HIT_SETTINGS_LOGS_KEEP);
+        fari_hit_result hr_ca = fari_hit_test(&ctx, L.btn_clear_audio.x + 10.0f,
+                                              L.btn_clear_audio.y + L.btn_clear_audio.h * 0.5f);
+        assert(hr_ca.kind == FARI_HIT_SETTINGS_CLEAR_AUDIO);
+        fari_hit_result hr_cp =
+            fari_hit_test(&ctx, L.btn_clear_prep.x + 10.0f, L.btn_clear_prep.y + L.btn_clear_prep.h * 0.5f);
+        assert(hr_cp.kind == FARI_HIT_SETTINGS_CLEAR_PREP);
+        fari_hit_result hr_dec =
+            fari_hit_test(&ctx, L.prune_dec.x + L.prune_dec.w * 0.5f, L.prune_dec.y + L.prune_dec.h * 0.5f);
+        assert(hr_dec.kind == FARI_HIT_SETTINGS_PRUNE_DEC);
+        fari_hit_result hr_inc =
+            fari_hit_test(&ctx, L.prune_inc.x + L.prune_inc.w * 0.5f, L.prune_inc.y + L.prune_inc.h * 0.5f);
+        assert(hr_inc.kind == FARI_HIT_SETTINGS_PRUNE_INC);
+        fari_hit_result hr_tog =
+            fari_hit_test(&ctx, L.prune_toggle.x + 12.0f, L.prune_toggle.y + L.prune_toggle.h * 0.5f);
+        assert(hr_tog.kind == FARI_HIT_SETTINGS_PRUNE_TOGGLE);
+    }
+    free(cat);
+}
+
 int main(void) {
     atexit(cleanup_tracked_child);
     signal(SIGABRT, on_test_fatal_signal);
@@ -5663,6 +5910,7 @@ int main(void) {
     test_settings_prep_inline_error_banner();
     test_settings_view_layouts_and_hit_testing();
     test_settings_privacy_keys_parsing_and_layout();
+    test_settings_storage_helpers_layout_and_state_machine();
     test_offscreen_speech_sound_effects_row_and_ipc();
     test_offscreen_speech_rendering_steppers_and_ipc();
     test_settings_expression_cast_and_voice_picker();
