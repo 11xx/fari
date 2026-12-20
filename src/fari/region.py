@@ -8,6 +8,7 @@ import io
 import json
 import os
 import secrets
+import select
 import shutil
 import signal
 import subprocess
@@ -453,6 +454,45 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _close_fd_quietly(fd: int | None) -> None:
+    if fd is None or fd < 0:
+        return
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _wait_capture_ack(ack_fd: int | None, timeout: float = 0.35) -> None:
+    """Wait briefly for the supervising overlay to acknowledge dodging before capture."""
+    if ack_fd is None or ack_fd < 0:
+        return
+    deadline = time.monotonic() + max(0.0, timeout)
+    buf = bytearray()
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return
+            try:
+                readable, _, _ = select.select([ack_fd], [], [], remaining)
+            except (OSError, ValueError):
+                return
+            if not readable:
+                return
+            try:
+                chunk = os.read(ack_fd, 64)
+            except OSError:
+                return
+            if not chunk:
+                return
+            buf.extend(chunk)
+            if b"\n" in buf:
+                return
+    except Exception:
+        return
+
+
 def read_scroll_session() -> dict[str, Any] | None:
     path = _session_path()
     if not path.exists():
@@ -466,6 +506,45 @@ def read_scroll_session() -> dict[str, Any] | None:
     except (OSError, ValueError, json.JSONDecodeError):
         path.unlink(missing_ok=True)
         return None
+
+
+def read_global_rotulus_session() -> dict[str, Any] | None:
+    """Inspect rotulus's own runtime session files under XDG_RUNTIME_DIR."""
+    configured = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if not configured:
+        return None
+    rotulus_dir = Path(configured) / "rotulus"
+    session_json = rotulus_dir / "session.json"
+    if session_json.exists():
+        try:
+            data = json.loads(session_json.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                pid = int(data.get("pid", 0))
+                if _pid_alive(pid):
+                    result = dict(data)
+                    result["pid"] = pid
+                    result.setdefault("source", "rotulus")
+                    result.setdefault("phase", "capturing")
+                    return result
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+    session_pid = rotulus_dir / "session.pid"
+    if session_pid.exists():
+        try:
+            pid = int(session_pid.read_text(encoding="utf-8").strip())
+            if _pid_alive(pid):
+                return {"pid": pid, "phase": "capturing", "source": "rotulus"}
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def active_scroll_session() -> dict[str, Any] | None:
+    """Return fari's active scroll session, falling back to a global rotulus session."""
+    own = read_scroll_session()
+    if own is not None:
+        return own
+    return read_global_rotulus_session()
 
 
 def _write_scroll_session(data: dict[str, Any]) -> None:
@@ -695,58 +774,95 @@ def speak_captured_record(
     surface: str | None = None,
     pcm_fd: int | None = None,
 ) -> pipeline.Result:
-    region_cfg = configured.get("region", configlib.DEFAULTS["region"])
-    gaps = list(record.get("gaps", []))
-    if gaps:
-        if bool(region_cfg.get("refuse_gaps", False)):
-            raise RuntimeError(f"refusing capture with {len(gaps)} unrecovered tracking gap(s)")
-        notify(
-            "Scroll capture had unrecovered tracking loss",
-            f"{len(gaps)} gap(s) detected; reading captured portion",
-            urgency="critical",
+    called_pipeline = False
+    try:
+        region_cfg = configured.get("region", configlib.DEFAULTS["region"])
+        gaps = list(record.get("gaps", []))
+        if gaps:
+            if bool(region_cfg.get("refuse_gaps", False)):
+                raise RuntimeError(f"refusing capture with {len(gaps)} unrecovered tracking gap(s)")
+            notify(
+                "Scroll capture had unrecovered tracking loss",
+                f"{len(gaps)} gap(s) detected; reading captured portion",
+                urgency="critical",
+            )
+
+        strips = list(record.get("strips", []))
+        if not strips and record.get("path"):
+            strips = [{"index": 1, "path": str(record["path"]), "cut_kind": "end"}]
+
+        routing = configured.get("routing", {})
+        priv_policy = policy.PrivacyPolicy(
+            zdr=bool(routing.get("zdr", True)),
+            allow_training=str(routing.get("training", "forbid")).strip().lower() == "allow",
+            allow_batch_retention=str(routing.get("batch_retention", "forbid")).strip().lower() == "allow",
+            allow_subscription_cli=bool(routing.get("allow_subscription_cli", False)),
+            public_preview=bool(routing.get("public_preview", False)),
         )
+        ocr_backend = str(region_cfg.get("ocr", "tesseract"))
+        keep_logs = bool(configured.get("logs", {}).get("keep", True))
+        text = recognize_strips(
+            strips,
+            ocr_backend,
+            language=str(region_cfg.get("language", "eng")),
+            psm=int(region_cfg.get("psm", 6)),
+            priv_policy=priv_policy,
+            run_id=reading.id if reading is not None else (run_dir.name if run_dir is not None else None),
+            ephemeral=(reading is None and run_dir is None) or keep == "nothing",
+            keep_logs=keep_logs,
+            today=today,
+        )
+        if reading is not None:
+            reading.attachments_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            (reading.attachments_dir / "ocr.txt").write_text(text, encoding="utf-8")
+        elif run_dir is not None:
+            (run_dir / "ocr.txt").write_text(text, encoding="utf-8")
+        if not text.strip():
+            if status is not None:
+                status.emit(
+                    "failed",
+                    error_class="EmptyOCR",
+                    reason="No text found in captured region",
+                )
+            raise RuntimeError(
+                "No text found in captured region" if status is not None else "OCR found no text"
+            )
 
-    strips = list(record.get("strips", []))
-    if not strips and record.get("path"):
-        strips = [{"index": 1, "path": str(record["path"]), "cut_kind": "end"}]
-
-    routing = configured.get("routing", {})
-    priv_policy = policy.PrivacyPolicy(
-        zdr=bool(routing.get("zdr", True)),
-        allow_training=str(routing.get("training", "forbid")).strip().lower() == "allow",
-        allow_batch_retention=str(routing.get("batch_retention", "forbid")).strip().lower() == "allow",
-        allow_subscription_cli=bool(routing.get("allow_subscription_cli", False)),
-        public_preview=bool(routing.get("public_preview", False)),
-    )
-    ocr_backend = str(region_cfg.get("ocr", "tesseract"))
-    keep_logs = bool(configured.get("logs", {}).get("keep", True))
-    text = recognize_strips(
-        strips,
-        ocr_backend,
-        language=str(region_cfg.get("language", "eng")),
-        psm=int(region_cfg.get("psm", 6)),
-        priv_policy=priv_policy,
-        run_id=reading.id if reading is not None else (run_dir.name if run_dir is not None else None),
-        ephemeral=(reading is None and run_dir is None) or keep == "nothing",
-        keep_logs=keep_logs,
-        today=today,
-    )
-    if reading is not None:
-        reading.attachments_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        (reading.attachments_dir / "ocr.txt").write_text(text, encoding="utf-8")
-    elif run_dir is not None:
-        (run_dir / "ocr.txt").write_text(text, encoding="utf-8")
-    if not text.strip():
-        raise RuntimeError("OCR found no text")
-
-    effective_speech_cfg = build_region_speech_config(configured) if speech_cfg is None else speech_cfg
-    if reading is not None:
-        title = library.title(text)
-        reading.manifest["title"] = title
-        reading.write_manifest()
-        if existing_take is not None:
-            existing_take.manifest["title"] = title
-            existing_take.write_manifest()
+        effective_speech_cfg = (
+            build_region_speech_config(configured) if speech_cfg is None else deepcopy(speech_cfg)
+        )
+        if pcm_fd is not None:
+            effective_speech_cfg.setdefault("speech", {})["window"] = False
+        if reading is not None:
+            title = library.title(text)
+            reading.manifest["title"] = title
+            reading.write_manifest()
+            if existing_take is not None:
+                existing_take.manifest["title"] = title
+                existing_take.write_manifest()
+            called_pipeline = True
+            return pipeline.speak(
+                text,
+                effective_speech_cfg,
+                source=f"region-{mode}",
+                play=play,
+                today=today,
+                route_catalog=route_catalog,
+                status=status,
+                surface=surface or "region",
+                pcm_fd=pcm_fd,
+                root=reading.root,
+                reading=reading,
+                existing_take=existing_take,
+                kind="region",
+                keep=keep,
+                retain_source=True,
+                caller=caller,
+                operation_key=operation_key,
+                tags=tags,
+                request_digest=request_digest,
+            )
+        called_pipeline = True
         return pipeline.speak(
             text,
             effective_speech_cfg,
@@ -757,37 +873,22 @@ def speak_captured_record(
             status=status,
             surface=surface or "region",
             pcm_fd=pcm_fd,
-            root=reading.root,
-            reading=reading,
-            existing_take=existing_take,
+            destination=run_dir,
+            root=root,
             kind="region",
             keep=keep,
-            retain_source=True,
+            retain_source=False,
             caller=caller,
             operation_key=operation_key,
             tags=tags,
             request_digest=request_digest,
         )
-    return pipeline.speak(
-        text,
-        effective_speech_cfg,
-        source=f"region-{mode}",
-        play=play,
-        today=today,
-        route_catalog=route_catalog,
-        status=status,
-        surface=surface or "region",
-        pcm_fd=pcm_fd,
-        destination=run_dir,
-        root=root,
-        kind="region",
-        keep=keep,
-        retain_source=False,
-        caller=caller,
-        operation_key=operation_key,
-        tags=tags,
-        request_digest=request_digest,
-    )
+    except BaseException as err:
+        if not called_pipeline:
+            if status is not None and not status.terminal_emitted:
+                status.emit("failed", error_class=type(err).__name__, reason=str(err))
+            _close_fd_quietly(pcm_fd)
+        raise
 
 
 def ingest_capture(
@@ -917,6 +1018,37 @@ def cmd_ingest(
     return payload
 
 
+def _build_rotulus_scroll_cmd(
+    exe: str,
+    geometry: str,
+    attachments: Path,
+    image_format: str,
+    result_json: Path,
+    ready_file: Path,
+    region_cfg: dict[str, Any],
+) -> list[str]:
+    return [
+        exe, "scroll", "--foreground",
+        "--geometry", geometry,
+        "-o", str(attachments / f"scroll.{image_format}"),
+        "--format", image_format,
+        "--strips-dir", str(attachments / "strips"),
+        "--result-json", str(result_json),
+        "--ready-file", str(ready_file),
+        "--copy", "none",
+        "--no-notify",
+        "--fps", str(region_cfg.get("fps", 15.0)),
+        "--mask-cursor" if region_cfg.get("mask_cursor", True) else "--no-mask-cursor",
+        "--overlay" if region_cfg.get("overlay", True) else "--no-overlay",
+    ]
+
+
+def _clear_own_scroll_session() -> None:
+    sess = read_scroll_session()
+    if sess and int(sess.get("pid", 0)) == os.getpid():
+        _session_path().unlink(missing_ok=True)
+
+
 def cmd_single(
     configured: dict[str, dict[str, Any]],
     *,
@@ -924,64 +1056,309 @@ def cmd_single(
     binary: str | None = None,
     root: Path | str | None = None,
     keep: str | None = None,
+    status: status_mod.StatusEmitter | None = None,
+    pcm_fd: int | None = None,
+    capture_ack_fd: int | None = None,
+    surface: str | None = None,
 ) -> Path | None:
-    selected = resolve_geometry(geometry)
-    region_cfg = configured.get("region", configlib.DEFAULTS["region"])
-    img_fmt = str(region_cfg.get("image_format", "png"))
-    lib_root = library.resolve_root(root).path
-    resolved_keep = library.effective_keep(
-        lib_root,
-        str(configured.get("library", {}).get("keep", "everything")),
-        explicit_keep=keep,
-    )
-    if resolved_keep == "nothing":
-        work_dir = library.create_work_dir(ids.new_id("take"))
+    supervised = status is not None or pcm_fd is not None
+    ack_fd = capture_ack_fd
+    pcm_handed_off = False
+    try:
+        if supervised and status is not None:
+            status.emit("selecting", mode="single", surface=surface or "overlay")
+        try:
+            selected = resolve_geometry(geometry)
+        except CaptureCancelled as err:
+            if supervised and status is not None:
+                status.emit("cancelled", mode="single", reason=str(err))
+            raise
+        if supervised:
+            if status is not None:
+                status.emit("capture_region", geometry=selected, mode="single")
+            _wait_capture_ack(ack_fd)
+        _close_fd_quietly(ack_fd)
+        ack_fd = None
+
+        region_cfg = configured.get("region", configlib.DEFAULTS["region"])
+        img_fmt = str(region_cfg.get("image_format", "png"))
+        lib_root = library.resolve_root(root).path
+        resolved_keep = library.effective_keep(
+            lib_root,
+            str(configured.get("library", {}).get("keep", "everything")),
+            explicit_keep=keep,
+        )
+        if resolved_keep == "nothing":
+            work_dir = library.create_work_dir(ids.new_id("take"))
+            try:
+                try:
+                    record = run_capture_shot(
+                        selected,
+                        work_dir / f"capture.{img_fmt}",
+                        img_fmt,
+                        work_dir / "strips",
+                        work_dir / "capture.json",
+                        binary=binary,
+                    )
+                except BaseException as err:
+                    if status is not None and not status.terminal_emitted:
+                        status.emit("failed", error_class="CaptureError", reason=str(err))
+                    raise
+                if supervised and status is not None:
+                    status.emit("ocr", mode="single", geometry=selected)
+                pcm_handed_off = True
+                speak_captured_record(
+                    record,
+                    configured,
+                    run_dir=None,
+                    mode="single",
+                    root=lib_root,
+                    keep="nothing",
+                    status=status,
+                    surface=surface,
+                    pcm_fd=pcm_fd,
+                )
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+            return None
+
+        reading = library.create_reading(
+            lib_root,
+            kind="region",
+            source="region-single",
+            title_text="Region capture",
+        )
+        attachments = reading.attachments_dir
+        attachments.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             record = run_capture_shot(
                 selected,
-                work_dir / f"capture.{img_fmt}",
+                attachments / f"capture.{img_fmt}",
                 img_fmt,
-                work_dir / "strips",
-                work_dir / "capture.json",
+                attachments / "strips",
+                attachments / "capture.json",
                 binary=binary,
             )
+        except BaseException as err:
+            if status is not None and not status.terminal_emitted:
+                status.emit("failed", error_class="CaptureError", reason=str(err))
+            raise
+        if supervised and status is not None:
+            status.emit("ocr", mode="single", geometry=selected)
+        pcm_handed_off = True
+        speak_captured_record(
+            record,
+            configured,
+            run_dir=None,
+            mode="single",
+            reading=reading,
+            keep=resolved_keep,
+            status=status,
+            surface=surface,
+            pcm_fd=pcm_fd,
+        )
+        return reading.path
+    finally:
+        _close_fd_quietly(ack_fd)
+        if not pcm_handed_off:
+            _close_fd_quietly(pcm_fd)
+
+
+def _run_supervised_scroll(
+    configured: dict[str, dict[str, Any]],
+    *,
+    geometry: str | None = None,
+    binary: str | None = None,
+    root: Path | str | None = None,
+    keep: str | None = None,
+    status: status_mod.StatusEmitter | None = None,
+    pcm_fd: int | None = None,
+    capture_ack_fd: int | None = None,
+    surface: str | None = None,
+) -> int:
+    ack_fd = capture_ack_fd
+    pcm_handed_off = False
+    worker_dir: Path | None = None
+    is_ephemeral = False
+    ready_file: Path | None = None
+    prev_usr1 = signal.getsignal(signal.SIGUSR1)
+    prev_term = signal.getsignal(signal.SIGTERM)
+    handlers_installed = False
+    try:
+        active = active_scroll_session()
+        if active is not None:
+            if status is not None:
+                status.emit(
+                    "failed",
+                    error_class="AlreadyActive",
+                    reason="A scroll capture is already active",
+                )
+            return 1
+
+        if status is not None:
+            status.emit("selecting", mode="scroll", surface=surface or "overlay")
+        try:
+            selected = resolve_geometry(geometry)
+        except CaptureCancelled as err:
+            if status is not None:
+                status.emit("cancelled", mode="scroll", reason=str(err))
+            return 130
+
+        if status is not None:
+            status.emit("capture_region", geometry=selected, mode="scroll")
+        _wait_capture_ack(ack_fd)
+        _close_fd_quietly(ack_fd)
+        ack_fd = None
+
+        region_cfg = configured.get("region", configlib.DEFAULTS["region"])
+        img_fmt = str(region_cfg.get("image_format", "png"))
+        exe = binary or capture_binary()
+        lib_root = library.resolve_root(root).path
+        resolved_keep = library.effective_keep(
+            lib_root,
+            str(configured.get("library", {}).get("keep", "everything")),
+            explicit_keep=keep,
+        )
+        reading: library.Reading | None = None
+        if resolved_keep == "nothing":
+            work_id = ids.new_id("take")
+            worker_dir = library.create_work_dir(work_id)
+            reading_id = work_id
+            attachments = worker_dir
+            is_ephemeral = True
+        else:
+            reading = library.create_reading(
+                lib_root,
+                kind="region",
+                source="region-scroll",
+                title_text="Region scroll capture",
+            )
+            reading_id = reading.id
+            worker_dir = reading.path
+            attachments = reading.attachments_dir
+            attachments.mkdir(mode=0o700, parents=True, exist_ok=True)
+            is_ephemeral = False
+
+        ready_file = runtime_root() / f"ready-{os.getpid()}-{secrets.token_hex(4)}"
+        result_json = attachments / "capture.json"
+        cmd = _build_rotulus_scroll_cmd(
+            exe,
+            selected,
+            attachments,
+            img_fmt,
+            result_json,
+            ready_file,
+            region_cfg,
+        )
+        _write_scroll_session(
+            {
+                "id": reading_id,
+                "pid": os.getpid(),
+                "run_path": "" if is_ephemeral else str(worker_dir),
+                "geometry": selected,
+                "phase": "capturing",
+            }
+        )
+
+        child = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        sigterm_received = False
+
+        def _on_usr1(_signum: int, _frame: Any) -> None:
+            if child.poll() is None:
+                try:
+                    child.send_signal(signal.SIGUSR1)
+                except OSError:
+                    pass
+
+        def _on_term(_signum: int, _frame: Any) -> None:
+            nonlocal sigterm_received
+            sigterm_received = True
+            if child.poll() is None:
+                try:
+                    child.terminate()
+                except OSError:
+                    pass
+
+        signal.signal(signal.SIGUSR1, _on_usr1)
+        signal.signal(signal.SIGTERM, _on_term)
+        handlers_installed = True
+
+        ready_sent = False
+        while child.poll() is None:
+            if not ready_sent and ready_file.exists():
+                ready_sent = True
+                if status is not None:
+                    status.emit("capturing", geometry=selected, mode="scroll")
+            time.sleep(0.02)
+        if not ready_sent and ready_file.exists():
+            ready_sent = True
+            if status is not None:
+                status.emit("capturing", geometry=selected, mode="scroll")
+        _, stderr = child.communicate()
+        signal.signal(signal.SIGUSR1, prev_usr1)
+        signal.signal(signal.SIGTERM, prev_term)
+        handlers_installed = False
+
+        ready_file.unlink(missing_ok=True)
+        _clear_own_scroll_session()
+
+        if sigterm_received or child.returncode in (130, 143, -signal.SIGTERM, -signal.SIGINT):
+            if status is not None:
+                status.emit("cancelled", mode="scroll", reason="Scroll capture cancelled")
+            return 130
+        if child.returncode != 0:
+            if status is not None:
+                status.emit(
+                    "failed",
+                    error_class="CaptureError",
+                    reason=stderr.strip() or f"{exe} scroll failed (exit {child.returncode})",
+                )
+            return 1
+
+        record = json.loads(result_json.read_text(encoding="utf-8"))
+        if status is not None:
+            status.emit("ocr", mode="scroll", geometry=selected)
+        pcm_handed_off = True
+        try:
             speak_captured_record(
                 record,
                 configured,
                 run_dir=None,
-                mode="single",
+                mode="scroll",
+                reading=reading,
                 root=lib_root,
-                keep="nothing",
+                keep=resolved_keep,
+                status=status,
+                surface=surface or "overlay",
+                pcm_fd=pcm_fd,
             )
-        finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
-        return None
-
-    reading = library.create_reading(
-        lib_root,
-        kind="region",
-        source="region-single",
-        title_text="Region capture",
-    )
-    attachments = reading.attachments_dir
-    attachments.mkdir(mode=0o700, parents=True, exist_ok=True)
-    record = run_capture_shot(
-        selected,
-        attachments / f"capture.{img_fmt}",
-        img_fmt,
-        attachments / "strips",
-        attachments / "capture.json",
-        binary=binary,
-    )
-    speak_captured_record(
-        record,
-        configured,
-        run_dir=None,
-        mode="single",
-        reading=reading,
-        keep=resolved_keep,
-    )
-    return reading.path
+        except BaseException as err:
+            if status is not None and not status.terminal_emitted:
+                status.emit("failed", error_class=type(err).__name__, reason=str(err))
+            return 1
+        return 0
+    except BaseException as err:
+        if status is not None and not status.terminal_emitted:
+            status.emit("failed", error_class=type(err).__name__, reason=str(err))
+        return 1
+    finally:
+        if handlers_installed:
+            signal.signal(signal.SIGUSR1, prev_usr1)
+            signal.signal(signal.SIGTERM, prev_term)
+        _close_fd_quietly(ack_fd)
+        if not pcm_handed_off:
+            _close_fd_quietly(pcm_fd)
+        if ready_file is not None:
+            ready_file.unlink(missing_ok=True)
+        _clear_own_scroll_session()
+        if is_ephemeral and worker_dir is not None:
+            shutil.rmtree(worker_dir, ignore_errors=True)
 
 
 def cmd_scroll_toggle(
@@ -991,14 +1368,33 @@ def cmd_scroll_toggle(
     binary: str | None = None,
     root: Path | str | None = None,
     keep: str | None = None,
+    status: status_mod.StatusEmitter | None = None,
+    pcm_fd: int | None = None,
+    capture_ack_fd: int | None = None,
+    surface: str | None = None,
 ) -> int:
-    active = read_scroll_session()
+    if status is not None or pcm_fd is not None:
+        return _run_supervised_scroll(
+            configured,
+            geometry=geometry,
+            binary=binary,
+            root=root,
+            keep=keep,
+            status=status,
+            pcm_fd=pcm_fd,
+            capture_ack_fd=capture_ack_fd,
+            surface=surface,
+        )
+    _close_fd_quietly(capture_ack_fd)
+
+    active = active_scroll_session()
     if active is not None:
         pid = int(active["pid"])
         try:
             os.kill(pid, signal.SIGUSR1)
         except ProcessLookupError:
-            _session_path().unlink(missing_ok=True)
+            if active.get("source") != "rotulus":
+                _session_path().unlink(missing_ok=True)
             return 0
         notify("Finishing text capture", "Assembling, preparing, and speaking")
         print(active.get("run_path", ""))
@@ -1081,20 +1477,15 @@ def _run_scroll_worker(worker_dir: Path) -> int:
     is_ephemeral = bool(meta.get("ephemeral", False))
     ready_file = runtime_root() / f"ready-{worker_dir.name}"
     result_json = attachments / "capture.json"
-    cmd = [
-        exe, "scroll", "--foreground",
-        "--geometry", meta["geometry"],
-        "-o", str(attachments / f"scroll.{meta['image_format']}"),
-        "--format", meta["image_format"],
-        "--strips-dir", str(attachments / "strips"),
-        "--result-json", str(result_json),
-        "--ready-file", str(ready_file),
-        "--copy", "none",
-        "--no-notify",
-        "--fps", str(region_cfg.get("fps", 15.0)),
-        "--mask-cursor" if region_cfg.get("mask_cursor", True) else "--no-mask-cursor",
-        "--overlay" if region_cfg.get("overlay", True) else "--no-overlay",
-    ]
+    cmd = _build_rotulus_scroll_cmd(
+        exe,
+        meta["geometry"],
+        attachments,
+        meta["image_format"],
+        result_json,
+        ready_file,
+        region_cfg,
+    )
     child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     signal.signal(signal.SIGUSR1, lambda *_: child.send_signal(signal.SIGUSR1) if child.poll() is None else None)
     signal.signal(signal.SIGTERM, lambda *_: child.terminate() if child.poll() is None else None)
@@ -1125,15 +1516,13 @@ def _run_scroll_worker(worker_dir: Path) -> int:
         return 0
     finally:
         ready_file.unlink(missing_ok=True)
-        sess = read_scroll_session()
-        if sess and int(sess.get("pid", 0)) == os.getpid():
-            _session_path().unlink(missing_ok=True)
+        _clear_own_scroll_session()
         if is_ephemeral:
             shutil.rmtree(worker_dir, ignore_errors=True)
 
 
 def cmd_cancel() -> int:
-    active = read_scroll_session()
+    active = active_scroll_session()
     if active is None:
         print("no active scroll capture")
         return 1
@@ -1141,13 +1530,14 @@ def cmd_cancel() -> int:
         os.kill(int(active["pid"]), signal.SIGTERM)
     except ProcessLookupError:
         pass
-    _session_path().unlink(missing_ok=True)
+    if active.get("source") != "rotulus":
+        _session_path().unlink(missing_ok=True)
     notify("Scroll capture cancelled")
     return 0
 
 
 def cmd_status() -> int:
-    active = read_scroll_session()
+    active = active_scroll_session()
     if active is None:
         print("no active scroll capture")
         return 1

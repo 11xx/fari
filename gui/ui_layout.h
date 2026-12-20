@@ -81,6 +81,7 @@ typedef enum fari_setting_key_id {
 typedef enum fari_job_state {
     FARI_JOB_IDLE = 0,
     FARI_JOB_LOADING,
+    FARI_JOB_CAPTURING,
     FARI_JOB_PLAYING,
     FARI_JOB_REFUSED,
     FARI_JOB_FAILED,
@@ -90,6 +91,10 @@ typedef enum fari_status_event_kind {
     FARI_STATUS_UNKNOWN = 0,
     FARI_STATUS_ACCEPTED,
     FARI_STATUS_REFUSED,
+    FARI_STATUS_SELECTING,
+    FARI_STATUS_CAPTURE_REGION,
+    FARI_STATUS_CAPTURING,
+    FARI_STATUS_OCR,
     FARI_STATUS_PREPPING,
     FARI_STATUS_SYNTHESIZING,
     FARI_STATUS_FIRST_AUDIO,
@@ -98,6 +103,7 @@ typedef enum fari_status_event_kind {
     FARI_STATUS_NOTICE,
     FARI_STATUS_COMPLETE,
     FARI_STATUS_FAILED,
+    FARI_STATUS_CANCELLED,
 } fari_status_event_kind;
 
 enum {
@@ -115,6 +121,8 @@ typedef struct fari_status_event {
     char reason[256];
     char message[256];
     char short_text[FARI_NOTICE_BYTES];
+    char geometry[64];
+    char capture_mode[16];
     int32_t chunk_index; /* -1 when omitted */
     bool stopped;
     /* FARI_STATUS_TEXT: one spoken chunk (post-prep) and where its audio starts. */
@@ -164,6 +172,7 @@ typedef enum fari_hit_kind {
     FARI_HIT_BTN_COMPOSE,
     FARI_HIT_BTN_RETRY,
     FARI_HIT_BTN_BACK_COMPOSE,
+    FARI_HIT_BTN_FINISH_CAPTURE,
     FARI_HIT_TITLE,         /* pill or expanded player title: toggles expanded view */
     FARI_HIT_BTN_NEW,       /* expanded player to compose */
     /* Settings / Appearance controls */
@@ -969,6 +978,19 @@ fari_nowplaying_layout fari_layout_nowplaying(const fari_skin *skin, float s, fl
 /* Logical size of the widget for SKIN: wide for light bands, square for the others. */
 void fari_widget_size(const fari_skin *skin, float s, float *w, float *h);
 fari_job_layout fari_layout_job_status(const fari_skin *skin, float s, float width, float height, bool show_retry);
+fari_job_layout fari_layout_job_status_for(const fari_skin *skin, float s, float width, float height,
+                                           fari_job_state state);
+
+typedef struct fari_capture_dodge_result {
+    bool overlaps;
+    bool moved;
+    bool hide_needed;
+    fari_geom geom;
+} fari_capture_dodge_result;
+
+fari_capture_dodge_result fari_dodge_capture_region(fari_geom cur, int32_t out_x, int32_t out_y, uint32_t out_w,
+                                                    uint32_t out_h, int32_t rx, int32_t ry, uint32_t rw, uint32_t rh,
+                                                    int32_t pad);
 fari_customize_layout fari_layout_customize(const fari_skin *skin, float s, float width, float height, bool has_back);
 fari_settings_header_layout fari_layout_settings_header(const fari_skin *skin, float s, float width, float height,
                                                         fari_settings_tab active_tab, bool has_back, bool in_drill);

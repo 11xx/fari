@@ -17,6 +17,10 @@ STATUS_EVENTS = frozenset(
     {
         "accepted",
         "refused",
+        "selecting",
+        "capture_region",
+        "capturing",
+        "ocr",
         "prepping",
         "synthesizing",
         "first_audio",
@@ -25,10 +29,11 @@ STATUS_EVENTS = frozenset(
         "notice",
         "complete",
         "failed",
+        "cancelled",
     }
 )
 
-TERMINAL_EVENTS = frozenset({"refused", "complete", "failed"})
+TERMINAL_EVENTS = frozenset({"refused", "complete", "failed", "cancelled"})
 
 _CREDENTIAL_ENV_VARS = (
     "OPENAI_API_KEY",

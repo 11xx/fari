@@ -163,6 +163,7 @@ typedef struct supervised_job {
     int status_fd;
     int pcm_fd;
     int stderr_fd;
+    int capture_ack_fd;
     fari_job_state state;
     char stage[64];
     char route_label[96];
@@ -300,6 +301,8 @@ typedef enum job_launch_kind {
     JOB_LAUNCH_SPEAK = 0,
     JOB_LAUNCH_REPLAY,
     JOB_LAUNCH_SCRIPT_RENDER,
+    JOB_LAUNCH_REGION_SINGLE,
+    JOB_LAUNCH_REGION_SCROLL,
 } job_launch_kind;
 
 typedef struct cache_clear_job {
@@ -427,10 +430,15 @@ typedef struct player_app {
     int mpv_wake_pipe[2];
     const char *audio_device;
 
-    /* Supervised `fari speak` child job */
+    /* Supervised `fari speak` / `fari region` child job */
     supervised_job job;
     job_launch_kind last_job_kind;
     char last_job_reading_id[64];
+    bool capture_has_saved_geom;
+    fari_geom capture_saved_geom;
+    bool capture_hidden_for_shot;
+    pid_t external_capture_pid;
+    uint64_t last_external_poll_ms;
     bool prev_playback_eof;
     fari_run_notice notice;
     bool standalone_status;
@@ -4486,9 +4494,12 @@ static void apply_toggle_pause(player_app *app) {
 static void close_overlay_ui(player_app *app);
 static bool show_overlay_surface(player_app *app, bool reload_state);
 static void hide_overlay_surface(player_app *app);
+static void unmap_surface_for_capture(player_app *app);
 static void dismiss_overlay(player_app *app);
 static bool init_playback_from_fd(player_app *app, int fd, bool close_fd);
 static void teardown_playback_pipeline(player_app *app);
+static bool write_all_fd(int fd, const char *buf, size_t len);
+static void submit_region_capture(player_app *app, bool scroll_mode);
 
 static void morph_pill_size(player_app *app, uint32_t target_w, uint32_t target_h) {
     if (app->mode != FARI_MODE_PLAYBACK) {
@@ -4516,6 +4527,7 @@ static void stop_supervised_job(player_app *app) {
     close_fd_slot(&app->job.status_fd);
     close_fd_slot(&app->job.pcm_fd);
     close_fd_slot(&app->job.stderr_fd);
+    close_fd_slot(&app->job.capture_ack_fd);
     if (app->job.pid <= 0) {
         return;
     }
@@ -4681,7 +4693,186 @@ static void morph_pill_preferred(player_app *app) {
     morph_pill_size(app, pw, ph);
 }
 
+static void ack_capture_region(player_app *app) {
+    if (app->job.capture_ack_fd < 0) {
+        return;
+    }
+    static const char ok_msg[] = "ok\n";
+    (void)write_all_fd(app->job.capture_ack_fd, ok_msg, sizeof ok_msg - 1U);
+    close_fd_slot(&app->job.capture_ack_fd);
+}
+
+static bool parse_slurp_geometry(const char *s, int32_t *rx, int32_t *ry, uint32_t *rw, uint32_t *rh) {
+    if (s == NULL || s[0] == '\0' || rx == NULL || ry == NULL || rw == NULL || rh == NULL) {
+        return false;
+    }
+    int x = 0;
+    int y = 0;
+    unsigned w = 0U;
+    unsigned h = 0U;
+    if (sscanf(s, " %d , %d %u x %u", &x, &y, &w, &h) != 4 || w == 0U || h == 0U) {
+        return false;
+    }
+    *rx = (int32_t)x;
+    *ry = (int32_t)y;
+    *rw = (uint32_t)w;
+    *rh = (uint32_t)h;
+    return true;
+}
+
+static void current_output_global_rect(const player_app *app, int32_t *ox, int32_t *oy, uint32_t *ow, uint32_t *oh) {
+    *ox = 0;
+    *oy = 0;
+    *ow = (app->output_w > 0U) ? app->output_w : FARI_DEFAULT_OUTPUT_W;
+    *oh = (app->output_h > 0U) ? app->output_h : FARI_DEFAULT_OUTPUT_H;
+    if (app->layer == NULL) {
+        return;
+    }
+    size_t n_out = ush_layer_output_count(app->layer);
+    for (size_t i = 0U; i < n_out; ++i) {
+        ush_layer_output_info oi = {0};
+        if (!ush_layer_output_info_at(app->layer, i, &oi) || oi.logical_w == 0U || oi.logical_h == 0U) {
+            continue;
+        }
+        if (n_out == 1U || (app->output_name[0] != '\0' && strcmp(oi.name, app->output_name) == 0)) {
+            *ox = oi.logical_x;
+            *oy = oi.logical_y;
+            *ow = oi.logical_w;
+            *oh = oi.logical_h;
+            return;
+        }
+    }
+}
+
+static void restore_capture_state(player_app *app, bool smooth) {
+    if (app->capture_hidden_for_shot) {
+        app->capture_hidden_for_shot = false;
+        if (app->layer != NULL && app->surface == NULL) {
+            (void)show_overlay_surface(app, false);
+        }
+    }
+    if (app->capture_has_saved_geom) {
+        fari_geom saved = app->capture_saved_geom;
+        app->capture_has_saved_geom = false;
+        refresh_output_metrics(app);
+        fari_geom target = app->geom;
+        target.margin_left = saved.margin_left;
+        target.margin_top = saved.margin_top;
+        target = fari_clamp_geometry(app->mode, target, app->output_w, app->output_h);
+        if (smooth && !app->offscreen.enabled && app->surface != NULL) {
+            fari_morph_start(&app->morph, app->geom, target, mono_ms(), app->theme.reduced_motion);
+            if (!app->morph.active) {
+                app->geom = target;
+                apply_surface_geometry(app, true);
+            }
+        } else {
+            app->morph.active = false;
+            app->geom = target;
+            apply_surface_geometry(app, true);
+        }
+        app->needs_redraw = true;
+    }
+}
+
+static pid_t parse_json_pid(const char *json) {
+    const char *p = strstr(json, "\"pid\"");
+    if (p == NULL) {
+        return 0;
+    }
+    p = strchr(p + 5, ':');
+    if (p == NULL) {
+        return 0;
+    }
+    ++p;
+    while (*p == ' ' || *p == '\t' || *p == '"') {
+        ++p;
+    }
+    char *endp = NULL;
+    long val = strtol(p, &endp, 10);
+    if (endp == p || val <= 0 || val > INT_MAX) {
+        return 0;
+    }
+    return (pid_t)val;
+}
+
+static pid_t check_live_session_pid(const char *path, bool is_json, pid_t ignore_pid) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) {
+        return 0;
+    }
+    char buf[1024];
+    size_t n = fread(buf, 1U, sizeof buf - 1U, fp);
+    fclose(fp);
+    if (n == 0U) {
+        return 0;
+    }
+    buf[n] = '\0';
+    pid_t pid = 0;
+    if (is_json) {
+        pid = parse_json_pid(buf);
+    } else {
+        char *endp = NULL;
+        long val = strtol(buf, &endp, 10);
+        if (endp != buf && val > 0 && val <= INT_MAX) {
+            pid = (pid_t)val;
+        }
+    }
+    if (pid <= 0 || pid == ignore_pid) {
+        return 0;
+    }
+    if (kill(pid, 0) != 0) {
+        return 0;
+    }
+    return pid;
+}
+
+static pid_t detect_external_scroll_session(const player_app *app) {
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt == NULL || rt[0] == '\0') {
+        return 0;
+    }
+    char path[512];
+    snprintf(path, sizeof path, "%s/rotulus/session.json", rt);
+    pid_t pid = check_live_session_pid(path, true, app->job.pid);
+    if (pid > 0) {
+        return pid;
+    }
+    snprintf(path, sizeof path, "%s/rotulus/session.pid", rt);
+    pid = check_live_session_pid(path, false, app->job.pid);
+    if (pid > 0) {
+        return pid;
+    }
+    snprintf(path, sizeof path, "%s/fari/region/scroll.json", rt);
+    pid = check_live_session_pid(path, true, app->job.pid);
+    if (pid > 0) {
+        return pid;
+    }
+    snprintf(path, sizeof path, "%s/fari/scroll.json", rt);
+    return check_live_session_pid(path, true, app->job.pid);
+}
+
+static void finish_active_capture(player_app *app) {
+    if (app->job.pid > 0) {
+        (void)kill(app->job.pid, SIGUSR1);
+        app->job.state = FARI_JOB_LOADING;
+        snprintf(app->job.stage, sizeof app->job.stage, "Finishing capture...");
+        app->needs_redraw = true;
+    } else if (app->external_capture_pid > 0) {
+        (void)kill(app->external_capture_pid, SIGUSR1);
+        app->external_capture_pid = 0;
+        app->job.state = app->has_audio ? FARI_JOB_PLAYING : FARI_JOB_IDLE;
+        app->job.stage[0] = '\0';
+        if (app->has_audio) {
+            morph_pill_preferred(app);
+        } else {
+            morph_to_mode(app, FARI_MODE_COMPOSE);
+        }
+        app->needs_redraw = true;
+    }
+}
+
 static void set_job_error(player_app *app, fari_job_state state, const char *err_cls, const char *msg) {
+    restore_capture_state(app, false);
     app->job.state = state;
     snprintf(app->job.error_class, sizeof app->job.error_class, "%s",
              (err_cls != NULL && err_cls[0] != '\0') ? err_cls : "Error");
@@ -4721,6 +4912,63 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
     case FARI_STATUS_ACCEPTED:
         snprintf(app->job.stage, sizeof app->job.stage, "Accepted...");
         break;
+    case FARI_STATUS_SELECTING:
+        app->job.state = FARI_JOB_LOADING;
+        snprintf(app->job.stage, sizeof app->job.stage, "%s",
+                 strcmp(ev->capture_mode, "scroll") == 0 ? "Select scroll region..." : "Select region...");
+        break;
+    case FARI_STATUS_CAPTURE_REGION: {
+        int32_t rx = 0;
+        int32_t ry = 0;
+        uint32_t rw = 0U;
+        uint32_t rh = 0U;
+        if (parse_slurp_geometry(ev->geometry, &rx, &ry, &rw, &rh)) {
+            finish_morph(app);
+            refresh_output_metrics(app);
+            int32_t out_x = 0;
+            int32_t out_y = 0;
+            uint32_t out_w = 0U;
+            uint32_t out_h = 0U;
+            current_output_global_rect(app, &out_x, &out_y, &out_w, &out_h);
+            fari_capture_dodge_result res =
+                fari_dodge_capture_region(app->geom, out_x, out_y, out_w, out_h, rx, ry, rw, rh, 16);
+            if (res.moved) {
+                app->capture_saved_geom = app->geom;
+                app->capture_has_saved_geom = true;
+                app->morph.active = false;
+                app->geom = res.geom;
+                apply_surface_geometry(app, true);
+                if (app->layer != NULL && app->surface != NULL) {
+                    (void)ush_layer_roundtrip(app->layer);
+                }
+            } else if (res.hide_needed) {
+                app->capture_hidden_for_shot = true;
+                if (app->layer != NULL && app->surface != NULL) {
+                    unmap_surface_for_capture(app);
+                }
+            }
+        }
+        ack_capture_region(app);
+        snprintf(app->job.stage, sizeof app->job.stage, "%s",
+                 strcmp(ev->capture_mode, "scroll") == 0 ? "Starting scroll..." : "Capturing...");
+        break;
+    }
+    case FARI_STATUS_CAPTURING:
+        if (app->capture_hidden_for_shot && strcmp(ev->capture_mode, "scroll") != 0) {
+            app->capture_hidden_for_shot = false;
+            if (app->layer != NULL && app->surface == NULL) {
+                (void)show_overlay_surface(app, false);
+            }
+        }
+        app->job.state = FARI_JOB_CAPTURING;
+        snprintf(app->job.stage, sizeof app->job.stage, "Capturing scroll");
+        snprintf(app->job.route_label, sizeof app->job.route_label, "Scroll capture");
+        break;
+    case FARI_STATUS_OCR:
+        restore_capture_state(app, true);
+        app->job.state = FARI_JOB_LOADING;
+        snprintf(app->job.stage, sizeof app->job.stage, "Reading text...");
+        break;
     case FARI_STATUS_PREPPING:
         if (ev->prep_backend[0] != '\0') {
             snprintf(app->job.stage, sizeof app->job.stage, "Preparing (%s)...", ev->prep_backend);
@@ -4747,6 +4995,16 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
             app->job.state = FARI_JOB_PLAYING;
         }
         break;
+    case FARI_STATUS_CANCELLED:
+        app->job.got_terminal_event = true;
+        restore_capture_state(app, false);
+        stop_supervised_job(app);
+        app->job.state = FARI_JOB_IDLE;
+        app->job.stage[0] = '\0';
+        app->job.error_class[0] = '\0';
+        app->job.error_msg[0] = '\0';
+        morph_to_mode(app, FARI_MODE_COMPOSE);
+        return;
     case FARI_STATUS_REFUSED:
         app->job.got_terminal_event = true;
         set_job_error(app, FARI_JOB_REFUSED, ev->error_class[0] != '\0' ? ev->error_class : "PolicyError",
@@ -4805,6 +5063,11 @@ static void drain_job_status(player_app *app) {
             fari_status_event ev = {0};
             if (fari_status_parse_line(line_start, &ev)) {
                 handle_job_status_event(app, &ev);
+                if (app->job.status_fd < 0) {
+                    app->job.status_buf_len = 0U;
+                    app->job.status_buf[0] = '\0';
+                    return;
+                }
             }
             line_start = nl + 1;
         }
@@ -4929,15 +5192,31 @@ static void poll_supervised_job(player_app *app) {
     close_fd_slot(&app->job.status_fd);
     close_fd_slot(&app->job.stderr_fd);
     close_fd_slot(&app->job.pcm_fd);
+    close_fd_slot(&app->job.capture_ack_fd);
 
+    if (app->job.state == FARI_JOB_IDLE && app->job.got_terminal_event) {
+        return;
+    }
     if (app->job.state == FARI_JOB_REFUSED || app->job.state == FARI_JOB_FAILED) {
+        restore_capture_state(app, false);
         start_recent_fetch(app);
         return;
     }
     if (app->job.audio_started && app->has_audio) {
+        restore_capture_state(app, false);
         app->job.state = FARI_JOB_PLAYING;
         start_recent_fetch(app);
         app->needs_redraw = true;
+        return;
+    }
+    if ((WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 130) ||
+        (WIFSIGNALED(wstatus) && (WTERMSIG(wstatus) == SIGTERM || WTERMSIG(wstatus) == SIGINT))) {
+        restore_capture_state(app, false);
+        app->job.state = FARI_JOB_IDLE;
+        app->job.stage[0] = '\0';
+        app->job.error_class[0] = '\0';
+        app->job.error_msg[0] = '\0';
+        morph_to_mode(app, FARI_MODE_COMPOSE);
         return;
     }
 
@@ -5143,6 +5422,7 @@ static void submit_compose_speak(player_app *app) {
         .status_fd = status_pipe[0],
         .pcm_fd = pcm_pipe[0],
         .stderr_fd = stderr_pipe[0],
+        .capture_ack_fd = -1,
         .state = FARI_JOB_LOADING,
         .started_ms = mono_ms(),
     };
@@ -5290,6 +5570,7 @@ static void submit_recent_by_id(player_app *app, const char *reading_id, bool ha
         .status_fd = status_pipe[0],
         .pcm_fd = pcm_pipe[0],
         .stderr_fd = stderr_pipe[0],
+        .capture_ack_fd = -1,
         .state = FARI_JOB_LOADING,
         .started_ms = mono_ms(),
     };
@@ -5329,6 +5610,10 @@ static void submit_recent_reading(player_app *app, size_t idx) {
 }
 
 static void retry_last_job(player_app *app) {
+    if (app->last_job_kind == JOB_LAUNCH_REGION_SINGLE || app->last_job_kind == JOB_LAUNCH_REGION_SCROLL) {
+        submit_region_capture(app, app->last_job_kind == JOB_LAUNCH_REGION_SCROLL);
+        return;
+    }
     if ((app->last_job_kind == JOB_LAUNCH_REPLAY || app->last_job_kind == JOB_LAUNCH_SCRIPT_RENDER) &&
         app->last_job_reading_id[0] != '\0') {
         char id_copy[64];
@@ -5339,44 +5624,48 @@ static void retry_last_job(player_app *app) {
     submit_compose_speak(app);
 }
 
-static void trigger_capture_handoff(player_app *app, bool scroll_mode) {
-    persist_ui_state(app);
-    app->mode = FARI_MODE_CAPTURE_HANDOFF;
-    /* Unmap the Wayland layer-shell surface BEFORE slurp/rotulus starts capturing. */
-    if (app->resident_mode && app->layer != NULL) {
-        hide_overlay_surface(app);
-        (void)ush_layer_roundtrip(app->layer);
-    } else {
-        close_overlay_ui(app);
-    }
-
-    const fari_route_item *item = current_route_item(app);
-    const char *backend = active_prep_backend(app);
-    const char *prep_val = (app->prep_enabled && backend != NULL) ? backend : "none";
-
+static pid_t spawn_supervised_region_child(bool scroll_mode, int status_pipe[2], int pcm_pipe[2], int stderr_pipe[2],
+                                           int ack_pipe[2], const fari_route_item *item, const char *prep_val,
+                                           const char *prep_model) {
     char bin_buf[256];
     char route_buf[128] = "";
     char prep_buf[64] = "";
+    char model_buf[128] = "";
+    char status_fd_buf[16];
+    char pcm_fd_buf[16];
+    char ack_fd_buf[16];
     snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
     snprintf(prep_buf, sizeof prep_buf, "%s", prep_val);
+    snprintf(status_fd_buf, sizeof status_fd_buf, "%d", status_pipe[1]);
+    snprintf(pcm_fd_buf, sizeof pcm_fd_buf, "%d", pcm_pipe[1]);
+    snprintf(ack_fd_buf, sizeof ack_fd_buf, "%d", ack_pipe[0]);
 
-    char *argv[16];
+    char *argv[24];
     int argc = 0;
     char arg_region[] = "region";
     char arg_action_single[] = "single";
     char arg_action_scroll[] = "scroll";
-    char arg_window[] = "--window";
+    char arg_surface[] = "--surface";
+    char arg_overlay[] = "overlay";
+    char arg_status_fd[] = "--status-fd";
+    char arg_pcm_fd[] = "--pcm-fd";
+    char arg_ack_fd[] = "--capture-ack-fd";
     char arg_prep[] = "--prep";
+    char arg_prep_model[] = "--prep-model";
     char arg_setup[] = "--setup";
     char arg_route[] = "--route";
-    char arg_prep_model[] = "--prep-model";
-    char model_buf[128] = "";
-    const char *prep_model = active_prep_model(app);
 
     argv[argc++] = bin_buf;
     argv[argc++] = arg_region;
     argv[argc++] = scroll_mode ? arg_action_scroll : arg_action_single;
-    argv[argc++] = arg_window;
+    argv[argc++] = arg_surface;
+    argv[argc++] = arg_overlay;
+    argv[argc++] = arg_status_fd;
+    argv[argc++] = status_fd_buf;
+    argv[argc++] = arg_pcm_fd;
+    argv[argc++] = pcm_fd_buf;
+    argv[argc++] = arg_ack_fd;
+    argv[argc++] = ack_fd_buf;
     argv[argc++] = arg_prep;
     argv[argc++] = prep_buf;
     if (strcmp(prep_val, "none") != 0 && prep_model != NULL && prep_model[0] != '\0') {
@@ -5391,10 +5680,114 @@ static void trigger_capture_handoff(player_app *app, bool scroll_mode) {
     }
     argv[argc] = NULL;
 
-    (void)spawn_detached(argv, -1);
-    if (!app->resident_mode) {
-        app->quit = true;
+    pid_t child = fork();
+    if (child != 0) {
+        return child;
     }
+    int devnull_in = open("/dev/null", O_RDONLY);
+    if (devnull_in >= 0) {
+        (void)dup2(devnull_in, STDIN_FILENO);
+        if (devnull_in > 2) {
+            close(devnull_in);
+        }
+    }
+    int devnull_out = open("/dev/null", O_WRONLY);
+    if (devnull_out >= 0) {
+        (void)dup2(devnull_out, STDOUT_FILENO);
+        if (devnull_out > 2) {
+            close(devnull_out);
+        }
+    }
+    (void)dup2(stderr_pipe[1], STDERR_FILENO);
+    (void)fcntl(status_pipe[1], F_SETFD, 0);
+    (void)fcntl(pcm_pipe[1], F_SETFD, 0);
+    (void)fcntl(ack_pipe[0], F_SETFD, 0);
+    close(status_pipe[0]);
+    close(pcm_pipe[0]);
+    close(stderr_pipe[0]);
+    close(stderr_pipe[1]);
+    close(ack_pipe[1]);
+    execvp(argv[0], argv);
+    const char *why = strerror(errno);
+    (void)write(STDERR_FILENO, why, strlen(why));
+    (void)write(STDERR_FILENO, "\n", 1U);
+    _exit(127);
+}
+
+static void submit_region_capture(player_app *app, bool scroll_mode) {
+    persist_ui_state(app);
+    stop_supervised_job(app);
+    teardown_playback_pipeline(app);
+    spoken_reset(&app->spoken);
+    fari_notice_clear(&app->notice);
+    app->external_capture_pid = 0;
+    app->capture_hidden_for_shot = false;
+    app->capture_has_saved_geom = false;
+
+    int status_pipe[2] = {-1, -1};
+    int pcm_pipe[2] = {-1, -1};
+    int stderr_pipe[2] = {-1, -1};
+    int ack_pipe[2] = {-1, -1};
+    if (pipe2(status_pipe, O_CLOEXEC) != 0 || pipe2(pcm_pipe, O_CLOEXEC) != 0 ||
+        pipe2(stderr_pipe, O_CLOEXEC) != 0 || pipe2(ack_pipe, O_CLOEXEC) != 0) {
+        close_fd_slot(&status_pipe[0]);
+        close_fd_slot(&status_pipe[1]);
+        close_fd_slot(&pcm_pipe[0]);
+        close_fd_slot(&pcm_pipe[1]);
+        close_fd_slot(&stderr_pipe[0]);
+        close_fd_slot(&stderr_pipe[1]);
+        close_fd_slot(&ack_pipe[0]);
+        close_fd_slot(&ack_pipe[1]);
+        morph_to_mode(app, FARI_MODE_PLAYBACK);
+        set_job_error(app, FARI_JOB_FAILED, "OSError", "Could not open capture pipes");
+        return;
+    }
+
+    const fari_route_item *item = current_route_item(app);
+    const char *backend = active_prep_backend(app);
+    const char *prep_val = (app->prep_enabled && backend != NULL) ? backend : "none";
+    pid_t child = spawn_supervised_region_child(scroll_mode, status_pipe, pcm_pipe, stderr_pipe, ack_pipe, item,
+                                                prep_val, active_prep_model(app));
+    close(status_pipe[1]);
+    close(pcm_pipe[1]);
+    close(stderr_pipe[1]);
+    close(ack_pipe[0]);
+    if (child < 0) {
+        close(status_pipe[0]);
+        close(pcm_pipe[0]);
+        close(stderr_pipe[0]);
+        close(ack_pipe[1]);
+        morph_to_mode(app, FARI_MODE_PLAYBACK);
+        set_job_error(app, FARI_JOB_FAILED, "OSError", "Failed to start fari region process");
+        return;
+    }
+
+    (void)fcntl(status_pipe[0], F_SETFL, O_NONBLOCK);
+    (void)fcntl(stderr_pipe[0], F_SETFL, O_NONBLOCK);
+    app->standalone_status = false;
+    app->job = (supervised_job){
+        .pid = child,
+        .status_fd = status_pipe[0],
+        .pcm_fd = pcm_pipe[0],
+        .stderr_fd = stderr_pipe[0],
+        .capture_ack_fd = ack_pipe[1],
+        .state = FARI_JOB_LOADING,
+        .started_ms = mono_ms(),
+    };
+    snprintf(app->job.stage, sizeof app->job.stage, "%s",
+             scroll_mode ? "Select scroll region..." : "Select region...");
+    snprintf(app->job.route_label, sizeof app->job.route_label, "%s",
+             scroll_mode ? "Scroll capture" : "Region capture");
+    app->last_job_kind = scroll_mode ? JOB_LAUNCH_REGION_SCROLL : JOB_LAUNCH_REGION_SINGLE;
+    app->last_job_reading_id[0] = '\0';
+
+    if (app->mode == FARI_MODE_PLAYBACK) {
+        morph_pill_preferred(app);
+        apply_surface_keyboard_mode(app);
+    } else {
+        morph_to_mode(app, FARI_MODE_PLAYBACK);
+    }
+    app->needs_redraw = true;
 }
 
 /* --- IPC server (8 playback verbs + open/customize mode morph) --- */
@@ -5542,7 +5935,9 @@ static void escape_json_str(const char *src, char *dst, size_t cap) {
 }
 
 static void handle_job_back_to_compose(player_app *app) {
+    restore_capture_state(app, false);
     stop_supervised_job(app);
+    app->external_capture_pid = 0;
     if (!app->has_audio) {
         fari_notice_clear(&app->notice);
     }
@@ -5590,6 +5985,19 @@ static void handle_open_or_customize_ipc(player_app *app, const char *req, fari_
     if (has_prep) {
         snprintf(app->initial_prep, sizeof app->initial_prep, "%s", opt_prep);
         app->explicit_prep = true;
+    }
+
+    if (target_mode == FARI_MODE_COMPOSE && app->job.pid <= 0 && !app->has_audio) {
+        pid_t ext = detect_external_scroll_session(app);
+        if (ext > 0) {
+            app->external_capture_pid = ext;
+            app->job.state = FARI_JOB_CAPTURING;
+            app->job.started_ms = mono_ms();
+            app->last_external_poll_ms = mono_ms();
+            snprintf(app->job.stage, sizeof app->job.stage, "Capturing scroll");
+            snprintf(app->job.route_label, sizeof app->job.route_label, "Scroll capture");
+            target_mode = FARI_MODE_PLAYBACK;
+        }
     }
 
     bool was_mapped = app->mapped;
@@ -5733,6 +6141,12 @@ static void handle_ipc_client(player_app *app, int fd) {
         retry_last_job(app);
     } else if (strcmp(verb, "back") == 0) {
         handle_job_back_to_compose(app);
+    } else if (strcmp(verb, "finish_capture") == 0) {
+        finish_active_capture(app);
+    } else if (strcmp(verb, "capture_single") == 0) {
+        submit_region_capture(app, false);
+    } else if (strcmp(verb, "capture_scroll") == 0) {
+        submit_region_capture(app, true);
     } else if (strcmp(verb, "open") == 0) {
         handle_open_or_customize_ipc(app, req, FARI_MODE_COMPOSE);
     } else if (strcmp(verb, "customize") == 0) {
@@ -6017,6 +6431,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"settings_error\": \"%s\", "
                      "\"last_skin_switch_ms\": %.3f, \"mapped\": %s, \"resident\": %s, \"has_audio\": %s, "
                      "\"job_state\": \"%s\", \"job_running\": %s, \"job_stage\": \"%s\", "
+                     "\"external_capture_pid\": %d, "
                      "\"job_error_class\": \"%s\", \"job_error\": \"%s\", \"notice\": \"%s\", \"notice_short\": \"%s\", "
                      "\"route\": \"%s\", \"prep_enabled\": %s, \"prep_backend\": \"%s\", \"prep_model\": \"%s\", "
                      "\"theme_mode\": \"%s\", \"dark_theme\": %s, \"scale_num\": %u, "
@@ -6039,7 +6454,8 @@ static void handle_ipc_client(player_app *app, int fd) {
                      esc_settings_err,
                      app->last_skin_switch_ms, app->mapped ? "true" : "false", app->resident_mode ? "true" : "false",
                      app->has_audio ? "true" : "false", fari_job_state_name(app->job.state),
-                     app->job.pid > 0 ? "true" : "false", esc_stage, esc_err_cls, esc_err_msg, esc_notice,
+                     app->job.pid > 0 ? "true" : "false", esc_stage, (int)app->external_capture_pid, esc_err_cls,
+                     esc_err_msg, esc_notice,
                      esc_notice_short, esc_route,
                      app->prep_enabled ? "true" : "false", esc_prep, esc_prep_model,
                      player_theme_mode_name(app->theme.theme_mode),
@@ -6417,8 +6833,8 @@ static void apply_waveform_scrub(player_app *app, float px) {
 
 static bool playback_showing_job_status(const player_app *app) {
     return app->mode == FARI_MODE_PLAYBACK &&
-           (app->job.state == FARI_JOB_LOADING || app->job.state == FARI_JOB_REFUSED ||
-            app->job.state == FARI_JOB_FAILED);
+           (app->job.state == FARI_JOB_LOADING || app->job.state == FARI_JOB_CAPTURING ||
+            app->job.state == FARI_JOB_REFUSED || app->job.state == FARI_JOB_FAILED);
 }
 
 static fari_hit_result hit_test_app(const player_app *app, float w, float h, float px, float py) {
@@ -6925,10 +7341,10 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             submit_compose_speak(app);
             break;
         case FARI_HIT_BTN_REGION:
-            trigger_capture_handoff(app, false);
+            submit_region_capture(app, false);
             break;
         case FARI_HIT_BTN_SCROLL:
-            trigger_capture_handoff(app, true);
+            submit_region_capture(app, true);
             break;
         case FARI_HIT_BTN_CUSTOMIZE:
             settings_switch_tab(app, FARI_SETTINGS_TAB_APPEARANCE);
@@ -7026,6 +7442,9 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             break;
         case FARI_HIT_BTN_BACK_COMPOSE:
             handle_job_back_to_compose(app);
+            break;
+        case FARI_HIT_BTN_FINISH_CAPTURE:
+            finish_active_capture(app);
             break;
         case FARI_HIT_SKIN:
             if (hit.item_index >= 0 && hit.item_index < (int32_t)FARI_SKIN_COUNT) {
@@ -7382,7 +7801,26 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             }
             break;
         case FARI_HIT_BTN_CLOSE:
-            dismiss_overlay(app);
+            if (app->job.pid > 0 &&
+                (app->job.state == FARI_JOB_CAPTURING ||
+                 ((app->last_job_kind == JOB_LAUNCH_REGION_SINGLE || app->last_job_kind == JOB_LAUNCH_REGION_SCROLL) &&
+                  app->job.state == FARI_JOB_LOADING))) {
+                restore_capture_state(app, false);
+                stop_supervised_job(app);
+                app->job.state = FARI_JOB_IDLE;
+                app->job.stage[0] = '\0';
+                app->job.error_class[0] = '\0';
+                app->job.error_msg[0] = '\0';
+                morph_to_mode(app, FARI_MODE_COMPOSE);
+            } else if (app->external_capture_pid > 0 && app->job.state == FARI_JOB_CAPTURING) {
+                (void)kill(app->external_capture_pid, SIGTERM);
+                app->external_capture_pid = 0;
+                app->job.state = FARI_JOB_IDLE;
+                app->job.stage[0] = '\0';
+                morph_to_mode(app, FARI_MODE_COMPOSE);
+            } else {
+                dismiss_overlay(app);
+            }
             break;
         case FARI_HIT_NONE:
         default:
@@ -9206,16 +9644,22 @@ static void draw_playback_loading(player_app *app, draw_ctx *d, float w, float h
     const fari_palette *p = &app->pal;
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     float s = app->ui_scale;
-    fari_job_layout L = fari_layout_job_status(app->skin, s, w, h, false);
+    bool capturing = (app->job.state == FARI_JOB_CAPTURING);
+    fari_job_layout L = fari_layout_job_status_for(app->skin, s, w, h, app->job.state);
     double elapsed_s = (double)(mono_ms() - app->job.started_ms) / 1000.0;
 
     draw_player_widget(app, d, L.status_bar, 0.0);
 
     char line1[96];
     char line2[128];
-    snprintf(line1, sizeof line1, "%s", app->job.stage[0] != '\0' ? app->job.stage : "Starting...");
-    snprintf(line2, sizeof line2, "%.64s \xC2\xB7 %.1fs",
-             app->job.route_label[0] != '\0' ? app->job.route_label : "fari", elapsed_s);
+    if (capturing) {
+        snprintf(line1, sizeof line1, "Capturing scroll");
+        snprintf(line2, sizeof line2, "Scroll, then Finish (%.1fs)", elapsed_s);
+    } else {
+        snprintf(line1, sizeof line1, "%s", app->job.stage[0] != '\0' ? app->job.stage : "Starting...");
+        snprintf(line2, sizeof line2, "%.64s \xC2\xB7 %.1fs",
+                 app->job.route_label[0] != '\0' ? app->job.route_label : "fari", elapsed_s);
+    }
     push_text_font(app, d, L.message_area, line1, app->skin->type.pill_label, p->text, 0U, 0, true);
     const char *notice = fari_notice_active_text(&app->notice, mono_ms());
     if (notice[0] != '\0') {
@@ -9223,9 +9667,15 @@ static void draw_playback_loading(player_app *app, draw_ctx *d, float w, float h
     } else {
         push_text_font(app, d, L.elapsed_label, line2, app->skin->type.pill_time, p->text2, 0U, 0, true);
     }
-    draw_skin_button(app, d, L.btn_back, (m.pill_radius < 0.0f) ? -1.0f : m.btn_radius, m.lowercase ? "back" : "Back",
-                     NULL, app->skin->type.pill_small, false, app->hover_hit.kind == FARI_HIT_BTN_BACK_COMPOSE, false,
-                     0U);
+    if (capturing) {
+        draw_skin_button(app, d, L.btn_back, (m.pill_radius < 0.0f) ? -1.0f : m.btn_radius,
+                         m.lowercase ? "finish" : "Finish", NULL, app->skin->type.pill_small, true,
+                         app->hover_hit.kind == FARI_HIT_BTN_FINISH_CAPTURE, false, 0U);
+    } else {
+        draw_skin_button(app, d, L.btn_back, (m.pill_radius < 0.0f) ? -1.0f : m.btn_radius,
+                         m.lowercase ? "back" : "Back", NULL, app->skin->type.pill_small, false,
+                         app->hover_hit.kind == FARI_HIT_BTN_BACK_COMPOSE, false, 0U);
+    }
     draw_close_glyph(app, d, L.btn_close);
 }
 
@@ -9573,7 +10023,7 @@ static void draw_seek_row(const player_app *app, draw_ctx *d, fari_rect bar, far
 }
 
 static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h, double playhead) {
-    if (app->job.state == FARI_JOB_LOADING) {
+    if (app->job.state == FARI_JOB_LOADING || app->job.state == FARI_JOB_CAPTURING) {
         draw_playback_loading(app, d, w, h);
         return;
     }
@@ -12793,6 +13243,18 @@ static bool show_overlay_surface(player_app *app, bool reload_state) {
         app->needs_redraw = true;
         return true;
     }
+    if (app->job.pid <= 0 && !app->has_audio && app->mode == FARI_MODE_COMPOSE) {
+        pid_t ext = detect_external_scroll_session(app);
+        if (ext > 0) {
+            app->external_capture_pid = ext;
+            app->job.state = FARI_JOB_CAPTURING;
+            app->job.started_ms = mono_ms();
+            app->last_external_poll_ms = mono_ms();
+            snprintf(app->job.stage, sizeof app->job.stage, "Capturing scroll");
+            snprintf(app->job.route_label, sizeof app->job.route_label, "Scroll capture");
+            app->mode = FARI_MODE_PLAYBACK;
+        }
+    }
     if (reload_state) {
         fari_theme_mode saved_explicit_tm = app->theme.theme_mode;
         fari_skin_id saved_explicit_skin = app->theme.skin;
@@ -12879,6 +13341,35 @@ static bool show_overlay_surface(player_app *app, bool reload_state) {
     return true;
 }
 
+static void unmap_surface_for_capture(player_app *app) {
+    if (app->surface == NULL) {
+        app->mapped = false;
+        return;
+    }
+    ush_layer_surface_cancel_frame(app->surface);
+    app->frame_req_ms = 0U;
+    menu_close(app);
+    ush_layer_surface_close(app->surface);
+    app->surface = NULL;
+    if (app->layer != NULL) {
+        (void)ush_layer_roundtrip(app->layer);
+    }
+    ush_layer_cpu_target_shed(app->cpu_target);
+    app->mapped = false;
+    app->drawn_scale = 0U;
+    app->drawn_w = 0U;
+    app->drawn_h = 0U;
+    app->morph.active = false;
+    picker_force_close(app);
+    app->active_action = ACTION_NONE;
+    app->pending_click_hit = (fari_hit_result){.kind = FARI_HIT_NONE, .item_index = -1};
+    app->drag_dirty = false;
+    app->left_button_held = false;
+    app->hover_hit = (fari_hit_result){.kind = FARI_HIT_NONE, .item_index = -1};
+    app->pointer_inside = false;
+    app->needs_redraw = false;
+}
+
 static void hide_overlay_surface(player_app *app) {
     if (!app->mapped && app->surface == NULL &&
         (app->cpu_target == NULL || ush_layer_cpu_target_is_shed(app->cpu_target)) && !app->has_audio &&
@@ -12887,6 +13378,9 @@ static void hide_overlay_surface(player_app *app) {
     }
     persist_ui_state(app);
     stop_supervised_job(app);
+    app->external_capture_pid = 0;
+    app->capture_hidden_for_shot = false;
+    app->capture_has_saved_geom = false;
     stop_catalog_refresh(app);
     teardown_playback_pipeline(app);
     spoken_reset(&app->spoken);
@@ -14062,7 +14556,7 @@ int main(int argc, char **argv) {
         .mpv_wake_pipe = {-1, -1},
         .ipc_fd = -1,
         .ipc_lock_fd = -1,
-        .job = {.pid = -1, .status_fd = -1, .pcm_fd = -1, .stderr_fd = -1},
+        .job = {.pid = -1, .status_fd = -1, .pcm_fd = -1, .stderr_fd = -1, .capture_ack_fd = -1},
         .refresh = {.pid = -1, .fd = -1},
         .settings_writer = {.pid = -1, .stderr_fd = -1},
         .voice_preview = {.pid = -1, .stderr_fd = -1},
@@ -14193,6 +14687,19 @@ int main(int argc, char **argv) {
                     app.job.status_fd = sfd;
                     app.standalone_status = true;
                 }
+            }
+        } else if (strcmp(argv[i], "--job-state") == 0 && i + 1 < argc) {
+            const char *js = argv[++i];
+            if (strcmp(js, "capturing") == 0) {
+                app.job.state = FARI_JOB_CAPTURING;
+                app.job.started_ms = mono_ms() - 4200U;
+                snprintf(app.job.stage, sizeof app.job.stage, "Capturing scroll");
+                snprintf(app.job.route_label, sizeof app.job.route_label, "Scroll capture");
+            } else if (strcmp(js, "loading") == 0) {
+                app.job.state = FARI_JOB_LOADING;
+                app.job.started_ms = mono_ms() - 1500U;
+                snprintf(app.job.stage, sizeof app.job.stage, "Reading text...");
+                snprintf(app.job.route_label, sizeof app.job.route_label, "Region capture");
             }
         } else if (strcmp(argv[i], "--audio-device") == 0 && i + 1 < argc) {
             app.audio_device = argv[++i];
@@ -14508,11 +15015,14 @@ int main(int argc, char **argv) {
             } else if (frame_busy) {
                 /* Wait on the compositor's wl_surface frame callback; 250 ms guards against occlusion stalls. */
                 timeout_ms = 250;
-            } else if (app.job.state == FARI_JOB_LOADING) {
+            } else if (app.job.state == FARI_JOB_LOADING || app.job.state == FARI_JOB_CAPTURING) {
                 timeout_ms = 100;
             } else if (app.portal != NULL) {
                 timeout_ms = 1000;
             }
+        }
+        if (app.external_capture_pid > 0 && (timeout_ms < 0 || timeout_ms > 250)) {
+            timeout_ms = 250;
         }
         if ((app.job.pid > 0 || app.refresh.pid > 0 || app.settings_writer.pid > 0 || app.voice_preview.pid > 0 ||
              app.providers.pid > 0 || app.storage.pid > 0 || app.recent_fetch.pid > 0 || app.cache_clear.pid > 0) &&
@@ -14585,6 +15095,22 @@ int main(int argc, char **argv) {
         }
 
         poll_supervised_job(&app);
+        if (app.external_capture_pid > 0) {
+            uint64_t now_ext = mono_ms();
+            if (now_ext >= app.last_external_poll_ms + 250U) {
+                app.last_external_poll_ms = now_ext;
+                if (kill(app.external_capture_pid, 0) != 0) {
+                    app.external_capture_pid = 0;
+                    if (app.job.pid <= 0 && !app.has_audio && app.job.state == FARI_JOB_CAPTURING) {
+                        app.job.state = FARI_JOB_IDLE;
+                        app.job.stage[0] = '\0';
+                        if (app.mapped) {
+                            morph_to_mode(&app, FARI_MODE_COMPOSE);
+                        }
+                    }
+                }
+            }
+        }
         poll_settings_writer(&app);
         poll_voice_preview(&app);
         poll_provider_fetch(&app);
@@ -14631,7 +15157,7 @@ int main(int argc, char **argv) {
             apply_drag_move(&app);
         }
 
-        if (app.mapped && app.job.state == FARI_JOB_LOADING) {
+        if (app.mapped && (app.job.state == FARI_JOB_LOADING || app.job.state == FARI_JOB_CAPTURING)) {
             uint64_t now_tick = mono_ms();
             if (now_tick >= last_loading_tick_ms + 100U) {
                 last_loading_tick_ms = now_tick;

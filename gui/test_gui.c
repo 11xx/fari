@@ -1038,6 +1038,27 @@ static void test_status_parser_and_job_layout_hits(void) {
     assert(!fari_status_parse_line("{\"event\":\"unknown_stage\"}", &ev));
     assert(!fari_status_parse_line("{}", &ev));
 
+    /* Capture lifecycle status events */
+    assert(fari_status_parse_line("{\"event\":\"selecting\",\"mode\":\"scroll\"}", &ev));
+    assert(ev.kind == FARI_STATUS_SELECTING);
+    assert(strcmp(ev.capture_mode, "scroll") == 0);
+    assert(fari_status_parse_line(
+        "{\"event\":\"capture_region\",\"geometry\":\"120,240 600x400\",\"mode\":\"single\"}", &ev));
+    assert(ev.kind == FARI_STATUS_CAPTURE_REGION);
+    assert(strcmp(ev.geometry, "120,240 600x400") == 0);
+    assert(strcmp(ev.capture_mode, "single") == 0);
+    assert(fari_status_parse_line(
+        "{\"event\":\"capturing\",\"geometry\":\"120,240 600x400\",\"mode\":\"scroll\"}", &ev));
+    assert(ev.kind == FARI_STATUS_CAPTURING);
+    assert(strcmp(ev.geometry, "120,240 600x400") == 0);
+    assert(strcmp(ev.capture_mode, "scroll") == 0);
+    assert(fari_status_parse_line("{\"event\":\"ocr\",\"mode\":\"scroll\"}", &ev));
+    assert(ev.kind == FARI_STATUS_OCR);
+    assert(strcmp(ev.capture_mode, "scroll") == 0);
+    assert(fari_status_parse_line("{\"event\":\"cancelled\",\"mode\":\"scroll\",\"reason\":\"user\"}", &ev));
+    assert(ev.kind == FARI_STATUS_CANCELLED);
+    assert(strcmp(ev.reason, "user") == 0);
+
     /* Loading state hit routing */
     const fari_skin *studio = fari_skin_get(FARI_SKIN_STUDIO);
     fari_job_layout jl_load = fari_layout_job_status(studio, 1.0f, 470.0f, 110.0f, false);
@@ -1055,6 +1076,18 @@ static void test_status_parser_and_job_layout_hits(void) {
     assert(h.kind == FARI_HIT_BTN_CLOSE);
     h = fari_hit_test(&jctx, jl_load.status_bar.x + 12.0f, jl_load.status_bar.y + 6.0f);
     assert(h.kind == FARI_HIT_DRAG);
+
+    /* Capturing state hit routing (Finish, Close, Drag) */
+    fari_job_layout jl_cap = fari_layout_job_status_for(studio, 1.0f, 470.0f, 110.0f, FARI_JOB_CAPTURING);
+    assert(jl_cap.btn_back.w > jl_load.btn_back.w);
+    jctx.job_state = FARI_JOB_CAPTURING;
+    h = fari_hit_test(&jctx, jl_cap.btn_back.x + 8.0f, jl_cap.btn_back.y + 6.0f);
+    assert(h.kind == FARI_HIT_BTN_FINISH_CAPTURE);
+    h = fari_hit_test(&jctx, jl_cap.btn_close.x + 6.0f, jl_cap.btn_close.y + 6.0f);
+    assert(h.kind == FARI_HIT_BTN_CLOSE);
+    h = fari_hit_test(&jctx, jl_cap.status_bar.x + 12.0f, jl_cap.status_bar.y + 6.0f);
+    assert(h.kind == FARI_HIT_DRAG);
+    assert(strcmp(fari_job_state_name(FARI_JOB_CAPTURING), "capturing") == 0);
 
     /* Refused / failed state hit routing (Retry, Back, Close) */
     fari_job_layout jl_err = fari_layout_job_status(studio, 1.0f, 460.0f, 88.0f, true);
@@ -1977,6 +2010,9 @@ static void test_truncation_sweep_all_skins(void) {
             fari_job_layout jl_load = fari_layout_job_status(sk, s, (float)pw, (float)ph, false);
             check_slot_fits(g, sk, s, "job.load.back", sk->metrics.lowercase ? "back" : "Back", sk->type.pill_small,
                             jl_load.btn_back.w - 10.0f * s, &failures);
+            fari_job_layout jl_cap = fari_layout_job_status_for(sk, s, (float)pw, (float)ph, FARI_JOB_CAPTURING);
+            check_slot_fits(g, sk, s, "job.cap.finish", sk->metrics.lowercase ? "finish" : "Finish", sk->type.pill_small,
+                            jl_cap.btn_back.w - 10.0f * s, &failures);
             fari_job_layout jl_err = fari_layout_job_status(sk, s, 460.0f * s, 88.0f * s, true);
             check_slot_fits(g, sk, s, "job.err.retry", sk->metrics.lowercase ? "retry" : "Retry", sk->type.pill_small,
                             jl_err.btn_retry.w - 10.0f * s, &failures);
@@ -6806,6 +6842,334 @@ static void test_offscreen_recent_readings_fetch_toggle_and_activation(void) {
     (void)rmdir(dir);
 }
 
+static void test_capture_region_dodge(void) {
+    fari_geom cur = {.margin_left = 700, .margin_top = 480, .width = 480, .height = 84};
+
+    /* Non-overlapping on same monitor. */
+    fari_capture_dodge_result r =
+        fari_dodge_capture_region(cur, 0, 0, 1920, 1080, 100, 100, 400, 300, 16);
+    assert(!r.overlaps && !r.moved && !r.hide_needed);
+    assert(r.geom.margin_left == cur.margin_left && r.geom.margin_top == cur.margin_top);
+
+    /* Non-overlapping when capture is on a different monitor. */
+    r = fari_dodge_capture_region(cur, 1920, 0, 1920, 1080, 700, 480, 480, 200, 16);
+    assert(!r.overlaps && !r.moved && !r.hide_needed);
+
+    /* Overlapping on a secondary monitor with positive global x offset. */
+    r = fari_dodge_capture_region(cur, 1920, 0, 1920, 1080, 1920 + 680, 440, 500, 200, 16);
+    assert(r.overlaps && r.moved && !r.hide_needed);
+    assert(r.geom.margin_top + (int32_t)r.geom.height <= 440 - 16 || r.geom.margin_top >= 440 + 200 + 16);
+
+    /* Overlapping on a secondary monitor with negative global x offset. */
+    fari_geom left_cur = {.margin_left = 100, .margin_top = 400, .width = 400, .height = 80};
+    r = fari_dodge_capture_region(left_cur, -1920, 0, 1920, 1080, -1920 + 50, 360, 450, 220, 16);
+    assert(r.overlaps && r.moved && !r.hide_needed);
+    assert(r.geom.margin_top + (int32_t)r.geom.height <= 360 - 16 || r.geom.margin_top >= 360 + 220 + 16);
+
+    /* Padded clearance triggers dodge when raw rects are only 8px apart. */
+    r = fari_dodge_capture_region(cur, 0, 0, 1920, 1080, 700, 480 - 108, 400, 100, 16);
+    assert(r.overlaps && r.moved && !r.hide_needed);
+    assert(r.geom.margin_top >= 480 - 8 + 16);
+
+    /* Dodge prefers right when top, bottom, and left are blocked. */
+    fari_geom near_tl = {.margin_left = 40, .margin_top = 40, .width = 400, .height = 80};
+    r = fari_dodge_capture_region(near_tl, 0, 0, 1920, 1080, 0, 0, 500, 1080, 16);
+    assert(r.overlaps && r.moved && !r.hide_needed);
+    assert(r.geom.margin_left == 516);
+    assert(r.geom.margin_top == 40);
+
+    /* Dodge prefers left when right edge is blocked. */
+    fari_geom near_tr = {.margin_left = 1480, .margin_top = 40, .width = 400, .height = 80};
+    r = fari_dodge_capture_region(near_tr, 0, 0, 1920, 1080, 1400, 0, 520, 1080, 16);
+    assert(r.overlaps && r.moved && !r.hide_needed);
+    assert(r.geom.margin_left == 1400 - 16 - 400);
+
+    /* Fullscreen capture requires hiding for the grab frame. */
+    r = fari_dodge_capture_region(cur, 0, 0, 1920, 1080, 0, 0, 1920, 1080, 16);
+    assert(r.overlaps && !r.moved && r.hide_needed);
+
+    /* Zero-sized capture region is ignored safely. */
+    r = fari_dodge_capture_region(cur, 0, 0, 1920, 1080, 700, 480, 0, 100, 16);
+    assert(!r.overlaps && !r.moved && !r.hide_needed);
+}
+
+static bool extract_test_json_int(const char *json, const char *key, int32_t *out) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (p == NULL) {
+        return false;
+    }
+    p = strchr(p + strlen(pat), ':');
+    if (p == NULL) {
+        return false;
+    }
+    ++p;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    char *endp = NULL;
+    long v = strtol(p, &endp, 10);
+    if (endp == p) {
+        return false;
+    }
+    *out = (int32_t)v;
+    return true;
+}
+
+static void test_offscreen_capture_ux_lifecycle(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char dir[128];
+    snprintf(dir, sizeof dir, "/tmp/fari-ui-capux-%d", (int)getpid());
+    char rt_dir[160], state_dir[160], cfg_dir[160], cache_dir[160], data_dir[160], rot_dir[192];
+    char sock_path[192], cat_path[192], shim_path[192], mode_path[192], ack_log[192], png_path[192];
+    snprintf(rt_dir, sizeof rt_dir, "%s/rt", dir);
+    snprintf(state_dir, sizeof state_dir, "%s/state", dir);
+    snprintf(cfg_dir, sizeof cfg_dir, "%s/cfg", dir);
+    snprintf(cache_dir, sizeof cache_dir, "%s/cache", dir);
+    snprintf(data_dir, sizeof data_dir, "%s/data", dir);
+    snprintf(rot_dir, sizeof rot_dir, "%s/rotulus", rt_dir);
+    snprintf(sock_path, sizeof sock_path, "%s/ui.sock", rt_dir);
+    snprintf(cat_path, sizeof cat_path, "%s/cat.json", dir);
+    snprintf(shim_path, sizeof shim_path, "%s/fake_fari.py", dir);
+    snprintf(mode_path, sizeof mode_path, "%s/mode.txt", dir);
+    snprintf(ack_log, sizeof ack_log, "%s/ack.log", dir);
+    snprintf(png_path, sizeof png_path, "%s/capturing.png", dir);
+    (void)mkdir(dir, 0700);
+    (void)mkdir(rt_dir, 0700);
+    (void)mkdir(rot_dir, 0700);
+    (void)mkdir(state_dir, 0700);
+    (void)mkdir(cfg_dir, 0700);
+    (void)mkdir(cache_dir, 0700);
+    (void)mkdir(data_dir, 0700);
+
+    FILE *cf = fopen(cat_path, "w");
+    assert(cf != NULL);
+    fputs("{\"default_route\":\"fixture:tone\",\"default_prep\":\"none\",\"prep_on_backend\":\"groq\","
+          "\"items\":[{\"kind\":\"route\",\"id\":\"fixture:tone\",\"label\":\"fixture:tone\","
+          "\"route\":\"fixture:tone\",\"badge\":\"local\",\"price_per_1k\":0.0}]}\n",
+          cf);
+    fclose(cf);
+
+    FILE *sf = fopen(shim_path, "w");
+    assert(sf != NULL);
+    fputs("#!/usr/bin/env python3\n"
+          "import json, os, signal, struct, sys, time\n"
+          "args = sys.argv[1:]\n"
+          "def opt(name):\n"
+          "    return int(args[args.index(name) + 1]) if name in args else None\n"
+          "sfd = opt('--status-fd')\n"
+          "pfd = opt('--pcm-fd')\n"
+          "afd = opt('--capture-ack-fd')\n"
+          "mode = open(os.environ['CAP_MODE_FILE']).read().strip()\n"
+          "def emit(ev, **kw):\n"
+          "    kw['schema'] = 'fari/status-1'\n"
+          "    kw['event'] = ev\n"
+          "    os.write(sfd, (json.dumps(kw) + '\\n').encode())\n"
+          "if mode == 'cancel':\n"
+          "    emit('selecting', mode='scroll')\n"
+          "    time.sleep(0.05)\n"
+          "    emit('cancelled', mode='scroll', reason='user')\n"
+          "    sys.exit(130)\n"
+          "got_finish = False\n"
+          "def on_usr1(_s, _f):\n"
+          "    global got_finish\n"
+          "    got_finish = True\n"
+          "signal.signal(signal.SIGUSR1, on_usr1)\n"
+          "emit('selecting', mode='scroll')\n"
+          "geom = os.environ['CAP_GEOM']\n"
+          "time.sleep(0.05)\n"
+          "emit('capture_region', geometry=geom, mode='scroll')\n"
+          "ack = os.read(afd, 32)\n"
+          "open(os.environ['CAP_ACK_LOG'], 'w').write(ack.decode('utf-8', 'replace'))\n"
+          "emit('capturing', geometry=geom, mode='scroll')\n"
+          "deadline = time.monotonic() + 5.0\n"
+          "while not got_finish and time.monotonic() < deadline:\n"
+          "    time.sleep(0.02)\n"
+          "if not got_finish:\n"
+          "    sys.exit(3)\n"
+          "emit('ocr', mode='scroll', geometry=geom)\n"
+          "time.sleep(0.20)\n"
+          "emit('accepted', route='fixture:tone')\n"
+          "emit('synthesizing', route='fixture:tone')\n"
+          "hdr = b'FARIPCM1' + struct.pack('<IHH I', 24000, 1, 2, 0)\n"
+          "pcm = b'\\x00\\x00' * 4800\n"
+          "chunk = struct.pack('<I', len(pcm)) + pcm\n"
+          "eof = struct.pack('<I', 0)\n"
+          "os.write(pfd, hdr + chunk + eof)\n"
+          "os.close(pfd)\n"
+          "emit('first_audio', route='fixture:tone')\n"
+          "emit('playing', route='fixture:tone')\n"
+          "emit('text', index=1, start_sample=0, sample_rate=24000, text='Captured scroll words.')\n"
+          "emit('complete', route='fixture:tone')\n",
+          sf);
+    fclose(sf);
+    assert(chmod(shim_path, 0755) == 0);
+
+    FILE *mf = fopen(mode_path, "w");
+    assert(mf != NULL);
+    fputs("scroll", mf);
+    fclose(mf);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        unsetenv("WAYLAND_DISPLAY");
+        setenv("XDG_RUNTIME_DIR", rt_dir, 1);
+        setenv("XDG_STATE_HOME", state_dir, 1);
+        setenv("XDG_CONFIG_HOME", cfg_dir, 1);
+        setenv("XDG_CACHE_HOME", cache_dir, 1);
+        setenv("XDG_DATA_HOME", data_dir, 1);
+        setenv("FARI_BIN", shim_path, 1);
+        setenv("CAP_MODE_FILE", mode_path, 1);
+        setenv("CAP_ACK_LOG", ack_log, 1);
+        setenv("CAP_GEOM", "0,420 1280x300", 1);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--offscreen", "1280x720", "--mode", "open", "--control-socket", sock_path,
+              "--catalog-json", cat_path, (char *)NULL);
+        _exit(127);
+    }
+    g_test_child_pid = pid;
+
+    char resp[4096] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+    int32_t orig_left = 0, orig_top = 0;
+    assert(strstr(resp, "\"mode\": \"compose\"") != NULL);
+
+    /* Start supervised scroll capture overlapping the bottom pill so dodge moves it upward. */
+    assert(send_ipc(sock_path, "{\"verb\":\"capture_scroll\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"mode\": \"playback\"") != NULL);
+    bool saw_capturing = false;
+    for (int i = 0; i < 150; ++i) {
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"job_state\": \"capturing\"") != NULL) {
+            saw_capturing = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(saw_capturing);
+    assert(wait_log_contains(ack_log, "ok"));
+    int32_t dodged_top = 0;
+    int32_t pill_h = 0;
+    assert(extract_test_json_int(resp, "margin_top", &dodged_top));
+    assert(extract_test_json_int(resp, "height", &pill_h));
+    assert(dodged_top + pill_h <= 420 - 16);
+
+    char dump_req[256];
+    snprintf(dump_req, sizeof dump_req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", png_path);
+    assert(send_ipc(sock_path, dump_req, resp, sizeof resp));
+    assert(strstr(resp, "\"ok\":true") != NULL);
+    struct stat pst = {0};
+    assert(stat(png_path, &pst) == 0 && pst.st_size > 1000);
+
+    /* Finish capture -> transitions to OCR (restoring pill position) -> playback audio. */
+    assert(send_ipc(sock_path, "{\"verb\":\"finish_capture\"}\n", resp, sizeof resp));
+    bool saw_playing = false;
+    for (int i = 0; i < 200; ++i) {
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"job_state\": \"playing\"") != NULL &&
+            strstr(resp, "\"has_audio\": true") != NULL) {
+            saw_playing = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(saw_playing);
+
+    /* Confirm pill restored below the temporary dodge region after OCR began. */
+    assert(extract_test_json_int(resp, "margin_left", &orig_left));
+    assert(extract_test_json_int(resp, "margin_top", &orig_top));
+    assert(orig_top > dodged_top);
+    assert(send_ipc(sock_path, "{\"verb\":\"back\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"mode\": \"compose\"") != NULL);
+
+    /* Test cancellation returns cleanly to compose with no error. */
+    mf = fopen(mode_path, "w");
+    assert(mf != NULL);
+    fputs("cancel", mf);
+    fclose(mf);
+    assert(send_ipc(sock_path, "{\"verb\":\"capture_scroll\"}\n", resp, sizeof resp));
+    bool saw_cancel_back = false;
+    for (int i = 0; i < 150; ++i) {
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"mode\": \"compose\"") != NULL &&
+            strstr(resp, "\"job_state\": \"idle\"") != NULL) {
+            saw_cancel_back = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(saw_cancel_back);
+    assert(strstr(resp, "\"job_error\": \"\"") != NULL);
+
+    /* Test external global rotulus session detection + Finish signalling. */
+    pid_t ext = fork();
+    assert(ext >= 0);
+    if (ext == 0) {
+        /* Default SIGUSR1 terminates sleep cleanly so we can verify delivery. */
+        execlp("sleep", "sleep", "30", (char *)NULL);
+        _exit(127);
+    }
+    char sess_path[224];
+    snprintf(sess_path, sizeof sess_path, "%s/session.json", rot_dir);
+    FILE *rs = fopen(sess_path, "w");
+    assert(rs != NULL);
+    fprintf(rs, "{\"pid\": %d, \"geometry\": \"0,0 400x300\"}\n", (int)ext);
+    fclose(rs);
+    assert(send_ipc(sock_path, "{\"verb\":\"open\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"mode\": \"playback\"") != NULL);
+    assert(strstr(resp, "\"job_state\": \"capturing\"") != NULL);
+    int32_t ext_reported = 0;
+    assert(extract_test_json_int(resp, "external_capture_pid", &ext_reported));
+    assert(ext_reported == (int32_t)ext);
+    assert(send_ipc(sock_path, "{\"verb\":\"finish_capture\"}\n", resp, sizeof resp));
+    int ext_status = 0;
+    assert(waitpid(ext, &ext_status, 0) == ext);
+    assert(WIFSIGNALED(ext_status) && WTERMSIG(ext_status) == SIGUSR1);
+    unlink(sess_path);
+
+    assert(send_ipc(sock_path, "{\"verb\":\"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    g_test_child_pid = 0;
+
+    unlink(sock_path);
+    unlink(cat_path);
+    unlink(shim_path);
+    unlink(mode_path);
+    unlink(ack_log);
+    unlink(png_path);
+    char state_fari[224];
+    snprintf(state_fari, sizeof state_fari, "%s/fari", state_dir);
+    (void)rmdir(rot_dir);
+    (void)rmdir(state_fari);
+    (void)rmdir(state_dir);
+    (void)rmdir(cfg_dir);
+    (void)rmdir(cache_dir);
+    (void)rmdir(data_dir);
+    (void)rmdir(rt_dir);
+    (void)rmdir(dir);
+}
+
 int main(void) {
     atexit(cleanup_tracked_child);
     signal(SIGABRT, on_test_fatal_signal);
@@ -6823,6 +7187,8 @@ int main(void) {
     test_cross_monitor_drag_transfer();
     test_mode_state_catalog_and_persistence();
     test_status_parser_and_job_layout_hits();
+    test_capture_region_dodge();
+    test_offscreen_capture_ux_lifecycle();
     test_live_libmpv_fari_ui_ipc_roundtrip();
     test_live_fast_scroll_seek_burst_highlight();
     test_live_sentence_step_burst_and_fallback();

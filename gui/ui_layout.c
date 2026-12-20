@@ -180,6 +180,8 @@ const char *fari_job_state_name(fari_job_state state) {
         return "idle";
     case FARI_JOB_LOADING:
         return "loading";
+    case FARI_JOB_CAPTURING:
+        return "capturing";
     case FARI_JOB_PLAYING:
         return "playing";
     case FARI_JOB_REFUSED:
@@ -975,7 +977,8 @@ fari_nowplaying_layout fari_layout_nowplaying(const fari_skin *skin, float s, fl
     return L;
 }
 
-fari_job_layout fari_layout_job_status(const fari_skin *skin, float s, float width, float height, bool show_retry) {
+fari_job_layout fari_layout_job_status_for(const fari_skin *skin, float s, float width, float height,
+                                           fari_job_state state) {
     skin = skin_or_default(skin);
     fari_skin_metrics m = metrics_for(skin, s);
     fari_job_layout L = {0};
@@ -985,7 +988,10 @@ fari_job_layout fari_layout_job_status(const fari_skin *skin, float s, float wid
     const float inner_w = fmaxf(60.0f, width - 2.0f * px);
     const float bh = fminf(m.pbtn_h < 24.0f * s ? 24.0f * s : m.pbtn_h, fmaxf(18.0f, height - 2.0f * py));
     float close_w = bh;
-    float back_w = fmaxf(52.0f * s, text_w(skin->type.pill_small, s, 4U) + 24.0f * s);
+    bool show_retry = (state == FARI_JOB_REFUSED || state == FARI_JOB_FAILED);
+    float action_w = (state == FARI_JOB_CAPTURING)
+                         ? fmaxf(68.0f * s, text_w(skin->type.pill_small, s, 6U) + 28.0f * s)
+                         : fmaxf(52.0f * s, text_w(skin->type.pill_small, s, 4U) + 24.0f * s);
 
     if (!show_retry) {
         /* Place the idle widget and close button at the exact playback pill coordinates. */
@@ -997,7 +1003,7 @@ fari_job_layout fari_layout_job_status(const fari_skin *skin, float s, float wid
         const float d = 32.0f * s;
         L.status_bar = (fari_rect){pad_l, (height - wh) * 0.5f, ww, wh};
         L.btn_close = (fari_rect){width - pad_r - d, (height - d) * 0.5f, d, d};
-        L.btn_back = (fari_rect){L.btn_close.x - 8.0f * s - back_w, (height - d) * 0.5f, back_w, d};
+        L.btn_back = (fari_rect){L.btn_close.x - 8.0f * s - action_w, (height - d) * 0.5f, action_w, d};
         float tx = L.status_bar.x + ww + 12.0f * s;
         float tw = fmaxf(40.0f * s, L.btn_back.x - 10.0f * s - tx);
         L.message_area = (fari_rect){tx, height * 0.5f - 17.0f * s, tw, 18.0f * s};
@@ -1009,9 +1015,107 @@ fari_job_layout fari_layout_job_status(const fari_skin *skin, float s, float wid
     L.message_area = (fari_rect){px, py, inner_w, fmaxf(16.0f, lower_y - py - 4.0f * s)};
     float retry_w = fmaxf(56.0f * s, text_w(skin->type.pill_small, s, 5U) + 30.0f * s);
     L.btn_retry = (fari_rect){px, lower_y, retry_w, bh};
-    L.btn_back = (fari_rect){px + retry_w + gap, lower_y, back_w, bh};
+    L.btn_back = (fari_rect){px + retry_w + gap, lower_y, action_w, bh};
     L.btn_close = (fari_rect){width - px - close_w, lower_y, close_w, bh};
     return L;
+}
+
+fari_job_layout fari_layout_job_status(const fari_skin *skin, float s, float width, float height, bool show_retry) {
+    return fari_layout_job_status_for(skin, s, width, height, show_retry ? FARI_JOB_FAILED : FARI_JOB_LOADING);
+}
+
+static int64_t clamp_i64(int64_t v, int64_t lo, int64_t hi) {
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
+fari_capture_dodge_result fari_dodge_capture_region(fari_geom cur, int32_t out_x, int32_t out_y, uint32_t out_w,
+                                                    uint32_t out_h, int32_t rx, int32_t ry, uint32_t rw, uint32_t rh,
+                                                    int32_t pad) {
+    fari_capture_dodge_result res = {.geom = cur};
+    if (rw == 0U || rh == 0U) {
+        return res;
+    }
+    resolve_output_dims(&out_w, &out_h);
+    int64_t p = (pad > 0) ? (int64_t)pad : 0;
+    int64_t cap_x0 = (int64_t)rx - (int64_t)out_x - p;
+    int64_t cap_y0 = (int64_t)ry - (int64_t)out_y - p;
+    int64_t cap_x1 = (int64_t)rx - (int64_t)out_x + (int64_t)rw + p;
+    int64_t cap_y1 = (int64_t)ry - (int64_t)out_y + (int64_t)rh + p;
+
+    int64_t cur_x0 = (int64_t)cur.margin_left;
+    int64_t cur_y0 = (int64_t)cur.margin_top;
+    int64_t cw = (int64_t)cur.width;
+    int64_t ch = (int64_t)cur.height;
+    int64_t cur_x1 = cur_x0 + cw;
+    int64_t cur_y1 = cur_y0 + ch;
+
+    if (cur_x1 <= cap_x0 || cap_x1 <= cur_x0 || cur_y1 <= cap_y0 || cap_y1 <= cur_y0) {
+        return res;
+    }
+
+    res.overlaps = true;
+    int64_t margin = (int64_t)FARI_VIEWPORT_MARGIN;
+    int64_t min_x = margin;
+    int64_t max_x = (int64_t)out_w - margin - cw;
+    int64_t min_y = margin;
+    int64_t max_y = (int64_t)out_h - margin - ch;
+    if (max_x < min_x || max_y < min_y) {
+        res.hide_needed = true;
+        return res;
+    }
+
+    const int64_t cand_x[4] = {
+        clamp_i64(cur_x0, min_x, max_x),
+        clamp_i64(cur_x0, min_x, max_x),
+        cap_x1,
+        cap_x0 - cw,
+    };
+    const int64_t cand_y[4] = {
+        cap_y0 - ch,
+        cap_y1,
+        clamp_i64(cur_y0, min_y, max_y),
+        clamp_i64(cur_y0, min_y, max_y),
+    };
+
+    bool found = false;
+    int64_t best_x = cur_x0;
+    int64_t best_y = cur_y0;
+    int64_t best_d2 = 0;
+    for (int i = 0; i < 4; ++i) {
+        int64_t cx = cand_x[i];
+        int64_t cy = cand_y[i];
+        if (cx < min_x || cx > max_x || cy < min_y || cy > max_y) {
+            continue;
+        }
+        int64_t cx1 = cx + cw;
+        int64_t cy1 = cy + ch;
+        if (!(cx1 <= cap_x0 || cap_x1 <= cx || cy1 <= cap_y0 || cap_y1 <= cy)) {
+            continue;
+        }
+        int64_t dx = cx - cur_x0;
+        int64_t dy = cy - cur_y0;
+        int64_t d2 = dx * dx + dy * dy;
+        if (!found || d2 < best_d2) {
+            found = true;
+            best_x = cx;
+            best_y = cy;
+            best_d2 = d2;
+        }
+    }
+    if (!found) {
+        res.hide_needed = true;
+        return res;
+    }
+    res.moved = true;
+    res.geom.margin_left = (int32_t)best_x;
+    res.geom.margin_top = (int32_t)best_y;
+    return res;
 }
 
 fari_customize_layout fari_layout_customize(const fari_skin *skin, float s, float width, float height, bool has_back) {
@@ -2052,12 +2156,12 @@ static fari_hit_result hit_picker(const fari_hit_ctx *c, float px, float py, boo
 
 static fari_hit_result hit_job(const fari_hit_ctx *c, float px, float py) {
     bool retry = (c->job_state == FARI_JOB_REFUSED || c->job_state == FARI_JOB_FAILED);
-    fari_job_layout L = fari_layout_job_status(c->skin, c->scale, c->width, c->height, retry);
+    fari_job_layout L = fari_layout_job_status_for(c->skin, c->scale, c->width, c->height, c->job_state);
     if (retry && fari_rect_contains(L.btn_retry, px, py)) {
         return hit(FARI_HIT_BTN_RETRY, -1);
     }
     if (fari_rect_contains(L.btn_back, px, py)) {
-        return hit(FARI_HIT_BTN_BACK_COMPOSE, -1);
+        return hit(c->job_state == FARI_JOB_CAPTURING ? FARI_HIT_BTN_FINISH_CAPTURE : FARI_HIT_BTN_BACK_COMPOSE, -1);
     }
     if (fari_rect_contains(L.btn_close, px, py)) {
         return hit(FARI_HIT_BTN_CLOSE, -1);
@@ -2305,7 +2409,8 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
     }
 
     if (c->mode == FARI_MODE_PLAYBACK) {
-        if (c->job_state == FARI_JOB_LOADING || c->job_state == FARI_JOB_REFUSED || c->job_state == FARI_JOB_FAILED) {
+        if (c->job_state == FARI_JOB_LOADING || c->job_state == FARI_JOB_CAPTURING ||
+            c->job_state == FARI_JOB_REFUSED || c->job_state == FARI_JOB_FAILED) {
             return hit_job(c, px, py);
         }
         return hit_playback(c, px, py);
@@ -3506,6 +3611,14 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
         parsed.kind = FARI_STATUS_ACCEPTED;
     } else if (strcmp(ev_name, "refused") == 0) {
         parsed.kind = FARI_STATUS_REFUSED;
+    } else if (strcmp(ev_name, "selecting") == 0) {
+        parsed.kind = FARI_STATUS_SELECTING;
+    } else if (strcmp(ev_name, "capture_region") == 0) {
+        parsed.kind = FARI_STATUS_CAPTURE_REGION;
+    } else if (strcmp(ev_name, "capturing") == 0) {
+        parsed.kind = FARI_STATUS_CAPTURING;
+    } else if (strcmp(ev_name, "ocr") == 0) {
+        parsed.kind = FARI_STATUS_OCR;
     } else if (strcmp(ev_name, "prepping") == 0) {
         parsed.kind = FARI_STATUS_PREPPING;
     } else if (strcmp(ev_name, "synthesizing") == 0) {
@@ -3522,6 +3635,8 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
         parsed.kind = FARI_STATUS_COMPLETE;
     } else if (strcmp(ev_name, "failed") == 0) {
         parsed.kind = FARI_STATUS_FAILED;
+    } else if (strcmp(ev_name, "cancelled") == 0) {
+        parsed.kind = FARI_STATUS_CANCELLED;
     } else {
         return false;
     }
@@ -3532,6 +3647,8 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
     (void)extract_obj_string(start, end, "error_class", parsed.error_class, sizeof parsed.error_class);
     (void)extract_obj_string(start, end, "reason", parsed.reason, sizeof parsed.reason);
     (void)extract_obj_string(start, end, "short", parsed.short_text, sizeof parsed.short_text);
+    (void)extract_obj_string(start, end, "geometry", parsed.geometry, sizeof parsed.geometry);
+    (void)extract_obj_string(start, end, "mode", parsed.capture_mode, sizeof parsed.capture_mode);
     if (!extract_obj_string(start, end, "message", parsed.message, sizeof parsed.message) &&
         parsed.reason[0] != '\0') {
         snprintf(parsed.message, sizeof parsed.message, "%s", parsed.reason);

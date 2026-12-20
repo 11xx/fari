@@ -2229,20 +2229,47 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         region_extra["root"] = args.root
     if getattr(args, "keep", None) is not None:
         region_extra["keep"] = args.keep
-    if action == "single":
-        run_dir = region.cmd_single(configured, geometry=args.geometry, **region_extra)
-        if run_dir is not None:
-            print(run_dir)
-        return 0
-    if action == "ingest":
-        payload = region.cmd_ingest(configured, args.capture_source, **region_extra)
-        if getattr(args, "json", False):
-            cli_output.emit_success(payload)
-        elif payload.get("reading_id") is not None and payload.get("root") is not None:
-            print(Path(payload["root"]) / "readings" / payload["reading_id"])
-        return 0
-    if action == "scroll":
-        return region.cmd_scroll_toggle(configured, geometry=args.geometry, **region_extra)
+    emitter = getattr(args, "_status_emitter", None)
+    owned_emitter = False
+    status_fd = getattr(args, "status_fd", None)
+    if emitter is None and status_fd is not None:
+        emitter = status_mod.StatusEmitter.from_fd(status_fd)
+        owned_emitter = True
+    pcm_fd = getattr(args, "pcm_fd", None)
+    capture_ack_fd = getattr(args, "capture_ack_fd", None)
+    surface = getattr(args, "surface", None)
+    if action in {"single", "scroll"}:
+        if emitter is not None:
+            region_extra["status"] = emitter
+        if pcm_fd is not None:
+            region_extra["pcm_fd"] = pcm_fd
+        if capture_ack_fd is not None:
+            region_extra["capture_ack_fd"] = capture_ack_fd
+        if surface is not None:
+            region_extra["surface"] = surface
+    try:
+        if action == "single":
+            try:
+                run_dir = region.cmd_single(configured, geometry=args.geometry, **region_extra)
+            except region.CaptureCancelled:
+                if emitter is not None:
+                    return 130
+                raise
+            if run_dir is not None:
+                print(run_dir)
+            return 0
+        if action == "ingest":
+            payload = region.cmd_ingest(configured, args.capture_source, **region_extra)
+            if getattr(args, "json", False):
+                cli_output.emit_success(payload)
+            elif payload.get("reading_id") is not None and payload.get("root") is not None:
+                print(Path(payload["root"]) / "readings" / payload["reading_id"])
+            return 0
+        if action == "scroll":
+            return region.cmd_scroll_toggle(configured, geometry=args.geometry, **region_extra)
+    finally:
+        if owned_emitter and emitter is not None:
+            emitter.close()
     if action == "cancel":
         return region.cmd_cancel()
     if action == "status":
@@ -4816,6 +4843,11 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
             action="store_true",
             help="allow subscription CLI OCR/prep (such as luna)",
         )
+        if rname in {"single", "scroll"}:
+            rp.add_argument("--status-fd", type=int, default=None, help=argparse.SUPPRESS)
+            rp.add_argument("--pcm-fd", type=int, default=None, help=argparse.SUPPRESS)
+            rp.add_argument("--capture-ack-fd", type=int, default=None, help=argparse.SUPPRESS)
+            rp.add_argument("--surface", choices=("cli", "overlay", "region"), default=None, help=argparse.SUPPRESS)
         rp.set_defaults(handler=region_cmd, **_speech_defaults())
 
     prep_parser = subcommands.add_parser(
@@ -5024,7 +5056,9 @@ def _emit_cli_failure(
 ) -> None:
     """Ensure pre-pipeline speak, replay, and script errors report over --status-fd and telemetry."""
     command = getattr(arguments, "command", None) if arguments is not None else None
-    if command not in {"speak", "replay", "script"}:
+    if command not in {"speak", "replay", "script", "region"}:
+        return
+    if command == "region" and isinstance(error, region.CaptureCancelled):
         return
     route = (
         str(getattr(arguments, "route", None) or (configured or {}).get("speech", {}).get("route", "local:kokoro"))
