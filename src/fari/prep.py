@@ -33,7 +33,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import credentials, dialects, script, telemetry
+from . import credentials, dialects, script, telemetry, validate
 from .text import clean, unwrap
 
 INSTRUCTION = (
@@ -2765,7 +2765,15 @@ def _correct(
     parsed_segments, parsed_brief, parsed_title = parse_expressive_payload(
         candidate, expression=expression
     )
-    joined_text = "\n\n".join(seg.text for seg in parsed_segments) + "\n"
+    assert dialect_profile is not None
+    validated_segments, validation_notice = validate.validate_segments(
+        baseline,
+        parsed_segments,
+        expression=expression,
+        dialect=dialect_profile,
+        brief=parsed_brief,
+    )
+    joined_text = "\n\n".join(seg.text for seg in validated_segments) + "\n"
     units = {
         "input_chars": len(text_input),
         "output_chars": len(joined_text),
@@ -2775,15 +2783,16 @@ def _correct(
         text=joined_text,
         requested_backend=backend,
         applied_backend=backend,
-        accepted=True,
+        accepted=validation_notice is None,
         model=resolved_model,
         usage_units=units,
         session_ref=output.session_ref,
         title=parsed_title or output.title,
         prep_entry=resolved_entry,
         prep_fallback_used=False,
-        segments=tuple(parsed_segments),
-        brief=parsed_brief,
+        segments=validated_segments,
+        brief=parsed_brief if validation_notice is None else None,
+        validation_notice=validation_notice,
     )
 
 
