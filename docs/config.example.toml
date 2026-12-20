@@ -239,9 +239,12 @@
 # [keys."generativelanguage.googleapis.com"]
 # tier = "free"
 
-# Custom preparation entries (and enabled/hidden overrides for curated entries).
+# Custom preparation entries (and enabled/hidden/pin overrides for curated entries).
 # Entry ids use "<backend>:<model>", adding "#<effort>" when matching a curated
 # backend and model at another effort ("lowest", "low", "medium", "high").
+# OpenRouter entries may also carry provider pin fields (pin_tag,
+# pin_prompt_usd_per_mtok, pin_completion_usd_per_mtok, pin_discount,
+# pin_set_at, pin_state), managed via `fari prep pin` and `fari prep unpin`.
 # [prep_entries."claude:claude-opus-5-5"]
 # backend = "claude"
 # model = "claude-opus-5-5"

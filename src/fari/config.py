@@ -163,6 +163,12 @@ NESTED_SECTIONS: dict[str, dict[str, Any]] = {
         "short": "",
         "enabled": True,
         "hidden": False,
+        "pin_tag": "",
+        "pin_prompt_usd_per_mtok": 0.0,
+        "pin_completion_usd_per_mtok": 0.0,
+        "pin_discount": 0.0,
+        "pin_set_at": "",
+        "pin_state": "",
     },
 }
 
@@ -513,6 +519,28 @@ def merge(config: dict[str, dict[str, Any]], section: str, values: dict[str, Any
             config[section][key] = coerced
 
 
+def _validate_prep_entry_field(entry_name: str, key: str, value: Any) -> Any:
+    """Apply semantic validation for a single ``[prep_entries.<id>]`` field."""
+    if key == "effort":
+        return prep.validate_effort(value)
+    if key == "backend" and value:
+        canonical = prep.resolve_backend(value)
+        if not canonical or canonical not in prep.BACKEND_SPECS:
+            raise ValueError(f"prep_entries.{entry_name}.backend: unknown preparation backend: {value}")
+        return canonical
+    if key == "pin_tag":
+        return str(value).strip()
+    if key == "pin_state":
+        return prep.validate_pin_state(value)
+    if key == "pin_set_at":
+        return prep.validate_pin_date(value)
+    if key in {"pin_prompt_usd_per_mtok", "pin_completion_usd_per_mtok", "pin_discount"}:
+        if float(value) < 0.0:
+            raise ValueError(f"prep_entries.{entry_name}.{key} must be non-negative, not {value!r}")
+        return float(value)
+    return value
+
+
 def merge_nested(
     config: dict[str, Any],
     section: str,
@@ -532,13 +560,7 @@ def merge_nested(
         for key, value in table.items():
             coerced = coerce(f"{section}.{name}", key, value, schema[key])
             if section == "prep_entries":
-                if key == "effort":
-                    coerced = prep.validate_effort(coerced)
-                elif key == "backend" and coerced:
-                    canonical = prep.resolve_backend(coerced)
-                    if not canonical or canonical not in prep.BACKEND_SPECS:
-                        raise ValueError(f"{section}.{name}.backend: unknown preparation backend: {value}")
-                    coerced = canonical
+                coerced = _validate_prep_entry_field(name, key, coerced)
             resolved[key] = coerced
         target[name] = resolved
 
@@ -667,18 +689,13 @@ def set_setting(
         assert subkey is not None
         schema = NESTED_SECTIONS["prep_entries"]
         coerced = coerce(f"{section}.{key}", subkey, value, schema[subkey])
-        if subkey == "effort":
-            coerced = prep.validate_effort(coerced)
-        elif subkey == "backend":
-            canonical = prep.resolve_backend(coerced)
-            if not canonical or canonical not in prep.BACKEND_SPECS:
-                raise ValueError(f"unknown preparation backend: {value}")
-            coerced = canonical
+        coerced = _validate_prep_entry_field(key, subkey, coerced)
         is_curated = prep.is_curated_entry_id(key)
-        if is_curated and subkey not in {"enabled", "hidden"}:
+        allowed_curated = {"enabled", "hidden", *prep.PIN_FIELDS}
+        if is_curated and subkey not in allowed_curated:
             raise ValueError(
                 f"curated prep entry {key!r} cannot change {subkey!r}; "
-                "only enabled and hidden may be changed"
+                "only enabled, hidden, and provider pin fields may be changed"
             )
         canonical_key = f"{section}.{key}.{subkey}"
     else:
@@ -728,9 +745,18 @@ def set_setting(
             if is_curated:
                 curated_default = NESTED_SECTIONS["prep_entries"][subkey]
                 cfg_entry = _read_config_prep_entry(config_path, key)
-                cfg_differs = subkey in cfg_entry and bool(cfg_entry[subkey]) != curated_default
-                if coerced == curated_default and not cfg_differs:
-                    entry_table.pop(subkey, None)
+                if subkey in {"enabled", "hidden"}:
+                    cfg_differs = subkey in cfg_entry and bool(cfg_entry[subkey]) != curated_default
+                    if coerced == curated_default and not cfg_differs:
+                        entry_table.pop(subkey, None)
+                    else:
+                        entry_table[subkey] = coerced
+                elif subkey in {"pin_tag", "pin_set_at", "pin_state"}:
+                    cfg_differs = subkey in cfg_entry and str(cfg_entry[subkey]).strip() != ""
+                    if coerced == "" and not cfg_differs:
+                        entry_table.pop(subkey, None)
+                    else:
+                        entry_table[subkey] = coerced
                 else:
                     entry_table[subkey] = coerced
                 if entry_table:
@@ -821,6 +847,192 @@ def unset_setting(
         if removed or migrated_now:
             _write_toml_atomic(target, _format_toml(raw))
     return canonical_key, removed, target
+
+
+def _apply_ui_state_migration_in_place(
+    raw: dict[str, Any],
+    ui_choices: dict[str, Any],
+) -> bool:
+    if not ui_choices or _has_migrated_marker(raw):
+        return False
+    prep_table = raw.get("prep")
+    if not isinstance(prep_table, dict):
+        prep_table = {}
+        raw["prep"] = prep_table
+    for mk, mv in ui_choices.items():
+        if mk not in prep_table:
+            prep_table[mk] = coerce("prep", mk, mv, DEFAULTS["prep"][mk])
+    meta = raw.get(SETTINGS_META_SECTION)
+    if not isinstance(meta, dict):
+        meta = {}
+        raw[SETTINGS_META_SECTION] = meta
+    meta[MIGRATED_UI_STATE_KEY] = True
+    return True
+
+
+def _seed_custom_prep_entry(
+    entry_id: str,
+    existing: dict[str, Any],
+    config_path: Path | None,
+) -> dict[str, Any]:
+    seeded = prep.default_custom_entry_fields(entry_id)
+    cfg_entry = _read_config_prep_entry(config_path, entry_id)
+    schema = NESTED_SECTIONS["prep_entries"]
+    for fk, fv in cfg_entry.items():
+        if fk in schema:
+            seeded[fk] = _validate_prep_entry_field(
+                entry_id, fk, coerce(f"prep_entries.{entry_id}", fk, fv, schema[fk])
+            )
+    for fk, fv in existing.items():
+        if fk in schema:
+            seeded[fk] = fv
+    return seeded
+
+
+def set_prep_pin(
+    entry_id: str,
+    pin: prep.PrepPin,
+    *,
+    path: Path | None = None,
+    environ: dict[str, str] | None = None,
+    config_path: Path | None = None,
+) -> Path:
+    """Atomically store an OpenRouter provider pin on ``[prep_entries."<id>"]`` in ``settings.toml``."""
+    backend, _, _ = prep.parse_entry_id(entry_id)
+    if backend != "openrouter":
+        raise ValueError(f"provider pins are only supported for openrouter entries, not {backend}")
+    tag = _validate_prep_entry_field(entry_id, "pin_tag", pin.tag)
+    if not tag:
+        raise ValueError("provider pin tag cannot be empty")
+    prompt_mtok = _validate_prep_entry_field(
+        entry_id, "pin_prompt_usd_per_mtok", float(pin.prompt_usd_per_mtok)
+    )
+    completion_mtok = _validate_prep_entry_field(
+        entry_id, "pin_completion_usd_per_mtok", float(pin.completion_usd_per_mtok)
+    )
+    discount = _validate_prep_entry_field(entry_id, "pin_discount", float(pin.discount))
+    set_at = _validate_prep_entry_field(entry_id, "pin_set_at", pin.set_at)
+    state = _validate_prep_entry_field(entry_id, "pin_state", pin.state or "active") or "active"
+
+    is_curated = prep.is_curated_entry_id(entry_id)
+    target = settings_path(path, environ)
+    ui_choices = _extract_ui_state_prep_choices(ui_state_path(environ))
+
+    with _settings_lock(target):
+        raw = read_settings_raw(target) if target.exists() else {}
+        _apply_ui_state_migration_in_place(raw, ui_choices)
+        sec_table = raw.get("prep_entries")
+        if not isinstance(sec_table, dict):
+            sec_table = {}
+            raw["prep_entries"] = sec_table
+        existing = sec_table.get(entry_id)
+        entry_table = dict(existing) if isinstance(existing, dict) else {}
+        if not is_curated:
+            entry_table = _seed_custom_prep_entry(entry_id, entry_table, config_path)
+        entry_table["pin_tag"] = tag
+        entry_table["pin_prompt_usd_per_mtok"] = prompt_mtok
+        entry_table["pin_completion_usd_per_mtok"] = completion_mtok
+        entry_table["pin_discount"] = discount
+        entry_table["pin_set_at"] = set_at
+        entry_table["pin_state"] = state
+        sec_table[entry_id] = entry_table
+        _write_toml_atomic(target, _format_toml(raw))
+    return target
+
+
+def clear_prep_pin(
+    entry_id: str,
+    *,
+    path: Path | None = None,
+    environ: dict[str, str] | None = None,
+    config_path: Path | None = None,
+) -> tuple[bool, Path]:
+    """Remove provider pin fields for ``entry_id`` from ``settings.toml``."""
+    prep.parse_entry_id(entry_id)
+    is_curated = prep.is_curated_entry_id(entry_id)
+    target = settings_path(path, environ)
+    ui_choices = _extract_ui_state_prep_choices(ui_state_path(environ))
+    cfg_entry = _read_config_prep_entry(config_path, entry_id)
+    cfg_has_pin = bool(str(cfg_entry.get("pin_tag", "") or "").strip())
+
+    if not target.exists() and not ui_choices and not cfg_has_pin:
+        return False, target
+
+    with _settings_lock(target):
+        raw = read_settings_raw(target) if target.exists() else {}
+        migrated_now = _apply_ui_state_migration_in_place(raw, ui_choices)
+        sec_table = raw.get("prep_entries")
+        removed = False
+        if isinstance(sec_table, dict) and isinstance(sec_table.get(entry_id), dict):
+            entry_table = sec_table[entry_id]
+            for field_name in prep.PIN_FIELDS:
+                if field_name in entry_table:
+                    del entry_table[field_name]
+                    removed = True
+            if cfg_has_pin:
+                entry_table["pin_tag"] = ""
+                entry_table["pin_state"] = ""
+                removed = True
+            elif is_curated and not entry_table:
+                del sec_table[entry_id]
+            if not sec_table:
+                del raw["prep_entries"]
+        elif cfg_has_pin:
+            if not isinstance(sec_table, dict):
+                sec_table = {}
+                raw["prep_entries"] = sec_table
+            entry_table = {} if is_curated else _seed_custom_prep_entry(entry_id, {}, config_path)
+            entry_table["pin_tag"] = ""
+            entry_table["pin_state"] = ""
+            sec_table[entry_id] = entry_table
+            removed = True
+
+        if removed or migrated_now:
+            _write_toml_atomic(target, _format_toml(raw))
+    return removed, target
+
+
+def mark_prep_pin_ended(
+    entry_id: str,
+    *,
+    pin: prep.PrepPin | None = None,
+    path: Path | None = None,
+    environ: dict[str, str] | None = None,
+    config_path: Path | None = None,
+) -> bool:
+    """Mark ``entry_id``'s pin ``ended`` in ``settings.toml`` while keeping all pin metadata.
+
+    Returns ``True`` when the pin transitioned to ``ended``, or ``False`` if it was
+    already recorded as ``ended``.
+    """
+    prep.parse_entry_id(entry_id)
+    is_curated = prep.is_curated_entry_id(entry_id)
+    target = settings_path(path, environ)
+    ui_choices = _extract_ui_state_prep_choices(ui_state_path(environ))
+
+    with _settings_lock(target):
+        raw = read_settings_raw(target) if target.exists() else {}
+        _apply_ui_state_migration_in_place(raw, ui_choices)
+        sec_table = raw.get("prep_entries")
+        if not isinstance(sec_table, dict):
+            sec_table = {}
+            raw["prep_entries"] = sec_table
+        existing = sec_table.get(entry_id)
+        entry_table = dict(existing) if isinstance(existing, dict) else {}
+        if str(entry_table.get("pin_state", "")).strip().lower() == "ended":
+            return False
+        if not is_curated:
+            entry_table = _seed_custom_prep_entry(entry_id, entry_table, config_path)
+        if not str(entry_table.get("pin_tag", "")).strip() and pin is not None:
+            entry_table["pin_tag"] = pin.tag
+            entry_table["pin_prompt_usd_per_mtok"] = float(pin.prompt_usd_per_mtok)
+            entry_table["pin_completion_usd_per_mtok"] = float(pin.completion_usd_per_mtok)
+            entry_table["pin_discount"] = float(pin.discount)
+            entry_table["pin_set_at"] = pin.set_at
+        entry_table["pin_state"] = "ended"
+        sec_table[entry_id] = entry_table
+        _write_toml_atomic(target, _format_toml(raw))
+    return True
 
 
 def show_settings(

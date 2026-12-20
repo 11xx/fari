@@ -81,7 +81,12 @@ supports; custom entries under `[prep_entries."<id>"]` may choose `lowest`,
 `<backend>:<model>#<effort>` when matching a curated backend and model at a
 different effort), and `[prep] fallback_entry` to name one fallback entry tried
 once before degrading to deterministic cleanup. Inspect merged entries and
-their state with `fari prep entries [--json]`. When preparation degrades to
+their state with `fari prep entries [--json]`. For OpenRouter entries, list
+ZDR-eligible provider endpoints sorted by estimated call time with
+`fari prep providers [MODEL] [--json]`, pin an entry to a provider tag with
+`fari prep pin <entry-id> <tag>`, and clear a pin with
+`fari prep unpin <entry-id>` (stored in `settings.toml` with automatic
+promotion-end detection). When preparation degrades to
 deterministic cleanup, the chunk continues with the cleaned text and prints a
 one-line notice to stderr.
 

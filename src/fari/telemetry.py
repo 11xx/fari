@@ -99,6 +99,8 @@ class TelemetryEvent:
     error_message: str | None = None
     prep_entry: str = ""
     prep_fallback_used: bool = False
+    event: str | None = None
+    details: dict[str, Any] | None = None
     timestamp: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
     def to_dict(self, *, extra_secrets: Iterable[str] = ()) -> dict[str, Any]:
@@ -121,6 +123,16 @@ class TelemetryEvent:
             "error_class": self.error_class,
             "exit_code": int(self.exit_code),
         }
+        if self.event:
+            record["event"] = str(self.event)
+        if self.details:
+            sanitized: dict[str, Any] = {}
+            for dk, dv in self.details.items():
+                if isinstance(dv, str):
+                    sanitized[str(dk)] = redact_message(dv, extra_secrets=extra_secrets)
+                else:
+                    sanitized[str(dk)] = dv
+            record["details"] = sanitized
         if self.error_message:
             redacted = redact_message(self.error_message, extra_secrets=extra_secrets)
             if redacted:
@@ -219,6 +231,36 @@ def record(
     finally:
         os.close(lock_fd)
     return target
+
+
+def record_prep_pin_ended(
+    *,
+    prep_entry: str,
+    pin_tag: str,
+    reason: str,
+    surface: str = "cli",
+    route: str = "unknown",
+    run_id: str | None = None,
+    path: Path | None = None,
+    extra_secrets: Iterable[str] = (),
+) -> Path:
+    """Record a content-free ``prep_pin_ended`` telemetry event."""
+    return record(
+        TelemetryEvent(
+            surface=surface,
+            route=route,
+            prep_backend="openrouter",
+            outcome="prep_pin_ended",
+            exit_code=0,
+            run_id=run_id,
+            prep_entry=prep_entry,
+            event="prep_pin_ended",
+            details={"pin_tag": pin_tag, "reason": reason},
+            error_message=reason,
+        ),
+        path=path,
+        extra_secrets=extra_secrets,
+    )
 
 
 def _parse_timestamp(raw: Any) -> datetime | None:

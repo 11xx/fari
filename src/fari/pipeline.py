@@ -133,11 +133,15 @@ def _prepared(
     declared_tiers: dict[str, str] | None = None,
     budget_hook: Any = None,
     prep_targets: tuple[prep.PrepTarget, prep.PrepTarget | None, str] | None = None,
+    pin: prep.PrepPin | prep.PinGuard | None = None,
+    fallback_pin: prep.PrepPin | prep.PinGuard | None = None,
 ):
     prep_config = configuration["prep"]
     primary, fallback, primary_unavail = (
         prep.resolve_prep_targets(configuration) if prep_targets is None else prep_targets
     )
+    resolved_pin = primary.pin if pin is None else pin
+    resolved_fb_pin = (fallback.pin if fallback is not None else None) if fallback_pin is None else fallback_pin
     return prep.prepare_stream(
         chunks,
         primary.backend or "none",
@@ -153,6 +157,8 @@ def _prepared(
         api_keys=api_keys,
         declared_tiers=declared_tiers,
         budget_hook=budget_hook,
+        pin=resolved_pin,
+        fallback_pin=resolved_fb_pin,
     )
 
 
@@ -1281,13 +1287,77 @@ def _speak(
                 reserved = cost_guard.reserve_prep_chunk(est)
                 return lambda actual: cost_guard.settle_prep_chunk(reserved, actual)
 
+            notices_lock = threading.Lock()
+            active_run_id = run.manifest.get("id") if isinstance(run, artifacts.Run) else None
+
+            def _on_pin_notice(message: str) -> None:
+                with notices_lock:
+                    notices.append(message)
+                if status is not None:
+                    status.emit(
+                        "notice",
+                        route=active.route,
+                        prep_backend=prep_backend,
+                        run_id=active_run_id,
+                        message=message,
+                    )
+                try:
+                    reloaded, _ = configlib.load()
+                    playback_mod.refresh_ui_snapshot(reloaded)
+                except Exception:
+                    pass
+
+            resolved_targets = (
+                prep.resolve_prep_targets(configuration) if prep_targets is None else prep_targets
+            )
+            primary_target, fallback_target, _ = resolved_targets
+            primary_pin_guard = (
+                prep.PinGuard(
+                    entry_id=primary_target.entry_id,
+                    model=primary_target.model or prep.DEFAULT_MODELS["openrouter"],
+                    pin=primary_target.pin,
+                    surface=surface,
+                    route=active.route,
+                    run_id=active_run_id,
+                    on_notice=_on_pin_notice,
+                    extra_secrets=tuple(extra_secrets),
+                )
+                if (
+                    primary_target.backend == "openrouter"
+                    and primary_target.pin is not None
+                    and primary_target.pin.active
+                )
+                else None
+            )
+            fallback_pin_guard = (
+                prep.PinGuard(
+                    entry_id=fallback_target.entry_id,
+                    model=fallback_target.model or prep.DEFAULT_MODELS["openrouter"],
+                    pin=fallback_target.pin,
+                    surface=surface,
+                    route=active.route,
+                    run_id=active_run_id,
+                    on_notice=_on_pin_notice,
+                    extra_secrets=tuple(extra_secrets),
+                )
+                if (
+                    fallback_target is not None
+                    and fallback_target.backend == "openrouter"
+                    and fallback_target.pin is not None
+                    and fallback_target.pin.active
+                )
+                else None
+            )
+
             prepared_stream = _prepared(
                 configuration,
                 parts_iter,
                 api_keys=prep_api_keys or None,
                 declared_tiers=prep_tiers or None,
                 budget_hook=_prep_budget_hook,
-                prep_targets=prep_targets,
+                prep_targets=resolved_targets,
+                pin=primary_pin_guard,
+                fallback_pin=fallback_pin_guard,
             )
             stack.callback(prepared_stream.close)
             if speech_file is not None:

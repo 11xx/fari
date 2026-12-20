@@ -13,21 +13,26 @@ from __future__ import annotations
 import concurrent.futures
 import inspect
 import json
+import math
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import credentials
+from . import credentials, telemetry
 from .text import clean, unwrap
 
 INSTRUCTION = (
@@ -62,8 +67,29 @@ OPENROUTER_HOST = "openrouter.ai"
 OPENAI_HOST = "api.openai.com"
 
 GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
-OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
+OPENROUTER_ENDPOINT = f"{OPENROUTER_API_BASE}/chat/completions"
 OPENAI_ENDPOINT = "https://api.openai.com/v1/chat/completions"
+
+TYPICAL_PREP_INPUT_TOKENS = 600
+TYPICAL_PREP_OUTPUT_TOKENS = 550
+ENDPOINT_CACHE_TTL_SECONDS = 86400.0
+OPENROUTER_ENDPOINTS_CACHE_SCHEMA = "fari/openrouter-endpoints-1"
+
+PIN_STATES: tuple[str, ...] = ("active", "ended")
+PIN_FIELDS: tuple[str, ...] = (
+    "pin_tag",
+    "pin_prompt_usd_per_mtok",
+    "pin_completion_usd_per_mtok",
+    "pin_discount",
+    "pin_set_at",
+    "pin_state",
+)
+# Tolerance for rounding or minor billing variance when checking response cost against a pin.
+PIN_PRICE_REL_TOLERANCE = 0.10
+PIN_PRICE_ABS_TOLERANCE_USD = 1e-7
+# Tolerance when comparing refreshed endpoint pricing against a pinned price.
+PIN_REFRESH_PRICE_REL_TOLERANCE = 0.05
 
 # Groq sits behind a filter that rejects the default urllib agent outright.
 USER_AGENT = "fari/0.1"
@@ -197,6 +223,119 @@ class Preparation:
 EFFORTS: tuple[str, ...] = ("lowest", "low", "medium", "high")
 
 
+def validate_pin_state(state: str) -> str:
+    """Validate and normalize a provider pin state (``active``, ``ended``, or empty)."""
+    norm = str(state).strip().lower()
+    if not norm:
+        return ""
+    if norm not in PIN_STATES:
+        allowed = ", ".join(PIN_STATES)
+        raise ValueError(f"invalid pin_state {state!r}; expected one of: {allowed}")
+    return norm
+
+
+def validate_pin_date(raw: str) -> str:
+    """Validate an ISO date string (YYYY-MM-DD) for ``pin_set_at``."""
+    norm = str(raw).strip()
+    if not norm:
+        return ""
+    try:
+        parsed = date.fromisoformat(norm)
+    except ValueError:
+        raise ValueError(f"invalid pin_set_at date {raw!r}; expected ISO YYYY-MM-DD") from None
+    return parsed.isoformat()
+
+
+@dataclass(frozen=True)
+class PrepPin:
+    """An OpenRouter provider pin attached to a preparation entry."""
+
+    tag: str
+    prompt_usd_per_mtok: float
+    completion_usd_per_mtok: float
+    discount: float
+    set_at: str
+    state: str = "active"
+
+    @property
+    def active(self) -> bool:
+        return bool(self.tag) and self.state == "active"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tag": self.tag,
+            "prompt_usd_per_mtok": self.prompt_usd_per_mtok,
+            "completion_usd_per_mtok": self.completion_usd_per_mtok,
+            "discount": self.discount,
+            "set_at": self.set_at,
+            "state": self.state,
+        }
+
+
+@dataclass(frozen=True)
+class OpenRouterEndpoint:
+    """One ZDR-eligible OpenRouter model endpoint with pricing and speed stats."""
+
+    model: str
+    tag: str
+    provider_name: str
+    prompt_usd_per_mtok: float
+    completion_usd_per_mtok: float
+    discount: float = 0.0
+    overrides: Any = None
+    p50_latency_ms: float | None = None
+    throughput_tps: float | None = None
+    uptime_pct: float | None = None
+    estimated_seconds: float | None = None
+    estimated_cost_usd: float = 0.0
+    zdr: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "tag": self.tag,
+            "provider_name": self.provider_name,
+            "zdr": self.zdr,
+            "prompt_usd_per_mtok": round(self.prompt_usd_per_mtok, 6),
+            "completion_usd_per_mtok": round(self.completion_usd_per_mtok, 6),
+            "discount": self.discount,
+            "overrides": self.overrides,
+            "p50_latency_ms": self.p50_latency_ms,
+            "throughput_tps": self.throughput_tps,
+            "uptime_pct": self.uptime_pct,
+            "estimated_seconds": (
+                round(self.estimated_seconds, 3) if self.estimated_seconds is not None else None
+            ),
+            "estimated_cost_usd": round(self.estimated_cost_usd, 8),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> OpenRouterEndpoint:
+        return cls(
+            model=str(data.get("model", "")).strip(),
+            tag=str(data.get("tag", "")).strip(),
+            provider_name=str(data.get("provider_name", "")).strip(),
+            prompt_usd_per_mtok=float(data.get("prompt_usd_per_mtok", 0.0)),
+            completion_usd_per_mtok=float(data.get("completion_usd_per_mtok", 0.0)),
+            discount=float(data.get("discount", 0.0)),
+            overrides=data.get("overrides"),
+            p50_latency_ms=(
+                float(data["p50_latency_ms"]) if data.get("p50_latency_ms") is not None else None
+            ),
+            throughput_tps=(
+                float(data["throughput_tps"]) if data.get("throughput_tps") is not None else None
+            ),
+            uptime_pct=float(data["uptime_pct"]) if data.get("uptime_pct") is not None else None,
+            estimated_seconds=(
+                float(data["estimated_seconds"])
+                if data.get("estimated_seconds") is not None
+                else None
+            ),
+            estimated_cost_usd=float(data.get("estimated_cost_usd", 0.0)),
+            zdr=bool(data.get("zdr", True)),
+        )
+
+
 @dataclass(frozen=True)
 class PrepEntry:
     """One curated or custom preparation entry."""
@@ -210,6 +349,7 @@ class PrepEntry:
     enabled: bool
     hidden: bool
     origin: str  # "curated" | "custom"
+    pin: PrepPin | None = None
 
 
 @dataclass(frozen=True)
@@ -220,6 +360,7 @@ class PrepTarget:
     backend: str
     model: str
     effort: str = "lowest"
+    pin: PrepPin | None = None
 
 
 @dataclass(frozen=True)
@@ -592,6 +733,27 @@ def effort_supported(backend: str, model: str = "") -> bool:
     return False
 
 
+def _pin_from_table(table: Mapping[str, Any] | None) -> PrepPin | None:
+    """Extract a ``PrepPin`` from a ``[prep_entries."<id>"]`` table when ``pin_tag`` is set."""
+    if not isinstance(table, Mapping):
+        return None
+    raw_tag = str(table.get("pin_tag", "") or "").strip()
+    if not raw_tag:
+        return None
+    raw_state = str(table.get("pin_state", "") or "").strip().lower()
+    state = validate_pin_state(raw_state) if raw_state else "active"
+    raw_set_at = str(table.get("pin_set_at", "") or "").strip()
+    set_at = validate_pin_date(raw_set_at) if raw_set_at else ""
+    return PrepPin(
+        tag=raw_tag,
+        prompt_usd_per_mtok=float(table.get("pin_prompt_usd_per_mtok", 0.0) or 0.0),
+        completion_usd_per_mtok=float(table.get("pin_completion_usd_per_mtok", 0.0) or 0.0),
+        discount=float(table.get("pin_discount", 0.0) or 0.0),
+        set_at=set_at,
+        state=state,
+    )
+
+
 def list_entries(configured: Mapping[str, Any] | None = None) -> list[PrepEntry]:
     """Merge curated catalog entries with custom entries and flag overrides from config/settings."""
     raw_entries = configured.get("prep_entries") if isinstance(configured, Mapping) else None
@@ -604,6 +766,7 @@ def list_entries(configured: Mapping[str, Any] | None = None) -> list[PrepEntry]
             ov = overrides.get(eid)
             enabled = bool(ov["enabled"]) if isinstance(ov, Mapping) and "enabled" in ov else True
             hidden = bool(ov["hidden"]) if isinstance(ov, Mapping) and "hidden" in ov else False
+            pin = _pin_from_table(ov) if cb.backend == "openrouter" else None
             entries.append(
                 PrepEntry(
                     id=eid,
@@ -615,6 +778,7 @@ def list_entries(configured: Mapping[str, Any] | None = None) -> list[PrepEntry]
                     enabled=enabled,
                     hidden=hidden,
                     origin="curated",
+                    pin=pin,
                 )
             )
 
@@ -650,6 +814,7 @@ def list_entries(configured: Mapping[str, Any] | None = None) -> list[PrepEntry]
         short = str(table.get("short") or "").strip() or str(defaults["short"])
         enabled = bool(table["enabled"]) if "enabled" in table else True
         hidden = bool(table["hidden"]) if "hidden" in table else False
+        pin = _pin_from_table(table) if backend == "openrouter" else None
         entries.append(
             PrepEntry(
                 id=eid,
@@ -661,6 +826,7 @@ def list_entries(configured: Mapping[str, Any] | None = None) -> list[PrepEntry]
                 enabled=enabled,
                 hidden=hidden,
                 origin="custom",
+                pin=pin,
             )
         )
 
@@ -722,6 +888,7 @@ def resolve_prep_targets(
             backend=fb.backend,
             model=fb.model,
             effort=fb.effort,
+            pin=fb.pin,
         )
 
     entry_id = str(prep_cfg.get("entry", "")).strip()
@@ -737,6 +904,7 @@ def resolve_prep_targets(
                         backend=entry.backend,
                         model=entry.model,
                         effort=entry.effort,
+                        pin=entry.pin,
                     ),
                     fb,
                     "",
@@ -748,6 +916,7 @@ def resolve_prep_targets(
                         backend=entry.backend,
                         model=entry.model,
                         effort=entry.effort,
+                        pin=entry.pin,
                     ),
                     fb,
                     reason,
@@ -758,8 +927,20 @@ def resolve_prep_targets(
         return PrepTarget(entry_id="", backend="", model="", effort="lowest"), None, ""
     resolved_model = str(prep_cfg.get("model", "")).strip() or DEFAULT_MODELS.get(backend, "")
     legacy_id = make_entry_id(backend, resolved_model, "lowest") if backend in BACKEND_SPECS else ""
+    legacy_entry = entries.get(legacy_id) if legacy_id else None
+    legacy_pin = legacy_entry.pin if (legacy_entry is not None and legacy_entry.enabled) else None
     fb = _resolve_fallback(backend, resolved_model, "lowest", legacy_id)
-    return PrepTarget(entry_id=legacy_id, backend=backend, model=resolved_model, effort="lowest"), fb, ""
+    return (
+        PrepTarget(
+            entry_id=legacy_id,
+            backend=backend,
+            model=resolved_model,
+            effort="lowest",
+            pin=legacy_pin,
+        ),
+        fb,
+        "",
+    )
 
 
 def describe_entries(
@@ -820,9 +1001,528 @@ def describe_entries(
                 "reason": reason,
                 "badge": prep_badge(entry.backend),
                 "effort_supported": effort_supported(entry.backend, entry.model),
+                "pin": entry.pin.to_dict() if entry.pin is not None else None,
             }
         )
     return rows, effective_entry_id, fallback_entry
+
+
+def default_openrouter_model(configured: Mapping[str, Any]) -> str:
+    """Resolve the default OpenRouter model for ``fari prep providers [MODEL]``."""
+    rows, effective_entry_id, _ = describe_entries(configured)
+    by_id = {row["id"]: row for row in rows}
+    selected = by_id.get(effective_entry_id)
+    if selected is not None and selected.get("backend") == "openrouter" and selected.get("model"):
+        return str(selected["model"])
+    prep_cfg = configured.get("prep", {}) if isinstance(configured, Mapping) else {}
+    if resolve_backend(str(prep_cfg.get("backend", ""))) == "openrouter":
+        configured_model = str(prep_cfg.get("model", "")).strip()
+        if configured_model:
+            return configured_model
+    return DEFAULT_MODELS["openrouter"]
+
+
+def endpoints_cache_dir(environ: Mapping[str, str] | None = None) -> Path:
+    """Return ``$XDG_CACHE_HOME/fari/openrouter-endpoints``."""
+    env = os.environ if environ is None else environ
+    raw = (env.get("XDG_CACHE_HOME") or os.environ.get("XDG_CACHE_HOME") or "").strip()
+    base = Path(raw) if raw else (Path.home() / ".cache")
+    return base / "fari" / "openrouter-endpoints"
+
+
+def endpoints_cache_path(model: str, environ: Mapping[str, str] | None = None) -> Path:
+    """Return the per-model JSON cache path for OpenRouter ZDR endpoints."""
+    encoded = urllib.parse.quote(model.strip(), safe="")
+    return endpoints_cache_dir(environ) / f"{encoded}.json"
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def read_cached_endpoints(
+    model: str,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[datetime | None, list[OpenRouterEndpoint]] | None:
+    """Read cached ZDR endpoints for ``model``, or return ``None`` when absent or unreadable."""
+    path = endpoints_cache_path(model, environ)
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    fetched_at = _parse_iso_utc(payload.get("fetched_at"))
+    raw_items = payload.get("endpoints")
+    if not isinstance(raw_items, list):
+        return None
+    endpoints: list[OpenRouterEndpoint] = []
+    for item in raw_items:
+        if isinstance(item, Mapping):
+            try:
+                endpoints.append(OpenRouterEndpoint.from_dict(item))
+            except (TypeError, ValueError):
+                continue
+    return fetched_at, endpoints
+
+
+def write_cached_endpoints(
+    model: str,
+    endpoints: Sequence[OpenRouterEndpoint],
+    *,
+    fetched_at: datetime | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Atomically cache parsed ZDR endpoints for ``model`` under ``$XDG_CACHE_HOME``."""
+    target = endpoints_cache_path(model, environ)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stamp = (datetime.now(UTC) if fetched_at is None else fetched_at.astimezone(UTC)).isoformat()
+    payload = {
+        "schema": OPENROUTER_ENDPOINTS_CACHE_SCHEMA,
+        "model": model.strip(),
+        "fetched_at": stamp,
+        "endpoints": [ep.to_dict() for ep in endpoints],
+    }
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return target
+
+
+def _safe_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _extract_p50(value: Any) -> float | None:
+    if isinstance(value, Mapping):
+        return _safe_float(value.get("p50"))
+    return _safe_float(value)
+
+
+def _typical_prep_estimate(
+    prompt_usd_per_mtok: float,
+    completion_usd_per_mtok: float,
+    p50_latency_ms: float | None,
+    throughput_tps: float | None,
+) -> tuple[float | None, float]:
+    """Estimate duration (seconds) and cost (USD) for a 600-in / 550-out prep call."""
+    est_cost = (
+        TYPICAL_PREP_INPUT_TOKENS * prompt_usd_per_mtok
+        + TYPICAL_PREP_OUTPUT_TOKENS * completion_usd_per_mtok
+    ) / 1_000_000.0
+    if p50_latency_ms is not None and throughput_tps is not None and throughput_tps > 0.0:
+        est_secs: float | None = (p50_latency_ms / 1000.0) + (
+            TYPICAL_PREP_OUTPUT_TOKENS / throughput_tps
+        )
+    else:
+        est_secs = None
+    return est_secs, est_cost
+
+
+def parse_openrouter_endpoints(
+    model: str,
+    endpoints_payload: Mapping[str, Any],
+    zdr_payload: Mapping[str, Any],
+) -> list[OpenRouterEndpoint]:
+    """Filter OpenRouter model endpoints to ZDR-eligible ones and sort by estimated time."""
+    target_model = model.strip()
+    zdr_tags: set[str] = set()
+    zdr_data = zdr_payload.get("data", []) if isinstance(zdr_payload, Mapping) else []
+    if isinstance(zdr_data, list):
+        for item in zdr_data:
+            if not isinstance(item, Mapping):
+                continue
+            item_model = str(item.get("model_id") or item.get("id") or "").strip()
+            if item_model != target_model:
+                continue
+            tag = str(item.get("tag") or "").strip().lower()
+            if tag:
+                zdr_tags.add(tag)
+
+    raw_data = endpoints_payload.get("data", {}) if isinstance(endpoints_payload, Mapping) else {}
+    if isinstance(raw_data, Mapping):
+        raw_endpoints = raw_data.get("endpoints", [])
+    elif isinstance(raw_data, list):
+        raw_endpoints = raw_data
+    else:
+        raw_endpoints = []
+
+    results: list[OpenRouterEndpoint] = []
+    seen_tags: set[str] = set()
+    for ep in raw_endpoints if isinstance(raw_endpoints, list) else []:
+        if not isinstance(ep, Mapping):
+            continue
+        tag = str(ep.get("tag") or "").strip()
+        if not tag or tag.lower() not in zdr_tags or tag.lower() in seen_tags:
+            continue
+        seen_tags.add(tag.lower())
+        pricing = ep.get("pricing") if isinstance(ep.get("pricing"), Mapping) else {}
+        prompt_per_tok = _safe_float(pricing.get("prompt")) or 0.0
+        completion_per_tok = _safe_float(pricing.get("completion")) or 0.0
+        prompt_mtok = prompt_per_tok * 1_000_000.0
+        completion_mtok = completion_per_tok * 1_000_000.0
+        discount = _safe_float(pricing.get("discount")) or 0.0
+        overrides = pricing.get("overrides") if "overrides" in pricing else None
+        p50_latency_ms = _extract_p50(ep.get("latency_last_30m"))
+        throughput_tps = _extract_p50(ep.get("throughput_last_30m"))
+        uptime_pct = _safe_float(ep.get("uptime_last_30m"))
+        est_secs, est_cost = _typical_prep_estimate(
+            prompt_mtok, completion_mtok, p50_latency_ms, throughput_tps
+        )
+        results.append(
+            OpenRouterEndpoint(
+                model=target_model,
+                tag=tag,
+                provider_name=str(ep.get("provider_name") or tag.split("/", 1)[0]).strip(),
+                prompt_usd_per_mtok=prompt_mtok,
+                completion_usd_per_mtok=completion_mtok,
+                discount=discount,
+                overrides=overrides,
+                p50_latency_ms=p50_latency_ms,
+                throughput_tps=throughput_tps,
+                uptime_pct=uptime_pct,
+                estimated_seconds=est_secs,
+                estimated_cost_usd=est_cost,
+                zdr=True,
+            )
+        )
+
+    results.sort(
+        key=lambda item: (
+            item.estimated_seconds is None,
+            item.estimated_seconds if item.estimated_seconds is not None else float("inf"),
+            item.estimated_cost_usd,
+            item.tag,
+        )
+    )
+    return results
+
+
+def _get_json(url: str, headers: Mapping[str, str], timeout: float) -> dict[str, Any]:
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": USER_AGENT, **headers},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            parsed = json.load(response)
+            return parsed if isinstance(parsed, dict) else {"data": parsed}
+    except urllib.error.HTTPError as error:
+        raw_detail = error.read().decode("utf-8", errors="replace")
+        detail = " ".join(raw_detail.split())[:200]
+        raise ValueError(f"OpenRouter request failed ({error.code}): {detail}") from error
+
+
+def fetch_openrouter_endpoints(
+    model: str,
+    *,
+    api_key: str | None = None,
+    keys_config: Mapping[str, Any] | None = None,
+    timeout: float = 15.0,
+    fetcher: Callable[[str, dict[str, str], float], dict[str, Any]] | None = None,
+    write_cache: bool = True,
+    now: datetime | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> list[OpenRouterEndpoint]:
+    """Fetch ZDR-eligible OpenRouter endpoints for ``model`` and cache them."""
+    target_model = model.strip()
+    if not target_model:
+        raise ValueError("OpenRouter model id cannot be empty")
+    key = api_key
+    if key is None:
+        try:
+            cred = credentials.resolve_credential(
+                "openrouter",
+                auth_host=OPENROUTER_HOST,
+                env_vars=BACKEND_SPECS["openrouter"].env_vars,
+                keys_config=keys_config,
+                environ=environ,
+            )
+            key = cred.secret
+        except ValueError:
+            if fetcher is None:
+                raise
+            key = ""
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    do_get = _get_json if fetcher is None else fetcher
+    quoted_model = "/".join(
+        urllib.parse.quote(part, safe="") for part in target_model.split("/")
+    )
+    endpoints_url = f"{OPENROUTER_API_BASE}/models/{quoted_model}/endpoints"
+    zdr_url = f"{OPENROUTER_API_BASE}/endpoints/zdr"
+    endpoints_payload = do_get(endpoints_url, headers, timeout)
+    zdr_payload = do_get(zdr_url, headers, timeout)
+    parsed = parse_openrouter_endpoints(target_model, endpoints_payload, zdr_payload)
+    if write_cache:
+        try:
+            write_cached_endpoints(target_model, parsed, fetched_at=now, environ=environ)
+        except OSError:
+            pass
+    return parsed
+
+
+def _normalize_provider_id(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", name.strip().lower())
+
+
+def _provider_matches_pin(response_provider: str | None, pin_tag: str) -> bool:
+    """Compare an OpenRouter response ``provider`` value against a pinned endpoint tag."""
+    if not response_provider or not response_provider.strip():
+        return True
+    resp = response_provider.strip().lower()
+    tag = pin_tag.strip().lower()
+    if resp == tag:
+        return True
+    if "/" in resp:
+        return False
+    pin_provider = tag.split("/", 1)[0]
+    return _normalize_provider_id(resp) == _normalize_provider_id(pin_provider)
+
+
+def evaluate_pin_against_endpoints(
+    pin: PrepPin,
+    endpoints: Sequence[OpenRouterEndpoint],
+) -> str | None:
+    """Return an end reason when a refreshed ZDR endpoints list invalidates ``pin``."""
+    matched = next((ep for ep in endpoints if ep.tag.lower() == pin.tag.lower()), None)
+    if matched is None:
+        return f"endpoint {pin.tag} is no longer listed as a ZDR endpoint"
+    if pin.discount > 0.0 and matched.discount + 1e-6 < pin.discount:
+        return f"discount for {pin.tag} dropped from {pin.discount:g} to {matched.discount:g}"
+    prompt_cap = pin.prompt_usd_per_mtok * (1.0 + PIN_REFRESH_PRICE_REL_TOLERANCE) + 1e-6
+    completion_cap = pin.completion_usd_per_mtok * (1.0 + PIN_REFRESH_PRICE_REL_TOLERANCE) + 1e-6
+    if matched.prompt_usd_per_mtok > prompt_cap or matched.completion_usd_per_mtok > completion_cap:
+        return (
+            f"price for {pin.tag} rose from "
+            f"${pin.prompt_usd_per_mtok:g}/${pin.completion_usd_per_mtok:g} to "
+            f"${matched.prompt_usd_per_mtok:g}/${matched.completion_usd_per_mtok:g} per Mtok"
+        )
+    return None
+
+
+def evaluate_pin_against_response(
+    pin: PrepPin,
+    payload: Mapping[str, Any],
+) -> str | None:
+    """Return an end reason when a pinned OpenRouter response shows fallback or higher cost."""
+    raw_provider = payload.get("provider")
+    provider_str = str(raw_provider).strip() if isinstance(raw_provider, str) else None
+    if provider_str and not _provider_matches_pin(provider_str, pin.tag):
+        return f"served by {provider_str} instead of pinned {pin.tag}"
+    usage_obj = payload.get("usage")
+    if isinstance(usage_obj, Mapping):
+        actual_cost = _safe_float(usage_obj.get("cost"))
+        if actual_cost is None:
+            actual_cost = _safe_float(usage_obj.get("total_cost"))
+        prompt_tokens = _safe_float(usage_obj.get("prompt_tokens"))
+        completion_tokens = _safe_float(usage_obj.get("completion_tokens"))
+        if (
+            actual_cost is not None
+            and prompt_tokens is not None
+            and completion_tokens is not None
+            and (prompt_tokens + completion_tokens) > 0.0
+        ):
+            expected_cost = (
+                prompt_tokens * pin.prompt_usd_per_mtok
+                + completion_tokens * pin.completion_usd_per_mtok
+            ) / 1_000_000.0
+            threshold = max(
+                expected_cost * (1.0 + PIN_PRICE_REL_TOLERANCE),
+                expected_cost + PIN_PRICE_ABS_TOLERANCE_USD,
+            )
+            if actual_cost > threshold:
+                return (
+                    f"effective cost ${actual_cost:.6f} exceeded pinned estimate "
+                    f"${expected_cost:.6f} for {pin.tag}"
+                )
+    return None
+
+
+class PinGuard:
+    """Thread-safe runtime guard for one pinned OpenRouter preparation entry."""
+
+    def __init__(
+        self,
+        entry_id: str,
+        model: str,
+        pin: PrepPin,
+        *,
+        surface: str = "cli",
+        route: str = "unknown",
+        run_id: str | None = None,
+        settings_path: Path | None = None,
+        config_path: Path | None = None,
+        on_notice: Callable[[str], None] | None = None,
+        endpoints_fetcher: Callable[[str, dict[str, str], float], dict[str, Any]] | None = None,
+        now_fn: Callable[[], datetime] | None = None,
+        extra_secrets: Iterable[str] = (),
+        environ: Mapping[str, str] | None = None,
+    ) -> None:
+        self.entry_id = entry_id
+        self.model = model
+        self.pin = pin
+        self.surface = surface
+        self.route = route
+        self.run_id = run_id
+        self.settings_path = settings_path
+        self.config_path = config_path
+        self.on_notice = on_notice
+        self.endpoints_fetcher = endpoints_fetcher
+        self._now_fn = (lambda: datetime.now(UTC)) if now_fn is None else now_fn
+        self._extra_secrets = tuple(extra_secrets)
+        self._environ = environ
+        self._lock = threading.Lock()
+        self._ended = not pin.active
+        self._daily_checked = False
+        self.end_notice: str | None = None
+        self.end_reason: str | None = None
+
+    @property
+    def ended(self) -> bool:
+        with self._lock:
+            return self._ended
+
+    def _cache_needs_refresh(self, now: datetime) -> bool:
+        cached = read_cached_endpoints(self.model, environ=self._environ)
+        if cached is not None:
+            fetched_at, _ = cached
+            if fetched_at is None:
+                return True
+            return (now - fetched_at) >= timedelta(seconds=ENDPOINT_CACHE_TTL_SECONDS)
+        if self.endpoints_fetcher is not None:
+            return True
+        if not self.pin.set_at:
+            return True
+        try:
+            pinned_day = date.fromisoformat(self.pin.set_at)
+        except ValueError:
+            return True
+        return pinned_day < now.date()
+
+    def active_pin(self, *, api_key: str | None = None) -> PrepPin | None:
+        """Return the active pin, performing at most one daily cache refresh when stale."""
+        should_refresh = False
+        now = self._now_fn()
+        with self._lock:
+            if self._ended or not self.pin.active:
+                return None
+            if not self._daily_checked:
+                self._daily_checked = True
+                should_refresh = self._cache_needs_refresh(now)
+        if should_refresh:
+            try:
+                refreshed = fetch_openrouter_endpoints(
+                    self.model,
+                    api_key=api_key,
+                    fetcher=self.endpoints_fetcher,
+                    write_cache=True,
+                    now=now,
+                    environ=self._environ,
+                )
+            except (OSError, ValueError):
+                refreshed = None
+            if refreshed is not None:
+                reason = evaluate_pin_against_endpoints(self.pin, refreshed)
+                if reason is not None:
+                    self.mark_ended(reason)
+                    return None
+        with self._lock:
+            return None if self._ended else self.pin
+
+    def check_response(self, payload: Mapping[str, Any]) -> str | None:
+        """Inspect a pinned OpenRouter response and mark the pin ended on mismatch or overrun."""
+        with self._lock:
+            if self._ended:
+                return None
+        reason = evaluate_pin_against_response(self.pin, payload)
+        if reason is not None:
+            self.mark_ended(reason)
+        return reason
+
+    def mark_ended(self, reason: str) -> bool:
+        """Persist ``pin_state = ended`` and emit warning + telemetry at most once."""
+        with self._lock:
+            if self._ended:
+                return False
+            self._ended = True
+            self.end_reason = reason
+
+        from . import config as configlib
+
+        transitioned = True
+        try:
+            transitioned = configlib.mark_prep_pin_ended(
+                self.entry_id,
+                pin=self.pin,
+                path=self.settings_path,
+                environ=dict(self._environ) if self._environ is not None else None,
+                config_path=self.config_path,
+            )
+        except OSError:
+            transitioned = True
+
+        if not transitioned:
+            return False
+
+        notice = f"Promotion for {self.pin.tag} ended; using the fastest available"
+        with self._lock:
+            self.end_notice = notice
+        try:
+            telemetry.record_prep_pin_ended(
+                prep_entry=self.entry_id,
+                pin_tag=self.pin.tag,
+                reason=reason,
+                surface=self.surface,
+                route=self.route,
+                run_id=self.run_id,
+                extra_secrets=self._extra_secrets,
+            )
+        except OSError:
+            pass
+        if self.on_notice is not None:
+            self.on_notice(notice)
+        else:
+            print(f"fari: {notice}", file=sys.stderr)
+        return True
 
 
 PREP_USD_PER_CHAR: dict[str, float] = {
@@ -1347,15 +2047,33 @@ def gemini(
     return _extract_json_text(content, "Gemini")
 
 
-def build_openrouter_body(text: str, model: str, effort: str = "lowest") -> dict[str, object]:
+def build_openrouter_body(
+    text: str,
+    model: str,
+    effort: str = "lowest",
+    *,
+    pin: PrepPin | str | None = None,
+) -> dict[str, object]:
     """Build JSON request body for OpenRouter chat completions."""
     eff = validate_effort(effort)
+    pin_tag = ""
+    if isinstance(pin, PrepPin):
+        if pin.active:
+            pin_tag = pin.tag.strip()
+    elif isinstance(pin, str):
+        pin_tag = pin.strip()
+
+    provider: dict[str, object] = {"zdr": True, "data_collection": "deny", "sort": "latency"}
+    if pin_tag:
+        provider["order"] = [pin_tag]
+        provider["allow_fallbacks"] = True
+
     body: dict[str, object] = {
         "model": model,
         "temperature": 0,
         "response_format": {"type": "json_object"},
         # Zero-retention endpoints only, fastest first.
-        "provider": {"zdr": True, "data_collection": "deny", "sort": "latency"},
+        "provider": provider,
         "max_tokens": max(1024, len(text)),
         "messages": [
             {
@@ -1365,6 +2083,8 @@ def build_openrouter_body(text: str, model: str, effort: str = "lowest") -> dict
             {"role": "user", "content": text},
         ],
     }
+    if pin_tag:
+        body["usage"] = {"include": True}
     reasoning = openrouter_reasoning(model) if eff == "lowest" else {"effort": eff}
     if reasoning is not None:
         body["reasoning"] = reasoning
@@ -1378,10 +2098,14 @@ def openrouter(
     *,
     api_key: str | None = None,
     effort: str = "lowest",
+    pin: PrepPin | str | None = None,
+    on_response: Callable[[Mapping[str, Any]], Any] | None = None,
 ) -> str | PrepOutput:
     key = _resolve_http_key("openrouter", api_key)
-    body = build_openrouter_body(text, model, effort=effort)
+    body = build_openrouter_body(text, model, effort=effort, pin=pin)
     payload = _post(OPENROUTER_ENDPOINT, body, {"Authorization": f"Bearer {key}", "X-Title": "fari"}, timeout)
+    if on_response is not None and isinstance(payload, Mapping):
+        on_response(payload)
     try:
         content = payload["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as error:
@@ -1471,6 +2195,8 @@ def _call_corrector(
     timeout: float,
     api_key: str | None = None,
     effort: str = "lowest",
+    pin: PrepPin | None = None,
+    on_response: Callable[[Mapping[str, Any]], Any] | None = None,
 ) -> PrepOutput:
     fn = CORRECTORS[backend]
     params = inspect.signature(fn).parameters
@@ -1479,6 +2205,10 @@ def _call_corrector(
         kwargs["api_key"] = api_key
     if "effort" in params:
         kwargs["effort"] = effort
+    if pin is not None and "pin" in params:
+        kwargs["pin"] = pin
+    if on_response is not None and "on_response" in params:
+        kwargs["on_response"] = on_response
     raw = fn(baseline, resolved_model, timeout, **kwargs)
     if isinstance(raw, PrepOutput):
         return raw
@@ -1496,9 +2226,16 @@ def _correct(
     api_key: str | None = None,
     declared_tier: str = "unknown",
     budget_hook: Callable[[str, int], Callable[[float], None]] | None = None,
+    pin_guard: PinGuard | None = None,
 ) -> Preparation:
     resolved_model = model or DEFAULT_MODELS.get(backend, "")
     resolved_entry = entry_id or (make_entry_id(backend, resolved_model, effort) if backend in BACKEND_SPECS else "")
+    active_pin: PrepPin | None = None
+    on_response: Callable[[Mapping[str, Any]], Any] | None = None
+    if backend == "openrouter" and pin_guard is not None:
+        active_pin = pin_guard.active_pin(api_key=api_key)
+        if active_pin is not None:
+            on_response = pin_guard.check_response
     settle: Callable[[float], None] | None = None
     if budget_hook is not None:
         settle = budget_hook(backend, len(baseline))
@@ -1511,6 +2248,8 @@ def _correct(
             timeout,
             api_key=api_key,
             effort=effort,
+            pin=active_pin,
+            on_response=on_response,
         )
         if settle is not None:
             settle(estimate_prep_usd(backend, len(baseline), declared_tier=declared_tier))
@@ -1539,6 +2278,18 @@ def _correct(
     )
 
 
+def _as_pin_guard(
+    pin: PrepPin | PinGuard | None,
+    entry_id: str,
+    model: str,
+) -> PinGuard | None:
+    if isinstance(pin, PinGuard):
+        return pin
+    if isinstance(pin, PrepPin) and pin.active:
+        return PinGuard(entry_id=entry_id, model=model, pin=pin)
+    return None
+
+
 def prepare(
     text: str,
     backend: str,
@@ -1553,6 +2304,8 @@ def prepare(
     api_keys: dict[str, str] | None = None,
     declared_tiers: dict[str, str] | None = None,
     budget_hook: Callable[[str, int], Callable[[float], None]] | None = None,
+    pin: PrepPin | PinGuard | None = None,
+    fallback_pin: PrepPin | PinGuard | None = None,
 ) -> Preparation:
     """Prepare one chunk, trying an optional fallback entry once before deterministic text."""
     canonical = resolve_backend(backend)
@@ -1566,6 +2319,7 @@ def prepare(
     eff = validate_effort(effort)
     resolved_model = model or DEFAULT_MODELS.get(canonical, "")
     primary_id = entry_id or make_entry_id(canonical, resolved_model, eff)
+    primary_guard = _as_pin_guard(pin, primary_id, resolved_model) if canonical == "openrouter" else None
 
     primary_error: str
     primary_session_ref: str | None = None
@@ -1583,6 +2337,7 @@ def prepare(
                 api_key=keys.get(canonical),
                 declared_tier=tiers.get(canonical, "unknown"),
                 budget_hook=budget_hook,
+                pin_guard=primary_guard,
             )
         except RETRIABLE as error:
             primary_error = str(error)
@@ -1603,6 +2358,12 @@ def prepare(
             (fb_backend, fb_resolved_model, fb_effort) != (canonical, resolved_model, eff)
         )
         if fb_backend in CORRECTORS and is_distinct:
+            fb_raw_pin = fallback_pin if fallback_pin is not None else getattr(fallback, "pin", None)
+            fb_guard = (
+                _as_pin_guard(fb_raw_pin, fb_id, fb_resolved_model)
+                if fb_backend == "openrouter"
+                else None
+            )
             try:
                 fb_result = _correct(
                     baseline,
@@ -1614,6 +2375,7 @@ def prepare(
                     api_key=keys.get(fb_backend),
                     declared_tier=tiers.get(fb_backend, "unknown"),
                     budget_hook=budget_hook,
+                    pin_guard=fb_guard,
                 )
                 return Preparation(
                     text=fb_result.text,
@@ -1676,6 +2438,22 @@ def prepare_stream(
         for chunk in source:
             yield prepare(chunk, "none", model, **options)  # type: ignore[arg-type]
         return
+    stream_options = dict(options)
+    if canonical == "openrouter" and isinstance(stream_options.get("pin"), PrepPin):
+        resolved_model = model or DEFAULT_MODELS.get(canonical, "")
+        eff = validate_effort(str(stream_options.get("effort", "lowest")))
+        entry_id = str(stream_options.get("entry_id", "") or make_entry_id(canonical, resolved_model, eff))
+        stream_options["pin"] = _as_pin_guard(stream_options["pin"], entry_id, resolved_model)
+    fb_obj = stream_options.get("fallback")
+    if (
+        isinstance(fb_obj, (PrepTarget, PrepEntry))
+        and resolve_backend(fb_obj.backend) == "openrouter"
+        and stream_options.get("fallback_pin") is None
+        and isinstance(getattr(fb_obj, "pin", None), PrepPin)
+    ):
+        fb_resolved = fb_obj.model or DEFAULT_MODELS.get("openrouter", "")
+        fb_id = getattr(fb_obj, "entry_id", "") or getattr(fb_obj, "id", "") or make_entry_id("openrouter", fb_resolved, fb_obj.effort)
+        stream_options["fallback_pin"] = _as_pin_guard(fb_obj.pin, fb_id, fb_resolved)
     window = max(1, concurrency if max_in_flight is None else min(concurrency, max_in_flight))
     pool = concurrent.futures.ThreadPoolExecutor(window, "fari-prep")
     slots = threading.Semaphore(window)
@@ -1695,7 +2473,7 @@ def prepare_stream(
                     return
                 if stop.is_set():
                     return
-                future = pool.submit(prepare, chunk, canonical, model, **options)  # type: ignore[arg-type]
+                future = pool.submit(prepare, chunk, canonical, model, **stream_options)  # type: ignore[arg-type]
                 ready.put(("future", future))
         except BaseException as exc:  # noqa: BLE001
             ready.put(("error", exc))

@@ -652,39 +652,151 @@ def settings_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     raise ValueError(f"unknown settings action: {action}")
 
 
+def _format_promo(discount: float, overrides: Any) -> str:
+    parts: list[str] = []
+    if discount > 0.0:
+        pct = discount * 100.0 if discount <= 1.0 else discount
+        parts.append(f"{pct:g}% off")
+    if overrides:
+        parts.append("scheduled")
+    return ", ".join(parts) if parts else "-"
+
+
+def _format_mtok_price(prompt_mtok: float, completion_mtok: float) -> str:
+    def _one(val: float) -> str:
+        if val == 0.0 or val >= 0.01:
+            return f"${val:.3f}"
+        return f"${val:.4f}"
+
+    return f"{_one(prompt_mtok)}/{_one(completion_mtok)}"
+
+
 def prep_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
-    """Inspect preparation entries and their effective state."""
-    if args.prep_action != "entries":
-        raise ValueError(f"unknown prep action: {args.prep_action}")
-    rows, effective_entry, fallback_entry = prep.describe_entries(configured)
-    enriched = [
-        {
-            **row,
-            "selected": row["id"] == effective_entry,
-            "fallback": bool(fallback_entry) and row["id"] == fallback_entry,
-        }
-        for row in rows
-    ]
-    if args.json:
-        print(json.dumps(enriched, indent=2, ensure_ascii=False))
+    """Inspect preparation entries, OpenRouter ZDR providers, and provider pins."""
+    action = args.prep_action
+    if action == "entries":
+        rows, effective_entry, fallback_entry = prep.describe_entries(configured)
+        enriched = [
+            {
+                **row,
+                "selected": row["id"] == effective_entry,
+                "fallback": bool(fallback_entry) and row["id"] == fallback_entry,
+            }
+            for row in rows
+        ]
+        if args.json:
+            print(json.dumps(enriched, indent=2, ensure_ascii=False))
+            return 0
+        for row in enriched:
+            states: list[str] = []
+            if row["selected"]:
+                states.append("selected")
+            if row["fallback"]:
+                states.append("fallback")
+            if not row["enabled"]:
+                states.append("disabled")
+            if row["hidden"]:
+                states.append("hidden")
+            if row["available"]:
+                states.append("available")
+            else:
+                reason = row["reason"] or "unavailable"
+                states.append(f"unavailable ({reason})")
+            pin = row.get("pin")
+            if isinstance(pin, dict) and pin.get("tag"):
+                states.append(f"pin={pin['tag']} ({pin.get('state') or 'active'})")
+            print(f"{row['id']:<48} {row['origin']:<8} {row['effort']:<7} {', '.join(states)}")
         return 0
-    for row in enriched:
-        states: list[str] = []
-        if row["selected"]:
-            states.append("selected")
-        if row["fallback"]:
-            states.append("fallback")
-        if not row["enabled"]:
-            states.append("disabled")
-        if row["hidden"]:
-            states.append("hidden")
-        if row["available"]:
-            states.append("available")
-        else:
-            reason = row["reason"] or "unavailable"
-            states.append(f"unavailable ({reason})")
-        print(f"{row['id']:<48} {row['origin']:<8} {row['effort']:<7} {', '.join(states)}")
-    return 0
+
+    if action == "providers":
+        model = (args.model or "").strip() or prep.default_openrouter_model(configured)
+        endpoints = prep.fetch_openrouter_endpoints(
+            model,
+            keys_config=configured.get("keys"),
+        )
+        rows = [ep.to_dict() for ep in endpoints]
+        if args.json:
+            print(json.dumps(rows, indent=2, ensure_ascii=False))
+            return 0
+        if not endpoints:
+            print(f"no ZDR endpoints found for {model}")
+            return 0
+        print(
+            f"{'TAG':<26} {'PRICE ($/Mtok)':<17} {'PROMO':<18} "
+            f"{'P50':>7} {'TPS':>6} {'UPTIME':>7} {'EST TIME':>9} {'EST COST':>11}"
+        )
+        for ep in endpoints:
+            price = _format_mtok_price(ep.prompt_usd_per_mtok, ep.completion_usd_per_mtok)
+            promo = _format_promo(ep.discount, ep.overrides)
+            p50 = f"{ep.p50_latency_ms:.0f}ms" if ep.p50_latency_ms is not None else "-"
+            tps = f"{ep.throughput_tps:.0f}" if ep.throughput_tps is not None else "-"
+            up = f"{ep.uptime_pct:.1f}%" if ep.uptime_pct is not None else "-"
+            est_t = f"{ep.estimated_seconds:.2f}s" if ep.estimated_seconds is not None else "-"
+            est_c = f"${ep.estimated_cost_usd:.6f}"
+            print(
+                f"{ep.tag:<26} {price:<17} {promo:<18} "
+                f"{p50:>7} {tps:>6} {up:>7} {est_t:>9} {est_c:>11}"
+            )
+        return 0
+
+    if action == "pin":
+        entry_id = args.entry_id.strip()
+        raw_tag = args.tag.strip()
+        entries = {entry.id: entry for entry in prep.list_entries(configured)}
+        entry = entries.get(entry_id)
+        if entry is None:
+            raise ValueError(f"unknown prep entry: {entry_id}")
+        if entry.backend != "openrouter":
+            raise ValueError(
+                f"provider pins are only supported for openrouter entries, not {entry.backend}"
+            )
+        if not entry.model:
+            raise ValueError(f"prep entry {entry.id} has no OpenRouter model")
+        endpoints = prep.fetch_openrouter_endpoints(
+            entry.model,
+            keys_config=configured.get("keys"),
+        )
+        matched = next((ep for ep in endpoints if ep.tag.lower() == raw_tag.lower()), None)
+        if matched is None:
+            avail = ", ".join(ep.tag for ep in endpoints[:8])
+            suffix = f"; available ZDR tags: {avail}" if avail else ""
+            raise ValueError(
+                f"provider tag {raw_tag!r} is not an available ZDR endpoint for {entry.model}{suffix}"
+            )
+        pin = prep.PrepPin(
+            tag=matched.tag,
+            prompt_usd_per_mtok=matched.prompt_usd_per_mtok,
+            completion_usd_per_mtok=matched.completion_usd_per_mtok,
+            discount=matched.discount,
+            set_at=date.today().isoformat(),
+            state="active",
+        )
+        config.set_prep_pin(entry.id, pin, config_path=args.config_path)
+        reloaded, _ = config.load(args.config_path)
+        playback_mod.refresh_ui_snapshot(reloaded)
+        if args.json:
+            print(json.dumps({"entry": entry.id, "pin": pin.to_dict()}, indent=2, ensure_ascii=False))
+            return 0
+        promo = _format_promo(pin.discount, matched.overrides)
+        promo_note = f", {promo}" if promo != "-" else ""
+        print(
+            f"pinned {entry.id} to {pin.tag} "
+            f"({_format_mtok_price(pin.prompt_usd_per_mtok, pin.completion_usd_per_mtok)} per Mtok{promo_note})"
+        )
+        return 0
+
+    if action == "unpin":
+        entry_id = args.entry_id.strip()
+        removed, _ = config.clear_prep_pin(entry_id, config_path=args.config_path)
+        reloaded, _ = config.load(args.config_path)
+        playback_mod.refresh_ui_snapshot(reloaded)
+        if args.json:
+            print(json.dumps({"entry": entry_id, "unpinned": removed}, indent=2, ensure_ascii=False))
+            return 0
+        print(f"unpinned {entry_id}" if removed else f"{entry_id} had no pin")
+        return 0
+
+    raise ValueError(f"unknown prep action: {action}")
 
 
 def config_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
@@ -1609,17 +1721,50 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
 
     prep_parser = subcommands.add_parser(
         "prep",
-        help="inspect text-preparation entries and state",
+        help="inspect text-preparation entries, OpenRouter ZDR providers, and provider pins",
         formatter_class=Help,
     )
     prep_sub = prep_parser.add_subparsers(dest="prep_action", required=True)
     p_entries = prep_sub.add_parser(
         "entries",
-        help="list curated and custom preparation entries with availability and flags",
+        help="list curated and custom preparation entries with availability, flags, and pins",
         formatter_class=Help,
     )
     p_entries.add_argument("--json", action="store_true", help="emit preparation entries as JSON")
     p_entries.set_defaults(handler=prep_cmd, **_speech_defaults())
+
+    p_providers = prep_sub.add_parser(
+        "providers",
+        help="list ZDR-eligible OpenRouter endpoints sorted by estimated prep call time",
+        formatter_class=Help,
+    )
+    p_providers.add_argument(
+        "model",
+        nargs="?",
+        metavar="MODEL",
+        help="OpenRouter model id (defaults to the selected entry's OpenRouter model)",
+    )
+    p_providers.add_argument("--json", action="store_true", help="emit endpoints as JSON")
+    p_providers.set_defaults(handler=prep_cmd, **_speech_defaults())
+
+    p_pin = prep_sub.add_parser(
+        "pin",
+        help="pin an OpenRouter preparation entry to one ZDR provider tag",
+        formatter_class=Help,
+    )
+    p_pin.add_argument("entry_id", metavar="ENTRY_ID", help="OpenRouter entry id (e.g. openrouter:<model>)")
+    p_pin.add_argument("tag", metavar="TAG", help="ZDR provider endpoint tag (e.g. modal/fast)")
+    p_pin.add_argument("--json", action="store_true", help="emit pin details as JSON")
+    p_pin.set_defaults(handler=prep_cmd, **_speech_defaults())
+
+    p_unpin = prep_sub.add_parser(
+        "unpin",
+        help="remove an OpenRouter provider pin from a preparation entry",
+        formatter_class=Help,
+    )
+    p_unpin.add_argument("entry_id", metavar="ENTRY_ID", help="OpenRouter entry id")
+    p_unpin.add_argument("--json", action="store_true", help="emit unpin result as JSON")
+    p_unpin.set_defaults(handler=prep_cmd, **_speech_defaults())
 
     settings_parser = subcommands.add_parser(
         "settings",
