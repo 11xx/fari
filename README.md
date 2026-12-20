@@ -236,6 +236,28 @@ least-recently-used entries (by mtime) are evicted down to 90% of the cap.
 Inspect sizes with `fari cache info [--json]` or `fari doctor`, and clear with
 `fari cache clear [--audio | --prep] [--json]`.
 
+### Script editing and re-rendering
+
+Each reading keeps immutable script versions under
+`scripts/<script_id>/{script.json, brief.json}`, and `fari readings --json`
+reports `script_count` per reading. Segments carry their preparation chunk index
+in `group`, and synthesis batches never cross a group boundary, so editing one
+group reuses cached audio for every unchanged group on re-render.
+
+```sh
+fari script show [REF] [--script ID] [--json]   # print fari-script/1 plain text
+fari script edit [REF] [--render] [--no-play]   # edit in $VISUAL/$EDITOR, save new version
+fari script render [REF] [--script ID] [--no-play] [--json]
+```
+
+Scripts round-trip through the plain-text `fari-script/1` format (`[Speaker]`,
+`[Speaker | delivery]`, `[Speaker | kind=heading]`, `---` group dividers, inline
+`{pause}` cues, and `{{`/`}}` for literal braces). `fari script render` skips
+preparation, casts any newly introduced speakers, filters cues for the active
+route's dialect, and creates a new take pointing at the rendered script version.
+See [doc/script-text.md](doc/script-text.md) for the complete grammar and
+command reference.
+
 ## Playback
 
 Two rates exist, and they are not interchangeable. `speech.speed` is the

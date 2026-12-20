@@ -1325,6 +1325,256 @@ def speak(
             preconnect_pool.shutdown(wait=False, cancel_futures=True)
 
 
+@dataclass(frozen=True)
+class _PrebuiltScript:
+    """An existing versioned script passed directly to ``_speak`` without prep."""
+
+    reading: library.Reading
+    script_id: str
+    segments: tuple[script.Segment, ...]
+    brief: script.DocumentBrief | None
+
+
+def render_script(
+    reading: library.Reading,
+    script_id: str,
+    configuration: dict[str, Any],
+    *,
+    play: bool | None = None,
+    cancel: CancelToken | None = None,
+    today: date | None = None,
+    route_catalog: dict[str, catalog.RouteSpec] | None = None,
+    status: status_mod.StatusEmitter | None = None,
+    surface: str | None = None,
+    pcm_fd: int | None = None,
+    keep: str | None = None,
+) -> Result:
+    """Render an existing script version into a new take on ``reading`` without prep."""
+    timings = Timings(started=time.monotonic())
+    resolved_surface = telemetry.infer_surface("script", surface)
+    resolved_cfg = deepcopy(configuration)
+    keep_logs = bool(resolved_cfg.get("logs", {}).get("keep", True))
+    requested_route = str(resolved_cfg.get("speech", {}).get("route", "local:kokoro") or "local:kokoro")
+    pcm_fd_handed_off = False
+    lib_root = reading.root
+    project_lexicon: dict[str, str] = {}
+    resolved_keep = str(resolved_cfg.get("library", {}).get("keep", "everything"))
+    try:
+        setup_name = str(resolved_cfg.get("routing", {}).get("setup", "")).strip()
+        if setup_name:
+            configlib.apply_setup(resolved_cfg, setup_name)
+        requested_route = str(resolved_cfg.get("speech", {}).get("route", "local:kokoro") or "local:kokoro")
+        keep_logs = bool(resolved_cfg.get("logs", {}).get("keep", True))
+
+        project_cast = library.load_project_cast(lib_root)
+        if project_cast:
+            resolved_cfg["cast"] = library.merge_cast_pins(
+                resolved_cfg.get("cast"), project_cast
+            )
+        project_lexicon = library.load_project_lexicon(lib_root)
+        resolved_keep = library.effective_keep(
+            lib_root,
+            str(resolved_cfg.get("library", {}).get("keep", "everything")),
+            explicit_keep=keep,
+        )
+
+        sdir = reading.script_dir(script_id)
+        script_file = sdir / "script.json"
+        if not script_file.is_file():
+            raise FileNotFoundError(f"script {script_id} not found in reading {reading.id}")
+        source_segments = script.read_script(script_file)
+        if not source_segments:
+            raise ValueError(f"script {script_id} contains no segments")
+        loaded_brief = script.read_brief(sdir / "brief.json")
+
+        clip = textlib.parse_clip(str(resolved_cfg["speech"].get("clip", "")))
+        now_date = date.today() if today is None else today
+        priv_policy = _privacy_policy(resolved_cfg)
+        opening = "\n\n".join(seg.text for seg in source_segments if seg.text)
+        raw_est_chars = sum(len(seg.text) for seg in source_segments)
+
+        daemon = resolved_cfg["daemon"]
+        use_explicit_catalog = route_catalog is not None
+        loaded_catalog = catalog.load_catalog() if route_catalog is None else route_catalog
+        max_cost_usd = float(resolved_cfg.get("routing", {}).get("max_cost_usd", 0.25))
+
+        primary_route = requested_route
+        fallback_candidates = _build_fallback_candidates(
+            primary_route, resolved_cfg["speech"], loaded_catalog
+        )
+        preflight_switches: list[tuple[str, str, str]] = []
+        preflight_notices: list[str] = []
+        try:
+            active_state, route_notices = _prepare_route_state(
+                primary_route,
+                resolved_cfg,
+                priv_policy=priv_policy,
+                opening=opening,
+                now_date=now_date,
+                max_cost_usd=max_cost_usd,
+                est_chars=raw_est_chars,
+                extra_usd=0.0,
+                loaded_catalog=loaded_catalog,
+                use_explicit_catalog=use_explicit_catalog,
+                clip=clip,
+            )
+            preflight_notices.extend(route_notices)
+        except BaseException as primary_err:
+            avail_reason = _availability_failure_reason(primary_err)
+            if avail_reason is None or not fallback_candidates:
+                raise
+            activated: _RouteState | None = None
+            while fallback_candidates:
+                cand_route = fallback_candidates.pop(0)
+                is_local_cand = _is_local_route_id(cand_route, loaded_catalog)
+                try:
+                    cand_state, cand_notices = _prepare_route_state(
+                        cand_route,
+                        resolved_cfg,
+                        priv_policy=priv_policy,
+                        opening=opening,
+                        now_date=now_date,
+                        max_cost_usd=max_cost_usd,
+                        est_chars=raw_est_chars,
+                        extra_usd=0.0,
+                        loaded_catalog=loaded_catalog,
+                        use_explicit_catalog=use_explicit_catalog,
+                        clip=clip,
+                        verify_live_zdr=not is_local_cand,
+                    )
+                except BaseException:
+                    continue
+                activated = cand_state
+                preflight_notices.extend(cand_notices)
+                preflight_switches.append((primary_route, cand_state.route, avail_reason))
+                break
+            if activated is None:
+                raise primary_err
+            active_state = activated
+        requested_route = active_state.route
+    except BaseException as error:
+        timings.completed = timings.mark()
+        outcome, exit_code, err_cls, err_msg = _classify_error(error, requested_route)
+        if status is not None:
+            event_name = "refused" if outcome == "refused" else "failed"
+            status.emit(
+                event_name,
+                route=requested_route,
+                prep_backend="none",
+                error_class=err_cls,
+                reason=err_msg,
+                message=err_msg,
+            )
+        _safe_record_telemetry(
+            surface=resolved_surface,
+            route=requested_route,
+            prep_backend="none",
+            outcome=outcome,
+            exit_code=exit_code,
+            stage_timings=timings.report(),
+            error_class=err_cls,
+            error_message=err_msg,
+            keep_logs=keep_logs,
+        )
+        try:
+            setattr(error, "_fari_telemetry_recorded", True)
+        except Exception:
+            pass
+        if pcm_fd is not None and not pcm_fd_handed_off:
+            try:
+                import os as _os
+
+                _os.close(pcm_fd)
+            except OSError:
+                pass
+        raise
+
+    if status is not None:
+        status.emit(
+            "accepted",
+            route=active_state.route,
+            prep_backend="none",
+            surface=resolved_surface,
+        )
+
+    none_prep_targets = (
+        prep.PrepTarget(backend="none", model="", effort="", entry_id=""),
+        None,
+        "",
+    )
+    caller_cancel = cancel or CancelToken()
+    preconnect_cancel = CancelToken()
+    caller_cancel.register_closer(preconnect_cancel.cancel)
+    preconnect_tasks = _build_preconnect_tasks(
+        active_state,
+        none_prep_targets,
+        prep_timeout=float(resolved_cfg["prep"]["timeout"]),
+        cancel=preconnect_cancel,
+    )
+
+    pcm_fd_handed_off = True
+    preconnect_pool: ThreadPoolExecutor | None = None
+    try:
+        if preconnect_tasks:
+            preconnect_pool = ThreadPoolExecutor(
+                max_workers=len(preconnect_tasks),
+                thread_name_prefix="fari-preconnect",
+            )
+            for task in preconnect_tasks:
+                preconnect_pool.submit(task)
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="fari-prewarm") as pool:
+            warming = None
+            if active_state.adapter.use_daemon and daemon["enabled"] and float(daemon["idle_timeout"]) > 0:
+                warming = pool.submit(active_state.adapter.ping)
+            return _speak(
+                opening,
+                opening,
+                resolved_cfg,
+                "script",
+                play,
+                None,
+                False,
+                active_state,
+                {},
+                preflight_notices,
+                preflight_switches,
+                fallback_candidates,
+                primary_route,
+                loaded_catalog,
+                use_explicit_catalog,
+                priv_policy,
+                now_date,
+                max_cost_usd,
+                warming,
+                timings,
+                caller_cancel,
+                clip,
+                status=status,
+                surface=resolved_surface,
+                prep_backend="none",
+                prep_targets=none_prep_targets,
+                pcm_fd=pcm_fd,
+                preconnect_cancel=preconnect_cancel,
+                lib_root=lib_root,
+                resolved_keep=resolved_keep,
+                kind=reading.kind,
+                existing_reading=reading,
+                project_lexicon=project_lexicon,
+                keep_logs=keep_logs,
+                prebuilt_script=_PrebuiltScript(
+                    reading=reading,
+                    script_id=script_id,
+                    segments=tuple(source_segments),
+                    brief=loaded_brief,
+                ),
+            )
+    finally:
+        preconnect_cancel.cancel()
+        caller_cancel.unregister_closer(preconnect_cancel.cancel)
+        if preconnect_pool is not None:
+            preconnect_pool.shutdown(wait=False, cancel_futures=True)
+
+
 def _effective_prep_backend_for_preconnect(
     prep_targets: tuple[prep.PrepTarget, prep.PrepTarget | None, str],
 ) -> str:
@@ -1393,7 +1643,7 @@ class _PendingSegment:
     seq_index: int
     chunk_index: int
     is_first_in_chunk: bool
-    prepared: prep.Preparation
+    prepared: prep.Preparation | None
     prep_seg: prep.PreparedSegment | None
     speaker: str
     delivery: str
@@ -1515,6 +1765,7 @@ def _speak(
     request_digest: str | None = None,
     project_lexicon: dict[str, str] | None = None,
     keep_logs: bool = True,
+    prebuilt_script: _PrebuiltScript | None = None,
 ) -> Result:
     prep_config = configuration["prep"]
     speech_config = configuration["speech"]
@@ -1539,8 +1790,13 @@ def _speak(
     proj_lexicon = dict(project_lexicon or {})
     should_play = speech_config["play"] if play is None else play
     local_fallback = bool(speech_config.get("local_fallback", True))
-    is_streaming = not isinstance(stream_source, str)
-    source_chars = [len(stream_source) if isinstance(stream_source, str) else 0]
+    is_prebuilt = prebuilt_script is not None
+    is_streaming = (not is_prebuilt) and (not isinstance(stream_source, str))
+    source_chars = [
+        sum(len(seg.text) for seg in prebuilt_script.segments)
+        if prebuilt_script is not None
+        else (len(stream_source) if isinstance(stream_source, str) else 0)
+    ]
 
     active = initial_state
     cost_guard = active.cost_guard
@@ -1551,17 +1807,20 @@ def _speak(
 
     expression = str(speech_config.get("expression", "directed") or "directed").strip().lower()
     active_prep_backend = (
-        (prep_targets[0].backend or "none") if prep_targets is not None else prep_backend
+        "none"
+        if is_prebuilt
+        else ((prep_targets[0].backend or "none") if prep_targets is not None else prep_backend)
     )
     prep_enabled = (
-        bool(prep_config.get("enabled", False))
+        (not is_prebuilt)
+        and bool(prep_config.get("enabled", False))
         and active_prep_backend not in {"", "none"}
     )
-    expressive_mode = prep_enabled and expression in {"speakers", "directed"}
+    expressive_mode = (is_prebuilt or prep_enabled) and expression in {"speakers", "directed"}
 
     chunk_limit = int(prep_config["chunk_chars"])
     first_limit = int(prep_config["first_chunk_chars"])
-    if not prep_enabled and not active.spec.is_local:
+    if not is_prebuilt and not prep_enabled and not active.spec.is_local:
         if chunk_limit == configlib.DEFAULTS["prep"]["chunk_chars"]:
             chunk_limit = active.spec.chunk_chars
         if first_limit == configlib.DEFAULTS["prep"]["first_chunk_chars"]:
@@ -1571,15 +1830,19 @@ def _speak(
 
     spans: list[tuple[int, int] | None] = []
     parts_list: list[str] = []
-    if not is_streaming:
+    if is_prebuilt:
+        assert prebuilt_script is not None
+        parts_iter: Iterable[str] = ()
+        initial_chunk_count: int | None = len(prebuilt_script.segments)
+    elif not is_streaming:
         assert isinstance(stream_source, str)
         units = textlib.chunks(stream_source, chunk_limit)
         if clip is not None and clip[0] == "chars":
             units = list(textlib.clip_chars(units, int(clip[1])))
         parts_list = textlib.ramp(units, first_limit, chunk_limit)
         spans = _source_spans(stream_source, parts_list)
-        parts_iter: Iterable[str] = parts_list
-        initial_chunk_count: int | None = len(parts_list)
+        parts_iter = parts_list
+        initial_chunk_count = len(parts_list)
     else:
         initial_chunk_count = None
 
@@ -1622,7 +1885,39 @@ def _speak(
     timeline_path: Path | None = None
     audio_path: Path | None = None
 
-    if destination is not None:
+    if prebuilt_script is not None and resolved_keep in {"everything", "text"}:
+        active_reading = prebuilt_script.reading
+        active_script_id = prebuilt_script.script_id
+        audio_meta = _audio(audio_format, opus_bitrate) if audio_format is not None else None
+        take = library.create_take(
+            active_reading,
+            script_id=active_script_id,
+            keep=resolved_keep,
+            settings=_settings(configuration, initial_chunk_count),
+            synthesizer=identity,
+            audio_meta=audio_meta,
+            source=source,
+            title_text=active_reading.title or library.title(opening_text),
+            lexicon=proj_lexicon,
+            caller=caller,
+            tags=tags,
+        )
+        run = take
+        directory = take.path
+        if active_reading.source_path.is_file():
+            take.artifact("source", "../../source.txt")
+        take.artifact("script", f"../../scripts/{active_script_id}/script.json")
+        if (active_reading.script_dir(active_script_id) / "brief.json").is_file():
+            take.artifact("brief", f"../../scripts/{active_script_id}/brief.json")
+        speech_path = take.path / "speech.txt"
+        take.artifact("speech", "speech.txt")
+        timeline_path = take.path / "timeline.jsonl"
+        take.artifact("timeline", "timeline.jsonl")
+        if audio_format is not None:
+            audio_name = audio.audio_filename(audio_format)
+            audio_path = take.path / audio_name
+            take.artifact("audio", audio_name)
+    elif destination is not None:
         # An embedding caller owns its output directory and records no library entries.
         destination.mkdir(parents=True, exist_ok=True)
         run = library.NullTake()
@@ -1711,6 +2006,9 @@ def _speak(
             audio_path = take.path / audio_name
             take.artifact("audio", audio_name)
     else:
+        if prebuilt_script is not None:
+            active_reading = prebuilt_script.reading
+            active_script_id = prebuilt_script.script_id
         ephemeral_take_id = ids.new_id("take")
         work_dir = library.create_work_dir(ephemeral_take_id)
         run = library.NullTake()
@@ -1731,7 +2029,20 @@ def _speak(
             unit_stream = textlib.clip_chars(unit_stream, int(clip[1]))
         parts_iter = textlib.iter_ramp(unit_stream, first_limit, chunk_limit)
 
-    run_brief = script.DocumentBrief()
+    run_brief = (
+        deepcopy(prebuilt_script.brief)
+        if (prebuilt_script is not None and prebuilt_script.brief is not None)
+        else script.DocumentBrief()
+    )
+    prebuilt_active_speakers: set[str] = (
+        {
+            seg.speaker.strip().lower()
+            for seg in prebuilt_script.segments
+            if seg.speaker.strip()
+        }
+        if prebuilt_script is not None
+        else set()
+    )
     casters: dict[tuple[str, str], casting.RunCaster] = {}
     frozen_cast: dict[str, dict[str, str]] = {}
 
@@ -1977,27 +2288,30 @@ def _speak(
                         message=message,
                     )
 
-            prepared_stream = _prepared(
-                configuration,
-                parts_iter,
-                api_keys=prep_api_keys or None,
-                declared_tiers=prep_tiers or None,
-                budget_hook=_prep_budget_hook,
-                prep_targets=resolved_targets,
-                pin=primary_pin_guard,
-                fallback_pin=fallback_pin_guard,
-                expression=expression if expressive_mode else "clean",
-                dialect=active_dialect if expressive_mode else None,
-                opening_excerpt=opening_excerpt,
-                cancel=run_cancel,
-                cache_read=prep_cache_can_read,
-                cache_write=prep_cache_can_write,
-                cache_max_bytes=prep_cache_max_bytes,
-                cache_evict=False,
-                on_cache_write=_mark_prep_cache_dirty,
-                on_cache_notice=_on_prep_cache_notice,
-            )
-            stack.callback(prepared_stream.close)
+            if is_prebuilt:
+                prepared_stream = None
+            else:
+                prepared_stream = _prepared(
+                    configuration,
+                    parts_iter,
+                    api_keys=prep_api_keys or None,
+                    declared_tiers=prep_tiers or None,
+                    budget_hook=_prep_budget_hook,
+                    prep_targets=resolved_targets,
+                    pin=primary_pin_guard,
+                    fallback_pin=fallback_pin_guard,
+                    expression=expression if expressive_mode else "clean",
+                    dialect=active_dialect if expressive_mode else None,
+                    opening_excerpt=opening_excerpt,
+                    cancel=run_cancel,
+                    cache_read=prep_cache_can_read,
+                    cache_write=prep_cache_can_write,
+                    cache_max_bytes=prep_cache_max_bytes,
+                    cache_evict=False,
+                    on_cache_write=_mark_prep_cache_dirty,
+                    on_cache_notice=_on_prep_cache_notice,
+                )
+                stack.callback(prepared_stream.close)
             if speech_file is not None:
                 stack.callback(lambda: speech_file.write("\n") if any(spoken) else None)
             # Started before the first chunk exists so its own startup overlaps
@@ -2065,7 +2379,9 @@ def _speak(
                         return
                     time.sleep(0.1)
 
-            prepared_iter = iter(prepared_stream)
+            prepared_iter: Iterator[prep.Preparation] = (
+                iter(()) if prepared_stream is None else iter(prepared_stream)
+            )
             render_pool = (
                 ThreadPoolExecutor(
                     max_workers=configured_max_in_flight,
@@ -2186,7 +2502,7 @@ def _speak(
                         use_render_window = False
                     if mid_stream:
                         midstream_fallback_occurred = True
-                    if prep_enabled and new_state.spec.max_chars > 0:
+                    if (prep_enabled or is_prebuilt) and new_state.spec.max_chars > 0:
                         _resplit_pending_for_limit(new_state.spec.max_chars)
                     notices.extend(route_notices)
                     _record_switch(
@@ -2239,14 +2555,41 @@ def _speak(
                         st.spec,
                         daemon_python=str(daemon_config.get("python", "")),
                     )
+                    effective_pins = configuration.get("cast", {})
+                    pre_reserve_names: list[str] = []
+                    if is_prebuilt and run_brief.cast:
+                        narr_lower = (run_brief.narrator or "narrator").strip().lower()
+                        brief_pins: dict[str, dict[str, dict[str, str]]] = {}
+                        for member in run_brief.cast:
+                            mname = member.name.strip()
+                            mlow = mname.lower()
+                            if not mname or member.is_narrator or mlow in {"narrator", narr_lower}:
+                                continue
+                            if mlow not in prebuilt_active_speakers:
+                                continue
+                            voice_for_fam = member.voices.get(family, "").strip()
+                            if voice_for_fam and voice_for_fam.lower() != st.voice_name.lower():
+                                brief_pins[mname] = {"voices": {family: voice_for_fam}}
+                                pre_reserve_names.append(mname)
+                        if brief_pins:
+                            effective_pins = library.merge_cast_pins(brief_pins, effective_pins)
                     caster = casting.RunCaster(
                         family=family,
                         narrator_voice=st.voice_name,
                         narrator_lang=st.lang_code,
                         roster=roster,
-                        pins=configuration.get("cast", {}),
+                        pins=effective_pins,
                         spec=st.spec,
                     )
+                    # Reserve prior voices for unchanged active speakers so a newly
+                    # added speaker in an earlier group does not displace them.
+                    for reserved_name in pre_reserve_names:
+                        caster.assign(
+                            reserved_name,
+                            voice_hint=run_brief.voice_hint_for(reserved_name),
+                            is_narrator=False,
+                            brief=None,
+                        )
                     casters[cache_key] = caster
                 return family, caster
 
@@ -2281,6 +2624,7 @@ def _speak(
                         kind=script.DEFAULT_KIND,
                         source_span=item.source_span,
                         route=st.route,
+                        group=item.chunk_index,
                     )
                     frozen_cast["narrator"] = {
                         "family": casting.route_family(st.spec),
@@ -2343,6 +2687,7 @@ def _speak(
                     kind=script.effective_kind(item.kind),
                     source_span=item.source_span,
                     route=st.route,
+                    group=item.chunk_index,
                 )
                 return seg, seg_voice, seg_lang
 
@@ -2387,9 +2732,9 @@ def _speak(
 
             def _packing_limits(st: _RouteState) -> tuple[int, int] | None:
                 """Return ``(max_speakers, max_rendered_chars)`` for routes that pack runs, else ``None``."""
-                if st.spec.adapter == "gemini" and "multi_speaker_2" in st.spec.capabilities:
+                if st.spec.adapter in {"gemini", "fixture"} and "multi_speaker_2" in st.spec.capabilities:
                     return 2, st.spec.max_chars
-                if st.spec.adapter == "elevenlabs" and "multi_speaker_10" in st.spec.capabilities:
+                if st.spec.adapter in {"elevenlabs", "fixture"} and "multi_speaker_10" in st.spec.capabilities:
                     return 10, min(st.spec.max_chars, 2000)
                 return None
 
@@ -2573,7 +2918,11 @@ def _speak(
                     else [(start_sample, start_sample) for _ in batch_segments]
                 )
                 for item, segment, (seg_start, _) in zip(batch_items, batch_segments, est_ranges):
-                    if item.is_first_in_chunk and item.chunk_index not in recorded_chunk_indices:
+                    if (
+                        item.prepared is not None
+                        and item.is_first_in_chunk
+                        and item.chunk_index not in recorded_chunk_indices
+                    ):
                         results.append(item.prepared)
                         recorded_chunk_indices.add(item.chunk_index)
                     if item.seq_index in recorded_seq_indices:
@@ -2598,7 +2947,11 @@ def _speak(
                             start_sample=seg_start,
                             sample_rate=sample_rate,
                             text=text[:TEXT_EVENT_CHARS],
-                            title=item.prepared.title if item.seq_index == 1 else None,
+                            title=(
+                                item.prepared.title
+                                if (item.seq_index == 1 and item.prepared is not None)
+                                else None
+                            ),
                         )
                 if script_path is not None:
                     script.write_script(script_path, segments)
@@ -2742,10 +3095,102 @@ def _speak(
                             _emit_run_notice(f"could not write audio cache: {cache_err}")
 
             pending_segments: deque[_PendingSegment] = deque()
-            prepared_exhausted = False
+            prepared_exhausted = is_prebuilt
             pulled_chunk_index = 0
             next_seq_index = 0
             recent_spoken_tail = ""
+
+            if prebuilt_script is not None:
+                if timings.first_prepared is None:
+                    timings.first_prepared = timings.mark()
+                    if warming is not None and not warming.result():
+                        active.adapter.use_daemon = False
+                route_max_chars = active.spec.max_chars if active.spec.max_chars > 0 else 0
+                raw_prebuilt = list(prebuilt_script.segments)
+                if clip is not None and clip[0] == "chars":
+                    char_budget = max(1, int(clip[1]))
+                    clipped_prebuilt: list[script.Segment] = []
+                    consumed = 0
+                    for seg in raw_prebuilt:
+                        if consumed >= char_budget:
+                            break
+                        rem = char_budget - consumed
+                        if len(seg.text) <= rem:
+                            clipped_prebuilt.append(seg)
+                            consumed += len(seg.text)
+                        else:
+                            clipped_text = seg.text[:rem].rstrip()
+                            if clipped_text:
+                                clipped_cues = tuple(
+                                    c for c in seg.cues if c.at <= len(clipped_text)
+                                )
+                                clipped_prebuilt.append(
+                                    script.Segment(
+                                        id=seg.id,
+                                        render_key=seg.render_key,
+                                        text=clipped_text,
+                                        speaker=seg.speaker,
+                                        lang=seg.lang,
+                                        style=seg.style,
+                                        cues=clipped_cues,
+                                        kind=seg.kind,
+                                        source_span=seg.source_span,
+                                        route=seg.route,
+                                        group=seg.group,
+                                    )
+                                )
+                            break
+                    raw_prebuilt = clipped_prebuilt
+
+                expanded_prebuilt: list[tuple[script.Segment, str, tuple[script.PointCue, ...]]] = []
+                for seg in raw_prebuilt:
+                    if route_max_chars > 0 and len(seg.text) > route_max_chars:
+                        for p_text, p_cues in script.split_text_with_cues(
+                            seg.text, seg.cues, route_max_chars
+                        ):
+                            expanded_prebuilt.append((seg, p_text, p_cues))
+                    else:
+                        expanded_prebuilt.append((seg, seg.text, seg.cues))
+
+                prev_group_seen: int | None = None
+                for pos, (seg, p_text, p_cues) in enumerate(expanded_prebuilt):
+                    next_seq_index += 1
+                    prev_text = recent_spoken_tail
+                    upcoming_parts = [pt for _, pt, _ in expanded_prebuilt[pos + 1 :] if pt]
+                    seg_next = " ".join(upcoming_parts)[:200] if upcoming_parts else ""
+                    if p_text:
+                        combined_prev = f"{recent_spoken_tail} {p_text}".strip()
+                        recent_spoken_tail = combined_prev[-200:]
+                    is_first_in_group = prev_group_seen != seg.group
+                    prev_group_seen = seg.group
+                    pseg = (
+                        prep.PreparedSegment(
+                            speaker=seg.speaker,
+                            delivery=seg.style,
+                            kind=seg.kind,
+                            text=p_text,
+                            cues=p_cues,
+                        )
+                        if expressive_mode
+                        else None
+                    )
+                    pending_segments.append(
+                        _PendingSegment(
+                            seq_index=next_seq_index,
+                            chunk_index=seg.group,
+                            is_first_in_chunk=is_first_in_group,
+                            prepared=None,
+                            prep_seg=pseg,
+                            speaker=seg.speaker if expressive_mode else "narrator",
+                            delivery=seg.style if expressive_mode else style_text,
+                            kind=seg.kind if expressive_mode else script.DEFAULT_KIND,
+                            text=p_text,
+                            cues=p_cues if expressive_mode else (),
+                            previous_text=prev_text,
+                            next_text=seg_next,
+                            source_span=seg.source_span,
+                        )
+                    )
 
             def _resplit_pending_for_limit(limit: int) -> None:
                 """Split already-prepared pending segments exceeding ``limit`` without re-prepping."""
@@ -2975,6 +3420,8 @@ def _speak(
                 while pending_segments:
                     nxt = pending_segments[0]
                     if nxt.prep_seg is None:
+                        break
+                    if nxt.chunk_index != first.chunk_index:
                         break
                     nxt_speaker = run_brief.canonical_speaker(nxt.speaker).lower()
                     new_speakers = speakers | {nxt_speaker}

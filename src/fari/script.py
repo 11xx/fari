@@ -271,10 +271,13 @@ class Segment:
     kind: str = DEFAULT_KIND
     source_span: tuple[int, int] | None = None
     route: str = ""
+    group: int = 1
 
     def __post_init__(self) -> None:
         if self.cues:
             object.__setattr__(self, "cues", normalize_cues(self.cues))
+        if isinstance(self.group, bool) or not isinstance(self.group, int) or self.group < 0:
+            raise ValueError(f"segment group must be a non-negative int, got {self.group!r}")
 
     def to_dict(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -286,6 +289,7 @@ class Segment:
             "style": self.style,
             "cues": [c.to_dict() for c in normalize_cues(self.cues)],
             "kind": self.kind,
+            "group": int(self.group),
         }
         if self.route:
             record["route"] = self.route
@@ -301,6 +305,15 @@ class Segment:
             if isinstance(span_raw, list) and len(span_raw) == 2
             else None
         )
+        raw_group = data.get("group")
+        if raw_group is None:
+            group_val = 1
+        elif isinstance(raw_group, bool):
+            raise ValueError(f"invalid segment group: {raw_group!r}")
+        else:
+            group_val = int(raw_group)
+            if group_val < 0:
+                raise ValueError(f"segment group must be non-negative: {group_val}")
         return cls(
             id=str(data["id"]),
             render_key=str(data["render_key"]),
@@ -312,6 +325,7 @@ class Segment:
             kind=str(data.get("kind", DEFAULT_KIND)),
             source_span=span,
             route=str(data.get("route", "")),
+            group=group_val,
         )
 
 

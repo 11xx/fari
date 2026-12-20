@@ -125,6 +125,15 @@ def work_root(environ: Mapping[str, str] | None = None) -> Path:
     return Path(f"/tmp/fari-work-{os.getuid()}")
 
 
+def edit_root(environ: Mapping[str, str] | None = None) -> Path:
+    """Return the runtime directory for temporary script edit buffers."""
+    env = os.environ if environ is None else environ
+    raw = (env.get("XDG_RUNTIME_DIR") or "").strip()
+    if raw:
+        return Path(os.path.abspath(str(Path(raw).expanduser() / "fari" / "edit")))
+    return Path(f"/tmp/fari-edit-{os.getuid()}")
+
+
 def create_work_dir(take_id: str, environ: Mapping[str, str] | None = None) -> Path:
     """Create a mode-0700 transient working directory for one ``keep = 'nothing'`` take."""
     root = work_root(environ)
@@ -1549,6 +1558,16 @@ def _live_state_for_take(root: Path, reading_id: str, take_id: str | None, phase
     return phase
 
 
+def _script_count_for_reading(root: Path, reading_id: str) -> int:
+    manifest_path = root / "readings" / reading_id / "reading.json"
+    try:
+        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    scripts = doc.get("scripts")
+    return len(scripts) if isinstance(scripts, list) else 0
+
+
 def list_readings(
     root: Path,
     *,
@@ -1603,6 +1622,7 @@ def list_readings(
                 "kind": str(row["kind"]),
                 "created_at": str(row["created_at"]),
                 "take_count": int(row["take_count"]),
+                "script_count": _script_count_for_reading(root, reading_id),
                 "latest_take_id": latest_take_id,
                 "state": state,
                 "audio_seconds": row["latest_audio_seconds"],
@@ -1659,6 +1679,23 @@ def latest_take(root: Path) -> Take | None:
     return None
 
 
+def _newest_take(reading: Reading) -> Take | None:
+    takes_dir = reading.takes_dir
+    found: list[Take] = []
+    if takes_dir.is_dir():
+        for tpath in sorted(takes_dir.iterdir()):
+            if not tpath.is_dir() or not (tpath / "take.json").is_file():
+                continue
+            try:
+                found.append(Take.open_path(tpath, root=reading.root))
+            except (OSError, ValueError, LibraryError):
+                continue
+    if not found:
+        return None
+    found.sort(key=lambda t: (t.created_at, t.id), reverse=True)
+    return found[0]
+
+
 def _newest_audio_take(reading: Reading) -> Take:
     takes_dir = reading.takes_dir
     found: list[Take] = []
@@ -1675,6 +1712,151 @@ def _newest_audio_take(reading: Reading) -> Take:
         if take.audio is not None:
             return take
     raise FileNotFoundError(f"reading {reading.id} kept no audio")
+
+
+def find_reading_for_ref(root: Path, reference: str = "latest") -> tuple[Reading, Take | None]:
+    """Resolve ``latest``, a reading or take TypeID, a unique prefix, or a path.
+
+    Unlike ``find_take_for_replay``, this succeeds for readings that kept no
+    audio (such as ``keep = 'text'``). Returns ``(reading, take)`` where
+    ``take`` is the directly matched take (or the ``latest`` take) and ``None``
+    when ``reference`` named a reading directly.
+    """
+    if not reference or not reference.strip():
+        raise ValueError("reference must not be empty")
+    if reference == "latest":
+        found = latest_take(root)
+        if found is None:
+            raise FileNotFoundError("no take has been kept yet")
+        return found.reading, found
+
+    candidate = Path(reference).expanduser()
+    if (candidate / "take.json").is_file():
+        take = Take.open_path(candidate.resolve())
+        return take.reading, take
+    if (candidate / "reading.json").is_file():
+        reading = Reading.open_path(candidate.resolve())
+        return reading, None
+
+    if not os.path.lexists(root / MARKER):
+        raise FileNotFoundError(f"no reading or take matches {reference!r}")
+
+    conn = open_index(root)
+    try:
+        reading_ids = [
+            str(row[0]) for row in conn.execute("SELECT id FROM readings ORDER BY created_at DESC, id DESC")
+        ]
+        take_rows = [
+            (str(row[0]), str(row[1]))
+            for row in conn.execute("SELECT id, reading_id FROM takes ORDER BY created_at DESC, id DESC")
+        ]
+    finally:
+        conn.close()
+
+    for take_id, reading_id in take_rows:
+        if take_id == reference:
+            take = Take.open_path(root / "readings" / reading_id / "takes" / take_id, root=root)
+            return take.reading, take
+    for reading_id in reading_ids:
+        if reading_id == reference:
+            return Reading.open(root, reading_id), None
+
+    matches: list[tuple[str, str, str | None]] = []
+    for take_id, reading_id in take_rows:
+        if _id_matches_ref(take_id, reference):
+            matches.append(("take", take_id, reading_id))
+    for reading_id in reading_ids:
+        if _id_matches_ref(reading_id, reference):
+            matches.append(("reading", reading_id, None))
+
+    if not matches:
+        raise FileNotFoundError(f"no reading or take matches {reference!r}")
+    if len(matches) > 1:
+        names = ", ".join(item[1] for item in matches[:4])
+        raise ValueError(f"{reference!r} matches {len(matches)} items: {names}")
+
+    kind, entity_id, reading_id = matches[0]
+    if kind == "take":
+        assert reading_id is not None
+        take = Take.open_path(root / "readings" / reading_id / "takes" / entity_id, root=root)
+        return take.reading, take
+    return Reading.open(root, entity_id), None
+
+
+def _ordered_reading_scripts(reading: Reading) -> list[str]:
+    entries = reading.manifest.get("scripts")
+    ordered: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    if isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, Mapping) and entry.get("id"):
+                sid = str(entry["id"])
+                if sid not in seen:
+                    seen.add(sid)
+                    ordered.append((str(entry.get("created_at", "")), sid))
+    if reading.scripts_dir.is_dir():
+        for spath in sorted(reading.scripts_dir.iterdir()):
+            if spath.is_dir() and (spath / "script.json").is_file() and spath.name not in seen:
+                seen.add(spath.name)
+                ordered.append(("", spath.name))
+    ordered.sort(key=lambda pair: (pair[0], pair[1]))
+    return [sid for _, sid in ordered]
+
+
+def resolve_reading_script(
+    reading: Reading,
+    *,
+    take: Take | None = None,
+    script_ref: str | None = None,
+    prefer: str = "latest_take",
+) -> str:
+    """Resolve one ``script_id`` belonging to ``reading``.
+
+    ``script_ref`` selects a specific version (exact id or unique prefix).
+    Otherwise ``prefer`` chooses between ``'latest_take'`` (the script used by
+    the take or the reading's newest take) and ``'newest_script'`` (the newest
+    version recorded on the reading).
+    """
+    available = _ordered_reading_scripts(reading)
+    if script_ref is not None:
+        ref = script_ref.strip()
+        if not ref:
+            raise ValueError("--script must not be empty")
+        if ref in available:
+            chosen = ref
+        else:
+            matches = [sid for sid in available if _id_matches_ref(sid, ref)]
+            if not matches:
+                raise FileNotFoundError(f"script {ref!r} not found in reading {reading.id}")
+            if len(matches) > 1:
+                names = ", ".join(matches[:4])
+                raise ValueError(f"{ref!r} matches {len(matches)} scripts: {names}")
+            chosen = matches[0]
+        if not (reading.script_dir(chosen) / "script.json").is_file():
+            raise FileNotFoundError(f"script {chosen} is missing script.json")
+        return chosen
+
+    chosen_id: str | None = None
+    if prefer == "newest_script":
+        if available:
+            chosen_id = available[-1]
+        elif take is not None and take.script_id:
+            chosen_id = take.script_id
+    elif prefer == "latest_take":
+        if take is not None and take.script_id:
+            chosen_id = take.script_id
+        else:
+            newest = _newest_take(reading)
+            if newest is not None and newest.script_id:
+                chosen_id = newest.script_id
+            elif available:
+                chosen_id = available[-1]
+    else:
+        raise ValueError(f"unknown script resolution mode: {prefer!r}")
+
+    if not chosen_id or not (reading.script_dir(chosen_id) / "script.json").is_file():
+        raise FileNotFoundError(f"reading {reading.id} has no script")
+    return chosen_id
 
 
 def _id_matches_ref(entity_id: str, ref: str) -> bool:

@@ -8,6 +8,7 @@ import contextvars
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -32,6 +33,7 @@ from . import (
     contract,
     credentials,
     errors,
+    ids,
     jobs,
     library,
     pipeline,
@@ -41,6 +43,8 @@ from . import (
     protocol,
     region,
     runtime,
+    script,
+    script_text,
     status as status_mod,
     synth,
     telemetry,
@@ -456,6 +460,222 @@ def replay(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
     if configured["speech"]["wait"] and not player.stopped:
         player.wait()
     return 0
+
+
+def _write_private_text(path: Path, content: str) -> None:
+    """Write ``content`` to ``path`` with mode 0600."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(content)
+
+
+def _strip_leading_error_comments(text: str) -> str:
+    lines = text.splitlines(keepends=True)
+    while lines and lines[0].startswith("# error:"):
+        lines.pop(0)
+    return "".join(lines)
+
+
+def _run_script_render(
+    reading: library.Reading,
+    script_id: str,
+    args: argparse.Namespace,
+    configured: dict[str, dict[str, Any]],
+) -> int:
+    emitter = getattr(args, "_status_emitter", None)
+    status_fd = getattr(args, "status_fd", None)
+    owned_emitter = False
+    if emitter is None and status_fd is not None:
+        emitter = status_mod.StatusEmitter.from_fd(status_fd)
+        owned_emitter = True
+    try:
+        result = pipeline.render_script(
+            reading,
+            script_id,
+            configured,
+            status=emitter,
+            surface=getattr(args, "surface", None),
+            pcm_fd=getattr(args, "pcm_fd", None),
+            keep=getattr(args, "keep", None),
+        )
+    finally:
+        if owned_emitter and emitter is not None:
+            emitter.close()
+    for message in result.notices:
+        print(f"fari: {message}", file=sys.stderr)
+    if getattr(args, "json", False):
+        cli_output.emit_success(result.speak_result())
+    elif result.run_path is not None:
+        print(result.run_path)
+    return 0
+
+
+def script_show_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Print the ``fari-script/1`` plain-text form of a reading's script."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    reading, matched_take = library.find_reading_for_ref(resolved.path, args.ref)
+    script_id = library.resolve_reading_script(
+        reading,
+        take=matched_take,
+        script_ref=getattr(args, "script", None),
+        prefer="latest_take",
+    )
+    sdir = reading.script_dir(script_id)
+    segments = script.read_script(sdir / "script.json")
+    brief = script.read_brief(sdir / "brief.json")
+    text = script_text.to_text(
+        segments,
+        reading_id=reading.id,
+        script_id=script_id,
+        brief=brief,
+    )
+    if args.json:
+        cli_output.emit_success(
+            {
+                "reading_id": reading.id,
+                "script_id": script_id,
+                "text": text,
+            }
+        )
+        return 0
+    sys.stdout.write(text)
+    return 0
+
+
+def script_edit_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Edit a reading's script in ``$VISUAL`` / ``$EDITOR`` and save a new immutable version."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    reading, matched_take = library.find_reading_for_ref(resolved.path, args.ref)
+    prefer = (
+        "latest_take"
+        if (args.ref != "latest" and matched_take is not None)
+        else "newest_script"
+    )
+    source_script_id = library.resolve_reading_script(
+        reading,
+        take=matched_take,
+        script_ref=getattr(args, "script", None),
+        prefer=prefer,
+    )
+    parent_dir = reading.script_dir(source_script_id)
+    parent_segments = script.read_script(parent_dir / "script.json")
+    parent_brief = script.read_brief(parent_dir / "brief.json")
+    default_lang = (
+        parent_segments[0].lang
+        if parent_segments
+        else str(configured.get("speech", {}).get("gen_lang", "a") or "a")
+    )
+    initial_text = script_text.to_text(
+        parent_segments,
+        reading_id=reading.id,
+        script_id=source_script_id,
+        brief=parent_brief,
+    )
+
+    editor_raw = (
+        os.environ.get("VISUAL", "").strip()
+        or os.environ.get("EDITOR", "").strip()
+        or "vi"
+    )
+    editor_cmd = shlex.split(editor_raw) or ["vi"]
+
+    edit_dir = library.edit_root()
+    edit_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(edit_dir, 0o700)
+    edit_path = edit_dir / f"{source_script_id}.txt"
+    cmd = [*editor_cmd, str(edit_path)]
+
+    def _no_changes() -> int:
+        if getattr(args, "json", False):
+            cli_output.emit_success(
+                {
+                    "reading_id": reading.id,
+                    "script_id": source_script_id,
+                    "changed": False,
+                }
+            )
+        else:
+            print("no changes")
+        return 0
+
+    parsed: list[script_text.ParsedSegment] | None = None
+    current_buffer = initial_text
+    try:
+        while True:
+            _write_private_text(edit_path, current_buffer)
+            try:
+                proc = subprocess.run(cmd, check=False)
+            except FileNotFoundError as err:
+                raise errors.DependencyError(f"editor not found: {editor_cmd[0]}") from err
+            if proc.returncode != 0:
+                return _no_changes()
+            if not edit_path.is_file():
+                return _no_changes()
+            edited_text = edit_path.read_text(encoding="utf-8")
+            if not edited_text.strip():
+                return _no_changes()
+            if _strip_leading_error_comments(edited_text) == initial_text:
+                return _no_changes()
+            try:
+                parsed = script_text.from_text(edited_text)
+                break
+            except script_text.ScriptParseError as parse_err:
+                if not sys.stdin.isatty():
+                    raise errors.FariError(errors.INVALID_REQUEST, str(parse_err)) from parse_err
+                cleaned = _strip_leading_error_comments(edited_text)
+                current_buffer = f"# error: line {parse_err.line}: {parse_err.reason}\n{cleaned}"
+    finally:
+        edit_path.unlink(missing_ok=True)
+
+    assert parsed is not None
+    new_script_id = ids.new_id("script")
+    new_segments = script_text.to_segments(parsed, lang=default_lang)
+    new_brief = deepcopy(parent_brief) if parent_brief is not None else script.DocumentBrief()
+    for seg in parsed:
+        new_brief.ensure_speaker(
+            seg.speaker,
+            voice_hint="",
+            is_narrator=(seg.speaker.strip().lower() == "narrator"),
+        )
+    new_dir = reading.add_script(new_script_id, parent=source_script_id)
+    script.write_script(new_dir / "script.json", new_segments)
+    script.write_brief(new_dir / "brief.json", new_brief)
+
+    if getattr(args, "render", False):
+        if not getattr(args, "json", False):
+            print(new_script_id)
+        return _run_script_render(reading, new_script_id, args, configured)
+
+    if getattr(args, "json", False):
+        cli_output.emit_success(
+            {
+                "reading_id": reading.id,
+                "script_id": new_script_id,
+                "parent": source_script_id,
+                "changed": True,
+            }
+        )
+    else:
+        print(new_script_id)
+    return 0
+
+
+def script_render_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Render a reading's script version into a new take without running prep."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    reading, matched_take = library.find_reading_for_ref(resolved.path, args.ref)
+    script_id = library.resolve_reading_script(
+        reading,
+        take=matched_take,
+        script_ref=getattr(args, "script", None),
+        prefer="newest_script",
+    )
+    return _run_script_render(reading, script_id, args, configured)
 
 
 def _has_wayland_display() -> bool:
@@ -2148,6 +2368,104 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     again.set_defaults(handler=replay, **_speech_defaults())
     add_playback_options(again, settings)
 
+    script_parser = subcommands.add_parser(
+        "script",
+        help="inspect, edit, and re-render versioned reading scripts",
+        description=(
+            "Show, edit, and re-render a reading's performance script using the "
+            "plain-text fari-script/1 format."
+        ),
+        formatter_class=Help,
+    )
+    script_sub = script_parser.add_subparsers(dest="script_action", required=True)
+
+    s_show = script_sub.add_parser(
+        "show",
+        help="print the plain-text form of a reading's script",
+        description="Print the fari-script/1 text of the reading's current script.",
+        formatter_class=Help,
+    )
+    s_show.add_argument(
+        "ref",
+        nargs="?",
+        default="latest",
+        metavar="REF",
+        help="latest, a reading or take TypeID, a unique prefix of its random part, or a path [latest]",
+    )
+    s_show.add_argument(
+        "--script",
+        default=None,
+        metavar="SCRIPT_ID",
+        help="select a specific script version from the reading",
+    )
+    s_show.add_argument("--json", action="store_true", help="emit script text in a fari.result/1 envelope")
+    s_show.set_defaults(handler=script_show_cmd, **_speech_defaults())
+
+    s_edit = script_sub.add_parser(
+        "edit",
+        help="edit a reading's script in $VISUAL/$EDITOR and save a new version",
+        description=(
+            "Open a reading's script in $VISUAL (else $EDITOR, else vi) and save "
+            "changes as a new immutable script version."
+        ),
+        epilog=_epilog(config_path),
+        formatter_class=Help,
+    )
+    s_edit.add_argument(
+        "ref",
+        nargs="?",
+        default="latest",
+        metavar="REF",
+        help="latest, a reading or take TypeID, a unique prefix of its random part, or a path [latest]",
+    )
+    s_edit.add_argument(
+        "--script",
+        default=None,
+        metavar="SCRIPT_ID",
+        help="select a specific script version to edit",
+    )
+    s_edit.add_argument(
+        "--render",
+        action="store_true",
+        help="render the new script version into a new take immediately after saving",
+    )
+    s_edit.add_argument("--json", action="store_true", help="emit one fari.result/1 JSON envelope")
+    s_edit.add_argument("--status-fd", type=int, default=None, help=argparse.SUPPRESS)
+    s_edit.add_argument("--pcm-fd", type=int, default=None, help=argparse.SUPPRESS)
+    s_edit.add_argument("--surface", choices=("cli", "overlay", "region"), default=None, help=argparse.SUPPRESS)
+    add_speech_options(s_edit, settings)
+    s_edit.set_defaults(handler=script_edit_cmd)
+
+    s_render = script_sub.add_parser(
+        "render",
+        help="render a reading's script into a new take without running prep",
+        description=(
+            "Create a new take in the same reading from a script version, reusing "
+            "cached audio for unchanged groups."
+        ),
+        epilog=_epilog(config_path),
+        formatter_class=Help,
+    )
+    s_render.add_argument(
+        "ref",
+        nargs="?",
+        default="latest",
+        metavar="REF",
+        help="latest, a reading or take TypeID, a unique prefix of its random part, or a path [latest]",
+    )
+    s_render.add_argument(
+        "--script",
+        default=None,
+        metavar="SCRIPT_ID",
+        help="select a specific script version from the reading [newest]",
+    )
+    s_render.add_argument("--json", action="store_true", help="emit one fari.result/1 JSON envelope")
+    s_render.add_argument("--status-fd", type=int, default=None, help=argparse.SUPPRESS)
+    s_render.add_argument("--pcm-fd", type=int, default=None, help=argparse.SUPPRESS)
+    s_render.add_argument("--surface", choices=("cli", "overlay", "region"), default=None, help=argparse.SUPPRESS)
+    add_speech_options(s_render, settings)
+    s_render.set_defaults(handler=script_render_cmd)
+
     receipts = subcommands.add_parser(
         "usage",
         help="summarize recorded synthesis and preparation usage receipts",
@@ -2618,19 +2936,26 @@ def main() -> None:
             arguments = build_parser(config_path, configured).parse_args(raw_argv)
         want_json = want_json or bool(getattr(arguments, "json", False))
         debug = debug or bool(getattr(arguments, "debug", False))
-        if getattr(arguments, "command", None) not in {
-            None,
-            "control",
-            "settings",
-            "config",
-            "start",
-            "stop",
-            "status",
-            "init",
-            "library",
-            "readings",
-            "cache",
-        }:
+        if (
+            getattr(arguments, "command", None)
+            not in {
+                None,
+                "control",
+                "settings",
+                "config",
+                "start",
+                "stop",
+                "status",
+                "init",
+                "library",
+                "readings",
+                "cache",
+            }
+            and not (
+                getattr(arguments, "command", None) == "script"
+                and getattr(arguments, "script_action", None) == "show"
+            )
+        ):
             playback_mod.refresh_ui_snapshot(configured)
         status_fd = getattr(arguments, "status_fd", None)
         if status_fd is not None:
