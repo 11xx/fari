@@ -152,11 +152,19 @@ def migrate(
 
     for entry in entries:
         manifest_path = entry / "manifest.json"
-        if not manifest_path.is_file():
+        if not manifest_path.is_file() and "-region" in entry.name and (entry / "ocr.txt").is_file():
+            # Region captures wrote into a caller-owned directory without a
+            # manifest; the directory name carries the timestamp and the OCR
+            # text is the source.
+            manifest_path = None
+        elif not manifest_path.is_file():
             skipped.append({"old_id": entry.name, "path": str(entry), "reason": "missing manifest.json"})
             continue
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest_path is None:
+                manifest = {"source": "region", "phase": "complete"}
+            else:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as err:
             skipped.append({"old_id": entry.name, "path": str(entry), "reason": f"invalid manifest.json: {err}"})
             continue
