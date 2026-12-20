@@ -130,6 +130,10 @@ const char *fari_setting_key_name(fari_setting_key_id key) {
         return "speech.local_fallback";
     case FARI_SETKEY_SPEECH_SOUND_EFFECTS:
         return "speech.sound_effects";
+    case FARI_SETKEY_SPEECH_HORIZON_SECONDS:
+        return "speech.horizon_seconds";
+    case FARI_SETKEY_SPEECH_MAX_IN_FLIGHT:
+        return "speech.max_in_flight";
     case FARI_SETKEY_ROUTING_ZDR:
         return "routing.zdr";
     case FARI_SETKEY_ROUTING_TRAINING:
@@ -1215,24 +1219,49 @@ fari_settings_add_layout fari_layout_settings_add(const fari_skin *skin, float s
     return L;
 }
 
+static void layout_stepper_controls(fari_rect row, const fari_skin_metrics *m, bool sheet, float s, bool can_reset,
+                                    fari_setting_origin origin, fari_rect *out_dec, fari_rect *out_val,
+                                    fari_rect *out_inc, fari_rect *out_reset) {
+    float step_w = 26.0f * s;
+    float val_w = 64.0f * s;
+    float sh = 26.0f * s;
+    float rsz = 20.0f * s;
+    float sy = row.y + (row.h - sh) * 0.5f;
+    float right = row.x + row.w - (sheet ? 12.0f * s : 4.0f * s);
+    *out_reset = (fari_rect){0};
+    if (can_reset) {
+        *out_reset = (fari_rect){right - rsz, row.y + (row.h - rsz) * 0.5f, rsz, rsz};
+        right = out_reset->x - 8.0f * s;
+    } else if (origin == FARI_ORIGIN_CONFIG) {
+        float reserve = (m != NULL && m->tag == FARI_TAG_BRACKET) ? 106.0f * s : 92.0f * s;
+        right -= reserve;
+    } else if (fari_setting_origin_readonly(origin)) {
+        float reserve = (m != NULL && m->tag == FARI_TAG_BRACKET) ? 60.0f * s : 50.0f * s;
+        right -= reserve;
+    }
+    *out_inc = (fari_rect){right - step_w, sy, step_w, sh};
+    *out_val = (fari_rect){out_inc->x - 4.0f * s - val_w, sy, val_w, sh};
+    *out_dec = (fari_rect){out_val->x - 4.0f * s - step_w, sy, step_w, sh};
+}
+
 fari_settings_speech_layout fari_layout_settings_speech(const fari_skin *skin, float s, fari_rect body,
                                                         const fari_route_catalog *cat) {
     skin = skin_or_default(skin);
     fari_skin_metrics m = metrics_for(skin, s);
     fari_settings_speech_layout L = {0};
     bool sheet = settings_uses_sheet_header(skin);
-    float y = body.y + 4.0f * s;
-    L.group_hdr = (fari_rect){body.x, y, body.w, 20.0f * s};
-    y += L.group_hdr.h + 6.0f * s;
-    L.then_try_lbl = (fari_rect){body.x, y, body.w, 18.0f * s};
-    y += L.then_try_lbl.h + 6.0f * s;
-    L.route_chip = (fari_rect){body.x, y, body.w, 46.0f * s};
+    float y = body.y + 2.0f * s;
+    L.group_hdr = (fari_rect){body.x, y, body.w, 18.0f * s};
+    y += L.group_hdr.h + 4.0f * s;
+    L.then_try_lbl = (fari_rect){body.x, y, body.w, 16.0f * s};
+    y += L.then_try_lbl.h + 4.0f * s;
+    L.route_chip = (fari_rect){body.x, y, body.w, 44.0f * s};
     if (cat != NULL && fari_setting_str_can_reset(&cat->settings.speech_fallback_route)) {
         float rsz = 20.0f * s;
         L.route_reset = (fari_rect){L.route_chip.x + L.route_chip.w - 26.0f * s - rsz,
                                     L.route_chip.y + (L.route_chip.h - rsz) * 0.5f, rsz, rsz};
     }
-    y += L.route_chip.h + 14.0f * s;
+    y += L.route_chip.h + 10.0f * s;
 
     L.kokoro_row = (fari_rect){body.x, y, body.w, sheet ? 56.0f * s : 52.0f * s};
     if (cat != NULL && fari_setting_bool_can_reset(&cat->settings.speech_local_fallback)) {
@@ -1240,18 +1269,42 @@ fari_settings_speech_layout fari_layout_settings_speech(const fari_skin *skin, f
         float rx = settings_switch_reset_x(skin, m, L.kokoro_row, rsz, s);
         L.kokoro_reset = (fari_rect){rx, L.kokoro_row.y + (L.kokoro_row.h - rsz) * 0.5f, rsz, rsz};
     }
+    y = L.kokoro_row.y + L.kokoro_row.h;
 
     const fari_key_record *sfx_key = fari_catalog_find_key_with_capability(cat, "sfx");
     L.has_sfx_key = (sfx_key != NULL);
     if (L.has_sfx_key) {
-        y = L.kokoro_row.y + L.kokoro_row.h + 14.0f * s;
-        L.sfx_row = (fari_rect){body.x, y, body.w, sheet ? 52.0f * s : 48.0f * s};
+        y += 10.0f * s;
+        L.sfx_row = (fari_rect){body.x, y, body.w, sheet ? 50.0f * s : 46.0f * s};
         if (cat != NULL && fari_setting_bool_can_reset(&cat->settings.speech_sound_effects)) {
             float rsz = 20.0f * s;
             float rx = settings_switch_reset_x(skin, m, L.sfx_row, rsz, s);
             L.sfx_reset = (fari_rect){rx, L.sfx_row.y + (L.sfx_row.h - rsz) * 0.5f, rsz, rsz};
         }
+        y = L.sfx_row.y + L.sfx_row.h;
     }
+
+    y += 12.0f * s;
+    L.render_group = (fari_rect){body.x, y, body.w, 18.0f * s};
+    y += L.render_group.h + 6.0f * s;
+
+    float step_row_h = sheet ? 36.0f * s : 30.0f * s;
+    float step_gap = sheet ? 4.0f * s : 6.0f * s;
+
+    L.horizon_row = (fari_rect){body.x, y, body.w, step_row_h};
+    layout_stepper_controls(L.horizon_row, &m, sheet, s,
+                            cat != NULL && fari_setting_double_can_reset(&cat->settings.speech_horizon_seconds),
+                            cat != NULL ? cat->settings.speech_horizon_seconds.origin : FARI_ORIGIN_DEFAULT,
+                            &L.horizon_dec, &L.horizon_val, &L.horizon_inc, &L.horizon_reset);
+    y += step_row_h + step_gap;
+
+    L.in_flight_row = (fari_rect){body.x, y, body.w, step_row_h};
+    layout_stepper_controls(L.in_flight_row, &m, sheet, s,
+                            cat != NULL && fari_setting_int_can_reset(&cat->settings.speech_max_in_flight),
+                            cat != NULL ? cat->settings.speech_max_in_flight.origin : FARI_ORIGIN_DEFAULT,
+                            &L.in_flight_dec, &L.in_flight_val, &L.in_flight_inc, &L.in_flight_reset);
+    y += step_row_h;
+    L.content_h = fmaxf(0.0f, y - body.y);
 
     if (cat != NULL) {
         for (size_t i = 0U; i < cat->count && L.cloud_count < (size_t)FARI_MAX_CATALOG_ITEMS; ++i) {
@@ -1301,21 +1354,10 @@ fari_settings_privacy_layout fari_layout_settings_privacy(const fari_skin *skin,
     y += row_h + gap + 2.0f * s;
 
     L.cost_row = (fari_rect){body.x, y, body.w, row_h};
-    float step_w = 26.0f * s;
-    float val_w = 64.0f * s;
-    float sh = 26.0f * s;
-    float sy = L.cost_row.y + (row_h - sh) * 0.5f;
-    float right = L.cost_row.x + L.cost_row.w - (sheet ? 12.0f * s : 4.0f * s);
-    if (cat != NULL && fari_setting_double_can_reset(&cat->settings.routing_max_cost_usd)) {
-        L.cost_reset = (fari_rect){right - rsz, L.cost_row.y + (row_h - rsz) * 0.5f, rsz, rsz};
-        right = L.cost_reset.x - 8.0f * s;
-    } else if (cat != NULL && (cat->settings.routing_max_cost_usd.origin == FARI_ORIGIN_CONFIG ||
-                               fari_setting_origin_readonly(cat->settings.routing_max_cost_usd.origin))) {
-        right -= 74.0f * s;
-    }
-    L.cost_inc = (fari_rect){right - step_w, sy, step_w, sh};
-    L.cost_val = (fari_rect){L.cost_inc.x - 4.0f * s - val_w, sy, val_w, sh};
-    L.cost_dec = (fari_rect){L.cost_val.x - 4.0f * s - step_w, sy, step_w, sh};
+    layout_stepper_controls(L.cost_row, &m, sheet, s,
+                            cat != NULL && fari_setting_double_can_reset(&cat->settings.routing_max_cost_usd),
+                            cat != NULL ? cat->settings.routing_max_cost_usd.origin : FARI_ORIGIN_DEFAULT,
+                            &L.cost_dec, &L.cost_val, &L.cost_inc, &L.cost_reset);
 
     if (m.kbd_hints) {
         L.kbd_hint = (fari_rect){body.x, body.y + body.h - 18.0f * s, body.w, 18.0f * s};
@@ -1760,25 +1802,52 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
                 }
                 return hit(FARI_HIT_SETTINGS_FALLBACK_PANEL, -1);
             }
-            if (fari_rect_contains(S.route_reset, px, py)) {
+            float scroll = 0.0f;
+            if (!c->settings_fallback_open && S.content_h > H.body.h + 1.0f) {
+                float max_s = fmaxf(0.0f, S.content_h - H.body.h);
+                scroll = fmaxf(0.0f, fminf(max_s, c->settings_scroll));
+            }
+            if (!fari_rect_contains(H.body, px, py)) {
+                return hit(FARI_HIT_DRAG, -1);
+            }
+            float sy = py + scroll;
+            if (fari_rect_contains(S.route_reset, px, sy)) {
                 return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_SPEECH_FALLBACK_ROUTE);
             }
-            if (fari_rect_contains(S.route_chip, px, py)) {
+            if (fari_rect_contains(S.route_chip, px, sy)) {
                 return hit(FARI_HIT_SETTINGS_FALLBACK_ROUTE, -1);
             }
-            if (fari_rect_contains(S.kokoro_reset, px, py)) {
+            if (fari_rect_contains(S.kokoro_reset, px, sy)) {
                 return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_SPEECH_LOCAL_FALLBACK);
             }
-            if (fari_rect_contains(S.kokoro_row, px, py)) {
+            if (fari_rect_contains(S.kokoro_row, px, sy)) {
                 return hit(FARI_HIT_SETTINGS_LOCAL_FALLBACK, -1);
             }
             if (S.has_sfx_key) {
-                if (fari_rect_contains(S.sfx_reset, px, py)) {
+                if (fari_rect_contains(S.sfx_reset, px, sy)) {
                     return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_SPEECH_SOUND_EFFECTS);
                 }
-                if (fari_rect_contains(S.sfx_row, px, py)) {
+                if (fari_rect_contains(S.sfx_row, px, sy)) {
                     return hit(FARI_HIT_SETTINGS_SOUND_EFFECTS, -1);
                 }
+            }
+            if (fari_rect_contains(S.horizon_reset, px, sy)) {
+                return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_SPEECH_HORIZON_SECONDS);
+            }
+            if (fari_rect_contains(S.horizon_dec, px, sy)) {
+                return hit(FARI_HIT_SETTINGS_HORIZON_DEC, -1);
+            }
+            if (fari_rect_contains(S.horizon_inc, px, sy)) {
+                return hit(FARI_HIT_SETTINGS_HORIZON_INC, -1);
+            }
+            if (fari_rect_contains(S.in_flight_reset, px, sy)) {
+                return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_SPEECH_MAX_IN_FLIGHT);
+            }
+            if (fari_rect_contains(S.in_flight_dec, px, sy)) {
+                return hit(FARI_HIT_SETTINGS_IN_FLIGHT_DEC, -1);
+            }
+            if (fari_rect_contains(S.in_flight_inc, px, sy)) {
+                return hit(FARI_HIT_SETTINGS_IN_FLIGHT_INC, -1);
             }
             return hit(FARI_HIT_DRAG, -1);
         }
@@ -2862,6 +2931,12 @@ void fari_settings_init_defaults(fari_settings_snapshot *out) {
     out->speech_sound_effects.value = false;
     out->speech_sound_effects.config_value = false;
     out->speech_sound_effects.origin = FARI_ORIGIN_DEFAULT;
+    out->speech_horizon_seconds.value = 90.0;
+    out->speech_horizon_seconds.config_value = 90.0;
+    out->speech_horizon_seconds.origin = FARI_ORIGIN_DEFAULT;
+    out->speech_max_in_flight.value = 3;
+    out->speech_max_in_flight.config_value = 3;
+    out->speech_max_in_flight.origin = FARI_ORIGIN_DEFAULT;
     out->routing_zdr.value = true;
     out->routing_zdr.config_value = true;
     out->routing_zdr.origin = FARI_ORIGIN_DEFAULT;
@@ -2887,6 +2962,61 @@ bool fari_setting_str_can_reset(const fari_setting_str *s) {
 
 bool fari_setting_double_can_reset(const fari_setting_double *s) {
     return s != NULL && s->origin == FARI_ORIGIN_SETTINGS && fabs(s->value - s->config_value) > 1e-6;
+}
+
+bool fari_setting_int_can_reset(const fari_setting_int *s) {
+    return s != NULL && s->origin == FARI_ORIGIN_SETTINGS && s->value != s->config_value;
+}
+
+double fari_horizon_step(double current, int dir) {
+    static const double steps[] = {30.0, 60.0, 90.0, 120.0, 300.0};
+    const size_t n = sizeof steps / sizeof steps[0];
+    if (!isfinite(current) || current < 0.0) {
+        current = 90.0;
+    }
+    if (dir > 0) {
+        for (size_t i = 0U; i < n; ++i) {
+            if (steps[i] > current + 0.5) {
+                return steps[i];
+            }
+        }
+        return steps[n - 1U];
+    }
+    if (dir < 0) {
+        for (size_t i = n; i > 0U; --i) {
+            if (steps[i - 1U] < current - 0.5) {
+                return steps[i - 1U];
+            }
+        }
+        return steps[0];
+    }
+    return current;
+}
+
+int32_t fari_in_flight_step(int32_t current, int dir) {
+    int32_t next = current + ((dir > 0) ? 1 : (dir < 0 ? -1 : 0));
+    if (next < 1) {
+        next = 1;
+    }
+    if (next > 4) {
+        next = 4;
+    }
+    return next;
+}
+
+void fari_format_horizon(double seconds, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return;
+    }
+    if (!isfinite(seconds) || seconds < 0.0) {
+        seconds = 0.0;
+    }
+    int sec = (int)llround(seconds);
+    if (sec >= 120 && (sec % 60) == 0) {
+        snprintf(out, cap, "%d min", sec / 60);
+    } else {
+        snprintf(out, cap, "%d s", sec);
+    }
 }
 
 double fari_cost_step(double current, int dir) {
@@ -3270,6 +3400,43 @@ static void parse_setting_double_entry(const char *settings_obj, const char *set
     }
 }
 
+static void parse_setting_int_entry(const char *settings_obj, const char *settings_end, const char *key,
+                                    fari_setting_int *out) {
+    const char *v = find_obj_field(settings_obj, settings_end, key);
+    if (v == NULL || *v != '{') {
+        return;
+    }
+    const char *ve = find_matching_brace(v);
+    if (ve == NULL || ve > settings_end) {
+        return;
+    }
+    char orig[24] = "";
+    const char *fv = find_obj_field(v, ve, "value");
+    const char *fc = find_obj_field(v, ve, "config_value");
+    const char *fo = find_obj_field(v, ve, "origin");
+    if (fo != NULL && *fo == '"') {
+        const char *q = fo;
+        if (parse_json_str(&q, orig, sizeof orig)) {
+            out->origin = parse_origin_str(orig);
+        }
+    }
+    if (fv != NULL && (isdigit((unsigned char)*fv) || *fv == '-' || *fv == '+')) {
+        char *ep = NULL;
+        long lv = strtol(fv, &ep, 10);
+        if (ep != fv) {
+            out->value = (int32_t)lv;
+            out->present = true;
+        }
+    }
+    if (fc != NULL && (isdigit((unsigned char)*fc) || *fc == '-' || *fc == '+')) {
+        char *ep = NULL;
+        long lc = strtol(fc, &ep, 10);
+        if (ep != fc) {
+            out->config_value = (int32_t)lc;
+        }
+    }
+}
+
 static void parse_settings_snapshot(const char *root, const char *root_end, fari_settings_snapshot *out) {
     const char *sval = find_obj_field(root, root_end, "settings");
     if (sval == NULL || *sval != '{') {
@@ -3285,6 +3452,8 @@ static void parse_settings_snapshot(const char *root, const char *root_end, fari
     parse_setting_str_entry(sval, send, "speech.fallback_route", &out->speech_fallback_route);
     parse_setting_bool_entry(sval, send, "speech.local_fallback", &out->speech_local_fallback);
     parse_setting_bool_entry(sval, send, "speech.sound_effects", &out->speech_sound_effects);
+    parse_setting_double_entry(sval, send, "speech.horizon_seconds", &out->speech_horizon_seconds);
+    parse_setting_int_entry(sval, send, "speech.max_in_flight", &out->speech_max_in_flight);
     parse_setting_bool_entry(sval, send, "routing.zdr", &out->routing_zdr);
     parse_setting_bool_entry(sval, send, "routing.training", &out->routing_training);
     parse_setting_double_entry(sval, send, "routing.max_cost_usd", &out->routing_max_cost_usd);

@@ -175,6 +175,8 @@ cat >"$CAT_JSON" <<'EOF'
     "speech.fallback_route": {"value": "openrouter:gemini-3.8-flash-lite-tts", "origin": "config", "config_value": "openrouter:gemini-3.8-flash-lite-tts"},
     "speech.local_fallback": {"value": true, "origin": "settings", "config_value": false},
     "speech.sound_effects": {"value": false, "origin": "default", "config_value": false},
+    "speech.horizon_seconds": {"value": 60.0, "origin": "settings", "config_value": 90.0},
+    "speech.max_in_flight": {"value": 3, "origin": "config", "config_value": 3},
     "routing.zdr": {"value": true, "origin": "default", "config_value": true},
     "routing.training": {"value": "forbid", "origin": "config", "config_value": "forbid"},
     "routing.max_cost_usd": {"value": 0.05, "origin": "settings", "config_value": 0.25}

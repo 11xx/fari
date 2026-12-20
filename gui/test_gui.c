@@ -4830,6 +4830,240 @@ static void test_offscreen_speech_sound_effects_row_and_ipc(void) {
     rmdir(dir);
 }
 
+static void test_offscreen_speech_rendering_steppers_and_ipc(void) {
+    /* 1. Stepping, formatting, key mapping, snapshot parsing, and 420px card fit in all 5 skins. */
+    assert(fari_setting_key_from_name("speech.horizon_seconds") == FARI_SETKEY_SPEECH_HORIZON_SECONDS);
+    assert(strcmp(fari_setting_key_name(FARI_SETKEY_SPEECH_HORIZON_SECONDS), "speech.horizon_seconds") == 0);
+    assert(fari_setting_key_from_name("speech.max_in_flight") == FARI_SETKEY_SPEECH_MAX_IN_FLIGHT);
+    assert(strcmp(fari_setting_key_name(FARI_SETKEY_SPEECH_MAX_IN_FLIGHT), "speech.max_in_flight") == 0);
+
+    assert(fabs(fari_horizon_step(30.0, -1) - 30.0) < 1e-6);
+    assert(fabs(fari_horizon_step(30.0, 1) - 60.0) < 1e-6);
+    assert(fabs(fari_horizon_step(60.0, 1) - 90.0) < 1e-6);
+    assert(fabs(fari_horizon_step(90.0, 1) - 120.0) < 1e-6);
+    assert(fabs(fari_horizon_step(120.0, 1) - 300.0) < 1e-6);
+    assert(fabs(fari_horizon_step(300.0, 1) - 300.0) < 1e-6);
+    assert(fabs(fari_horizon_step(90.0, -1) - 60.0) < 1e-6);
+
+    assert(fari_in_flight_step(1, -1) == 1);
+    assert(fari_in_flight_step(3, -1) == 2);
+    assert(fari_in_flight_step(3, 1) == 4);
+    assert(fari_in_flight_step(4, 1) == 4);
+
+    char fbuf[24] = "";
+    fari_format_horizon(30.0, fbuf, sizeof fbuf);
+    assert(strcmp(fbuf, "30 s") == 0);
+    fari_format_horizon(60.0, fbuf, sizeof fbuf);
+    assert(strcmp(fbuf, "60 s") == 0);
+    fari_format_horizon(90.0, fbuf, sizeof fbuf);
+    assert(strcmp(fbuf, "90 s") == 0);
+    fari_format_horizon(120.0, fbuf, sizeof fbuf);
+    assert(strcmp(fbuf, "2 min") == 0);
+    fari_format_horizon(300.0, fbuf, sizeof fbuf);
+    assert(strcmp(fbuf, "5 min") == 0);
+
+    const char *snap_render =
+        "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
+        "\"settings\":{"
+        "\"speech.sound_effects\":{\"value\":true,\"origin\":\"settings\",\"config_value\":false},"
+        "\"speech.horizon_seconds\":{\"value\":60.0,\"origin\":\"settings\",\"config_value\":90.0},"
+        "\"speech.max_in_flight\":{\"value\":2,\"origin\":\"settings\",\"config_value\":3}"
+        "},"
+        "\"keys\":[{\"host\":\"api.elevenlabs.io\",\"provider\":\"elevenlabs\",\"tier\":\"free\","
+        "\"capabilities\":[\"tts\",\"sfx\"]}],"
+        "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]}";
+
+    fari_route_catalog cat;
+    assert(fari_catalog_parse_json(snap_render, &cat));
+    assert(fabs(cat.settings.speech_horizon_seconds.value - 60.0) < 1e-6);
+    assert(fabs(cat.settings.speech_horizon_seconds.config_value - 90.0) < 1e-6);
+    assert(fari_setting_double_can_reset(&cat.settings.speech_horizon_seconds));
+    assert(cat.settings.speech_max_in_flight.value == 2);
+    assert(cat.settings.speech_max_in_flight.config_value == 3);
+    assert(fari_setting_int_can_reset(&cat.settings.speech_max_in_flight));
+
+    for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+        fari_settings_header_layout H =
+            fari_layout_settings_header(sk, 1.0f, 460.0f, 420.0f, FARI_SETTINGS_TAB_SPEECH, false, false);
+        fari_settings_speech_layout S = fari_layout_settings_speech(sk, 1.0f, H.body, &cat);
+        assert(S.has_sfx_key);
+        assert(S.render_group.y >= S.sfx_row.y + S.sfx_row.h);
+        assert(S.horizon_row.y >= S.render_group.y + S.render_group.h);
+        assert(S.in_flight_row.y >= S.horizon_row.y + S.horizon_row.h);
+        /* Rendering group fits inside the fixed 420 px card with Sound effects present. */
+        assert(S.in_flight_row.y + S.in_flight_row.h <= H.body.y + H.body.h + 0.5f);
+        assert(S.horizon_reset.w > 0.0f && S.in_flight_reset.w > 0.0f);
+
+        fari_hit_ctx hc = {
+            .mode = FARI_MODE_SETTINGS,
+            .skin = sk,
+            .scale = 1.0f,
+            .width = 460.0f,
+            .height = 420.0f,
+            .settings_tab = FARI_SETTINGS_TAB_SPEECH,
+            .catalog = &cat,
+        };
+        assert(fari_hit_test(&hc, S.horizon_dec.x + 6.0f, S.horizon_dec.y + 6.0f).kind ==
+               FARI_HIT_SETTINGS_HORIZON_DEC);
+        assert(fari_hit_test(&hc, S.horizon_inc.x + 6.0f, S.horizon_inc.y + 6.0f).kind ==
+               FARI_HIT_SETTINGS_HORIZON_INC);
+        fari_hit_result hr = fari_hit_test(&hc, S.horizon_reset.x + 6.0f, S.horizon_reset.y + 6.0f);
+        assert(hr.kind == FARI_HIT_SETTINGS_RESET && hr.item_index == (int32_t)FARI_SETKEY_SPEECH_HORIZON_SECONDS);
+
+        assert(fari_hit_test(&hc, S.in_flight_dec.x + 6.0f, S.in_flight_dec.y + 6.0f).kind ==
+               FARI_HIT_SETTINGS_IN_FLIGHT_DEC);
+        assert(fari_hit_test(&hc, S.in_flight_inc.x + 6.0f, S.in_flight_inc.y + 6.0f).kind ==
+               FARI_HIT_SETTINGS_IN_FLIGHT_INC);
+        fari_hit_result ir = fari_hit_test(&hc, S.in_flight_reset.x + 6.0f, S.in_flight_reset.y + 6.0f);
+        assert(ir.kind == FARI_HIT_SETTINGS_RESET && ir.item_index == (int32_t)FARI_SETKEY_SPEECH_MAX_IN_FLIGHT);
+    }
+
+    /* 2. Offscreen IPC test with CLI stub: spawns fari settings set speech.horizon_seconds 60
+     *    and fari settings set speech.max_in_flight 2. */
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char dir[] = "/tmp/fari-render-ipc-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+
+    char cache_home[128];
+    char cache_fari[144];
+    char cat_path[180];
+    char shim_path[180];
+    char log_path[180];
+    char sock_path[180];
+    char png_before[180];
+    char png_after[180];
+
+    snprintf(cache_home, sizeof cache_home, "%s/cache", dir);
+    snprintf(cache_fari, sizeof cache_fari, "%s/cache/fari", dir);
+    assert(mkdir(cache_home, 0755) == 0);
+    assert(mkdir(cache_fari, 0755) == 0);
+    snprintf(cat_path, sizeof cat_path, "%s/ui-catalog.json", cache_fari);
+    snprintf(shim_path, sizeof shim_path, "%s/fari-shim.sh", dir);
+    snprintf(log_path, sizeof log_path, "%s/argv.log", dir);
+    snprintf(sock_path, sizeof sock_path, "%s/render.sock", dir);
+    snprintf(png_before, sizeof png_before, "%s/before.png", dir);
+    snprintf(png_after, sizeof png_after, "%s/after.png", dir);
+
+    const char *snap_init =
+        "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
+        "\"settings\":{"
+        "\"speech.sound_effects\":{\"value\":false,\"origin\":\"default\",\"config_value\":false},"
+        "\"speech.horizon_seconds\":{\"value\":90.0,\"origin\":\"default\",\"config_value\":90.0},"
+        "\"speech.max_in_flight\":{\"value\":3,\"origin\":\"default\",\"config_value\":3}"
+        "},"
+        "\"keys\":[{\"host\":\"api.elevenlabs.io\",\"provider\":\"elevenlabs\",\"tier\":\"free\","
+        "\"capabilities\":[\"tts\",\"sfx\"]}],"
+        "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]}\n";
+    FILE *f1 = fopen(cat_path, "w");
+    assert(f1 != NULL);
+    fputs(snap_init, f1);
+    fclose(f1);
+
+    FILE *sh = fopen(shim_path, "w");
+    assert(sh != NULL);
+    fprintf(sh,
+            "#!/bin/sh\n"
+            "printf '%%s\\n' \"$*\" >> '%s'\n"
+            "if [ \"$1\" = \"open\" ] && [ \"$2\" = \"--snapshot\" ]; then\n"
+            "  cat '%s'\n"
+            "fi\n",
+            log_path, cat_path);
+    fclose(sh);
+    assert(chmod(shim_path, 0755) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        unsetenv("WAYLAND_DISPLAY");
+        setenv("XDG_CACHE_HOME", cache_home, 1);
+        setenv("XDG_RUNTIME_DIR", dir, 1);
+        setenv("FARI_BIN", shim_path, 1);
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--offscreen", "800x640", "--mode", "open", "--control-socket", sock_path, (char *)NULL);
+        _exit(127);
+    }
+
+    char resp[4096] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+
+    assert(send_ipc(sock_path, "{\"verb\":\"settings\",\"arg\":\"speech\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"settings_tab\": \"speech\"") != NULL);
+
+    char req[512];
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", png_before);
+    assert(send_ipc(sock_path, req, resp, sizeof resp));
+
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_set\",\"arg\":\"speech.horizon_seconds\",\"value\":\"60\"}\n",
+                    resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_set\",\"arg\":\"speech.max_in_flight\",\"value\":\"2\"}\n", resp,
+                    sizeof resp));
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", png_after);
+    assert(send_ipc(sock_path, req, resp, sizeof resp));
+
+    bool saw_both = false;
+    for (int i = 0; i < 100; ++i) {
+        FILE *lf = fopen(log_path, "r");
+        if (lf != NULL) {
+            char buf[2048] = "";
+            size_t got = fread(buf, 1U, sizeof buf - 1U, lf);
+            fclose(lf);
+            buf[got] = '\0';
+            if (strstr(buf, "settings set speech.horizon_seconds 60\n") != NULL &&
+                strstr(buf, "settings set speech.max_in_flight 2\n") != NULL) {
+                saw_both = true;
+                break;
+            }
+        }
+        sleep_ms(20);
+    }
+    assert(saw_both);
+
+    assert(send_ipc(sock_path, "{\"verb\":\"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    ush_image img_before = {0};
+    ush_image img_after = {0};
+    assert(ush_image_decode_file(png_before, NULL, &img_before) == USH_OK);
+    assert(ush_image_decode_file(png_after, NULL, &img_after) == USH_OK);
+    assert(img_before.width == 800U && img_before.height == 640U);
+    size_t px_bytes = (size_t)img_before.width * (size_t)img_before.height * 4U;
+    assert(memcmp(img_before.rgba, img_after.rgba, px_bytes) != 0);
+    ush_image_deinit(&img_before);
+    ush_image_deinit(&img_after);
+
+    unlink(png_before);
+    unlink(png_after);
+    unlink(log_path);
+    unlink(shim_path);
+    unlink(cat_path);
+    unlink(sock_path);
+    rmdir(cache_fari);
+    rmdir(cache_home);
+    rmdir(dir);
+}
+
 int main(void) {
     atexit(cleanup_tracked_child);
     signal(SIGABRT, on_test_fatal_signal);
@@ -4869,6 +5103,7 @@ int main(void) {
     test_settings_view_layouts_and_hit_testing();
     test_settings_privacy_keys_parsing_and_layout();
     test_offscreen_speech_sound_effects_row_and_ipc();
+    test_offscreen_speech_rendering_steppers_and_ipc();
     test_offscreen_settings_ipc_writes_resets_and_provider_pins();
     puts("test_gui: OK");
     return 0;

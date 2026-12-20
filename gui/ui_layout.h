@@ -58,10 +58,12 @@ typedef enum fari_setting_key_id {
     FARI_SETKEY_SPEECH_FALLBACK_ROUTE = 3,
     FARI_SETKEY_SPEECH_LOCAL_FALLBACK = 4,
     FARI_SETKEY_SPEECH_SOUND_EFFECTS = 5,
-    FARI_SETKEY_ROUTING_ZDR = 6,
-    FARI_SETKEY_ROUTING_TRAINING = 7,
-    FARI_SETKEY_ROUTING_MAX_COST = 8,
-    FARI_SETKEY_COUNT = 9,
+    FARI_SETKEY_SPEECH_HORIZON_SECONDS = 6,
+    FARI_SETKEY_SPEECH_MAX_IN_FLIGHT = 7,
+    FARI_SETKEY_ROUTING_ZDR = 8,
+    FARI_SETKEY_ROUTING_TRAINING = 9,
+    FARI_SETKEY_ROUTING_MAX_COST = 10,
+    FARI_SETKEY_COUNT = 11,
 } fari_setting_key_id;
 
 typedef enum fari_job_state {
@@ -182,6 +184,10 @@ typedef enum fari_hit_kind {
     FARI_HIT_SETTINGS_FALLBACK_PANEL,
     FARI_HIT_SETTINGS_LOCAL_FALLBACK,
     FARI_HIT_SETTINGS_SOUND_EFFECTS,
+    FARI_HIT_SETTINGS_HORIZON_DEC,
+    FARI_HIT_SETTINGS_HORIZON_INC,
+    FARI_HIT_SETTINGS_IN_FLIGHT_DEC,
+    FARI_HIT_SETTINGS_IN_FLIGHT_INC,
     FARI_HIT_SETTINGS_ZDR,
     FARI_HIT_SETTINGS_TRAINING,
     FARI_HIT_SETTINGS_COST_DEC,
@@ -427,6 +433,18 @@ typedef struct fari_settings_speech_layout {
     bool has_sfx_key;
     fari_rect sfx_row;
     fari_rect sfx_reset;
+    fari_rect render_group;
+    fari_rect horizon_row;
+    fari_rect horizon_dec;
+    fari_rect horizon_val;
+    fari_rect horizon_inc;
+    fari_rect horizon_reset;
+    fari_rect in_flight_row;
+    fari_rect in_flight_dec;
+    fari_rect in_flight_val;
+    fari_rect in_flight_inc;
+    fari_rect in_flight_reset;
+    float content_h;
 } fari_settings_speech_layout;
 
 typedef struct fari_settings_privacy_layout {
@@ -550,6 +568,13 @@ typedef struct fari_setting_double {
     bool present;
 } fari_setting_double;
 
+typedef struct fari_setting_int {
+    int32_t value;
+    int32_t config_value;
+    fari_setting_origin origin;
+    bool present;
+} fari_setting_int;
+
 typedef struct fari_settings_snapshot {
     fari_setting_bool prep_enabled;
     fari_setting_str prep_entry;
@@ -557,6 +582,8 @@ typedef struct fari_settings_snapshot {
     fari_setting_str speech_fallback_route;
     fari_setting_bool speech_local_fallback;
     fari_setting_bool speech_sound_effects;
+    fari_setting_double speech_horizon_seconds;
+    fari_setting_int speech_max_in_flight;
     fari_setting_bool routing_zdr;
     fari_setting_bool routing_training; /* true = "allow", false = "forbid" */
     fari_setting_double routing_max_cost_usd;
@@ -807,7 +834,11 @@ bool fari_setting_origin_readonly(fari_setting_origin origin);
 bool fari_setting_bool_can_reset(const fari_setting_bool *s);
 bool fari_setting_str_can_reset(const fari_setting_str *s);
 bool fari_setting_double_can_reset(const fari_setting_double *s);
+bool fari_setting_int_can_reset(const fari_setting_int *s);
 double fari_cost_step(double current, int dir);
+double fari_horizon_step(double current, int dir);
+int32_t fari_in_flight_step(int32_t current, int dir);
+void fari_format_horizon(double seconds, char *out, size_t cap);
 int32_t fari_prep_entry_find(const fari_route_catalog *cat, const char *entry_id);
 bool fari_providers_parse_json(const char *json, fari_or_provider *out, size_t cap, size_t *out_count);
 bool fari_key_has_capability(const fari_key_record *key, const char *cap);

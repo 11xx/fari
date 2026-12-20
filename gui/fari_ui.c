@@ -1767,6 +1767,30 @@ static void settings_do_set(player_app *app, const char *key, const char *value)
         app->catalog.settings.speech_sound_effects.value = parse_bool_str(value);
         app->catalog.settings.speech_sound_effects.origin = FARI_ORIGIN_SETTINGS;
         app->catalog.settings.speech_sound_effects.present = true;
+    } else if (strcmp(key, "speech.horizon_seconds") == 0) {
+        if (fari_setting_origin_readonly(app->catalog.settings.speech_horizon_seconds.origin)) {
+            return;
+        }
+        double v = strtod(value, NULL);
+        if (!isfinite(v) || v < 0.0) {
+            v = 90.0;
+        }
+        app->catalog.settings.speech_horizon_seconds.value = v;
+        app->catalog.settings.speech_horizon_seconds.origin = FARI_ORIGIN_SETTINGS;
+        app->catalog.settings.speech_horizon_seconds.present = true;
+    } else if (strcmp(key, "speech.max_in_flight") == 0) {
+        if (fari_setting_origin_readonly(app->catalog.settings.speech_max_in_flight.origin)) {
+            return;
+        }
+        int32_t v = (int32_t)strtol(value, NULL, 10);
+        if (v < 1) {
+            v = 1;
+        } else if (v > 4) {
+            v = 4;
+        }
+        app->catalog.settings.speech_max_in_flight.value = v;
+        app->catalog.settings.speech_max_in_flight.origin = FARI_ORIGIN_SETTINGS;
+        app->catalog.settings.speech_max_in_flight.present = true;
     } else if (strcmp(key, "routing.zdr") == 0) {
         if (fari_setting_origin_readonly(app->catalog.settings.routing_zdr.origin)) {
             return;
@@ -1848,6 +1872,12 @@ static void settings_do_unset(player_app *app, const char *key) {
     } else if (strcmp(key, "speech.sound_effects") == 0) {
         app->catalog.settings.speech_sound_effects.value = app->catalog.settings.speech_sound_effects.config_value;
         app->catalog.settings.speech_sound_effects.origin = FARI_ORIGIN_DEFAULT;
+    } else if (strcmp(key, "speech.horizon_seconds") == 0) {
+        app->catalog.settings.speech_horizon_seconds.value = app->catalog.settings.speech_horizon_seconds.config_value;
+        app->catalog.settings.speech_horizon_seconds.origin = FARI_ORIGIN_DEFAULT;
+    } else if (strcmp(key, "speech.max_in_flight") == 0) {
+        app->catalog.settings.speech_max_in_flight.value = app->catalog.settings.speech_max_in_flight.config_value;
+        app->catalog.settings.speech_max_in_flight.origin = FARI_ORIGIN_DEFAULT;
     } else if (strcmp(key, "routing.zdr") == 0) {
         app->catalog.settings.routing_zdr.value = app->catalog.settings.routing_zdr.config_value;
         app->catalog.settings.routing_zdr.origin = FARI_ORIGIN_DEFAULT;
@@ -4685,11 +4715,17 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                     app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll + delta));
                     app->needs_redraw = true;
                 }
-            } else if (app->settings_tab == FARI_SETTINGS_TAB_SPEECH && app->settings_fallback_open) {
+            } else if (app->settings_tab == FARI_SETTINGS_TAB_SPEECH) {
                 fari_settings_speech_layout S =
                     fari_layout_settings_speech(app->skin, app->ui_scale, H.body, &app->catalog);
-                if (fari_rect_contains(S.picker_panel, px, py)) {
-                    float max_s = fmaxf(0.0f, S.picker_content_h - S.picker_list.h);
+                if (app->settings_fallback_open) {
+                    if (fari_rect_contains(S.picker_panel, px, py)) {
+                        float max_s = fmaxf(0.0f, S.picker_content_h - S.picker_list.h);
+                        app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll + delta));
+                        app->needs_redraw = true;
+                    }
+                } else if (fari_rect_contains(H.body, px, py) && S.content_h > H.body.h + 1.0f) {
+                    float max_s = fmaxf(0.0f, S.content_h - H.body.h);
                     app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll + delta));
                     app->needs_redraw = true;
                 }
@@ -5249,6 +5285,26 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             if (!fari_setting_origin_readonly(app->catalog.settings.speech_sound_effects.origin)) {
                 bool next = !app->catalog.settings.speech_sound_effects.value;
                 settings_do_set(app, "speech.sound_effects", next ? "true" : "false");
+            }
+            break;
+        case FARI_HIT_SETTINGS_HORIZON_DEC:
+        case FARI_HIT_SETTINGS_HORIZON_INC:
+            if (!fari_setting_origin_readonly(app->catalog.settings.speech_horizon_seconds.origin)) {
+                int dir = (hit.kind == FARI_HIT_SETTINGS_HORIZON_INC) ? 1 : -1;
+                double next = fari_horizon_step(app->catalog.settings.speech_horizon_seconds.value, dir);
+                char buf[32];
+                snprintf(buf, sizeof buf, "%.0f", next);
+                settings_do_set(app, "speech.horizon_seconds", buf);
+            }
+            break;
+        case FARI_HIT_SETTINGS_IN_FLIGHT_DEC:
+        case FARI_HIT_SETTINGS_IN_FLIGHT_INC:
+            if (!fari_setting_origin_readonly(app->catalog.settings.speech_max_in_flight.origin)) {
+                int dir = (hit.kind == FARI_HIT_SETTINGS_IN_FLIGHT_INC) ? 1 : -1;
+                int32_t next = fari_in_flight_step(app->catalog.settings.speech_max_in_flight.value, dir);
+                char buf[16];
+                snprintf(buf, sizeof buf, "%d", (int)next);
+                settings_do_set(app, "speech.max_in_flight", buf);
             }
             break;
         case FARI_HIT_SETTINGS_ZDR:
@@ -8414,16 +8470,90 @@ static void draw_settings_add_model(player_app *app, draw_ctx *d, fari_rect body
                      app->skin->type.button_pri, true, app->hover_hit.kind == FARI_HIT_SETTINGS_ADD_SUBMIT, false, 0U);
 }
 
+static fari_rect shift_rect_y(fari_rect r, float dy) {
+    r.y += dy;
+    return r;
+}
+
+static void draw_settings_stepper_row(const player_app *app, draw_ctx *d, fari_rect row, fari_rect dec_rect,
+                                      fari_rect val_rect, fari_rect inc_rect, fari_rect reset_rect, const char *label,
+                                      const char *value_text, bool readonly, bool at_min, bool at_max, bool sheet,
+                                      fari_hit_kind dec_hit, fari_hit_kind inc_hit, fari_setting_origin origin,
+                                      bool can_reset, fari_setting_key_id key_id, uint16_t clip) {
+    const fari_palette *p = &app->pal;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    float s = app->ui_scale;
+    float pad_x = sheet ? 12.0f * s : 4.0f * s;
+    float cy = row.y + row.h * 0.5f;
+    push_text_font(app, d,
+                   (fari_rect){row.x + pad_x, row.y, fmaxf(40.0f, dec_rect.x - (row.x + pad_x) - 8.0f * s), row.h},
+                   label, app->skin->type.chip_name, readonly ? p->text3 : p->text, clip, 0, true);
+
+    float srad = fminf(m.btn_radius, 5.0f * s);
+    bool dec_hov = (!readonly && !at_min && app->hover_hit.kind == dec_hit);
+    bool inc_hov = (!readonly && !at_max && app->hover_hit.kind == inc_hit);
+
+    uint32_t dec_fill = dec_hov ? brighten_hover(p->btn_fill, app->theme.dark_theme) : p->btn_fill;
+    uint32_t inc_fill = inc_hov ? brighten_hover(p->btn_fill, app->theme.dark_theme) : p->btn_fill;
+    push_fill(d, dec_rect, srad, dec_fill, clip);
+    push_border(d, dec_rect, srad, 1.0f, p->btn_border, clip);
+    push_text_font(app, d, dec_rect, "-", app->skin->type.chip_name, (readonly || at_min) ? p->text3 : p->btn_text,
+                   clip, 1, true);
+
+    push_fill(d, val_rect, srad, p->field_fill, clip);
+    push_border(d, val_rect, srad, 1.0f, p->field_border, clip);
+    push_text_font(app, d, val_rect, value_text, app->skin->type.chip_name, readonly ? p->text3 : p->text, clip, 1,
+                   true);
+
+    push_fill(d, inc_rect, srad, inc_fill, clip);
+    push_border(d, inc_rect, srad, 1.0f, p->btn_border, clip);
+    push_text_font(app, d, inc_rect, "+", app->skin->type.chip_name, (readonly || at_max) ? p->text3 : p->btn_text,
+                   clip, 1, true);
+
+    (void)draw_settings_origin(app, d, row.x + row.w - (sheet ? 12.0f * s : 4.0f * s), cy, origin, can_reset,
+                               reset_rect, key_id, clip);
+}
+
 static void draw_settings_speech(const player_app *app, draw_ctx *d, fari_rect body) {
     const fari_palette *p = &app->pal;
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     float s = app->ui_scale;
+    bool sheet = (m.header == FARI_HEADER_SHEET || app->skin->metrics.player == FARI_PLAYER_GLASS);
     fari_settings_speech_layout S = fari_layout_settings_speech(app->skin, s, body, &app->catalog);
 
-    push_text_font(app, d, S.group_hdr, m.lowercase ? "when the voice fails" : "When the voice fails",
-                   app->skin->type.group, p->group, 0U, 0, true);
-    push_text_font(app, d, S.then_try_lbl, m.lowercase ? "then try" : "Then try", app->skin->type.label, p->text2, 0U,
-                   0, true);
+    bool needs_body_scroll = (!app->settings_fallback_open && S.content_h > body.h + 1.0f);
+    float scroll = 0.0f;
+    if (needs_body_scroll) {
+        float max_s = fmaxf(0.0f, S.content_h - body.h);
+        scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll));
+    }
+    uint16_t bclip = needs_body_scroll ? push_clip(d, body) : 0U;
+    float dy = -scroll;
+
+    fari_rect r_group_hdr = shift_rect_y(S.group_hdr, dy);
+    fari_rect r_then_try = shift_rect_y(S.then_try_lbl, dy);
+    fari_rect r_route_chip = shift_rect_y(S.route_chip, dy);
+    fari_rect r_route_reset = shift_rect_y(S.route_reset, dy);
+    fari_rect r_kokoro_row = shift_rect_y(S.kokoro_row, dy);
+    fari_rect r_kokoro_reset = shift_rect_y(S.kokoro_reset, dy);
+    fari_rect r_sfx_row = shift_rect_y(S.sfx_row, dy);
+    fari_rect r_sfx_reset = shift_rect_y(S.sfx_reset, dy);
+    fari_rect r_render_group = shift_rect_y(S.render_group, dy);
+    fari_rect r_horizon_row = shift_rect_y(S.horizon_row, dy);
+    fari_rect r_horizon_dec = shift_rect_y(S.horizon_dec, dy);
+    fari_rect r_horizon_val = shift_rect_y(S.horizon_val, dy);
+    fari_rect r_horizon_inc = shift_rect_y(S.horizon_inc, dy);
+    fari_rect r_horizon_reset = shift_rect_y(S.horizon_reset, dy);
+    fari_rect r_in_flight_row = shift_rect_y(S.in_flight_row, dy);
+    fari_rect r_in_flight_dec = shift_rect_y(S.in_flight_dec, dy);
+    fari_rect r_in_flight_val = shift_rect_y(S.in_flight_val, dy);
+    fari_rect r_in_flight_inc = shift_rect_y(S.in_flight_inc, dy);
+    fari_rect r_in_flight_reset = shift_rect_y(S.in_flight_reset, dy);
+
+    push_text_font(app, d, r_group_hdr, m.lowercase ? "when the voice fails" : "When the voice fails",
+                   app->skin->type.group, p->group, bclip, 0, true);
+    push_text_font(app, d, r_then_try, m.lowercase ? "then try" : "Then try", app->skin->type.label, p->text2, bclip, 0,
+                   true);
 
     /* Fallback route chip */
     bool route_ro = fari_setting_origin_readonly(app->catalog.settings.speech_fallback_route.origin);
@@ -8431,18 +8561,18 @@ static void draw_settings_speech(const player_app *app, draw_ctx *d, fari_rect b
     bool open = app->settings_fallback_open;
     uint32_t cfill = open ? p->chip_open_fill
                           : (route_hov ? brighten_hover(p->chip_fill, app->theme.dark_theme) : p->chip_fill);
-    push_fill(d, S.route_chip, m.chip_radius, cfill, 0U);
-    push_border(d, S.route_chip, m.chip_radius, m.border_w > 0.0f ? m.border_w : 1.0f,
-                open ? p->chip_open_border : p->chip_border, 0U);
+    push_fill(d, r_route_chip, m.chip_radius, cfill, bclip);
+    push_border(d, r_route_chip, m.chip_radius, m.border_w > 0.0f ? m.border_w : 1.0f,
+                open ? p->chip_open_border : p->chip_border, bclip);
 
-    float ccy = S.route_chip.y + S.route_chip.h * 0.5f;
-    float cright = S.route_chip.x + S.route_chip.w - m.chip_pad_x;
-    draw_icon_chevron(d, cright - 4.0f * s, ccy, s * 0.9f, open, route_ro ? p->text3 : p->chevron, 0U);
+    float ccy = r_route_chip.y + r_route_chip.h * 0.5f;
+    float cright = r_route_chip.x + r_route_chip.w - m.chip_pad_x;
+    draw_icon_chevron(d, cright - 4.0f * s, ccy, s * 0.9f, open, route_ro ? p->text3 : p->chevron, bclip);
     cright -= 18.0f * s;
     cright = draw_settings_origin(
         app, d, cright, ccy, app->catalog.settings.speech_fallback_route.origin,
-        fari_setting_str_can_reset(&app->catalog.settings.speech_fallback_route), S.route_reset,
-        FARI_SETKEY_SPEECH_FALLBACK_ROUTE, 0U);
+        fari_setting_str_can_reset(&app->catalog.settings.speech_fallback_route), r_route_reset,
+        FARI_SETKEY_SPEECH_FALLBACK_ROUTE, bclip);
 
     const char *fb_id = app->catalog.settings.speech_fallback_route.value;
     const char *fb_name = m.lowercase ? "none" : "None";
@@ -8469,23 +8599,23 @@ static void draw_settings_speech(const player_app *app, draw_ctx *d, fari_rect b
         snprintf(fb_sub, sizeof fb_sub, "%s",
                  m.lowercase ? "skip straight to kokoro" : "Skip straight to Kokoro");
     }
-    float cx = S.route_chip.x + m.chip_pad_x;
+    float cx = r_route_chip.x + m.chip_pad_x;
     float cw = fmaxf(20.0f, cright - cx);
-    push_text_font(app, d, (fari_rect){cx, S.route_chip.y + 5.0f * s, cw, 18.0f * s}, fb_name,
-                   app->skin->type.chip_name, route_ro ? p->text3 : p->chip_name, 0U, 0, true);
-    push_text_font(app, d, (fari_rect){cx, S.route_chip.y + S.route_chip.h * 0.5f + 1.0f * s, cw, 16.0f * s}, fb_sub,
-                   app->skin->type.chip_sub, p->chip_sub, 0U, 0, true);
+    push_text_font(app, d, (fari_rect){cx, r_route_chip.y + 4.0f * s, cw, 18.0f * s}, fb_name,
+                   app->skin->type.chip_name, route_ro ? p->text3 : p->chip_name, bclip, 0, true);
+    push_text_font(app, d, (fari_rect){cx, r_route_chip.y + r_route_chip.h * 0.5f + 1.0f * s, cw, 16.0f * s}, fb_sub,
+                   app->skin->type.chip_sub, p->chip_sub, bclip, 0, true);
 
     /* Finish on Kokoro switch row */
     bool kokoro_ro = fari_setting_origin_readonly(app->catalog.settings.speech_local_fallback.origin);
     draw_settings_switch_row(
-        app, d, S.kokoro_row, m.lowercase ? "finish on kokoro" : "Finish on Kokoro",
+        app, d, r_kokoro_row, m.lowercase ? "finish on kokoro" : "Finish on Kokoro",
         "Local and quick to start. Also takes over when the cost limit is reached.", true,
         app->catalog.settings.speech_local_fallback.value, kokoro_ro,
         app->hover_hit.kind == FARI_HIT_SETTINGS_LOCAL_FALLBACK, false,
         app->catalog.settings.speech_local_fallback.origin,
-        fari_setting_bool_can_reset(&app->catalog.settings.speech_local_fallback), S.kokoro_reset,
-        FARI_SETKEY_SPEECH_LOCAL_FALLBACK, 0U);
+        fari_setting_bool_can_reset(&app->catalog.settings.speech_local_fallback), r_kokoro_reset,
+        FARI_SETKEY_SPEECH_LOCAL_FALLBACK, bclip);
 
     /* Sound effects switch row (shown only when a snapshot key carries the sfx capability). */
     if (S.has_sfx_key) {
@@ -8508,19 +8638,72 @@ static void draw_settings_speech(const player_app *app, draw_ctx *d, fari_rect b
         }
         bool sfx_ro = fari_setting_origin_readonly(app->catalog.settings.speech_sound_effects.origin);
         draw_settings_switch_row_tagged(
-            app, d, S.sfx_row, m.lowercase ? "sound effects" : "Sound effects",
+            app, d, r_sfx_row, m.lowercase ? "sound effects" : "Sound effects",
             "ElevenLabs, only where the story calls for one", true,
             app->catalog.settings.speech_sound_effects.value, sfx_ro,
             app->hover_hit.kind == FARI_HIT_SETTINGS_SOUND_EFFECTS, false,
             app->catalog.settings.speech_sound_effects.origin,
-            fari_setting_bool_can_reset(&app->catalog.settings.speech_sound_effects), S.sfx_reset,
-            FARI_SETKEY_SPEECH_SOUND_EFFECTS, sfx_tag, sfx_tone, 0U);
+            fari_setting_bool_can_reset(&app->catalog.settings.speech_sound_effects), r_sfx_reset,
+            FARI_SETKEY_SPEECH_SOUND_EFFECTS, sfx_tag, sfx_tone, bclip);
     }
 
+    /* Rendering group (cloud parallel render window controls). */
+    const char *render_title = m.lowercase ? "rendering" : "Rendering";
+    const char *render_note = m.lowercase ? "cloud voices only" : "Cloud voices only";
+    float rt_w = push_text_font(
+        app, d, (fari_rect){r_render_group.x, r_render_group.y, fminf(120.0f * s, r_render_group.w * 0.5f),
+                            r_render_group.h},
+        render_title, app->skin->type.group, p->group, bclip, 0, true);
+    push_text_font(app, d,
+                   (fari_rect){r_render_group.x + rt_w + 8.0f * s, r_render_group.y,
+                               fmaxf(20.0f, r_render_group.w - rt_w - 8.0f * s), r_render_group.h},
+                   render_note, app->skin->type.group_note, p->group_note, bclip, 0, true);
+
+    if (sheet) {
+        fari_rect grp = {r_horizon_row.x, r_horizon_row.y, r_horizon_row.w,
+                         (r_in_flight_row.y + r_in_flight_row.h) - r_horizon_row.y};
+        uint32_t bg = ((p->field_fill >> 24U) > 0U) ? p->field_fill : p->chip_fill;
+        push_fill(d, grp, m.row_radius, bg, bclip);
+        push_fill(d, (fari_rect){grp.x + 12.0f * s, r_in_flight_row.y - 2.0f * s, fmaxf(10.0f, grp.w - 24.0f * s), 1.0f},
+                  0.0f, p->divider, bclip);
+    }
+
+    double hval = app->catalog.settings.speech_horizon_seconds.value;
+    char hbuf[24];
+    fari_format_horizon(hval, hbuf, sizeof hbuf);
+    draw_settings_stepper_row(
+        app, d, r_horizon_row, r_horizon_dec, r_horizon_val, r_horizon_inc, r_horizon_reset,
+        m.lowercase ? "render ahead" : "Render ahead", hbuf,
+        fari_setting_origin_readonly(app->catalog.settings.speech_horizon_seconds.origin), hval <= 30.5, hval >= 299.5,
+        sheet, FARI_HIT_SETTINGS_HORIZON_DEC, FARI_HIT_SETTINGS_HORIZON_INC,
+        app->catalog.settings.speech_horizon_seconds.origin,
+        fari_setting_double_can_reset(&app->catalog.settings.speech_horizon_seconds),
+        FARI_SETKEY_SPEECH_HORIZON_SECONDS, bclip);
+
+    int32_t ifval = app->catalog.settings.speech_max_in_flight.value;
+    char ifbuf[16];
+    snprintf(ifbuf, sizeof ifbuf, "%d", (int)ifval);
+    draw_settings_stepper_row(
+        app, d, r_in_flight_row, r_in_flight_dec, r_in_flight_val, r_in_flight_inc, r_in_flight_reset,
+        m.lowercase ? "requests at once" : "Requests at once", ifbuf,
+        fari_setting_origin_readonly(app->catalog.settings.speech_max_in_flight.origin), ifval <= 1, ifval >= 4, sheet,
+        FARI_HIT_SETTINGS_IN_FLIGHT_DEC, FARI_HIT_SETTINGS_IN_FLIGHT_INC,
+        app->catalog.settings.speech_max_in_flight.origin,
+        fari_setting_int_can_reset(&app->catalog.settings.speech_max_in_flight), FARI_SETKEY_SPEECH_MAX_IN_FLIGHT,
+        bclip);
+
     if (app->settings_err_msg[0] != '\0' && strncmp(app->settings_err_key, "speech.", 7U) == 0) {
-        fari_rect base_row = S.has_sfx_key ? S.sfx_row : S.kokoro_row;
-        fari_rect eb = {body.x, base_row.y + base_row.h + 8.0f * s, body.w, 18.0f * s};
-        push_text_font(app, d, eb, app->settings_err_msg, app->skin->type.group_note, p->error, 0U, 0, true);
+        fari_rect eb = {body.x, r_in_flight_row.y + r_in_flight_row.h + 4.0f * s, body.w, 16.0f * s};
+        push_text_font(app, d, eb, app->settings_err_msg, app->skin->type.group_note, p->error, bclip, 0, true);
+    }
+
+    if (needs_body_scroll) {
+        float track_h = body.h - 4.0f * s;
+        float thumb_h = fmaxf(18.0f * s, track_h * (body.h / S.content_h));
+        float max_s = fmaxf(1.0f, S.content_h - body.h);
+        float thumb_y = body.y + 2.0f * s + (scroll / max_s) * (track_h - thumb_h);
+        push_fill(d, (fari_rect){body.x + body.w - 3.0f * s, thumb_y, 2.5f * s, thumb_h}, -1.0f,
+                  blend_alpha(p->text2, 110U), bclip);
     }
 
     /* Cloud-filtered fallback route dropdown panel (drawn on top when open) */
@@ -8610,42 +8793,15 @@ static void draw_settings_privacy(const player_app *app, draw_ctx *d, fari_rect 
         FARI_SETKEY_ROUTING_TRAINING, 0U);
 
     /* Max cost per reading stepper */
-    bool cost_ro = fari_setting_origin_readonly(app->catalog.settings.routing_max_cost_usd.origin);
-    float pad_x = sheet ? 12.0f * s : 4.0f * s;
-    float ccy = V.cost_row.y + V.cost_row.h * 0.5f;
-    push_text_font(app, d,
-                   (fari_rect){V.cost_row.x + pad_x, V.cost_row.y,
-                               fmaxf(40.0f, V.cost_dec.x - (V.cost_row.x + pad_x) - 8.0f * s), V.cost_row.h},
-                   m.lowercase ? "max cost per reading" : "Max cost per reading", app->skin->type.chip_name,
-                   cost_ro ? p->text3 : p->text, 0U, 0, true);
-
-    float srad = fminf(m.btn_radius, 5.0f * s);
-    bool at_zero = (app->catalog.settings.routing_max_cost_usd.value <= 0.001);
-    bool dec_hov = (!cost_ro && !at_zero && app->hover_hit.kind == FARI_HIT_SETTINGS_COST_DEC);
-    bool inc_hov = (!cost_ro && app->hover_hit.kind == FARI_HIT_SETTINGS_COST_INC);
-
-    uint32_t dec_fill = dec_hov ? brighten_hover(p->btn_fill, app->theme.dark_theme) : p->btn_fill;
-    uint32_t inc_fill = inc_hov ? brighten_hover(p->btn_fill, app->theme.dark_theme) : p->btn_fill;
-    push_fill(d, V.cost_dec, srad, dec_fill, 0U);
-    push_border(d, V.cost_dec, srad, 1.0f, p->btn_border, 0U);
-    push_text_font(app, d, V.cost_dec, "-", app->skin->type.chip_name, (cost_ro || at_zero) ? p->text3 : p->btn_text,
-                   0U, 1, true);
-
     char cbuf[24];
     snprintf(cbuf, sizeof cbuf, "$%.2f", app->catalog.settings.routing_max_cost_usd.value);
-    push_fill(d, V.cost_val, srad, p->field_fill, 0U);
-    push_border(d, V.cost_val, srad, 1.0f, p->field_border, 0U);
-    push_text_font(app, d, V.cost_val, cbuf, app->skin->type.chip_name, cost_ro ? p->text3 : p->text, 0U, 1, true);
-
-    push_fill(d, V.cost_inc, srad, inc_fill, 0U);
-    push_border(d, V.cost_inc, srad, 1.0f, p->btn_border, 0U);
-    push_text_font(app, d, V.cost_inc, "+", app->skin->type.chip_name, cost_ro ? p->text3 : p->btn_text, 0U, 1, true);
-
-    (void)draw_settings_origin(
-        app, d, V.cost_row.x + V.cost_row.w - (sheet ? 12.0f * s : 4.0f * s), ccy,
-        app->catalog.settings.routing_max_cost_usd.origin,
-        fari_setting_double_can_reset(&app->catalog.settings.routing_max_cost_usd), V.cost_reset,
-        FARI_SETKEY_ROUTING_MAX_COST, 0U);
+    draw_settings_stepper_row(
+        app, d, V.cost_row, V.cost_dec, V.cost_val, V.cost_inc, V.cost_reset,
+        m.lowercase ? "max cost per reading" : "Max cost per reading", cbuf,
+        fari_setting_origin_readonly(app->catalog.settings.routing_max_cost_usd.origin),
+        app->catalog.settings.routing_max_cost_usd.value <= 0.001, false, sheet, FARI_HIT_SETTINGS_COST_DEC,
+        FARI_HIT_SETTINGS_COST_INC, app->catalog.settings.routing_max_cost_usd.origin,
+        fari_setting_double_can_reset(&app->catalog.settings.routing_max_cost_usd), FARI_SETKEY_ROUTING_MAX_COST, 0U);
 
     if (app->settings_err_msg[0] != '\0' && strncmp(app->settings_err_key, "routing.", 8U) == 0) {
         fari_rect eb = {body.x, V.cost_row.y + V.cost_row.h + 2.0f * s, body.w, 16.0f * s};
