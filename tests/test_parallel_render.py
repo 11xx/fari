@@ -752,6 +752,7 @@ def test_telemetry_records_max_in_flight_peak_and_rate_limit_shrinks(monkeypatch
         fail_attempts={(2, 1): RateLimitError("HTTP 429 rate limited", retry_after=0.01)},
         duration_seconds=1.5,
     )
+    original_resolve = adapters.resolve
     monkeypatch.setattr(adapters, "resolve", lambda *a, **k: ad)
 
     cfg = api.default_config()
@@ -771,7 +772,7 @@ def test_telemetry_records_max_in_flight_peak_and_rate_limit_shrinks(monkeypatch
     cfg_local["speech"]["route"] = "fixture:silence"
     cfg_local["speech"]["play"] = False
     cfg_local["speech"]["max_in_flight"] = 4
-    monkeypatch.undo()
+    monkeypatch.setattr(adapters, "resolve", original_resolve)
     pipeline.speak("Local telemetry check.", cfg_local)
     run_events2 = [e for e in telemetry.read_events() if e.get("event") is None]
     last2 = run_events2[-1]

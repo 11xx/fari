@@ -331,12 +331,13 @@ def test_atomic_write_and_concurrent_writers_serialize(tmp_path, monkeypatch):
     def boom(src, dst):
         raise OSError("disk full")
 
+    real_replace = config.os.replace
     monkeypatch.setattr(config.os, "replace", boom)
     with pytest.raises(OSError, match="disk full"):
         config.set_setting("speech.speed", "2.0", path=settings_file, environ={})
     assert settings_file.read_bytes() == original
     assert list(tmp_path.glob("*.tmp")) == []
-    monkeypatch.undo()
+    monkeypatch.setattr(config.os, "replace", real_replace)
 
     # Concurrent writers updating distinct keys serialize via flock and lose no keys.
     updates = [

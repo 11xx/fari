@@ -6,13 +6,21 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def isolate_data_home(tmp_path, monkeypatch):
-    """Keep tests isolated from the user's real data, config, and authinfo."""
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
-    monkeypatch.setenv("AUTHINFO", str(tmp_path / "authinfo-missing"))
+def isolate_data_home(tmp_path):
+    """Keep tests isolated from the user's real data, config, and authinfo.
+
+    The isolation uses its own MonkeyPatch rather than the test's ``monkeypatch``
+    fixture, so a test that calls ``monkeypatch.undo()`` to drop its own patches
+    cannot also drop the isolation and write into the user's real directories.
+    """
+    patch = pytest.MonkeyPatch()
+    patch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    patch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    patch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    patch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+    patch.setenv("AUTHINFO", str(tmp_path / "authinfo-missing"))
+    yield
+    patch.undo()
 
 
 @pytest.fixture
