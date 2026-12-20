@@ -300,8 +300,14 @@ def render_key(
     cues: Sequence[PointCue | Mapping[str, Any]],
     text: str,
     lexicon: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+    variant: int = 0,
+    seed: int | None = None,
 ) -> str:
     """Compute a repeatable versioned content hash for one rendered segment."""
+    if isinstance(variant, bool) or not isinstance(variant, int) or variant < 0:
+        raise ValueError(f"variant must be a non-negative int, got {variant!r}")
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+        raise ValueError(f"seed must be an int or None, got {seed!r}")
     canonical_cues = [c.to_dict() for c in normalize_cues(cues)]
     norm_text = normalize_text(text)
     payload: dict[str, Any] = {
@@ -320,8 +326,106 @@ def render_key(
     lex_hash = matching_lexicon_digest(norm_text, lexicon)
     if lex_hash is not None:
         payload["lexicon"] = lex_hash
+    if variant > 0:
+        payload["variant"] = int(variant)
+    if seed is not None:
+        payload["seed"] = int(seed)
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _validate_target_seconds(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"target_seconds must be a positive number, got {value!r}")
+    num = float(value)
+    if not (num > 0.0 and num != float("inf")):
+        raise ValueError(f"target_seconds must be a positive finite number, got {value!r}")
+    return num
+
+
+@dataclass(frozen=True)
+class LineVariation:
+    """One recorded alternate synthesis variation for a script segment."""
+
+    variant: int
+    render_key: str
+    audio_seconds: float | None = None
+    seed: int | None = None
+    created_at: str = ""
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        if isinstance(self.variant, bool) or not isinstance(self.variant, int) or self.variant < 0:
+            raise ValueError(f"variation variant must be a non-negative int, got {self.variant!r}")
+        rk = str(self.render_key).strip()
+        if not rk:
+            raise ValueError("variation render_key cannot be empty")
+        object.__setattr__(self, "render_key", rk)
+        if self.audio_seconds is not None:
+            if isinstance(self.audio_seconds, bool) or not isinstance(self.audio_seconds, (int, float)):
+                raise ValueError(f"variation audio_seconds must be a number, got {self.audio_seconds!r}")
+            secs = float(self.audio_seconds)
+            if not (secs >= 0.0 and secs != float("inf")):
+                raise ValueError(f"variation audio_seconds must be finite and >= 0, got {self.audio_seconds!r}")
+            object.__setattr__(self, "audio_seconds", secs)
+        if self.seed is not None and (isinstance(self.seed, bool) or not isinstance(self.seed, int)):
+            raise ValueError(f"variation seed must be an int or None, got {self.seed!r}")
+        if self.created_at:
+            object.__setattr__(self, "created_at", str(self.created_at).strip())
+        if self.notes:
+            object.__setattr__(self, "notes", str(self.notes).strip())
+
+    def to_dict(self) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            "variant": int(self.variant),
+            "render_key": self.render_key,
+        }
+        if self.audio_seconds is not None:
+            record["audio_seconds"] = self.audio_seconds
+        if self.seed is not None:
+            record["seed"] = int(self.seed)
+        if self.created_at:
+            record["created_at"] = self.created_at
+        if self.notes:
+            record["notes"] = self.notes
+        return record
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LineVariation:
+        raw_variant = data.get("variant")
+        if isinstance(raw_variant, bool) or raw_variant is None:
+            raise ValueError(f"invalid variation variant: {raw_variant!r}")
+        raw_seed = data.get("seed")
+        if raw_seed is not None and (isinstance(raw_seed, bool) or not isinstance(raw_seed, int)):
+            raise ValueError(f"invalid variation seed: {raw_seed!r}")
+        return cls(
+            variant=int(raw_variant),
+            render_key=str(data.get("render_key", "")),
+            audio_seconds=data.get("audio_seconds"),
+            seed=raw_seed,
+            created_at=str(data.get("created_at", "") or ""),
+            notes=str(data.get("notes", "") or ""),
+        )
+
+
+def normalize_variations(
+    variations: Sequence[LineVariation | Mapping[str, Any]] | None,
+) -> tuple[LineVariation, ...]:
+    """Coerce and canonically order line variations by variant number."""
+    if not variations:
+        return ()
+    by_variant: dict[int, LineVariation] = {}
+    for item in variations:
+        if isinstance(item, LineVariation):
+            entry = item
+        elif isinstance(item, Mapping):
+            entry = LineVariation.from_dict(item)
+        else:
+            raise TypeError(f"variations must be LineVariation or mapping objects, not {item!r}")
+        by_variant[entry.variant] = entry
+    return tuple(by_variant[k] for k in sorted(by_variant))
 
 
 @dataclass(frozen=True)
@@ -349,6 +453,9 @@ class Segment:
     line_id: str = ""
     alias: str = ""
     group_title: str = ""
+    target_seconds: float | None = None
+    variant: int = 0
+    variations: tuple[LineVariation, ...] = ()
 
     def __post_init__(self) -> None:
         if self.cues:
@@ -363,6 +470,12 @@ class Segment:
             object.__setattr__(self, "alias", normalize_alias(self.alias))
         if self.group_title:
             object.__setattr__(self, "group_title", " ".join(str(self.group_title).split()).strip())
+        if self.target_seconds is not None:
+            object.__setattr__(self, "target_seconds", _validate_target_seconds(self.target_seconds))
+        if isinstance(self.variant, bool) or not isinstance(self.variant, int) or self.variant < 0:
+            raise ValueError(f"segment variant must be a non-negative int, got {self.variant!r}")
+        if self.variations:
+            object.__setattr__(self, "variations", normalize_variations(self.variations))
 
     def to_dict(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -382,6 +495,12 @@ class Segment:
             record["alias"] = self.alias
         if self.group_title:
             record["group_title"] = self.group_title
+        if self.target_seconds is not None:
+            record["target_seconds"] = self.target_seconds
+        if self.variant > 0:
+            record["variant"] = int(self.variant)
+        if self.variations:
+            record["variations"] = [v.to_dict() for v in normalize_variations(self.variations)]
         if self.route:
             record["route"] = self.route
         if self.source_span is not None:
@@ -405,6 +524,15 @@ class Segment:
             group_val = int(raw_group)
             if group_val < 0:
                 raise ValueError(f"segment group must be non-negative: {group_val}")
+        raw_variant = data.get("variant")
+        if raw_variant is None:
+            variant_val = 0
+        elif isinstance(raw_variant, bool):
+            raise ValueError(f"invalid segment variant: {raw_variant!r}")
+        else:
+            variant_val = int(raw_variant)
+            if variant_val < 0:
+                raise ValueError(f"segment variant must be non-negative: {variant_val}")
         return cls(
             id=str(data["id"]),
             render_key=str(data["render_key"]),
@@ -420,6 +548,9 @@ class Segment:
             line_id=str(data.get("line_id", "") or ""),
             alias=str(data.get("alias", "") or ""),
             group_title=str(data.get("group_title", "") or ""),
+            target_seconds=data.get("target_seconds"),
+            variant=variant_val,
+            variations=normalize_variations(data.get("variations", ())),
         )
 
 

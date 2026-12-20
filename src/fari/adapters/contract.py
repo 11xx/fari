@@ -75,6 +75,7 @@ class SynthesisRequest:
     next_text: str = ""
     speaker_voices: tuple[tuple[str, str], ...] = ()
     lexicon: tuple[tuple[str, str], ...] = ()
+    seed: int | None = None
 
     @property
     def text(self) -> str:

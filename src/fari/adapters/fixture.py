@@ -60,12 +60,12 @@ class FixtureAdapter:
     def ping(self) -> bool:
         return False
 
-    def _synthesize_pcm(self, text: str) -> bytes:
+    def _synthesize_pcm(self, text: str, *, seed: int | None = None) -> bytes:
         duration = max(0.05, len(text.strip()) / self._chars_per_second / max(0.25, self._speed))
         samples = max(1, int(round(duration * self.sample_rate)))
         if self.route == "fixture:silence":
             return b"\x00" * (samples * SAMPLE_WIDTH)
-        freq = 440.0
+        freq = 440.0 if seed is None else 440.0 + ((int(seed) % 12) * 20.0)
         amp = 4000
         return b"".join(
             struct.pack("<h", int(amp * math.sin(2.0 * math.pi * freq * i / self.sample_rate)))
@@ -78,7 +78,7 @@ class FixtureAdapter:
         request: SynthesisRequest,
         cancel: CancelToken | None = None,
     ) -> Iterator[Iterator[bytes]]:
-        pcm = self._synthesize_pcm(request.text)
+        pcm = self._synthesize_pcm(request.text, seed=request.seed)
         chunk_bytes = self.sample_rate * SAMPLE_WIDTH // 10  # 100 ms frames
 
         def _iter() -> Iterator[bytes]:

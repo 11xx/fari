@@ -5,8 +5,12 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import mimetypes
+import os
+import tempfile
 import threading
-from collections.abc import Callable, Iterable, Iterator, Mapping
+import uuid
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -36,6 +40,35 @@ DIALOGUE_MAX_SPEAKERS = 10
 DIALOGUE_CONTEXT_MAX_CHARS = 100
 SFX_MIN_SECONDS = 0.5
 SFX_MAX_SECONDS = 30.0
+
+
+def _build_multipart_form_data(
+    fields: Sequence[tuple[str, str]],
+    files: Sequence[tuple[str, str, str, bytes]] = (),
+) -> tuple[bytes, str]:
+    """Encode multipart/form-data fields and file uploads using stdlib only."""
+    boundary = f"fari-{uuid.uuid4().hex}"
+    parts: list[bytes] = []
+    for name, value in fields:
+        safe_name = str(name).replace("\r", "").replace("\n", "").replace('"', '\\"')
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{safe_name}"\r\n\r\n'
+            f"{value}\r\n".encode("utf-8")
+        )
+    for field_name, filename, content_type, data in files:
+        safe_field = str(field_name).replace("\r", "").replace("\n", "").replace('"', '\\"')
+        safe_file = str(filename).replace("\r", "").replace("\n", "").replace('"', '\\"')
+        safe_type = str(content_type or "application/octet-stream").replace("\r", "").replace("\n", "")
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{safe_field}"; filename="{safe_file}"\r\n'
+            f"Content-Type: {safe_type}\r\n\r\n".encode("utf-8")
+            + data
+            + b"\r\n"
+        )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
 def _collapse_ws(text: str) -> str:
@@ -399,6 +432,8 @@ class ElevenLabsAdapter:
                 "inputs": inputs,
                 "model_id": self.spec.model,
             }
+            if request.seed is not None:
+                payload["seed"] = int(request.seed)
             if request.previous_text.strip():
                 payload["previous_text"] = _trim_tail(
                     request.previous_text, DIALOGUE_CONTEXT_MAX_CHARS
@@ -419,6 +454,8 @@ class ElevenLabsAdapter:
             "text": rendered_text,
             "model_id": self.spec.model,
         }
+        if request.seed is not None:
+            payload["seed"] = int(request.seed)
         if self.voice_settings:
             payload["voice_settings"] = dict(self.voice_settings)
         if request.previous_text.strip():
@@ -655,6 +692,263 @@ class ElevenLabsAdapter:
                 yield stream
         finally:
             self.with_timestamps = prev
+
+    def _dubbing_query(self) -> str:
+        if self.credential.declared_tier == "zdr_enterprise" and self.zdr:
+            return "?" + urlencode({"enable_logging": "false"})
+        return ""
+
+    def create_dubbing(
+        self,
+        *,
+        file_path: Path | None = None,
+        source_url: str | None = None,
+        target_lang: str,
+        source_lang: str | None = None,
+        num_speakers: int = 0,
+        watermark: bool = False,
+        start_time: int | None = None,
+        end_time: int | None = None,
+        highest_resolution: bool = False,
+        drop_background_audio: bool = False,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        """Submit a dubbing job via ``POST /v1/dubbing``."""
+        has_file = file_path is not None
+        has_url = bool(source_url and str(source_url).strip())
+        if has_file == has_url:
+            raise ValueError("create_dubbing requires exactly one of file_path or source_url")
+        cleaned_target = str(target_lang or "").strip()
+        if not cleaned_target:
+            raise ValueError("target_lang cannot be empty")
+        if isinstance(num_speakers, bool) or not isinstance(num_speakers, int) or num_speakers < 0:
+            raise ValueError(f"num_speakers must be a non-negative int, got {num_speakers!r}")
+        if start_time is not None and (isinstance(start_time, bool) or not isinstance(start_time, int) or start_time < 0):
+            raise ValueError(f"start_time must be a non-negative int, got {start_time!r}")
+        if end_time is not None and (isinstance(end_time, bool) or not isinstance(end_time, int) or end_time <= 0):
+            raise ValueError(f"end_time must be a positive int, got {end_time!r}")
+        if start_time is not None and end_time is not None and end_time <= start_time:
+            raise ValueError(f"end_time ({end_time}) must be greater than start_time ({start_time})")
+
+        fields: list[tuple[str, str]] = [
+            ("target_lang", cleaned_target),
+            ("num_speakers", str(num_speakers)),
+            ("watermark", "true" if watermark else "false"),
+            ("highest_resolution", "true" if highest_resolution else "false"),
+            ("drop_background_audio", "true" if drop_background_audio else "false"),
+        ]
+        if source_lang and str(source_lang).strip():
+            fields.append(("source_lang", str(source_lang).strip()))
+        if has_url:
+            fields.append(("source_url", str(source_url).strip()))
+        if start_time is not None:
+            fields.append(("start_time", str(start_time)))
+        if end_time is not None:
+            fields.append(("end_time", str(end_time)))
+        if name and str(name).strip():
+            fields.append(("name", str(name).strip()))
+
+        files: list[tuple[str, str, str, bytes]] = []
+        if file_path is not None:
+            src = Path(file_path)
+            if not src.is_file():
+                raise FileNotFoundError(f"dubbing source file not found: {src}")
+            content_type = mimetypes.guess_type(src.name)[0] or "application/octet-stream"
+            files.append(("file", src.name, content_type, src.read_bytes()))
+
+        body, content_type_hdr = _build_multipart_form_data(fields, files)
+        headers = {
+            "xi-api-key": self.credential.secret,
+            "Content-Type": content_type_hdr,
+            "Accept": "application/json",
+        }
+        path = f"/dubbing{self._dubbing_query()}"
+        try:
+            with self._client.request_stream(
+                "POST",
+                path,
+                headers=headers,
+                body=body,
+                max_retries=DEFAULT_MAX_RETRIES,
+            ) as (_, resp):
+                parsed = json.loads(resp.read().decode("utf-8"))
+        except MissingPermissionError as err:
+            if not err.route:
+                err.route = self.route
+            self._record_and_emit_missing_permission(err)
+            raise
+        except (HttpRequestError, RateLimitError, QuotaExhaustedError) as err:
+            if not err.route:
+                err.route = self.route
+            raise
+        if not isinstance(parsed, dict) or not str(parsed.get("dubbing_id") or "").strip():
+            raise HttpRequestError(
+                502,
+                "ElevenLabs /v1/dubbing response missing dubbing_id",
+                retriable=False,
+                route=self.route,
+            )
+        return parsed
+
+    def dubbing_status(self, dubbing_id: str) -> dict[str, Any]:
+        """Inspect a dubbing job via ``GET /v1/dubbing/{dubbing_id}``."""
+        did = str(dubbing_id or "").strip()
+        if not did:
+            raise ValueError("dubbing_id cannot be empty")
+        headers = {
+            "xi-api-key": self.credential.secret,
+            "Accept": "application/json",
+        }
+        path = f"/dubbing/{quote(did, safe='')}"
+        try:
+            with self._client.request_stream(
+                "GET",
+                path,
+                headers=headers,
+                max_retries=DEFAULT_MAX_RETRIES,
+            ) as (_, resp):
+                parsed = json.loads(resp.read().decode("utf-8"))
+        except MissingPermissionError as err:
+            if not err.route:
+                err.route = self.route
+            self._record_and_emit_missing_permission(err)
+            raise
+        except (HttpRequestError, RateLimitError, QuotaExhaustedError) as err:
+            if not err.route:
+                err.route = self.route
+            raise
+        if not isinstance(parsed, dict):
+            raise HttpRequestError(
+                502,
+                "ElevenLabs dubbing status response must be a JSON object",
+                retriable=False,
+                route=self.route,
+            )
+        return parsed
+
+    def download_dubbed_audio(
+        self, dubbing_id: str, language_code: str, out_path: Path
+    ) -> Path:
+        """Download dubbed audio via ``GET /v1/dubbing/{id}/audio/{lang}`` atomically."""
+        did = str(dubbing_id or "").strip()
+        lang = str(language_code or "").strip()
+        if not did:
+            raise ValueError("dubbing_id cannot be empty")
+        if not lang:
+            raise ValueError("language_code cannot be empty")
+        headers = {
+            "xi-api-key": self.credential.secret,
+            "Accept": "application/octet-stream",
+        }
+        path = f"/dubbing/{quote(did, safe='')}/audio/{quote(lang, safe='')}"
+        try:
+            with self._client.request_stream(
+                "GET",
+                path,
+                headers=headers,
+                max_retries=DEFAULT_MAX_RETRIES,
+            ) as (_, resp):
+                data = resp.read()
+        except MissingPermissionError as err:
+            if not err.route:
+                err.route = self.route
+            self._record_and_emit_missing_permission(err)
+            raise
+        except (HttpRequestError, RateLimitError, QuotaExhaustedError) as err:
+            if not err.route:
+                err.route = self.route
+            raise
+
+        target = Path(out_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=target.parent,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                handle.write(data)
+                handle.flush()
+            os.replace(tmp_path, target)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+        return target
+
+    def download_dubbed_transcript(
+        self, dubbing_id: str, language_code: str, fmt: str = "srt"
+    ) -> str:
+        """Download a dubbed transcript via ``GET /v1/dubbing/{id}/transcript/{lang}``."""
+        did = str(dubbing_id or "").strip()
+        lang = str(language_code or "").strip()
+        fmt_norm = str(fmt or "").strip().lower()
+        if not did:
+            raise ValueError("dubbing_id cannot be empty")
+        if not lang:
+            raise ValueError("language_code cannot be empty")
+        if fmt_norm not in {"srt", "webvtt"}:
+            raise ValueError(f"unsupported transcript format {fmt!r}; expected 'srt' or 'webvtt'")
+        headers = {
+            "xi-api-key": self.credential.secret,
+            "Accept": "text/plain",
+        }
+        query = urlencode({"format_type": fmt_norm})
+        path = f"/dubbing/{quote(did, safe='')}/transcript/{quote(lang, safe='')}?{query}"
+        try:
+            with self._client.request_stream(
+                "GET",
+                path,
+                headers=headers,
+                max_retries=DEFAULT_MAX_RETRIES,
+            ) as (_, resp):
+                raw = resp.read()
+        except MissingPermissionError as err:
+            if not err.route:
+                err.route = self.route
+            self._record_and_emit_missing_permission(err)
+            raise
+        except (HttpRequestError, RateLimitError, QuotaExhaustedError) as err:
+            if not err.route:
+                err.route = self.route
+            raise
+        return raw.decode("utf-8", errors="replace")
+
+    def delete_dubbing(self, dubbing_id: str) -> dict[str, Any]:
+        """Delete a dubbing job via ``DELETE /v1/dubbing/{dubbing_id}``."""
+        did = str(dubbing_id or "").strip()
+        if not did:
+            raise ValueError("dubbing_id cannot be empty")
+        headers = {
+            "xi-api-key": self.credential.secret,
+            "Accept": "application/json",
+        }
+        path = f"/dubbing/{quote(did, safe='')}"
+        try:
+            with self._client.request_stream(
+                "DELETE",
+                path,
+                headers=headers,
+                max_retries=DEFAULT_MAX_RETRIES,
+            ) as (_, resp):
+                raw = resp.read()
+        except MissingPermissionError as err:
+            if not err.route:
+                err.route = self.route
+            self._record_and_emit_missing_permission(err)
+            raise
+        except (HttpRequestError, RateLimitError, QuotaExhaustedError) as err:
+            if not err.route:
+                err.route = self.route
+            raise
+        if not raw or not raw.strip():
+            return {"status": "deleted", "dubbing_id": did}
+        parsed = json.loads(raw.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else {"status": "deleted", "dubbing_id": did}
 
 
 def fetch_subscription(

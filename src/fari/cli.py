@@ -35,6 +35,8 @@ from . import (
     config,
     contract,
     credentials,
+    dubbing as dubbing_mod,
+    duration as duration_mod,
     errors,
     estimate as estimate_mod,
     export as export_mod,
@@ -59,6 +61,7 @@ from . import (
     telemetry,
     timing as timing_mod,
     usage,
+    variations as variations_mod,
 )
 from .adapters import elevenlabs as elevenlabs_adapter
 from .adapters import http_transport
@@ -880,6 +883,130 @@ def handoff_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]])
     return 0
 
 
+def fit_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Fit a retained take or selected lines to target durations via post-processing."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    take = library.find_take_for_ref(resolved.path, args.ref)
+    default_bitrate = int(
+        configured.get("library", config.DEFAULTS["library"]).get(
+            "opus_bitrate", config.DEFAULTS["library"]["opus_bitrate"]
+        )
+    )
+    payload = duration_mod.fit_take(
+        take,
+        target_seconds=args.target,
+        targets_file=args.targets,
+        from_script=bool(args.from_script),
+        out=args.out,
+        fmt=args.fit_format,
+        split=args.split,
+        engine=str(args.engine),
+        min_ratio=float(args.min_ratio),
+        max_ratio=float(args.max_ratio),
+        tolerance_ms=float(args.tolerance_ms),
+        misfit=str(args.misfit),
+        strict=bool(args.strict),
+        force=bool(args.force),
+        default_opus_bitrate=default_bitrate,
+    )
+    if args.json:
+        cli_output.emit_success(payload)
+        return 0
+    print(payload["path"])
+    for misfit in payload["misfits"]:
+        label = misfit["line_id"] or misfit["alias"] or misfit["segment_id"] or "take"
+        print(
+            f"fari: misfit {label}: {misfit['original_seconds']:.3f}s -> "
+            f"{misfit['target_seconds']:.3f}s (required={misfit['required_ratio']:.3f}, "
+            f"applied={misfit['applied_ratio']:.3f}, {misfit['reason']})",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def dub_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Manage ElevenLabs dubbing jobs."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    action = args.dub_action
+    if action == "create":
+        payload = dubbing_mod.submit_dub(
+            configured,
+            resolved.path,
+            file_path=args.file,
+            source_url=args.url,
+            target_lang=str(args.target_lang),
+            source_lang=args.source_lang,
+            num_speakers=int(args.speakers),
+            watermark=bool(args.watermark),
+            start_time=args.start_time,
+            end_time=args.end_time,
+            highest_resolution=bool(args.highest_resolution),
+            drop_background_audio=bool(args.drop_background),
+            name=args.name,
+            wait=bool(args.wait),
+            poll_interval=float(args.poll_interval),
+            timeout=float(args.timeout),
+            out=args.out,
+            transcript=args.transcript,
+            force=bool(args.force),
+            route=args.route,
+            zdr=args.zdr,
+            allow_training=True if args.allow_training else None,
+        )
+        if args.json:
+            cli_output.emit_success(payload)
+            return 0
+        print(payload["dubbing_id"])
+        if payload.get("artifacts", {}).get("audio_path"):
+            print(payload["artifacts"]["audio_path"])
+        return 0
+    if action == "status":
+        payload = dubbing_mod.check_dub_status(
+            configured,
+            resolved.path,
+            str(args.dubbing_id),
+            route=args.route,
+        )
+        if args.json:
+            cli_output.emit_success(payload)
+            return 0
+        print(f"{payload['dubbing_id']}  {payload.get('status', 'unknown')}")
+        return 0
+    if action == "download":
+        payload = dubbing_mod.fetch_dub(
+            configured,
+            resolved.path,
+            str(args.dubbing_id),
+            lang=str(args.lang),
+            out=args.out,
+            transcript=args.transcript,
+            force=bool(args.force),
+            route=args.route,
+        )
+        if args.json:
+            cli_output.emit_success(payload)
+            return 0
+        artifacts = payload.get("artifacts", {})
+        if artifacts.get("audio_path"):
+            print(artifacts["audio_path"])
+        if artifacts.get("transcript_path"):
+            print(artifacts["transcript_path"])
+        return 0
+    if action == "delete":
+        payload = dubbing_mod.delete_dub(
+            configured,
+            resolved.path,
+            str(args.dubbing_id),
+            route=args.route,
+        )
+        if args.json:
+            cli_output.emit_success(payload)
+            return 0
+        print(f"deleted {payload['dubbing_id']}")
+        return 0
+    raise ValueError(f"unknown dub action: {action}")
+
+
 def timing_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
     """Compute or inspect word and point-cue timings for a retained take."""
     resolved = library.resolve_root(getattr(args, "root", None))
@@ -1508,6 +1635,76 @@ def script_render_cmd(args: argparse.Namespace, configured: dict[str, dict[str, 
         prefer="newest_script",
     )
     return _run_script_render(reading, script_id, args, configured)
+
+
+def script_vary_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Generate multiple alternate takes for one script line and record them."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    reading, matched_take = library.find_reading_for_ref(resolved.path, args.ref)
+    script_id = library.resolve_reading_script(
+        reading,
+        take=matched_take,
+        script_ref=getattr(args, "script", None),
+        prefer="newest_script",
+    )
+    payload = variations_mod.vary_line(
+        reading,
+        script_id,
+        configured,
+        line_ref=str(args.line),
+        count=int(args.count),
+        out_dir=getattr(args, "out_dir", None),
+        play=bool(getattr(args, "play", False)),
+    )
+    if args.json:
+        cli_output.emit_success(payload)
+        return 0
+    print(payload["script_id"])
+    for item in payload["variations"]:
+        extra = f"  {item['path']}" if item.get("path") else ""
+        print(
+            f"  variant={item['variant']}  {item['audio_seconds']:.3f}s  "
+            f"{item['render_key']}{extra}"
+        )
+    return 0
+
+
+def script_pick_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Select the active variation for one script line and optionally re-render."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    reading, matched_take = library.find_reading_for_ref(resolved.path, args.ref)
+    script_id = library.resolve_reading_script(
+        reading,
+        take=matched_take,
+        script_ref=getattr(args, "script", None),
+        prefer="newest_script",
+    )
+    payload = variations_mod.pick_variation(
+        reading,
+        script_id,
+        line_ref=str(args.line),
+        variant=int(args.variant),
+    )
+    if getattr(args, "render", False):
+        result = pipeline.render_script(
+            reading,
+            payload["script_id"],
+            configured,
+            keep=getattr(args, "keep", None),
+            no_pack=getattr(args, "no_pack", None),
+        )
+        for message in result.notices:
+            print(f"fari: {message}", file=sys.stderr)
+        payload["take_id"] = result.take_id
+        payload["take_path"] = str(result.run_path) if result.run_path is not None else None
+        payload["cached_segments"] = len(result.cached_segment_ids)
+    if args.json:
+        cli_output.emit_success(payload)
+        return 0
+    print(payload["script_id"])
+    if payload.get("take_id"):
+        print(payload["take_id"])
+    return 0
 
 
 def _has_wayland_display() -> bool:
@@ -3459,6 +3656,179 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     )
     export_parser.set_defaults(handler=export_cmd, **_speech_defaults())
 
+    fit_parser = subcommands.add_parser(
+        "fit",
+        help="fit take or line durations using post-processing audio time-stretching",
+        description=(
+            "Fit a retained take or individual script lines to target durations via "
+            "pitch-preserving ffmpeg rubberband (when available) or chained atempo. "
+            "Synthesis model speed parameters are never changed."
+        ),
+        formatter_class=Help,
+    )
+    fit_parser.add_argument(
+        "ref",
+        nargs="?",
+        default="latest",
+        metavar="REF",
+        help="latest, a reading or take TypeID, a unique prefix of its random part, or a path [latest]",
+    )
+    fit_mode = fit_parser.add_mutually_exclusive_group(required=True)
+    fit_mode.add_argument(
+        "--target",
+        type=float,
+        default=None,
+        metavar="SEC",
+        help="fit the entire take to SEC seconds",
+    )
+    fit_mode.add_argument(
+        "--targets",
+        default=None,
+        metavar="FILE",
+        help="JSON file mapping line_id, alias, or segment_id to target seconds",
+    )
+    fit_mode.add_argument(
+        "--from-script",
+        action="store_true",
+        default=False,
+        help="read per-line target_seconds from script.json",
+    )
+    fit_parser.add_argument(
+        "--out",
+        default=None,
+        metavar="PATH",
+        help="output file path or directory",
+    )
+    fit_parser.add_argument(
+        "--format",
+        dest="fit_format",
+        choices=duration_mod.VALID_FORMATS,
+        default=None,
+        help="output audio format (inferred from --out extension, else wav)",
+    )
+    fit_parser.add_argument(
+        "--split",
+        choices=("lines",),
+        default=None,
+        help="write one fitted clip per line alongside the assembled output",
+    )
+    fit_parser.add_argument(
+        "--engine",
+        choices=duration_mod.VALID_ENGINES,
+        default="auto",
+        help="time-stretch engine [auto]",
+    )
+    fit_parser.add_argument(
+        "--min-ratio",
+        type=float,
+        default=duration_mod.DEFAULT_MIN_RATIO,
+        metavar="R",
+        help=f"minimum allowed tempo ratio (slowdown bound) [{duration_mod.DEFAULT_MIN_RATIO}]",
+    )
+    fit_parser.add_argument(
+        "--max-ratio",
+        type=float,
+        default=duration_mod.DEFAULT_MAX_RATIO,
+        metavar="R",
+        help=f"maximum allowed tempo ratio (speedup bound) [{duration_mod.DEFAULT_MAX_RATIO}]",
+    )
+    fit_parser.add_argument(
+        "--tolerance-ms",
+        type=float,
+        default=duration_mod.DEFAULT_TOLERANCE_MS,
+        metavar="MS",
+        help=f"skip stretching when within MS of target [{duration_mod.DEFAULT_TOLERANCE_MS:g}]",
+    )
+    fit_parser.add_argument(
+        "--misfit",
+        choices=duration_mod.VALID_MISFIT_MODES,
+        default="clamp",
+        help="action when required ratio exceeds bounds [clamp]",
+    )
+    fit_parser.add_argument(
+        "--strict",
+        action="store_true",
+        default=False,
+        help="fail with invalid_request if any span falls outside ratio bounds",
+    )
+    fit_parser.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="overwrite an existing output file or clips directory",
+    )
+    fit_parser.add_argument("--root", dest="root", default=argparse.SUPPRESS, metavar="DIR", help="project root directory")
+    fit_parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="emit fari.fit/1 result in a fari.result/1 envelope",
+    )
+    fit_parser.set_defaults(handler=fit_cmd, **_speech_defaults())
+
+    dub_parser = subcommands.add_parser(
+        "dub",
+        help="submit, inspect, download, and delete provider dubbing jobs",
+        description="Expose ElevenLabs /v1/dubbing jobs with policy checks and local job records.",
+        formatter_class=Help,
+    )
+    dub_sub = dub_parser.add_subparsers(dest="dub_action", required=True)
+
+    d_create = dub_sub.add_parser(
+        "create",
+        help="submit a new dubbing job from a media file or URL",
+        formatter_class=Help,
+    )
+    d_create.add_argument("file", nargs="?", default=None, metavar="FILE", help="local media file to dub")
+    d_create.add_argument("--url", default=None, metavar="URL", help="source media URL to dub")
+    d_create.add_argument("--target-lang", required=True, metavar="CODE", help="target language code")
+    d_create.add_argument("--source-lang", default=None, metavar="CODE", help="source language code")
+    d_create.add_argument("--speakers", type=int, default=0, metavar="N", help="speaker count hint (0=auto) [0]")
+    d_create.add_argument("--watermark", action="store_true", default=False, help="request provider watermark")
+    d_create.add_argument("--start-time", type=int, default=None, metavar="SEC", help="clip start time in seconds")
+    d_create.add_argument("--end-time", type=int, default=None, metavar="SEC", help="clip end time in seconds")
+    d_create.add_argument("--highest-resolution", action="store_true", default=False, help="use highest source resolution")
+    d_create.add_argument("--drop-background", action="store_true", default=False, help="drop background audio")
+    d_create.add_argument("--name", default=None, metavar="NAME", help="optional job label")
+    d_create.add_argument("--wait", action="store_true", default=False, help="poll until dubbed or failed")
+    d_create.add_argument("--poll-interval", type=float, default=2.0, metavar="SEC", help="poll interval seconds [2]")
+    d_create.add_argument("--timeout", type=float, default=300.0, metavar="SEC", help="poll timeout seconds [300]")
+    d_create.add_argument("--out", default=None, metavar="PATH", help="download dubbed audio to PATH when --wait finishes")
+    d_create.add_argument("--transcript", choices=dubbing_mod.VALID_TRANSCRIPT_FORMATS, default=None, help="also download transcript (srt or webvtt)")
+    d_create.add_argument("--force", action="store_true", default=False, help="overwrite existing downloaded files")
+    d_create.add_argument("--route", default=None, metavar="ROUTE", help="elevenlabs route id")
+    d_create.add_argument("--zdr", dest="zdr", action="store_true", default=None, help="require zero data retention")
+    d_create.add_argument("--no-zdr", dest="zdr", action="store_false", help="allow retained provider storage")
+    d_create.add_argument("--allow-training", action="store_true", default=False, help="permit training-allowed key tier")
+    d_create.add_argument("--root", dest="root", default=argparse.SUPPRESS, metavar="DIR", help="project root directory")
+    d_create.add_argument("--json", action="store_true", default=False, help="emit fari.dub/1 record in a fari.result/1 envelope")
+    d_create.set_defaults(handler=dub_cmd, **_speech_defaults())
+
+    d_status = dub_sub.add_parser("status", help="check dubbing job status", formatter_class=Help)
+    d_status.add_argument("dubbing_id", metavar="DUBBING_ID", help="provider dubbing job ID")
+    d_status.add_argument("--route", default=None, metavar="ROUTE", help="elevenlabs route id")
+    d_status.add_argument("--root", dest="root", default=argparse.SUPPRESS, metavar="DIR", help="project root directory")
+    d_status.add_argument("--json", action="store_true", default=False, help="emit status in a fari.result/1 envelope")
+    d_status.set_defaults(handler=dub_cmd, **_speech_defaults())
+
+    d_download = dub_sub.add_parser("download", help="download dubbed audio and optional transcript", formatter_class=Help)
+    d_download.add_argument("dubbing_id", metavar="DUBBING_ID", help="provider dubbing job ID")
+    d_download.add_argument("--lang", required=True, metavar="CODE", help="target language code to download")
+    d_download.add_argument("--out", default=None, metavar="PATH", help="output audio file path or directory")
+    d_download.add_argument("--transcript", choices=dubbing_mod.VALID_TRANSCRIPT_FORMATS, default=None, help="also download transcript (srt or webvtt)")
+    d_download.add_argument("--force", action="store_true", default=False, help="overwrite existing downloaded files")
+    d_download.add_argument("--route", default=None, metavar="ROUTE", help="elevenlabs route id")
+    d_download.add_argument("--root", dest="root", default=argparse.SUPPRESS, metavar="DIR", help="project root directory")
+    d_download.add_argument("--json", action="store_true", default=False, help="emit download result in a fari.result/1 envelope")
+    d_download.set_defaults(handler=dub_cmd, **_speech_defaults())
+
+    d_delete = dub_sub.add_parser("delete", help="delete a dubbing job at the provider", formatter_class=Help)
+    d_delete.add_argument("dubbing_id", metavar="DUBBING_ID", help="provider dubbing job ID")
+    d_delete.add_argument("--route", default=None, metavar="ROUTE", help="elevenlabs route id")
+    d_delete.add_argument("--root", dest="root", default=argparse.SUPPRESS, metavar="DIR", help="project root directory")
+    d_delete.add_argument("--json", action="store_true", default=False, help="emit deletion result in a fari.result/1 envelope")
+    d_delete.set_defaults(handler=dub_cmd, **_speech_defaults())
+
     timing_parser = subcommands.add_parser(
         "timing",
         help="compute or inspect durable word and point-cue timings for a take",
@@ -4124,6 +4494,105 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     add_speech_options(s_render, settings)
     s_render.set_defaults(handler=script_render_cmd)
 
+    s_vary = script_sub.add_parser(
+        "vary",
+        help="generate alternate cached variations for a single script line",
+        description="Synthesize N alternate variations for one line by line_id, alias, or segment_id.",
+        formatter_class=Help,
+    )
+    s_vary.add_argument(
+        "ref",
+        nargs="?",
+        default="latest",
+        metavar="REF",
+        help="latest, a reading or take TypeID, a unique prefix of its random part, or a path [latest]",
+    )
+    s_vary.add_argument(
+        "--script",
+        default=None,
+        metavar="SCRIPT_ID",
+        help="select a specific script version from the reading [newest]",
+    )
+    s_vary.add_argument(
+        "--line",
+        required=True,
+        metavar="LINE_REF",
+        help="target line_id, alias, or segment_id",
+    )
+    s_vary.add_argument(
+        "--count",
+        type=int,
+        default=2,
+        metavar="N",
+        help="number of new variations to generate [2]",
+    )
+    s_vary.add_argument(
+        "--out-dir",
+        default=None,
+        metavar="DIR",
+        help="optional directory to export preview WAV files for each variation",
+    )
+    s_vary.add_argument(
+        "--play",
+        action="store_true",
+        default=False,
+        help="play each generated variation immediately",
+    )
+    s_vary.add_argument("--root", dest="root", default=argparse.SUPPRESS, metavar="DIR", help="project root directory")
+    s_vary.add_argument("--json", action="store_true", help="emit fari.variations/1 in a fari.result/1 envelope")
+    add_speech_options(s_vary, settings)
+    s_vary.set_defaults(handler=script_vary_cmd)
+
+    s_pick = script_sub.add_parser(
+        "pick",
+        help="record the chosen variation for a single script line",
+        description="Select variant 0 (original) or a recorded variation N for one script line.",
+        formatter_class=Help,
+    )
+    s_pick.add_argument(
+        "ref",
+        nargs="?",
+        default="latest",
+        metavar="REF",
+        help="latest, a reading or take TypeID, a unique prefix of its random part, or a path [latest]",
+    )
+    s_pick.add_argument(
+        "--script",
+        default=None,
+        metavar="SCRIPT_ID",
+        help="select a specific script version from the reading [newest]",
+    )
+    s_pick.add_argument(
+        "--line",
+        required=True,
+        metavar="LINE_REF",
+        help="target line_id, alias, or segment_id",
+    )
+    s_pick.add_argument(
+        "--variant",
+        type=int,
+        required=True,
+        metavar="N",
+        help="variation number to pick (0 for original take)",
+    )
+    s_pick.add_argument(
+        "--render",
+        action="store_true",
+        default=False,
+        help="re-render a new take immediately after recording the pick",
+    )
+    s_pick.add_argument(
+        "--no-pack",
+        dest="no_pack",
+        action="store_true",
+        default=None,
+        help="disable multi-speaker batch packing when --render is used",
+    )
+    s_pick.add_argument("--root", dest="root", default=argparse.SUPPRESS, metavar="DIR", help="project root directory")
+    s_pick.add_argument("--json", action="store_true", help="emit pick result in a fari.result/1 envelope")
+    add_speech_options(s_pick, settings)
+    s_pick.set_defaults(handler=script_pick_cmd)
+
     receipts = subcommands.add_parser(
         "usage",
         help="summarize recorded synthesis and preparation usage receipts",
@@ -4623,6 +5092,8 @@ def main() -> None:
                 "storage",
                 "export",
                 "handoff",
+                "fit",
+                "dub",
                 "timing",
                 "lipsync",
                 "subtitles",
@@ -4632,7 +5103,17 @@ def main() -> None:
             }
             and not (
                 getattr(arguments, "command", None) == "script"
-                and getattr(arguments, "script_action", None) == "show"
+                and (
+                    getattr(arguments, "script_action", None) == "show"
+                    or (
+                        getattr(arguments, "script_action", None) == "vary"
+                        and not bool(getattr(arguments, "play", False))
+                    )
+                    or (
+                        getattr(arguments, "script_action", None) == "pick"
+                        and not bool(getattr(arguments, "render", False))
+                    )
+                )
             )
         ):
             playback_mod.refresh_ui_snapshot(configured)

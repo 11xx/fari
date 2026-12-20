@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -56,6 +57,8 @@ class ParsedSegment:
     line_id: str = ""
     alias: str = ""
     group_title: str = ""
+    target_seconds: float | None = None
+    variant: int = 0
 
     def __post_init__(self) -> None:
         if self.cues:
@@ -70,6 +73,15 @@ class ParsedSegment:
             object.__setattr__(self, "alias", script.normalize_alias(self.alias))
         if self.group_title:
             object.__setattr__(self, "group_title", " ".join(str(self.group_title).split()).strip())
+        if self.target_seconds is not None:
+            if isinstance(self.target_seconds, bool) or not isinstance(self.target_seconds, (int, float)):
+                raise ValueError(f"target_seconds must be a positive number, got {self.target_seconds!r}")
+            tval = float(self.target_seconds)
+            if not (math.isfinite(tval) and tval > 0.0):
+                raise ValueError(f"target_seconds must be a positive finite number, got {self.target_seconds!r}")
+            object.__setattr__(self, "target_seconds", tval)
+        if isinstance(self.variant, bool) or not isinstance(self.variant, int) or self.variant < 0:
+            raise ValueError(f"segment variant must be a non-negative int, got {self.variant!r}")
 
     @property
     def style(self) -> str:
@@ -88,6 +100,8 @@ class ParsedSegment:
             line_id=seg.line_id,
             alias=seg.alias,
             group_title=seg.group_title,
+            target_seconds=seg.target_seconds,
+            variant=seg.variant,
         )
 
 
@@ -139,6 +153,8 @@ def to_segments(
                 line_id=lid,
                 alias=alias,
                 group_title=item.group_title,
+                target_seconds=item.target_seconds,
+                variant=item.variant,
             )
         )
     return out
@@ -200,9 +216,16 @@ def _format_segment_body(text: str, cues: Sequence[script.PointCue]) -> str:
     return "".join(pieces)
 
 
+def _format_target_seconds(value: float) -> str:
+    candidate = f"{value:g}"
+    if float(candidate) == float(value):
+        return f"{candidate}s"
+    return f"{value!r}s"
+
+
 def _segment_fields(
     seg: Any,
-) -> tuple[str, str, str, str, tuple[script.PointCue, ...], int, str, str, str]:
+) -> tuple[str, str, str, str, tuple[script.PointCue, ...], int, str, str, str, float | None, int]:
     speaker = str(getattr(seg, "speaker", "narrator"))
     delivery = str(getattr(seg, "delivery", getattr(seg, "style", "")))
     kind = str(getattr(seg, "kind", script.DEFAULT_KIND))
@@ -212,7 +235,10 @@ def _segment_fields(
     line_id = str(getattr(seg, "line_id", "") or "").strip()
     alias = str(getattr(seg, "alias", "") or "").strip()
     group_title = " ".join(str(getattr(seg, "group_title", "") or "").split()).strip()
-    return speaker, delivery, kind, text, cues, group, line_id, alias, group_title
+    raw_target = getattr(seg, "target_seconds", None)
+    target_seconds = None if raw_target is None else float(raw_target)
+    variant = int(getattr(seg, "variant", 0) or 0)
+    return speaker, delivery, kind, text, cues, group, line_id, alias, group_title, target_seconds, variant
 
 
 def to_text(
@@ -234,7 +260,7 @@ def to_text(
         "  ".join(first_parts),
         '# Comment lines start with "#". A line "[Speaker]" or "[Speaker | delivery]" starts a segment;',
         '# the text below it, up to the next header or "---", is that segment. "---" or "--- Title" starts a new section.',
-        '# Optional "@alias" and "#line_..." tags after "]" preserve stable line aliases and TypeIDs across edits.',
+        '# Optional "@alias", "#line_...", "variant=N", and "target=Xs" tags after "]" preserve metadata across edits.',
         f"# Cues sit inline as {{pause}}, {{laugh}}, ... (known: {known_list}).",
         '# A heading or other non-prose segment adds "kind=<kind>": "[Narrator | kind=heading]".',
         '# Write "{{" and "}}" for literal braces.',
@@ -261,7 +287,7 @@ def to_text(
             group_explicit_titles[grp] = gtitle
 
     for seg in segments:
-        speaker, delivery, kind, text, cues, group, line_id, alias, _ = _segment_fields(seg)
+        speaker, delivery, kind, text, cues, group, line_id, alias, _, target_seconds, variant = _segment_fields(seg)
         speaker_clean = speaker.strip()
         delivery_clean = delivery.strip()
         kind_clean = kind.strip().lower()
@@ -284,6 +310,10 @@ def to_text(
         if line_id:
             ids.parse_id(line_id, prefix="line")
             trailing_meta.append(f"#{line_id}")
+        if variant > 0:
+            trailing_meta.append(f"variant={variant}")
+        if target_seconds is not None:
+            trailing_meta.append(f"target={_format_target_seconds(target_seconds)}")
         if trailing_meta:
             seg_header = seg_header + " " + " ".join(trailing_meta)
         seg_body = _format_segment_body(text, cues)
@@ -301,19 +331,23 @@ def to_text(
     return "\n\n".join(blocks) + "\n"
 
 
-def _parse_trailing_header_meta(tail: str, line_no: int) -> tuple[str, str] | None:
-    """Parse optional trailing ``@alias`` and ``#line_...`` tokens after ``]``.
+def _parse_trailing_header_meta(
+    tail: str, line_no: int
+) -> tuple[str, str, int, float | None] | None:
+    """Parse optional trailing ``@alias``, ``#line_...``, ``variant=N``, and ``target=Xs`` tokens.
 
-    Returns ``(alias, line_id)`` when ``tail`` consists strictly of valid
-    metadata tags, or ``None`` if the line looks like ordinary prose (such as
-    ``[note] text``).
+    Returns ``(alias, line_id, variant, target_seconds)`` when ``tail`` consists
+    strictly of valid metadata tags, or ``None`` if the line looks like ordinary
+    prose (such as ``[note] text``).
     """
     stripped = tail.strip()
     if not stripped:
-        return "", ""
+        return "", "", 0, None
     tokens = stripped.split()
     alias = ""
     line_id = ""
+    variant: int | None = None
+    target_seconds: float | None = None
     for tok in tokens:
         if tok.startswith("@"):
             raw_alias = tok[1:]
@@ -336,17 +370,49 @@ def _parse_trailing_header_meta(tail: str, line_no: int) -> tuple[str, str] | No
             except ValueError as err:
                 raise ScriptParseError(line_no, f"invalid line id {raw_id!r}: {err}") from err
             line_id = raw_id
+        elif tok.startswith("variant="):
+            if variant is not None:
+                raise ScriptParseError(line_no, "duplicate 'variant=' in segment header")
+            raw_var = tok[8:]
+            if not raw_var or not raw_var.isdigit():
+                raise ScriptParseError(
+                    line_no, f"invalid variant {raw_var!r}; expected a non-negative integer"
+                )
+            variant = int(raw_var)
+        elif tok.startswith("target="):
+            if target_seconds is not None:
+                raise ScriptParseError(line_no, "duplicate 'target=' in segment header")
+            raw_target = tok[7:]
+            if raw_target.endswith("s") or raw_target.endswith("S"):
+                raw_target = raw_target[:-1]
+            if not raw_target:
+                raise ScriptParseError(
+                    line_no, "invalid target duration; expected a positive number of seconds"
+                )
+            try:
+                parsed_target = float(raw_target)
+            except ValueError as err:
+                raise ScriptParseError(
+                    line_no, f"invalid target duration {tok[7:]!r}; expected a positive number"
+                ) from err
+            if not (math.isfinite(parsed_target) and parsed_target > 0.0):
+                raise ScriptParseError(
+                    line_no, f"target duration must be positive and finite, got {tok[7:]!r}"
+                )
+            target_seconds = parsed_target
         else:
             return None
-    return alias, line_id
+    return alias, line_id, 0 if variant is None else variant, target_seconds
 
 
-def _classify_header_line(stripped: str, line_no: int) -> tuple[str, str, str] | None:
-    """Return ``(header_inner, alias, line_id)`` for a segment header, else ``None``.
+def _classify_header_line(
+    stripped: str, line_no: int
+) -> tuple[str, str, str, int, float | None] | None:
+    """Return ``(header_inner, alias, line_id, variant, target_seconds)`` for a segment header.
 
     Raises ``ScriptParseError`` if a line starts with ``[`` and has no closing
     ``]`` at all (likely a malformed segment header), or carries invalid
-    ``@alias`` / ``#line_...`` tags after ``]``.
+    metadata tags after ``]``.
     """
     if not stripped.startswith("["):
         return None
@@ -364,12 +430,12 @@ def _classify_header_line(stripped: str, line_no: int) -> tuple[str, str, str] |
             inner = stripped[1:i]
             tail = stripped[i + 1 :]
             if not tail.strip():
-                return inner, "", ""
+                return inner, "", "", 0, None
             parsed_meta = _parse_trailing_header_meta(tail, line_no)
             if parsed_meta is None:
                 # Closed before ordinary prose (e.g. "[note] text" or "[a] and [b]").
                 return None
-            return inner, parsed_meta[0], parsed_meta[1]
+            return inner, parsed_meta[0], parsed_meta[1], parsed_meta[2], parsed_meta[3]
         i += 1
     raise ScriptParseError(line_no, "unclosed segment header (missing ']')")
 
@@ -529,7 +595,7 @@ def from_text(text: str) -> list[ParsedSegment]:
     lines = normalized.split("\n")
 
     segments: list[ParsedSegment] = []
-    current_header: tuple[int, str, str, str, str, str] | None = None
+    current_header: tuple[int, str, str, str, str, str, int, float | None] | None = None
     body_lines: list[tuple[int, str]] = []
     group = 1
     current_group_title = ""
@@ -539,7 +605,7 @@ def from_text(text: str) -> list[ParsedSegment]:
     def _flush() -> None:
         nonlocal current_header, body_lines, group_has_segment
         assert current_header is not None
-        header_line_no, speaker, delivery, kind, alias, line_id = current_header
+        header_line_no, speaker, delivery, kind, alias, line_id, variant, target_seconds = current_header
         body_text, body_cues = _parse_body_lines(body_lines, header_line_no)
         segments.append(
             ParsedSegment(
@@ -552,6 +618,8 @@ def from_text(text: str) -> list[ParsedSegment]:
                 line_id=line_id,
                 alias=alias,
                 group_title=current_group_title,
+                target_seconds=target_seconds,
+                variant=variant,
             )
         )
         group_has_segment = True
@@ -593,11 +661,11 @@ def from_text(text: str) -> list[ParsedSegment]:
 
         header_info = _classify_header_line(stripped, line_no)
         if header_info is not None:
-            header_inner, alias, line_id = header_info
+            header_inner, alias, line_id, variant, target_seconds = header_info
             if current_header is not None:
                 _flush()
             speaker, delivery, kind = _parse_header(header_inner, line_no)
-            current_header = (line_no, speaker, delivery, kind, alias, line_id)
+            current_header = (line_no, speaker, delivery, kind, alias, line_id, variant, target_seconds)
             pending_separator_line = None
             continue
 

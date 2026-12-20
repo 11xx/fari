@@ -46,6 +46,9 @@ Covered by the v1 contract:
 - the Python API `fari.api` (the names listed under Python API below);
 - the export result payload and the `fari.stems/1`, `fari.chapters/1`, and `fari.clips/1` manifests;
 - the `fari.manifest/1` per-take handoff manifest and `fari handoff` CLI (additive);
+- the duration-fit result payload (`fari.fit/1`) and `fari fit` CLI (additive);
+- provider dubbing job records (`fari.dub/1`) and `fari dub` CLI (additive);
+- per-line variation metadata (`fari.variations/1`) and `fari script vary` / `fari script pick` CLIs (additive);
 - the `fari.lipsync/1` lip-sync payload and `fari lipsync` CLI (additive);
 - the subtitles result payload and the `fari.subtitles/1` document;
 - `fari readings --caller NAME` and the `caller` and `tags` fields of `fari readings --json` entries.
@@ -691,3 +694,76 @@ take directory) a full provenance record modeled after immutable run records:
 - `usage`: `synth_usd`, `prep_usd`, `total_usd`, `cost_basis`, `chars_rendered`, and `chars_cached`.
 - `usage_rights`: provider license/terms URL, attribution flag, and usage-rights note.
 - `timing`: `timing_sources` (counts per timing source from `timing.jsonl`), `cue_count`, and `estimated_count`.
+
+## Duration Fitting (`fari.fit/1`)
+
+`fari fit [REF] [--target SEC | --targets FILE | --from-script] [--out PATH] [--format wav|flac|opus] [--split lines] [--engine auto|rubberband|atempo] [--min-ratio R] [--max-ratio R] [--tolerance-ms MS] [--misfit clamp|skip|fail] [--strict] [--force] [--root DIR] [--json]`
+fits a retained take or individual script lines to target durations strictly in
+audio post-processing using `ffmpeg` `rubberband` (pitch-preserving, preferred
+when compiled into local `ffmpeg`) or chained `atempo` stages within
+`[0.5, 2.0]` per stage. Synthesis model speed parameters are never modified,
+and `Segment.target_seconds` does not affect `script.render_key`.
+
+- Exactly one of `--target SEC`, `--targets FILE` (JSON object mapping
+  `line_id`, `alias`, or `segment_id` to target seconds), or `--from-script`
+  (reading `target_seconds` from `script.json`) must be supplied.
+- Safety bounds default to `min_ratio = 0.75` and `max_ratio = 1.35` (validated
+  against `0.25 <= min_ratio <= 1.0 <= max_ratio <= 4.0`). Tolerance defaults
+  to `25.0` ms (`status: "unchanged"` when `|original - target| <= tolerance`).
+- When a required ratio (`original_seconds / target_seconds`) falls outside
+  `[min_ratio, max_ratio]`, `fari fit` never stretches past the bound. It
+  clamps to the bound (`--misfit clamp`, default), leaves the span untouched
+  (`--misfit skip`), or fails with `invalid_request` before writing files
+  (`--misfit fail` or `--strict`). Every out-of-bounds span produces a
+  structured entry in `misfits` with `reason` set to
+  `"too_long_for_max_ratio"` or `"too_short_for_min_ratio"`.
+- Top-level result fields: `schema` (`"fari.fit/1"`), `take_id`,
+  `reading_id`, `source`, `engine`, `format`, `sample_rate`, `min_ratio`,
+  `max_ratio`, `tolerance_ms`, `misfit_mode`, `path`, `original_seconds`,
+  `achieved_seconds`, `bytes`, `clips` (per-span status, sample offsets,
+  `original_seconds`, `target_seconds`, `required_ratio`, `applied_ratio`,
+  `achieved_seconds`, `delta_seconds`, and optional `file` when `--split lines`
+  is set), `misfits`, `ok` (`len(misfits) == 0`), optional `target_seconds`,
+  and optional `clips_directory`.
+
+## Provider Dubbing (`fari.dub/1`)
+
+`fari dub` exposes ElevenLabs `/v1/dubbing` jobs with catalog, credential, and
+privacy policy checks, persisting lightweight job metadata under
+`<root>/dubs/<dubbing_id>.json`.
+
+- `fari dub create (FILE | --url URL) --target-lang CODE [--source-lang CODE] [--speakers N] [--watermark] [--start-time SEC] [--end-time SEC] [--highest-resolution] [--drop-background] [--name NAME] [--wait] [--poll-interval SEC] [--timeout SEC] [--out PATH] [--transcript srt|webvtt] [--force] [--route ROUTE] [--zdr|--no-zdr] [--allow-training] [--root DIR] [--json]`
+- `fari dub status DUBBING_ID [--route ROUTE] [--root DIR] [--json]`
+- `fari dub download DUBBING_ID --lang CODE [--out PATH] [--transcript srt|webvtt] [--force] [--route ROUTE] [--root DIR] [--json]`
+- `fari dub delete DUBBING_ID [--route ROUTE] [--root DIR] [--json]`
+
+When the resolved ElevenLabs credential declares `zdr_enterprise` and `zdr` is
+enabled, `POST /v1/dubbing` sends `enable_logging=false`. Audio and transcript
+downloads are written atomically and refuse to overwrite without `--force`.
+
+## Per-Line Variations (`fari.variations/1`) and Picks
+
+Scripts support optional per-line `target_seconds`, `variant` (`0` = default
+original take; positive integers identify alternate variations), and
+`variations` (recorded `LineVariation` entries carrying `variant`,
+`render_key`, `seed`, `audio_seconds`, and `created_at`). In `fari-script/1`
+headers, `variant=N` (when `N > 0`) and `target=Xs` (when set) round-trip
+after `@alias` and `#line_...`. When `variant == 0` and `seed is None`,
+`script.render_key` omits both fields so existing render keys remain unchanged.
+
+- `fari script vary [REF] --line LINE_REF --count N [--script SCRIPT_ID] [--out-dir DIR] [--play] [speech options] [--root DIR] [--json]`
+  resolves `LINE_REF` by `line_id`, `alias`, or `segment_id`, synthesizes `N`
+  new single-line variations with deterministic seeds, caches each in the audio
+  cache under its unique `render_key`, saves them on a new script revision
+  without modifying other lines, and returns `fari.variations/1` with
+  `schema`, `reading_id`, `script_id`, `parent_script_id`, `line_id`,
+  `segment_id`, `alias`, `route`, `sample_rate`, and `variations` (each entry
+  carries `variant`, `render_key`, `seed`, `audio_seconds`, `cache_key`,
+  `cache_path`, and optional preview WAV `path`).
+- `fari script pick [REF] --line LINE_REF --variant N [--script SCRIPT_ID] [--render] [--no-pack] [speech options] [--root DIR] [--json]`
+  records `variant = N` (`0` for original, or a recorded variation) on the line
+  in a new script revision, returning `reading_id`, `script_id`,
+  `parent_script_id`, `line_id`, `segment_id`, `alias`, `picked_variant`, and
+  `render_key`. With `--render`, it immediately renders a new take from the
+  updated script (reusing cached audio for the picked single-line variation;
+  segments with `variant > 0` are not packed into multi-speaker batches).

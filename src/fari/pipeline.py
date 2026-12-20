@@ -1894,6 +1894,9 @@ class _PendingSegment:
     line_id: str = ""
     alias: str = ""
     group_title: str = ""
+    target_seconds: float | None = None
+    variant: int = 0
+    variations: tuple[script.LineVariation, ...] = ()
 
 
 @dataclass
@@ -2922,6 +2925,14 @@ def _speak(
                 assigned_line_meta[item.seq_index] = (lid, alias)
                 return lid, alias
 
+            def _seed_for_item(item: _PendingSegment) -> int | None:
+                if item.variant <= 0:
+                    return None
+                for entry in item.variations:
+                    if entry.variant == item.variant and entry.seed is not None:
+                        return int(entry.seed)
+                return None
+
             def _build_segment_for_item(
                 item: _PendingSegment,
                 st: _RouteState,
@@ -2929,6 +2940,7 @@ def _speak(
                 *,
                 lexicon: dict[str, str] | None = None,
             ) -> tuple[script.Segment, str, str]:
+                seg_seed = _seed_for_item(item)
                 if item.prep_seg is None:
                     line_id, line_alias = _resolve_line_identity(item, "narrator")
                     narr_accent = (
@@ -2958,6 +2970,8 @@ def _speak(
                             cues=(),
                             text=item.text,
                             lexicon=lexicon,
+                            variant=item.variant,
+                            seed=seg_seed,
                         ),
                         text=item.text,
                         speaker="narrator",
@@ -2971,6 +2985,9 @@ def _speak(
                         line_id=line_id,
                         alias=line_alias,
                         group_title=item.group_title,
+                        target_seconds=item.target_seconds,
+                        variant=item.variant,
+                        variations=item.variations,
                     )
                     narr_entry: dict[str, str] = {
                         "family": casting.route_family(st.spec),
@@ -3039,6 +3056,8 @@ def _speak(
                         cues=effective_cues,
                         text=item.text,
                         lexicon=lexicon,
+                        variant=item.variant,
+                        seed=seg_seed,
                     ),
                     text=item.text,
                     speaker=canonical_speaker,
@@ -3052,6 +3071,9 @@ def _speak(
                     line_id=line_id,
                     alias=line_alias,
                     group_title=item.group_title,
+                    target_seconds=item.target_seconds,
+                    variant=item.variant,
+                    variations=item.variations,
                 )
                 return seg, seg_voice, seg_lang
 
@@ -3080,6 +3102,7 @@ def _speak(
                     if seg.speaker and seg_voice and seg.speaker not in speaker_voices_map:
                         speaker_voices_map[seg.speaker] = seg_voice
                 lexicon_pairs = tuple(merged_lex.items()) if merged_lex else ()
+                batch_seed = _seed_for_item(batch_items[0]) if len(batch_items) == 1 else None
                 req = SynthesisRequest(
                     segments=tuple(built_segs),
                     voice=first_voice,
@@ -3091,6 +3114,7 @@ def _speak(
                     next_text=batch_items[-1].next_text,
                     speaker_voices=tuple(speaker_voices_map.items()),
                     lexicon=lexicon_pairs,
+                    seed=batch_seed,
                 )
                 return tuple(built_segs), req
 
@@ -3590,6 +3614,9 @@ def _speak(
                                         line_id=seg.line_id,
                                         alias=seg.alias,
                                         group_title=seg.group_title,
+                                        target_seconds=seg.target_seconds,
+                                        variant=seg.variant,
+                                        variations=seg.variations,
                                     )
                                 )
                             break
@@ -3651,6 +3678,9 @@ def _speak(
                             line_id=piece_line_id,
                             alias=piece_alias,
                             group_title=seg.group_title,
+                            target_seconds=seg.target_seconds if piece_idx == 0 else None,
+                            variant=seg.variant if piece_idx == 0 else 0,
+                            variations=seg.variations if piece_idx == 0 else (),
                         )
                     )
 
@@ -3880,7 +3910,7 @@ def _speak(
                 st = active if state is None else state
                 first = pending_segments.popleft()
                 batch: list[_PendingSegment] = [first]
-                if first.prep_seg is None:
+                if first.prep_seg is None or first.variant > 0:
                     return batch
                 limits = _packing_limits(st)
                 if limits is None:
@@ -3891,7 +3921,7 @@ def _speak(
                 total_chars = _rendered_item_len(first, route_dialect)
                 while pending_segments:
                     nxt = pending_segments[0]
-                    if nxt.prep_seg is None:
+                    if nxt.prep_seg is None or nxt.variant > 0:
                         break
                     if nxt.chunk_index != first.chunk_index:
                         break
