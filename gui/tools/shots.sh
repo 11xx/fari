@@ -14,6 +14,7 @@ CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}"
 OUT_DIR="${SHOTS_OUT_DIR:-$CACHE_BASE/fari/shots}"
 SIZE="${SHOTS_SIZE:-640x480}"
 PICKER_SIZE="${SHOTS_PICKER_SIZE:-640x640}"
+SETTINGS_SIZE="${SHOTS_SETTINGS_SIZE:-800x640}"
 SCALE="${SHOTS_SCALE:-1}"
 BACKDROP="${SHOTS_BACKDROP:-}"
 
@@ -37,6 +38,146 @@ cat >"$CAT_JSON" <<'EOF'
   "prep_on_backend": "openrouter",
   "prep_default_backend": "openrouter",
   "prep_default_model": "deepseek/deepseek-v4.1-flash-1214",
+  "prep_entry": "openrouter:deepseek/deepseek-v4.1-flash-1214",
+  "prep_fallback_entry": "gemini:gemini-3.5-flash-lite",
+  "prep_entries": [
+    {
+      "id": "openrouter:deepseek/deepseek-v4.1-flash-1214",
+      "backend": "openrouter",
+      "model": "deepseek/deepseek-v4.1-flash-1214",
+      "effort": "lowest",
+      "label": "DeepSeek V4.1 Flash",
+      "short": "DeepSeek Flash",
+      "provider": "OpenRouter",
+      "group": "API",
+      "origin": "curated",
+      "enabled": true,
+      "hidden": false,
+      "available": true,
+      "badge": "ZDR",
+      "effort_supported": true,
+      "pin": {
+        "tag": "modal/fast",
+        "prompt_usd_per_mtok": 0.14,
+        "completion_usd_per_mtok": 0.28,
+        "discount": 0.5,
+        "set_at": "2026-12-19",
+        "state": "active"
+      }
+    },
+    {
+      "id": "gemini:gemini-3.5-flash-lite",
+      "backend": "gemini",
+      "model": "gemini-3.5-flash-lite",
+      "effort": "lowest",
+      "label": "Gemini 3.5 Flash Lite",
+      "short": "Flash Lite",
+      "provider": "Gemini API",
+      "group": "API",
+      "origin": "curated",
+      "enabled": true,
+      "hidden": false,
+      "available": true,
+      "badge": "free",
+      "effort_supported": false,
+      "pin": null
+    },
+    {
+      "id": "groq:openai/gpt-oss-20b",
+      "backend": "groq",
+      "model": "openai/gpt-oss-20b",
+      "effort": "lowest",
+      "label": "GPT OSS 20B",
+      "short": "GPT-OSS",
+      "provider": "Groq",
+      "group": "API",
+      "origin": "curated",
+      "enabled": true,
+      "hidden": false,
+      "available": true,
+      "badge": "ZDR",
+      "effort_supported": false,
+      "pin": null
+    },
+    {
+      "id": "claude:claude-opus-5-5#low",
+      "backend": "claude",
+      "model": "claude-opus-5-5",
+      "effort": "low",
+      "label": "Claude Opus, low effort",
+      "short": "Claude Opus",
+      "provider": "Claude Code",
+      "group": "Subscription CLI",
+      "origin": "custom",
+      "enabled": true,
+      "hidden": false,
+      "available": true,
+      "badge": "",
+      "effort_supported": true,
+      "pin": null
+    },
+    {
+      "id": "openrouter:mistralai/mistral-small-3.2-24b-instruct",
+      "backend": "openrouter",
+      "model": "mistralai/mistral-small-3.2-24b-instruct",
+      "effort": "lowest",
+      "label": "Mistral Small 3.2",
+      "short": "Mistral Small",
+      "provider": "OpenRouter",
+      "group": "API",
+      "origin": "curated",
+      "enabled": true,
+      "hidden": false,
+      "available": true,
+      "badge": "ZDR",
+      "effort_supported": false,
+      "pin": null
+    },
+    {
+      "id": "openai:gpt-4o-mini",
+      "backend": "openai",
+      "model": "gpt-4o-mini",
+      "effort": "lowest",
+      "label": "GPT-4o mini",
+      "short": "GPT-4o mini",
+      "provider": "OpenAI",
+      "group": "API",
+      "origin": "curated",
+      "enabled": true,
+      "hidden": true,
+      "available": true,
+      "badge": "ZDR",
+      "effort_supported": false,
+      "pin": null
+    },
+    {
+      "id": "groq:qwen/qwen3.8-27b",
+      "backend": "groq",
+      "model": "qwen/qwen3.8-27b",
+      "effort": "lowest",
+      "label": "Qwen 3.8 27B",
+      "short": "Qwen 3.8",
+      "provider": "Groq",
+      "group": "API",
+      "origin": "curated",
+      "enabled": true,
+      "hidden": true,
+      "available": true,
+      "badge": "ZDR",
+      "effort_supported": false,
+      "pin": null
+    }
+  ],
+  "settings": {
+    "prep.enabled": {"value": true, "origin": "default", "config_value": false},
+    "prep.entry": {"value": "openrouter:deepseek/deepseek-v4.1-flash-1214", "origin": "default", "config_value": ""},
+    "prep.fallback_entry": {"value": "gemini:gemini-3.5-flash-lite", "origin": "default", "config_value": ""},
+    "speech.fallback_route": {"value": "openrouter:gemini-3.8-flash-lite-tts", "origin": "config", "config_value": "openrouter:gemini-3.8-flash-lite-tts"},
+    "speech.local_fallback": {"value": true, "origin": "settings", "config_value": false},
+    "routing.zdr": {"value": true, "origin": "default", "config_value": true},
+    "routing.training": {"value": "forbid", "origin": "config", "config_value": "forbid"},
+    "routing.max_cost_usd": {"value": 0.05, "origin": "settings", "config_value": 0.25}
+  },
   "prep_items": [
     {
       "backend": "openrouter",
@@ -107,7 +248,7 @@ cat >"$CAT_JSON" <<'EOF'
 }
 EOF
 
-python3 - "$FARI_UI_BIN" "$WORK_DIR" "$OUT_DIR" "$CAT_JSON" "$PCM_FILE" "$SIZE" "$PICKER_SIZE" "$SCALE" "$BACKDROP" <<'PY'
+python3 - "$FARI_UI_BIN" "$WORK_DIR" "$OUT_DIR" "$CAT_JSON" "$PCM_FILE" "$SIZE" "$PICKER_SIZE" "$SETTINGS_SIZE" "$SCALE" "$BACKDROP" <<'PY'
 import json
 import math
 import os
@@ -125,9 +266,10 @@ import time
     pcm_file,
     size,
     picker_size,
+    settings_size,
     scale,
     backdrop,
-) = sys.argv[1:10]
+) = sys.argv[1:11]
 
 skins = os.environ.get("SHOTS_SKINS", "studio reader glass liquid console").split()
 themes = os.environ.get("SHOTS_THEMES", "dark light").split()
@@ -155,7 +297,7 @@ with open(pcm_file, "wb") as fh:
     fh.write(struct.pack("<I", 0))
 
 
-def base_env():
+def base_env(fari_bin=None):
     env = os.environ.copy()
     env.pop("WAYLAND_DISPLAY", None)
     env["FARI_DAEMON_ENABLED"] = "0"
@@ -163,6 +305,8 @@ def base_env():
     env["XDG_STATE_HOME"] = os.path.join(work_dir, "state")
     env["XDG_CACHE_HOME"] = os.path.join(work_dir, "cache")
     env["XDG_RUNTIME_DIR"] = os.path.join(work_dir, "runtime")
+    if fari_bin:
+        env["FARI_BIN"] = fari_bin
     return env
 
 
@@ -199,7 +343,7 @@ def wait_ready(sock_path, proc):
     raise RuntimeError(f"timed out waiting for control socket {sock_path}")
 
 
-def start_session(name, mode, canvas_size, stdin_path=None, status_fd=None):
+def start_session(name, mode, canvas_size, stdin_path=None, status_fd=None, fari_bin=None):
     sock_path = os.path.join(work_dir, "runtime", f"{name}.sock")
     if os.path.exists(sock_path):
         os.unlink(sock_path)
@@ -223,7 +367,7 @@ def start_session(name, mode, canvas_size, stdin_path=None, status_fd=None):
     stdin_fh = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
     pass_fds = (status_fd,) if status_fd is not None else ()
     try:
-        proc = subprocess.Popen(cmd, stdin=stdin_fh, env=base_env(), pass_fds=pass_fds)
+        proc = subprocess.Popen(cmd, stdin=stdin_fh, env=base_env(fari_bin=fari_bin), pass_fds=pass_fds)
     finally:
         if stdin_path:
             stdin_fh.close()
@@ -274,14 +418,43 @@ try:
 finally:
     stop_session(proc, sock)
 
-# 3. Customize (Appearance) view across skins x themes.
-proc, sock = start_session("customize", "customize", size)
+# 3. Settings views (Appearance, Prep, Speech, Privacy, and Model detail) across skins x themes.
+stub_fari = os.path.join(work_dir, "stub-fari.sh")
+with open(stub_fari, "w", encoding="utf-8") as sfh:
+    sfh.write(
+        "#!/bin/sh\n"
+        'if [ "$1" = "prep" ] && [ "$2" = "providers" ]; then\n'
+        """  printf '[{"tag":"modal/fast","provider_name":"Modal","zdr":true,"prompt_usd_per_mtok":0.14,"completion_usd_per_mtok":0.28,"discount":0.5,"estimated_seconds":0.5,"throughput_tps":220.0,"estimated_cost_usd":0.00024},{"tag":"deepinfra","provider_name":"DeepInfra","zdr":true,"prompt_usd_per_mtok":0.20,"completion_usd_per_mtok":0.40,"discount":0.0,"estimated_seconds":0.8,"throughput_tps":140.0,"estimated_cost_usd":0.00034}]\\n'\n"""
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+os.chmod(stub_fari, 0o755)
+
+proc, sock = start_session("settings", "open", settings_size, fari_bin=stub_fari)
 try:
+    send_ipc(sock, {"verb": "settings", "arg": "appearance"})
     for skin in skins:
         for theme in themes:
             send_ipc(sock, {"verb": "skin", "arg": skin})
             send_ipc(sock, {"verb": "theme", "arg": theme})
-            out_path = os.path.join(out_dir, f"customize-{skin}-{theme}.png")
+            for tab in ("appearance", "prep", "speech", "privacy"):
+                send_ipc(sock, {"verb": "settings_tab", "arg": tab})
+                out_path = os.path.join(out_dir, f"settings-{tab}-{skin}-{theme}.png")
+                send_ipc(sock, {"verb": "dump", "arg": out_path})
+                count += 1
+                if tab == "appearance":
+                    legacy_path = os.path.join(out_dir, f"customize-{skin}-{theme}.png")
+                    send_ipc(sock, {"verb": "dump", "arg": legacy_path})
+                    count += 1
+            send_ipc(sock, {"verb": "settings_open_entry", "arg": "openrouter:deepseek/deepseek-v4.1-flash-1214"})
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                st = send_ipc(sock, {"verb": "status"})
+                if st.get("settings_providers_state") == "ready":
+                    break
+                time.sleep(0.02)
+            out_path = os.path.join(out_dir, f"settings-detail-{skin}-{theme}.png")
             send_ipc(sock, {"verb": "dump", "arg": out_path})
             count += 1
 finally:

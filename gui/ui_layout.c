@@ -1004,13 +1004,14 @@ static float settings_tab_slot_w(const fari_skin *skin, float s, fari_settings_t
         float w = skin->type.hbtn.size * s * 0.68f * (float)ch;
         return w + (active ? 10.0f * s : 2.0f * s);
     }
+    bool studio = (skin->metrics.select == FARI_SELECT_TALLY);
     if (active) {
-        bool studio = (skin->metrics.select == FARI_SELECT_TALLY);
-        float em = studio ? 0.76f : 0.62f;
+        float em = studio ? 0.76f : 0.54f;
         float extra = studio ? 14.0f * s : 2.0f * s;
         return skin->type.title.size * s * em * (float)ch + extra;
     }
-    return skin->type.hbtn.size * s * 0.60f * (float)ch + 2.0f * s;
+    float inact_em = studio ? 0.50f : 0.58f;
+    return skin->type.hbtn.size * s * inact_em * (float)ch + 2.0f * s;
 }
 
 fari_settings_header_layout fari_layout_settings_header(const fari_skin *skin, float s, float width, float height,
@@ -1145,10 +1146,10 @@ fari_settings_prep_layout fari_layout_settings_prep(const fari_skin *skin, float
     }
     L.content_h = (float)L.visible_count * L.row_h;
 
-    float add_w = 104.0f * s;
+    float add_w = 108.0f * s;
     L.btn_add = (fari_rect){body.x, foot_y, add_w, foot_h};
     if (L.hidden_count > 0U) {
-        float hid_w = 96.0f * s;
+        float hid_w = 114.0f * s;
         L.btn_hidden = (fari_rect){L.btn_add.x + L.btn_add.w + 10.0f * s, foot_y, hid_w, foot_h};
     }
     if (m.kbd_hints) {
@@ -1179,11 +1180,11 @@ fari_settings_entry_layout fari_layout_settings_entry(const fari_skin *skin, flo
         L.prov_row_h = 40.0f * s;
         size_t rows = prov_count + 1U; /* providers + "Fastest available" */
         L.prov_content_h = (float)rows * L.prov_row_h;
-        float max_list_h = fminf(124.0f * s, fmaxf(44.0f * s, body.h - 196.0f * s));
+        float max_list_h = fminf(122.0f * s, fmaxf(44.0f * s, body.h - 202.0f * s));
         L.prov_list = (fari_rect){body.x, y, body.w, max_list_h};
         y += L.prov_list.h + 6.0f * s;
-        L.prov_note = (fari_rect){body.x, y, body.w, 26.0f * s};
-        y += L.prov_note.h + 8.0f * s;
+        L.prov_note = (fari_rect){body.x, y, body.w, 32.0f * s};
+        y += L.prov_note.h + 6.0f * s;
     }
 
     L.effort_group = (fari_rect){body.x, y, body.w, 18.0f * s};
@@ -1368,7 +1369,7 @@ fari_settings_privacy_layout fari_layout_settings_privacy(const fari_skin *skin,
     float val_w = 64.0f * s;
     float sh = 26.0f * s;
     float sy = L.cost_row.y + (row_h - sh) * 0.5f;
-    float right = L.cost_row.x + L.cost_row.w - (sheet ? 8.0f * s : 0.0f);
+    float right = L.cost_row.x + L.cost_row.w - (sheet ? 12.0f * s : 4.0f * s);
     if (cat != NULL && fari_setting_double_can_reset(&cat->settings.routing_max_cost_usd)) {
         L.cost_reset = (fari_rect){right - rsz, L.cost_row.y + (row_h - rsz) * 0.5f, rsz, rsz};
         right = L.cost_reset.x - 8.0f * s;

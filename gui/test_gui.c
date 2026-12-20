@@ -3838,6 +3838,376 @@ static void test_settings_snapshot_prep_entries_providers_and_cost_step(void) {
     assert(fabs(fari_cost_step(0.00, -1) - 0.00) < 1e-6);
 }
 
+static void test_settings_view_layouts_and_hit_testing(void) {
+    const char *snap =
+        "{"
+        "\"default_route\":\"local:kokoro\","
+        "\"default_prep\":\"openrouter\","
+        "\"prep_entry\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\","
+        "\"prep_fallback_entry\":\"groq:openai/gpt-oss-20b\","
+        "\"prep_items\":["
+        "  {\"backend\":\"openrouter\",\"name\":\"DeepSeek V4.1 Flash\",\"short\":\"DeepSeek Flash\","
+        "   \"provider\":\"OpenRouter\",\"group\":\"API\",\"badge\":\"ZDR\",\"available\":true,"
+        "   \"model\":\"deepseek/deepseek-v4.1-flash-1214\","
+        "   \"models\":[{\"id\":\"deepseek/deepseek-v4.1-flash-1214\",\"name\":\"DeepSeek V4.1 Flash\",\"short\":\"DeepSeek Flash\"}]},"
+        "  {\"backend\":\"claude\",\"name\":\"Claude Haiku 5.5\",\"short\":\"Haiku 5.5\","
+        "   \"provider\":\"Claude Code\",\"group\":\"Subscription CLI\",\"badge\":\"\",\"available\":true,"
+        "   \"model\":\"claude-haiku-5-5\","
+        "   \"models\":[{\"id\":\"claude-haiku-5-5\",\"name\":\"Claude Haiku 5.5\",\"short\":\"Haiku 5.5\"}]}"
+        "],"
+        "\"prep_entries\":["
+        "  {\"id\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\",\"backend\":\"openrouter\","
+        "   \"model\":\"deepseek/deepseek-v4.1-flash-1214\",\"effort\":\"lowest\","
+        "   \"label\":\"DeepSeek V4.1 Flash\",\"short\":\"DeepSeek Flash\",\"provider\":\"OpenRouter\","
+        "   \"group\":\"API\",\"origin\":\"curated\",\"enabled\":true,\"hidden\":false,\"available\":true,"
+        "   \"badge\":\"ZDR\",\"effort_supported\":true,"
+        "   \"pin\":{\"tag\":\"modal/fast\",\"discount\":0.5,\"state\":\"active\"}},"
+        "  {\"id\":\"groq:openai/gpt-oss-20b\",\"backend\":\"groq\",\"model\":\"openai/gpt-oss-20b\","
+        "   \"effort\":\"lowest\",\"label\":\"GPT OSS 20B\",\"short\":\"GPT-OSS\",\"provider\":\"Groq\","
+        "   \"group\":\"API\",\"origin\":\"curated\",\"enabled\":true,\"hidden\":true,\"available\":true,"
+        "   \"badge\":\"ZDR\",\"effort_supported\":false,\"pin\":null}"
+        "],"
+        "\"settings\":{"
+        "  \"prep.enabled\":{\"value\":true,\"origin\":\"settings\",\"config_value\":false},"
+        "  \"prep.entry\":{\"value\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\",\"origin\":\"settings\","
+        "                  \"config_value\":\"groq:openai/gpt-oss-20b\"},"
+        "  \"prep.fallback_entry\":{\"value\":\"groq:openai/gpt-oss-20b\",\"origin\":\"settings\",\"config_value\":\"\"},"
+        "  \"speech.fallback_route\":{\"value\":\"gemini:gemini-3.8-flash-lite-tts\",\"origin\":\"settings\",\"config_value\":\"\"},"
+        "  \"speech.local_fallback\":{\"value\":false,\"origin\":\"settings\",\"config_value\":true},"
+        "  \"routing.zdr\":{\"value\":false,\"origin\":\"settings\",\"config_value\":true},"
+        "  \"routing.training\":{\"value\":\"allow\",\"origin\":\"settings\",\"config_value\":\"forbid\"},"
+        "  \"routing.max_cost_usd\":{\"value\":0.05,\"origin\":\"settings\",\"config_value\":0.25}"
+        "},"
+        "\"items\":["
+        "  {\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"},"
+        "  {\"kind\":\"route\",\"id\":\"gemini:gemini-3.8-flash-lite-tts\",\"route\":\"gemini:gemini-3.8-flash-lite-tts\","
+        "   \"name\":\"Gemini Flash Lite TTS\",\"group\":\"Gemini API\",\"tier\":\"free\"}"
+        "]"
+        "}";
+
+    fari_route_catalog cat = {0};
+    assert(fari_catalog_parse_json(snap, &cat));
+
+    for (uint32_t si = 0U; si < (uint32_t)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+        float w = (sk->metrics.select == FARI_SELECT_TALLY) ? 484.0f : 460.0f;
+        float h = 420.0f;
+
+        /* Header tabs hit test cleanly in every skin. */
+        fari_settings_header_layout H =
+            fari_layout_settings_header(sk, 1.0f, w, h, FARI_SETTINGS_TAB_PREP, true, false);
+        fari_hit_ctx ctx = {
+            .mode = FARI_MODE_SETTINGS,
+            .skin = sk,
+            .scale = 1.0f,
+            .width = w,
+            .height = h,
+            .has_back = true,
+            .settings_tab = FARI_SETTINGS_TAB_PREP,
+            .catalog = &cat,
+        };
+        for (int t = 0; t < (int)FARI_SETTINGS_TAB_COUNT; ++t) {
+            fari_hit_result r =
+                fari_hit_test(&ctx, H.tabs[t].x + H.tabs[t].w * 0.5f, H.tabs[t].y + H.tabs[t].h * 0.5f);
+            assert(r.kind == FARI_HIT_SETTINGS_TAB && r.item_index == t);
+        }
+
+        /* Prep tab: switch, reset, row select, chevron detail, hidden unhide, add button. */
+        fari_settings_prep_layout P = fari_layout_settings_prep(sk, 1.0f, H.body, &cat, false);
+        assert(P.visible_count == 1U && P.hidden_count == 1U);
+        assert(fari_hit_test(&ctx, P.sw_reset.x + 4.0f, P.sw_reset.y + 4.0f).kind == FARI_HIT_SETTINGS_RESET);
+        assert(fari_hit_test(&ctx, P.sw_row.x + 12.0f, P.sw_row.y + P.sw_row.h * 0.5f).kind ==
+               FARI_HIT_SETTINGS_PREP_ENABLED);
+        assert(fari_hit_test(&ctx, P.list.x + 40.0f, P.list.y + P.row_h * 0.5f).kind ==
+               FARI_HIT_SETTINGS_ENTRY_SELECT);
+        assert(fari_hit_test(&ctx, P.list.x + P.list.w - 4.0f, P.list.y + P.row_h * 0.5f).kind ==
+               FARI_HIT_SETTINGS_ENTRY_DETAIL);
+        assert(fari_hit_test(&ctx, P.btn_add.x + 12.0f, P.btn_add.y + 8.0f).kind == FARI_HIT_SETTINGS_ADD_MODEL);
+        assert(fari_hit_test(&ctx, P.btn_hidden.x + 12.0f, P.btn_hidden.y + 8.0f).kind ==
+               FARI_HIT_SETTINGS_SHOW_HIDDEN);
+
+        /* Prep detail: providers, Fastest available, effort, fallback, hide. */
+        ctx.settings_sub = FARI_SETTINGS_SUB_ENTRY;
+        ctx.settings_entry_idx = 0;
+        ctx.settings_prov_count = 2U;
+        fari_settings_header_layout Hd =
+            fari_layout_settings_header(sk, 1.0f, w, h, FARI_SETTINGS_TAB_PREP, true, true);
+        fari_settings_entry_layout E = fari_layout_settings_entry(sk, 1.0f, Hd.body, &cat, 0, 2U);
+        assert(E.has_providers && !E.is_custom);
+        fari_hit_result hp = fari_hit_test(&ctx, E.prov_list.x + 30.0f, E.prov_list.y + E.prov_row_h * 0.5f);
+        assert(hp.kind == FARI_HIT_SETTINGS_PROVIDER && hp.item_index == 0);
+        hp = fari_hit_test(&ctx, E.prov_list.x + 30.0f, E.prov_list.y + E.prov_row_h * 2.5f);
+        assert(hp.kind == FARI_HIT_SETTINGS_PROVIDER && hp.item_index == -1);
+        hp = fari_hit_test(&ctx, E.effort_segs[1].x + 8.0f, E.effort_segs[1].y + 8.0f);
+        assert(hp.kind == FARI_HIT_SETTINGS_EFFORT && hp.item_index == 1);
+        assert(fari_hit_test(&ctx, E.sw_fallback.x + 20.0f, E.sw_fallback.y + 8.0f).kind ==
+               FARI_HIT_SETTINGS_USE_FALLBACK);
+        assert(fari_hit_test(&ctx, E.sw_hide.x + 20.0f, E.sw_hide.y + 8.0f).kind == FARI_HIT_SETTINGS_HIDE_ENTRY);
+
+        /* Speech tab: route chip, fallback picker (None + cloud routes), Kokoro switch + reset. */
+        ctx.settings_tab = FARI_SETTINGS_TAB_SPEECH;
+        ctx.settings_sub = FARI_SETTINGS_SUB_NONE;
+        fari_settings_header_layout Hs =
+            fari_layout_settings_header(sk, 1.0f, w, h, FARI_SETTINGS_TAB_SPEECH, true, false);
+        fari_settings_speech_layout S = fari_layout_settings_speech(sk, 1.0f, Hs.body, &cat);
+        assert(S.cloud_count == 1U);
+        assert(fari_hit_test(&ctx, S.route_reset.x + 4.0f, S.route_reset.y + 4.0f).kind == FARI_HIT_SETTINGS_RESET);
+        assert(fari_hit_test(&ctx, S.route_chip.x + 20.0f, S.route_chip.y + 12.0f).kind ==
+               FARI_HIT_SETTINGS_FALLBACK_ROUTE);
+        assert(fari_hit_test(&ctx, S.kokoro_row.x + 20.0f, S.kokoro_row.y + 12.0f).kind ==
+               FARI_HIT_SETTINGS_LOCAL_FALLBACK);
+        ctx.settings_fallback_open = true;
+        fari_hit_result hf0 = fari_hit_test(&ctx, S.picker_list.x + 20.0f, S.picker_list.y + S.picker_row_h * 0.5f);
+        assert(hf0.kind == FARI_HIT_SETTINGS_FALLBACK_ITEM && hf0.item_index == -1);
+        fari_hit_result hf1 = fari_hit_test(&ctx, S.picker_list.x + 20.0f, S.picker_list.y + S.picker_row_h * 1.5f);
+        assert(hf1.kind == FARI_HIT_SETTINGS_FALLBACK_ITEM && hf1.item_index == 1);
+        ctx.settings_fallback_open = false;
+
+        /* Privacy tab: ZDR, Training, Cost stepper +/- and reset. */
+        ctx.settings_tab = FARI_SETTINGS_TAB_PRIVACY;
+        fari_settings_header_layout Hv =
+            fari_layout_settings_header(sk, 1.0f, w, h, FARI_SETTINGS_TAB_PRIVACY, true, false);
+        fari_settings_privacy_layout V = fari_layout_settings_privacy(sk, 1.0f, Hv.body, &cat);
+        assert(fari_hit_test(&ctx, V.zdr_row.x + 20.0f, V.zdr_row.y + 10.0f).kind == FARI_HIT_SETTINGS_ZDR);
+        assert(fari_hit_test(&ctx, V.training_row.x + 20.0f, V.training_row.y + 10.0f).kind ==
+               FARI_HIT_SETTINGS_TRAINING);
+        assert(fari_hit_test(&ctx, V.cost_dec.x + 6.0f, V.cost_dec.y + 6.0f).kind == FARI_HIT_SETTINGS_COST_DEC);
+        assert(fari_hit_test(&ctx, V.cost_inc.x + 6.0f, V.cost_inc.y + 6.0f).kind == FARI_HIT_SETTINGS_COST_INC);
+        assert(fari_hit_test(&ctx, V.cost_reset.x + 4.0f, V.cost_reset.y + 4.0f).kind == FARI_HIT_SETTINGS_RESET);
+    }
+}
+
+static void test_offscreen_settings_ipc_writes_resets_and_provider_pins(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char dir[128];
+    snprintf(dir, sizeof dir, "/tmp/fari-ui-settings-ipc-%d", (int)getpid());
+    (void)mkdir(dir, 0700);
+
+    char sock_path[192];
+    char cache_home[192];
+    char cache_fari[224];
+    char cat_path[256];
+    char shim_path[192];
+    char log_path[192];
+    char png_path[192];
+    snprintf(sock_path, sizeof sock_path, "%s/settings.sock", dir);
+    snprintf(cache_home, sizeof cache_home, "%s/cache", dir);
+    snprintf(cache_fari, sizeof cache_fari, "%s/fari", cache_home);
+    snprintf(cat_path, sizeof cat_path, "%s/ui-catalog.json", cache_fari);
+    snprintf(shim_path, sizeof shim_path, "%s/fake-fari.sh", dir);
+    snprintf(log_path, sizeof log_path, "%s/cli.log", dir);
+    snprintf(png_path, sizeof png_path, "%s/detail.png", dir);
+    (void)mkdir(cache_home, 0700);
+    (void)mkdir(cache_fari, 0700);
+    unlink(sock_path);
+    unlink(log_path);
+
+    const char *cat_json =
+        "{"
+        "\"default_route\":\"local:kokoro\","
+        "\"default_prep\":\"openrouter\","
+        "\"prep_on_backend\":\"openrouter\","
+        "\"prep_default_backend\":\"openrouter\","
+        "\"prep_default_model\":\"deepseek/deepseek-v4.1-flash-1214\","
+        "\"prep_entry\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\","
+        "\"prep_fallback_entry\":\"groq:openai/gpt-oss-20b\","
+        "\"prep_entries\":["
+        "  {\"id\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\",\"backend\":\"openrouter\","
+        "   \"model\":\"deepseek/deepseek-v4.1-flash-1214\",\"effort\":\"lowest\","
+        "   \"label\":\"DeepSeek V4.1 Flash\",\"short\":\"DeepSeek Flash\",\"provider\":\"OpenRouter\","
+        "   \"group\":\"API\",\"origin\":\"curated\",\"enabled\":true,\"hidden\":false,\"available\":true,"
+        "   \"badge\":\"ZDR\",\"effort_supported\":true,\"pin\":null},"
+        "  {\"id\":\"groq:openai/gpt-oss-20b\",\"backend\":\"groq\",\"model\":\"openai/gpt-oss-20b\","
+        "   \"effort\":\"lowest\",\"label\":\"GPT OSS 20B\",\"short\":\"GPT-OSS\",\"provider\":\"Groq\","
+        "   \"group\":\"API\",\"origin\":\"curated\",\"enabled\":true,\"hidden\":false,\"available\":true,"
+        "   \"badge\":\"ZDR\",\"effort_supported\":false,\"pin\":null}"
+        "],"
+        "\"settings\":{"
+        "  \"prep.enabled\":{\"value\":false,\"origin\":\"config\",\"config_value\":false},"
+        "  \"prep.entry\":{\"value\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\",\"origin\":\"config\","
+        "                  \"config_value\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\"},"
+        "  \"prep.fallback_entry\":{\"value\":\"groq:openai/gpt-oss-20b\",\"origin\":\"default\",\"config_value\":\"\"},"
+        "  \"speech.fallback_route\":{\"value\":\"gemini:gemini-3.8-flash-lite-tts\",\"origin\":\"config\","
+        "                             \"config_value\":\"gemini:gemini-3.8-flash-lite-tts\"},"
+        "  \"speech.local_fallback\":{\"value\":false,\"origin\":\"settings\",\"config_value\":true},"
+        "  \"routing.zdr\":{\"value\":true,\"origin\":\"default\",\"config_value\":true},"
+        "  \"routing.training\":{\"value\":\"forbid\",\"origin\":\"config\",\"config_value\":\"forbid\"},"
+        "  \"routing.max_cost_usd\":{\"value\":0.25,\"origin\":\"default\",\"config_value\":0.25}"
+        "},"
+        "\"items\":["
+        "  {\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro 82M\"},"
+        "  {\"kind\":\"route\",\"id\":\"gemini:gemini-3.8-flash-lite-tts\",\"route\":\"gemini:gemini-3.8-flash-lite-tts\","
+        "   \"name\":\"Gemini 3.8 Flash Lite TTS\",\"group\":\"Gemini API\",\"tier\":\"free\"}"
+        "]"
+        "}\n";
+    FILE *cf = fopen(cat_path, "w");
+    assert(cf != NULL);
+    fputs(cat_json, cf);
+    fclose(cf);
+
+    FILE *sf = fopen(shim_path, "w");
+    assert(sf != NULL);
+    fprintf(sf,
+            "#!/bin/sh\n"
+            "printf '%%s\\n' \"$*\" >> '%s'\n"
+            "if [ \"$1\" = \"open\" ] && [ \"$2\" = \"--snapshot\" ]; then\n"
+            "  cat '%s'\n"
+            "  exit 0\n"
+            "fi\n"
+            "if [ \"$1\" = \"prep\" ] && [ \"$2\" = \"providers\" ]; then\n"
+            "  printf '[{\"tag\":\"modal/fast\",\"provider_name\":\"Modal\",\"zdr\":true,"
+            "\"prompt_usd_per_mtok\":0.14,\"completion_usd_per_mtok\":0.28,\"discount\":0.5,"
+            "\"estimated_seconds\":0.5,\"throughput_tps\":220.0,\"estimated_cost_usd\":0.00024},"
+            "{\"tag\":\"deepinfra\",\"provider_name\":\"DeepInfra\",\"zdr\":true,"
+            "\"prompt_usd_per_mtok\":0.20,\"completion_usd_per_mtok\":0.40,\"discount\":0.0,"
+            "\"estimated_seconds\":0.8,\"throughput_tps\":140.0,\"estimated_cost_usd\":0.00034}]\\n'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n",
+            log_path, cat_path);
+    fclose(sf);
+    assert(chmod(shim_path, 0755) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        setenv("WAYLAND_DISPLAY", "nonexistent-socket", 1);
+        setenv("FARI_BIN", shim_path, 1);
+        setenv("XDG_CACHE_HOME", cache_home, 1);
+        unsetenv("FARI_UI_CATALOG_JSON");
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--offscreen", "800x640", "--mode", "settings", "--control-socket", sock_path, (char *)NULL);
+        _exit(127);
+    }
+
+    char resp[4096] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+    assert(strstr(resp, "\"mode\": \"settings\"") != NULL);
+    assert(strstr(resp, "\"settings_tab\": \"appearance\"") != NULL);
+
+    /* Visit each tab and confirm status reports the tab and fixed 420px card height. */
+    const char *tabs[4] = {"appearance", "prep", "speech", "privacy"};
+    for (int i = 0; i < 4; ++i) {
+        char req[128];
+        snprintf(req, sizeof req, "{\"verb\":\"settings\",\"arg\":\"%s\"}\n", tabs[i]);
+        assert(send_ipc(sock_path, req, resp, sizeof resp));
+        char expect[64];
+        snprintf(expect, sizeof expect, "\"settings_tab\": \"%s\"", tabs[i]);
+        assert(strstr(resp, expect) != NULL);
+        assert(strstr(resp, "\"height\": 420") != NULL);
+    }
+
+    /* Toggle a switch (prep.enabled), reset a changed value (speech.local_fallback), select a prep entry. */
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_set\",\"arg\":\"prep.enabled\",\"value\":\"true\"}\n", resp,
+                    sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_unset\",\"arg\":\"speech.local_fallback\"}\n", resp, sizeof resp));
+    assert(send_ipc(sock_path,
+                    "{\"verb\":\"settings_set\",\"arg\":\"prep.entry\",\"value\":\"groq:openai/gpt-oss-20b\"}\n", resp,
+                    sizeof resp));
+
+    /* Open entry detail for an OpenRouter model; wait for async providers fetch, then pin and unpin. */
+    assert(send_ipc(sock_path,
+                    "{\"verb\":\"settings_open_entry\",\"arg\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\"}\n",
+                    resp, sizeof resp));
+    assert(strstr(resp, "\"settings_tab\": \"prep\"") != NULL);
+    assert(strstr(resp, "\"settings_sub\": \"openrouter:deepseek/deepseek-v4.1-flash-1214\"") != NULL);
+
+    bool providers_ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"settings_providers_state\": \"ready\"") != NULL &&
+            strstr(resp, "\"settings_providers_count\": 2") != NULL) {
+            providers_ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(providers_ready);
+
+    assert(send_ipc(sock_path,
+                    "{\"verb\":\"settings_pin\",\"arg\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\","
+                    "\"value\":\"modal/fast\"}\n",
+                    resp, sizeof resp));
+    char dump_req[256];
+    snprintf(dump_req, sizeof dump_req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", png_path);
+    assert(send_ipc(sock_path, dump_req, resp, sizeof resp));
+    assert(strstr(resp, "\"ok\":true") != NULL);
+
+    assert(send_ipc(sock_path,
+                    "{\"verb\":\"settings_unpin\",\"arg\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\"}\n", resp,
+                    sizeof resp));
+
+    /* Wait for all CLI commands + follow-up snapshot refresh to be logged. */
+    bool saw_all = false;
+    for (int i = 0; i < 150; ++i) {
+        FILE *lf = fopen(log_path, "r");
+        if (lf != NULL) {
+            char lbuf[4096] = "";
+            size_t lg = fread(lbuf, 1U, sizeof lbuf - 1U, lf);
+            fclose(lf);
+            lbuf[lg] = '\0';
+            if (strstr(lbuf, "prep unpin openrouter:deepseek/deepseek-v4.1-flash-1214\n") != NULL &&
+                strstr(lbuf, "open --snapshot\n") != NULL) {
+                saw_all = true;
+                break;
+            }
+        }
+        sleep_ms(20);
+    }
+    assert(saw_all);
+
+    assert(send_ipc(sock_path, "{\"verb\":\"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    FILE *lf = fopen(log_path, "r");
+    assert(lf != NULL);
+    char log_buf[4096] = "";
+    size_t got = fread(log_buf, 1U, sizeof log_buf - 1U, lf);
+    fclose(lf);
+    log_buf[got] = '\0';
+    assert(strstr(log_buf, "settings set prep.enabled true\n") != NULL);
+    assert(strstr(log_buf, "settings unset speech.local_fallback\n") != NULL);
+    assert(strstr(log_buf, "settings set prep.entry groq:openai/gpt-oss-20b\n") != NULL);
+    assert(strstr(log_buf, "prep providers deepseek/deepseek-v4.1-flash-1214 --json\n") != NULL);
+    assert(strstr(log_buf, "prep pin openrouter:deepseek/deepseek-v4.1-flash-1214 modal/fast\n") != NULL);
+    assert(strstr(log_buf, "prep unpin openrouter:deepseek/deepseek-v4.1-flash-1214\n") != NULL);
+
+    ush_image img = {0};
+    assert(ush_image_decode_file(png_path, NULL, &img) == USH_OK);
+    assert(img.width == 800U && img.height == 640U);
+    ush_image_deinit(&img);
+
+    unlink(png_path);
+    unlink(log_path);
+    unlink(shim_path);
+    unlink(cat_path);
+    unlink(sock_path);
+    rmdir(cache_fari);
+    rmdir(cache_home);
+    rmdir(dir);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
@@ -3869,6 +4239,8 @@ int main(void) {
     test_run_notice_format_replace_clear_and_expiry();
     test_offscreen_run_notices_and_clear_on_new_run();
     test_settings_snapshot_prep_entries_providers_and_cost_step();
+    test_settings_view_layouts_and_hit_testing();
+    test_offscreen_settings_ipc_writes_resets_and_provider_pins();
     puts("test_gui: OK");
     return 0;
 }
