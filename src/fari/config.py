@@ -26,6 +26,7 @@ from typing import Any
 from . import prep
 
 DEFAULT_IDLE_TIMEOUT = 120.0
+EXPRESSION_LEVELS: tuple[str, ...] = ("clean", "speakers", "directed")
 
 DEFAULTS: dict[str, dict[str, Any]] = {
     "prep": {
@@ -57,6 +58,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "local_fallback": True,
         # Allow sound effects when supported by the active key and script.
         "sound_effects": False,
+        # Expressive preparation level when prep is enabled: clean, speakers, or directed.
+        "expression": "directed",
         "clip": "",
         "style": "",
         # Generation: what Kokoro is asked for. `gen_speed` is its own rate,
@@ -149,10 +152,7 @@ NESTED_SECTIONS: dict[str, dict[str, Any]] = {
         "max_cost_usd": 0.25,
     },
     "cast": {
-        "route": "",
-        "voice": "",
-        "lang": "",
-        "style": "",
+        "voices": {},
     },
     "keys": {
         "tier": "unknown",
@@ -290,7 +290,89 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
         return num_int
     if isinstance(value, (dict, list)):
         raise ValueError(f"{name} must be text, not {value!r}")
-    return str(value)
+    text_val = str(value)
+    if section == "speech" and key == "expression":
+        norm = text_val.strip().lower()
+        if norm not in EXPRESSION_LEVELS:
+            allowed = ", ".join(EXPRESSION_LEVELS)
+            raise ValueError(f"{name} must be one of {allowed}, not {value!r}")
+        return norm
+    return text_val
+
+
+def _parse_quoted_prefix(text: str) -> tuple[str, str]:
+    """Parse a leading double-quoted segment, returning ``(unquoted, remainder)``."""
+    out: list[str] = []
+    i = 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                raise ValueError(f"unterminated escape in quoted key segment: {text!r}")
+            nxt = text[i + 1]
+            if nxt in {'"', "\\"}:
+                out.append(nxt)
+            else:
+                out.append("\\" + nxt)
+            i += 2
+            continue
+        if ch == '"':
+            return "".join(out), text[i + 1 :]
+        out.append(ch)
+        i += 1
+    raise ValueError(f"unterminated quoted segment in setting key: {text!r}")
+
+
+def _parse_cast_setting_key(
+    rest: str,
+    dotted_key: str,
+    *,
+    allow_nested_whole: bool,
+) -> tuple[str, str, str | None]:
+    """Parse ``cast."<Speaker>".voices.<family>`` (quoted or shell-unquoted speaker)."""
+    if not rest:
+        raise ValueError(f"missing cast speaker in {dotted_key!r}")
+    if rest.startswith('"'):
+        speaker, tail = _parse_quoted_prefix(rest)
+        speaker = speaker.strip()
+        if not speaker:
+            raise ValueError(f"cast speaker name cannot be empty in {dotted_key!r}")
+        if tail == "" or tail == ".voices":
+            if allow_nested_whole:
+                return "cast", speaker, None
+            raise ValueError(
+                f"cast setting must be cast.\"<Speaker>\".voices.<family>, not {dotted_key!r}"
+            )
+        if tail.startswith(".voices."):
+            family = tail[len(".voices.") :].strip()
+            if not family or "." in family:
+                raise ValueError(f"invalid cast voice family {family!r} in {dotted_key!r}")
+            return "cast", speaker, family
+        raise ValueError(
+            f"cast setting must be cast.\"<Speaker>\".voices.<family>, not {dotted_key!r}"
+        )
+
+    if ".voices." in rest:
+        raw_speaker, raw_family = rest.rsplit(".voices.", 1)
+        speaker = raw_speaker.strip()
+        family = raw_family.strip()
+        if not speaker:
+            raise ValueError(f"cast speaker name cannot be empty in {dotted_key!r}")
+        if not family or "." in family:
+            raise ValueError(f"invalid cast voice family {family!r} in {dotted_key!r}")
+        return "cast", speaker, family
+    if allow_nested_whole:
+        if rest.endswith(".voices"):
+            speaker = rest[: -len(".voices")].strip()
+        else:
+            speaker = rest.strip()
+        if not speaker:
+            raise ValueError(f"cast speaker name cannot be empty in {dotted_key!r}")
+        return "cast", speaker, None
+    raise ValueError(
+        f"cast setting must be cast.\"<Speaker>\".voices.<family>, not {dotted_key!r}"
+    )
 
 
 def parse_setting_key(
@@ -298,11 +380,13 @@ def parse_setting_key(
     *,
     allow_nested_whole: bool = False,
 ) -> tuple[str, str, str | None]:
-    """Validate and split ``section.key``, ``section.table.subkey``, or ``prep_entries.<id>[.<field>]``."""
+    """Validate and split ``section.key``, ``section.table.subkey``, ``cast.<Speaker>.voices.<family>``, or ``prep_entries.<id>[.<field>]``."""
     raw = dotted_key.strip()
     if "." not in raw:
         raise ValueError(f"setting key must be <section>.<key>, not {dotted_key!r}")
     section, rest = raw.split(".", 1)
+    if section == "cast":
+        return _parse_cast_setting_key(rest, dotted_key, allow_nested_whole=allow_nested_whole)
     if section == "prep_entries":
         schema = NESTED_SECTIONS["prep_entries"]
         if not rest:
@@ -390,14 +474,34 @@ def _format_toml(data: dict[str, Any]) -> str:
             schema = NESTED_SECTIONS[section]
             subtables.sort(key=lambda pair: pair[0])
             for subkey, subdict in subtables:
-                sublines = [f"[{_format_toml_key(section)}.{_format_toml_key(subkey)}]"]
                 ordered_subkeys = [k for k in schema if k in subdict]
                 for k in sorted(subdict):
                     if k not in ordered_subkeys:
                         ordered_subkeys.append(k)
+                nested_scalars: list[str] = []
+                nested_tables: list[tuple[str, dict[str, Any]]] = []
                 for k in ordered_subkeys:
-                    sublines.append(f"{_format_toml_key(k)} = {_format_toml_value(subdict[k])}")
-                blocks.append("\n".join(sublines))
+                    val = subdict[k]
+                    if isinstance(val, dict):
+                        if val:
+                            nested_tables.append((k, val))
+                    else:
+                        nested_scalars.append(f"{_format_toml_key(k)} = {_format_toml_value(val)}")
+                if nested_scalars:
+                    sublines = [
+                        f"[{_format_toml_key(section)}.{_format_toml_key(subkey)}]",
+                        *nested_scalars,
+                    ]
+                    blocks.append("\n".join(sublines))
+                for nested_k, nested_map in nested_tables:
+                    nested_lines = [
+                        f"[{_format_toml_key(section)}.{_format_toml_key(subkey)}.{_format_toml_key(nested_k)}]"
+                    ]
+                    for nk in sorted(nested_map):
+                        nested_lines.append(
+                            f"{_format_toml_key(nk)} = {_format_toml_value(nested_map[nk])}"
+                        )
+                    blocks.append("\n".join(nested_lines))
         else:
             for subkey, subdict in subtables:
                 sublines = [f"[{_format_toml_key(section)}.{_format_toml_key(subkey)}]"]
@@ -589,7 +693,12 @@ def merge_nested(
             coerced = coerce(f"{section}.{name}", key, value, schema[key])
             if section == "prep_entries":
                 coerced = _validate_prep_entry_field(name, key, coerced)
-            resolved[key] = coerced
+            if isinstance(schema[key], dict):
+                merged_map = dict(resolved.get(key) or {})
+                merged_map.update(coerced)
+                resolved[key] = merged_map
+            else:
+                resolved[key] = coerced
         target[name] = resolved
 
 
@@ -713,7 +822,14 @@ def set_setting(
 ) -> tuple[str, Any, Path]:
     """Validate, coerce, and atomically persist one setting in ``settings.toml``."""
     section, key, subkey = parse_setting_key(dotted_key)
-    if section == "prep_entries":
+    if section == "cast":
+        assert subkey is not None
+        coerced = str(value).strip()
+        if not coerced:
+            raise ValueError(f"cast voice for {key!r} ({subkey}) cannot be empty; use unset to clear")
+        canonical_key = f"cast.{_format_toml_key(key)}.voices.{subkey}"
+        is_curated = False
+    elif section == "prep_entries":
         assert subkey is not None
         schema = NESTED_SECTIONS["prep_entries"]
         coerced = coerce(f"{section}.{key}", subkey, value, schema[subkey])
@@ -765,7 +881,18 @@ def set_setting(
             sec_table = {}
             raw[section] = sec_table
 
-        if section == "prep_entries":
+        if section == "cast":
+            assert subkey is not None
+            speaker_table = sec_table.get(key)
+            if not isinstance(speaker_table, dict):
+                speaker_table = {}
+                sec_table[key] = speaker_table
+            voices_table = speaker_table.get("voices")
+            if not isinstance(voices_table, dict):
+                voices_table = {}
+                speaker_table["voices"] = voices_table
+            voices_table[subkey] = coerced
+        elif section == "prep_entries":
             assert subkey is not None
             entry_table = sec_table.get(key)
             if not isinstance(entry_table, dict):
@@ -830,7 +957,14 @@ def unset_setting(
 ) -> tuple[str, bool, Path]:
     """Remove one setting from ``settings.toml`` so the lower layer shows through."""
     section, key, subkey = parse_setting_key(dotted_key, allow_nested_whole=True)
-    canonical_key = f"{section}.{key}" if subkey is None else f"{section}.{key}.{subkey}"
+    if section == "cast":
+        canonical_key = (
+            f"cast.{_format_toml_key(key)}"
+            if subkey is None
+            else f"cast.{_format_toml_key(key)}.voices.{subkey}"
+        )
+    else:
+        canonical_key = f"{section}.{key}" if subkey is None else f"{section}.{key}.{subkey}"
     target = settings_path(path, environ)
     ui_choices = _extract_ui_state_prep_choices(ui_state_path(environ))
 
@@ -858,7 +992,23 @@ def unset_setting(
         removed = False
         sec_table = raw.get(section)
         if isinstance(sec_table, dict):
-            if subkey is None:
+            if section == "cast":
+                if subkey is None:
+                    if key in sec_table:
+                        del sec_table[key]
+                        removed = True
+                else:
+                    speaker_table = sec_table.get(key)
+                    if isinstance(speaker_table, dict):
+                        voices_table = speaker_table.get("voices")
+                        if isinstance(voices_table, dict) and subkey in voices_table:
+                            del voices_table[subkey]
+                            removed = True
+                            if not voices_table:
+                                del speaker_table["voices"]
+                            if not speaker_table:
+                                del sec_table[key]
+            elif subkey is None:
                 if key in sec_table:
                     del sec_table[key]
                     removed = True

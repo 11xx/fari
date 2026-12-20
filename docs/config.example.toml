@@ -82,6 +82,11 @@
 # Enable sound effects when the active key supports them.
 # sound_effects = false
 
+# Expressive preparation level when prep is enabled: "clean" (single voice,
+# light cleanup only), "speakers" (distinct speaker voices), or "directed"
+# (speaker voices plus delivery directions and point cues).
+# expression = "directed"
+
 # Bound a run for auditioning: a duration ("60s", "1.5m") or characters ("800c").
 # clip = ""
 
@@ -233,11 +238,11 @@
 # zdr = true
 # max_cost_usd = 0.25
 
-# Voices for named speakers in multi-speaker scripts.
-# [cast.narrator]
-# route = "local:kokoro"
-# voice = "bf_emma"
-# lang = "b"
+# Voices pinned for named speakers across readings, keyed by route family
+# (kokoro, gemini, openai, elevenlabs, openrouter-qwen3).
+# [cast."Alice".voices]
+# kokoro = "bf_emma"
+# gemini = "Leda"
 
 # Declarations about an API key, by provider or host: its tier ("free", "paid",
 # "zdr_enterprise" or "unknown") decides privacy claims and whether usage is

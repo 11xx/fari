@@ -320,7 +320,7 @@ def test_gemini_adapter_payload_multispeaker_and_token_accounting():
             cred,
             voice="Kore",
             style="warm narrator",
-            cast={"Alice": {"voice": "Leda"}, "Bob": {"voice": "Puck"}},
+            cast={"Alice": {"voices": {"gemini": "Leda"}}, "Bob": {"voices": {"gemini": "Puck"}}},
         )
         req = adapters.SynthesisRequest(
             segments=(
@@ -392,7 +392,10 @@ def test_gemini_payload_single_speaker_without_style_has_no_metadata():
 
 
 def test_gemini_payload_two_speakers_one_part_per_turn():
-    adapter = _gemini_adapter(voice="Kore", cast={"Ana": {"voice": "Leda"}, "Ben": {"voice": "Puck"}})
+    adapter = _gemini_adapter(
+        voice="Kore",
+        cast={"Ana": {"voices": {"gemini": "Leda"}}, "Ben": {"voices": {"gemini": "Puck"}}},
+    )
     req = adapters.SynthesisRequest(
         segments=(
             _seg(1, "Did the boats come in?", speaker="Ana"),
@@ -607,8 +610,8 @@ def test_nested_setups_cast_keys_favorites_and_cli_models_voices(tmp_path, capsy
         'voice = "Kore"\n'
         'style = "crisp"\n'
         'max_cost_usd = 0.5\n\n'
-        '[cast.alice]\n'
-        'voice = "Leda"\n\n'
+        '[cast.alice.voices]\n'
+        'gemini = "Leda"\n\n'
         '[keys.gemini]\n'
         'tier = "paid"\n'
         'key_fingerprint = "sha256:0123456789abcdef"\n',
@@ -616,7 +619,7 @@ def test_nested_setups_cast_keys_favorites_and_cli_models_voices(tmp_path, capsy
     )
     loaded, _ = config.load(cfg_path, environ={})
     assert "cloud-fast" in loaded["setups"]
-    assert loaded["cast"]["alice"]["voice"] == "Leda"
+    assert loaded["cast"]["alice"]["voices"]["gemini"] == "Leda"
     config.apply_setup(loaded, "cloud-fast")
     assert loaded["speech"]["route"] == "openrouter:gemini-3.8-flash-lite-tts"
     assert loaded["speech"]["gen_voice"] == "Kore"

@@ -313,11 +313,11 @@ def _canonical_voice_name(spec: RouteSpec, voice: str) -> str | None:
         return voice if (parts and all(part in spec.voices for part in parts)) else None
     if voice in spec.voices:
         return voice
+    lowered = voice.lower()
+    for name in spec.voices:
+        if name.lower() == lowered:
+            return name
     if spec.voice_ids:
-        lowered = voice.lower()
-        for name in spec.voices:
-            if name.lower() == lowered:
-                return name
         for name, vid in spec.voice_ids:
             if vid == voice:
                 return name

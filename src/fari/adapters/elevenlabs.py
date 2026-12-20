@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from .. import credentials
+from .. import casting, credentials
 from ..catalog import RouteSpec
 from ..credentials import ResolvedCredential
 from ..protocol import SAMPLE_WIDTH
@@ -172,11 +172,10 @@ class ElevenLabsAdapter:
     ) -> str:
         if speaker in assigned:
             return assigned[speaker]
-        cast_entry = self.cast.get(speaker)
-        if isinstance(cast_entry, Mapping) and cast_entry.get("voice"):
-            chosen = str(cast_entry["voice"]).strip()
-            assigned[speaker] = chosen
-            return chosen
+        pinned = casting.cast_pin_for(self.cast, speaker, "elevenlabs")
+        if pinned:
+            assigned[speaker] = pinned
+            return pinned
         voice_map = self.spec.voice_id_map()
         lowered = speaker.strip().lower()
         for name, vid in voice_map.items():
@@ -240,10 +239,10 @@ class ElevenLabsAdapter:
             return f"/text-to-dialogue/stream?{query}", payload
 
         voice_name = default_voice
-        if len(speakers) == 1:
-            cast_entry = self.cast.get(speakers[0])
-            if isinstance(cast_entry, Mapping) and cast_entry.get("voice"):
-                voice_name = str(cast_entry["voice"]).strip()
+        if len(speakers) == 1 and not request.voice:
+            pinned = casting.cast_pin_for(self.cast, speakers[0], "elevenlabs")
+            if pinned:
+                voice_name = pinned
         voice_id = self.spec.resolve_voice_id(voice_name)
         payload = {
             "text": request.text,

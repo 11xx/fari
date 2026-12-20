@@ -89,6 +89,7 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
             "route": args.route,
             "fallback_route": args.fallback_route,
             "local_fallback": args.local_fallback,
+            "expression": getattr(args, "expression", None),
             "clip": args.clip,
             "style": args.style,
             "gen_voice": args.gen_voice,
@@ -561,6 +562,7 @@ def _collect_cli_overrides(
             "route": args.route,
             "fallback_route": args.fallback_route,
             "local_fallback": args.local_fallback,
+            "expression": getattr(args, "expression", None),
             "clip": args.clip,
             "style": args.style,
             "gen_voice": args.gen_voice,
@@ -1366,6 +1368,16 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
         ),
     )
     generation.add_argument(
+        "--expression",
+        choices=config.EXPRESSION_LEVELS,
+        metavar="LEVEL",
+        help=about(
+            "speech",
+            "expression",
+            "expressive prep level when prep is enabled (clean, speakers, directed)",
+        ),
+    )
+    generation.add_argument(
         "--style",
         metavar="TEXT",
         help=about("speech", "style", "delivery style hint for cloud routes that support style"),
@@ -1971,7 +1983,7 @@ def _speech_defaults() -> dict[str, Any]:
     return {
         "prep_enabled": None, "prep_backend": None, "prep_model": None, "unwrap": None,
         "chunk_chars": None, "first_chunk_chars": None, "prep_max_in_flight": None,
-        "setup": None, "route": None, "fallback_route": None, "local_fallback": None, "style": None, "clip": None, "gen_voice": None,
+        "setup": None, "route": None, "fallback_route": None, "local_fallback": None, "expression": None, "style": None, "clip": None, "gen_voice": None,
         "gen_speed": None, "gen_lang": None, "gen_device": None,
         "speed": None, "player": None, "linger": None, "window": None, "cover": None,
         "max_cost": None, "zdr": None, "allow_training": False,

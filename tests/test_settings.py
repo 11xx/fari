@@ -729,3 +729,87 @@ def test_speech_parallel_rendering_settings_validation_and_snapshot(tmp_path):
     }
 
 
+def test_speech_expression_setting_and_validation(tmp_path):
+    cfg_path = tmp_path / "config.toml"
+    settings_file = tmp_path / "state" / "fari" / "settings.toml"
+    env = _isolated_env(tmp_path)
+
+    loaded, _ = config.load(cfg_path, env)
+    assert loaded["speech"]["expression"] == "directed"
+
+    for valid in ("clean", "speakers", "directed"):
+        key, val, _ = config.set_setting(
+            "speech.expression", valid, path=settings_file, environ=env, config_path=cfg_path
+        )
+        assert key == "speech.expression"
+        assert val == valid
+
+    with pytest.raises(ValueError, match="speech.expression"):
+        config.set_setting(
+            "speech.expression", "theatrical", path=settings_file, environ=env, config_path=cfg_path
+        )
+
+    parser = cli.build_parser(cfg_path, loaded)
+    args = parser.parse_args(["speak", "--expression", "speakers", "hello"])
+    cli.apply_overrides(loaded, args)
+    assert loaded["speech"]["expression"] == "speakers"
+
+
+def test_cast_pins_set_unset_quoted_and_unquoted_spaced_and_non_ascii(tmp_path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[cast."Dr. Elena Vance".voices]\nkokoro = "bf_emma"\n',
+        encoding="utf-8",
+    )
+    env = _isolated_env(tmp_path)
+
+    # CLI with quoted segment (e.g. direct execvp from UI) and spaced name.
+    res1 = _run_fari(
+        ["--config", str(cfg_path), "settings", "set", 'cast."Dr. Elena Vance".voices.gemini', "Kore"],
+        env=env,
+    )
+    assert res1.returncode == 0, res1.stderr
+
+    # CLI with shell-unquoted segment containing spaces, dots, and non-ASCII characters.
+    res2 = _run_fari(
+        ["--config", str(cfg_path), "settings", "set", "cast.José Álvarez.voices.kokoro", "am_adam"],
+        env=env,
+    )
+    assert res2.returncode == 0, res2.stderr
+
+    # Config + settings merge per family without clobbering.
+    loaded, _ = config.load(cfg_path, env)
+    assert loaded["cast"]["Dr. Elena Vance"]["voices"] == {
+        "kokoro": "bf_emma",
+        "gemini": "Kore",
+    }
+    assert loaded["cast"]["José Álvarez"]["voices"] == {"kokoro": "am_adam"}
+
+    # Unset one family pin using quoted segment.
+    res3 = _run_fari(
+        ["--config", str(cfg_path), "settings", "unset", 'cast."Dr. Elena Vance".voices.gemini'],
+        env=env,
+    )
+    assert res3.returncode == 0, res3.stderr
+    loaded2, _ = config.load(cfg_path, env)
+    assert loaded2["cast"]["Dr. Elena Vance"]["voices"] == {"kokoro": "bf_emma"}
+    assert loaded2["cast"]["José Álvarez"]["voices"] == {"kokoro": "am_adam"}
+
+    # Unset the non-ASCII speaker pin unquoted; empty tables are pruned cleanly.
+    res4 = _run_fari(
+        ["--config", str(cfg_path), "settings", "unset", "cast.José Álvarez.voices.kokoro"],
+        env=env,
+    )
+    assert res4.returncode == 0, res4.stderr
+    settings_file = tmp_path / "state" / "fari" / "settings.toml"
+    assert tomllib.loads(settings_file.read_text(encoding="utf-8")) == {}
+
+
+def test_old_single_route_cast_shape_is_rejected(tmp_path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text('[cast.alice]\nroute = "local:kokoro"\nvoice = "bf_emma"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown cast.alice"):
+        config.load(cfg_path, environ={})
+
+
+

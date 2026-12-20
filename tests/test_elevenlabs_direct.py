@@ -275,7 +275,10 @@ def test_elevenlabs_request_builders_speech_vs_dialogue_and_context():
         spec_v4,
         cred,
         voice="Sarah",
-        cast={"alice": {"voice": "Sarah"}, "bob": {"voice": "George"}},
+        cast={
+            "alice": {"voices": {"elevenlabs": "Sarah"}},
+            "bob": {"voices": {"elevenlabs": "George"}},
+        },
     )
     long_prev = "P" * 160
     long_next = "N" * 160

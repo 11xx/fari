@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
+from .. import casting
 from ..catalog import RouteSpec
 from ..credentials import ResolvedCredential
 from ..protocol import SAMPLE_WIDTH
@@ -132,7 +133,7 @@ class GeminiTTSAdapter:
                 parts.append({"text": seg.text, "speechMetadata": metadata})
             speaker_configs = []
             for sp in speakers:
-                sp_voice = str(self.cast.get(sp, {}).get("voice") or request.voice or self.voice)
+                sp_voice = casting.cast_pin_for(self.cast, sp, "gemini") or request.voice or self.voice
                 speaker_configs.append({"speaker": sp, "voiceConfig": {"voice": sp_voice}})
             speech_config: dict[str, Any] = {
                 "multiSpeakerVoiceConfig": {"speakerVoiceConfigs": speaker_configs}
