@@ -700,7 +700,19 @@ def _emit_replay_text(take: library.Take, emitter: status_mod.StatusEmitter) -> 
                         if isinstance(start_sample, int) and not isinstance(start_sample, bool) and start_sample >= 0
                         else 0.0
                     )
-                    emitter.emit("text", title=title_str, text=text, start_seconds=round(start_s, 3))
+                    emit_sample = (
+                        start_sample
+                        if isinstance(start_sample, int) and not isinstance(start_sample, bool) and start_sample >= 0
+                        else 0
+                    )
+                    emitter.emit(
+                        "text",
+                        title=title_str,
+                        text=text,
+                        start_sample=emit_sample,
+                        sample_rate=sr,
+                        start_seconds=round(start_s, 3),
+                    )
                     emitted = True
         except OSError:
             pass

@@ -2739,7 +2739,6 @@ static void test_live_fast_scroll_seek_burst_highlight(void) {
     g_test_cleanup_sock[0] = '\0';
     g_test_cleanup_dir[0] = '\0';
 }
-
 static void test_live_sentence_step_burst_and_fallback(void) {
     const char *bin = getenv("FARI_UI_BIN");
     if (bin == NULL || access(bin, X_OK) != 0) {
@@ -2948,6 +2947,172 @@ static void test_live_sentence_step_burst_and_fallback(void) {
     assert(send_ipc(sock_path, "{\"verb\": \"seek_step\", \"arg\": \"+1\"}\n", resp, sizeof resp));
     assert(wait_seek_settled(sock_path, 1.7, 2.5, true, &tp, &lit_s, &lit_e));
     assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    g_test_child_pid = 0;
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    unlink(sock_path);
+    rmdir(dir);
+    g_test_cleanup_sock[0] = '\0';
+    g_test_cleanup_dir[0] = '\0';
+}
+
+static void test_live_sentence_step_crosses_unvisited_chunks(void) {
+    /* Verify replay-style text events carrying only start_seconds parse their timestamp. */
+    fari_status_event ev = {0};
+    const char *replay_ev =
+        "{\"event\":\"text\",\"title\":\"Replay\",\"text\":\"Second chunk text.\",\"start_seconds\":6.5}";
+    assert(fari_status_parse_line(replay_ev, &ev));
+    assert(ev.kind == FARI_STATUS_TEXT);
+    assert(fabs(ev.start_seconds - 6.5) < 1e-6);
+
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char dir[] = "/tmp/fari-ui-multichunk-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char sock_path[192];
+    snprintf(sock_path, sizeof sock_path, "%s/step.sock", dir);
+    snprintf(g_test_cleanup_dir, sizeof g_test_cleanup_dir, "%s", dir);
+    snprintf(g_test_cleanup_sock, sizeof g_test_cleanup_sock, "%s", sock_path);
+
+    int pipefd[2];
+    int statusfd[2];
+    assert(pipe(pipefd) == 0);
+    assert(pipe(statusfd) == 0);
+    char sfd_str[16];
+    snprintf(sfd_str, sizeof sfd_str, "%d", statusfd[0]);
+    pid_t parent_pid = getpid();
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent_pid) {
+            _exit(1);
+        }
+        dup2(pipefd[0], STDIN_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        close(statusfd[1]);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--mode", "playback", "--no-window", "--audio-device", "null", "--linger", "20",
+              "--control-socket", sock_path, "--route", "fixture:tone", "--status-fd", sfd_str, (char *)NULL);
+        _exit(127);
+    }
+    g_test_child_pid = (sig_atomic_t)pid;
+    close(pipefd[0]);
+    close(statusfd[0]);
+
+    /* Three multi-sentence chunks across 18 seconds (3 sentences x 2.0 s each per chunk). */
+    const char *c0 = "Chunk zero first. Chunk zero second. Chunk zero third.";
+    const char *c1 = "Chunk one first. Chunk one second. Chunk one third.";
+    const char *c2 = "Chunk two first. Chunk two second. Chunk two third.";
+    char st_buf[2048];
+    int n = snprintf(
+        st_buf, sizeof st_buf,
+        "{\"event\":\"text\",\"index\":1,\"start_sample\":0,\"sample_rate\":24000,\"text\":\"%s\",\"title\":\"Multi\"}\n"
+        "{\"event\":\"text\",\"index\":2,\"start_sample\":144000,\"sample_rate\":24000,\"text\":\"%s\"}\n"
+        "{\"event\":\"text\",\"index\":3,\"start_seconds\":12.0,\"text\":\"%s\"}\n",
+        c0, c1, c2);
+    assert(n > 0 && (size_t)n < sizeof st_buf);
+    assert(write(statusfd[1], st_buf, (size_t)n) == (ssize_t)n);
+    close(statusfd[1]);
+
+    const uint32_t rate = 24000U;
+    uint8_t hdr[20] = {0};
+    memcpy(hdr, FARI_PCM_MAGIC, 8U);
+    write_u32_le(hdr + 8, rate);
+    write_u16_le(hdr + 12, 1U);
+    write_u16_le(hdr + 14, 2U);
+    write_u32_le(hdr + 16, 0U);
+    assert(write(pipefd[1], hdr, sizeof hdr) == (ssize_t)sizeof hdr);
+
+    const size_t total_samples = (size_t)rate * 18U;
+    int16_t *samples = calloc(total_samples, sizeof *samples);
+    assert(samples != NULL);
+    for (size_t s = 0U; s < 9U; ++s) {
+        size_t base = s * (size_t)rate * 2U;
+        size_t voiced = (size_t)rate * 17U / 10U;
+        for (size_t i = 0U; i < voiced; ++i) {
+            samples[base + i] = ((i / 20U) % 2U == 0U) ? 14000 : -14000;
+        }
+    }
+    uint8_t flen[4];
+    uint32_t pcm_bytes = (uint32_t)(total_samples * 2U);
+    write_u32_le(flen, pcm_bytes);
+    assert(write(pipefd[1], flen, 4U) == 4);
+    size_t sent = 0U;
+    while (sent < pcm_bytes) {
+        ssize_t w = write(pipefd[1], (const uint8_t *)samples + sent, pcm_bytes - sent);
+        assert(w > 0);
+        sent += (size_t)w;
+    }
+    free(samples);
+    write_u32_le(flen, 0U);
+    assert(write(pipefd[1], flen, 4U) == 4);
+    close(pipefd[1]);
+
+    size_t total_chars = strlen(c0) + 1U + strlen(c1) + 1U + strlen(c2);
+    char want_chars[64];
+    snprintf(want_chars, sizeof want_chars, "\"spoken_chars\": %zu", total_chars);
+    char resp[4096] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"buffered_seconds\": 18.") != NULL && strstr(resp, want_chars) != NULL) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+
+    /* Jump straight into chunk 1 so chunk 0 (before) and chunk 2 (after) have never been aligned. */
+    assert(send_ipc(sock_path, "{\"verb\": \"pause\"}\n", resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\": \"seek\", \"arg\": \"6.25\"}\n", resp, sizeof resp));
+    double tp = 0.0, lit_s = -1.0, lit_e = -1.0;
+    assert(wait_seek_settled(sock_path, 5.95, 6.45, true, &tp, &lit_s, &lit_e));
+    size_t c1_off = strlen(c0) + 1U;
+    size_t c2_off = c1_off + strlen(c1) + 1U;
+    assert((size_t)llround(lit_s) >= c1_off && (size_t)llround(lit_s) < c2_off);
+
+    /* Stepping backward one notch at a time must cross into unvisited chunk 0 and reach offset 0. */
+    assert(send_ipc(sock_path, "{\"verb\": \"seek_step\", \"arg\": \"-1\"}\n", resp, sizeof resp));
+    assert(wait_seek_settled(sock_path, 3.5, 4.5, true, &tp, &lit_s, &lit_e));
+    assert((size_t)llround(lit_s) < c1_off);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"seek_step\", \"arg\": \"-1\"}\n", resp, sizeof resp));
+    assert(wait_seek_settled(sock_path, 1.5, 2.5, true, &tp, &lit_s, &lit_e));
+    assert(send_ipc(sock_path, "{\"verb\": \"seek_step\", \"arg\": \"-1\"}\n", resp, sizeof resp));
+    assert(wait_seek_settled(sock_path, 0.0, 0.5, true, &tp, &lit_s, &lit_e));
+    assert((size_t)llround(lit_s) == 0U);
+
+    /* Stepping forward from the end of chunk 1 must cross into unvisited chunk 2 (parsed via start_seconds). */
+    assert(send_ipc(sock_path, "{\"verb\": \"seek\", \"arg\": \"10.35\"}\n", resp, sizeof resp));
+    assert(wait_seek_settled(sock_path, 10.0, 10.6, true, &tp, &lit_s, &lit_e));
+    assert((size_t)llround(lit_s) >= c1_off && (size_t)llround(lit_s) < c2_off);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"seek_step\", \"arg\": \"+1\"}\n", resp, sizeof resp));
+    assert(wait_seek_settled(sock_path, 11.5, 12.5, true, &tp, &lit_s, &lit_e));
+    assert((size_t)llround(lit_s) >= c2_off);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"seek_step\", \"arg\": \"+1\"}\n", resp, sizeof resp));
+    assert(wait_seek_settled(sock_path, 13.5, 14.5, true, &tp, &lit_s, &lit_e));
+    assert((size_t)llround(lit_s) > c2_off);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"seek_step\", \"arg\": \"+1\"}\n", resp, sizeof resp));
+    assert(wait_seek_settled(sock_path, 15.5, 16.5, true, &tp, &lit_s, &lit_e));
+    assert((size_t)llround(lit_s) > c2_off);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
     assert(waitpid(pid, &wstatus, 0) == pid);
     g_test_child_pid = 0;
     assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
@@ -6661,6 +6826,7 @@ int main(void) {
     test_live_libmpv_fari_ui_ipc_roundtrip();
     test_live_fast_scroll_seek_burst_highlight();
     test_live_sentence_step_burst_and_fallback();
+    test_live_sentence_step_crosses_unvisited_chunks();
     test_live_compose_mode_lazy_mpv_and_ipc_morph();
     test_live_supervised_job_failure_and_back_restore();
     test_catalog_cache_load_without_python();

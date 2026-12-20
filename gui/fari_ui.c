@@ -4327,22 +4327,34 @@ static void apply_seek_sentence_step(player_app *app, int steps) {
     spoken_ensure_chunk_sentences(app, start_c);
     has_anchor = seek_step_anchor_valid(app);
 
-    /* Ensure neighboring chunks in the scroll direction are aligned so steps cross boundaries cleanly. */
+    /* Count sentences remaining in START_C in the scroll direction so stepping off the first or
+     * last sentence of a multi-sentence chunk aligns neighboring chunks that were never played
+     * while the drawer was open. */
     size_t need = (steps > 0) ? (size_t)steps : (size_t)(-steps);
-    size_t seen = sp->chunks[start_c].sentence_count;
+    size_t cur_s = 0U;
+    if (has_anchor) {
+        cur_s = app->seek_step_sentence;
+    } else if (sp->chunks[start_c].sentences != NULL && sp->chunks[start_c].sentence_count > 0U) {
+        cur_s = fari_sentence_index_at(sp->chunks[start_c].sentences, sp->chunks[start_c].sentence_count, base);
+    }
+    size_t avail = 0U;
     if (steps > 0) {
+        if (sp->chunks[start_c].sentence_count > cur_s + 1U) {
+            avail = sp->chunks[start_c].sentence_count - 1U - cur_s;
+        }
         size_t ci = start_c + 1U;
-        while (ci < sp->count && seen <= need && (buffered <= 0.0 || sp->chunks[ci].start < buffered - 0.01)) {
+        while (ci < sp->count && avail < need && (buffered <= 0.0 || sp->chunks[ci].start < buffered - 0.01)) {
             spoken_ensure_chunk_sentences(app, ci);
-            seen += sp->chunks[ci].sentence_count;
+            avail += sp->chunks[ci].sentence_count;
             ci += 1U;
         }
     } else {
+        avail = cur_s;
         size_t ci = start_c;
-        while (ci > 0U && seen <= need) {
+        while (ci > 0U && avail < need) {
             ci -= 1U;
             spoken_ensure_chunk_sentences(app, ci);
-            seen += sp->chunks[ci].sentence_count;
+            avail += sp->chunks[ci].sentence_count;
         }
     }
 

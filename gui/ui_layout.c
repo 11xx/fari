@@ -3547,11 +3547,19 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
             return false;
         }
         (void)extract_obj_string(start, end, "title", parsed.title, sizeof parsed.title);
-        double start_sample = 0.0;
+        double start_sample = -1.0;
         double rate = 0.0;
-        (void)extract_obj_double(start, end, "start_sample", &start_sample);
-        (void)extract_obj_double(start, end, "sample_rate", &rate);
-        parsed.start_seconds = (rate > 0.0 && start_sample >= 0.0) ? start_sample / rate : 0.0;
+        double start_seconds = -1.0;
+        bool has_sample = extract_obj_double(start, end, "start_sample", &start_sample);
+        bool has_rate = extract_obj_double(start, end, "sample_rate", &rate);
+        bool has_secs = extract_obj_double(start, end, "start_seconds", &start_seconds);
+        if (has_sample && has_rate && rate > 0.0 && start_sample >= 0.0) {
+            parsed.start_seconds = start_sample / rate;
+        } else if (has_secs && start_seconds >= 0.0) {
+            parsed.start_seconds = start_seconds;
+        } else {
+            parsed.start_seconds = 0.0;
+        }
     }
     *out = parsed;
     return true;
