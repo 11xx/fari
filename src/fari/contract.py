@@ -35,6 +35,8 @@ SPEAK_REQUEST_FIELDS: frozenset[str] = frozenset(
         "schema",
         "text",
         "text_file",
+        "capture",
+        "capture_file",
         "caller",
         "operation_key",
         "tags",
@@ -145,25 +147,35 @@ def validate_speak_request(request: Mapping[str, Any]) -> dict[str, Any]:
             f"unsupported speak request schema {raw_schema!r}; expected {SPEAK_REQUEST_SCHEMA!r}",
         )
 
-    has_text = "text" in request
-    has_text_file = "text_file" in request
-    if has_text and has_text_file:
+    input_keys = [k for k in ("text", "text_file", "capture", "capture_file") if k in request]
+    if len(input_keys) > 1:
         raise errors.FariError(
             errors.INVALID_REQUEST,
-            "specify exactly one of 'text' or 'text_file', not both",
+            "specify exactly one of 'text', 'text_file', 'capture', or 'capture_file'",
         )
-    if not has_text and not has_text_file:
+    if not input_keys:
         raise errors.FariError(
             errors.INVALID_REQUEST,
-            "specify one of 'text' or 'text_file'",
+            "specify one of 'text', 'text_file', 'capture', or 'capture_file'",
         )
 
     text_val: str | None = None
     text_file_val: str | None = None
-    if has_text:
+    capture_val: dict[str, Any] | None = None
+    capture_file_val: str | None = None
+    if input_keys[0] == "text":
         text_val = _require_nonempty_str("text", request["text"])
-    else:
+    elif input_keys[0] == "text_file":
         text_file_val = _require_nonempty_str("text_file", request["text_file"])
+    elif input_keys[0] == "capture":
+        raw_capture = request["capture"]
+        if not isinstance(raw_capture, Mapping):
+            raise errors.FariError(errors.INVALID_REQUEST, "field 'capture' must be a JSON object")
+        from . import region
+
+        capture_val = region.validate_capture_record(raw_capture, check_files=False)
+    else:
+        capture_file_val = _require_nonempty_str("capture_file", request["capture_file"])
 
     caller: str | None = None
     if "caller" in request:
@@ -325,9 +337,13 @@ def validate_speak_request(request: Mapping[str, Any]) -> dict[str, Any]:
     }
     if text_val is not None:
         normalized["text"] = text_val
-    else:
-        assert text_file_val is not None
+    elif text_file_val is not None:
         normalized["text_file"] = text_file_val
+    elif capture_val is not None:
+        normalized["capture"] = capture_val
+    else:
+        assert capture_file_val is not None
+        normalized["capture_file"] = capture_file_val
     if caller is not None:
         normalized["caller"] = caller
     if operation_key is not None:
@@ -353,8 +369,15 @@ def validate_speak_request(request: Mapping[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def compute_request_digest(normalized: Mapping[str, Any], *, resolved_text: str) -> str:
-    """Return ``sha256:`` of canonical JSON for ``normalized`` with text resolved and play/tags excluded."""
+def compute_request_digest(
+    normalized: Mapping[str, Any],
+    *,
+    resolved_text: str | None = None,
+    resolved_capture: Mapping[str, Any] | None = None,
+) -> str:
+    """Return ``sha256:`` of canonical JSON for ``normalized`` with input resolved and play/tags excluded."""
+    if (resolved_text is None) == (resolved_capture is None):
+        raise ValueError("specify exactly one of resolved_text or resolved_capture")
     prep_raw = normalized.get("prep")
     prep_norm = {
         "enabled": prep_raw.get("enabled") if isinstance(prep_raw, Mapping) else None,
@@ -362,7 +385,6 @@ def compute_request_digest(normalized: Mapping[str, Any], *, resolved_text: str)
     }
     payload: dict[str, Any] = {
         "schema": SPEAK_REQUEST_SCHEMA,
-        "text": resolved_text,
         "caller": normalized.get("caller"),
         "operation_key": normalized.get("operation_key"),
         "root": normalized.get("root"),
@@ -375,6 +397,10 @@ def compute_request_digest(normalized: Mapping[str, Any], *, resolved_text: str)
         "prep": prep_norm,
         "clip": normalized.get("clip"),
     }
+    if resolved_capture is not None:
+        payload["capture"] = resolved_capture
+    else:
+        payload["text"] = resolved_text
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -536,13 +562,15 @@ def execute_speak_request(
     route_catalog: dict[str, catalog.RouteSpec] | None = None,
 ) -> dict[str, Any]:
     """Validate and execute one ``fari.speak-request/1`` with operation-key replay."""
-    from . import pipeline
+    from . import pipeline, region
 
     normalized = validate_speak_request(request)
 
+    resolved_text: str | None = None
+    resolved_capture: dict[str, Any] | None = None
     if "text" in normalized:
         resolved_text = str(normalized["text"])
-    else:
+    elif "text_file" in normalized:
         text_path = Path(str(normalized["text_file"])).expanduser()
         try:
             resolved_text = text_path.read_text(encoding="utf-8")
@@ -558,8 +586,20 @@ def execute_speak_request(
                 errors.INVALID_REQUEST,
                 f"text_file {text_path} contains no text to speak",
             )
+    elif "capture" in normalized:
+        resolved_capture = region.validate_capture_record(
+            normalized["capture"],
+            base_dir=Path.cwd(),
+            check_files=True,
+        )
+    else:
+        resolved_capture = region.load_capture_record(str(normalized["capture_file"]))
 
-    digest = compute_request_digest(normalized, resolved_text=resolved_text)
+    if resolved_capture is not None:
+        digest = compute_request_digest(normalized, resolved_capture=resolved_capture)
+    else:
+        assert resolved_text is not None
+        digest = compute_request_digest(normalized, resolved_text=resolved_text)
 
     try:
         base_cfg = deepcopy(configuration) if configuration is not None else configlib.load()[0]
@@ -650,16 +690,42 @@ def execute_speak_request(
                 # Bound take failed, was interrupted, or was abandoned: retry in the same reading.
                 reserved_reading = bound.reading
             else:
-                reserved_reading = library.create_reading(
-                    lib_root,
-                    kind="speak",
-                    source="request",
-                    title_text=library.title(resolved_text),
-                    source_text=resolved_text,
-                    caller=caller,
-                    tags=tags,
-                )
+                if resolved_capture is not None:
+                    if (
+                        resolved_capture.get("gaps")
+                        and bool(cfg.get("region", configlib.DEFAULTS["region"]).get("refuse_gaps", False))
+                    ):
+                        gap_count = len(resolved_capture["gaps"])
+                        raise errors.FariError(
+                            errors.INVALID_REQUEST,
+                            f"refusing capture with {gap_count} unrecovered tracking gap(s)",
+                        )
+                    reserved_reading = library.create_reading(
+                        lib_root,
+                        kind="region",
+                        source="region-ingest",
+                        title_text="Region capture",
+                        caller=caller,
+                        tags=tags,
+                    )
+                else:
+                    assert resolved_text is not None
+                    reserved_reading = library.create_reading(
+                        lib_root,
+                        kind="speak",
+                        source="request",
+                        title_text=library.title(resolved_text),
+                        source_text=resolved_text,
+                        caller=caller,
+                        tags=tags,
+                    )
 
+            take_source = "region-ingest" if resolved_capture is not None else "request"
+            take_title = (
+                "Region capture"
+                if resolved_capture is not None
+                else library.title(resolved_text or "")
+            )
             reserved_take = library.create_take(
                 reserved_reading,
                 script_id=None,
@@ -667,8 +733,8 @@ def execute_speak_request(
                 settings={},
                 synthesizer={},
                 audio_meta=None,
-                source="request",
-                title_text=library.title(resolved_text),
+                source=take_source,
+                title_text=take_title,
                 caller=caller,
                 tags=tags,
                 operation={
@@ -680,25 +746,47 @@ def execute_speak_request(
 
     active_route = str(cfg.get("speech", {}).get("route") or "local:kokoro")
     try:
-        result = pipeline.speak(
-            resolved_text,
-            cfg,
-            source="request",
-            play=bool(normalized["play"]),
-            today=today,
-            route_catalog=route_catalog,
-            status=status,
-            surface=surface,
-            pcm_fd=pcm_fd,
-            root=lib_root,
-            keep=normalized.get("keep"),
-            reading=reserved_reading,
-            existing_take=reserved_take,
-            caller=caller,
-            operation_key=op_key,
-            tags=tags,
-            request_digest=digest,
-        )
+        if resolved_capture is not None:
+            _, _, result = region.ingest_capture(
+                resolved_capture,
+                cfg,
+                root=lib_root,
+                keep=normalized.get("keep"),
+                speech_cfg=cfg,
+                play=bool(normalized["play"]),
+                reading=reserved_reading,
+                existing_take=reserved_take,
+                caller=caller,
+                operation_key=op_key,
+                tags=tags,
+                request_digest=digest,
+                today=today,
+                route_catalog=route_catalog,
+                status=status,
+                surface=surface or "region",
+                pcm_fd=pcm_fd,
+            )
+        else:
+            assert resolved_text is not None
+            result = pipeline.speak(
+                resolved_text,
+                cfg,
+                source="request",
+                play=bool(normalized["play"]),
+                today=today,
+                route_catalog=route_catalog,
+                status=status,
+                surface=surface,
+                pcm_fd=pcm_fd,
+                root=lib_root,
+                keep=normalized.get("keep"),
+                reading=reserved_reading,
+                existing_take=reserved_take,
+                caller=caller,
+                operation_key=op_key,
+                tags=tags,
+                request_digest=digest,
+            )
     except BaseException as err:
         if reserved_take is not None and reserved_take.manifest.get("phase") in library.LIVE_PHASES:
             if isinstance(err, KeyboardInterrupt):

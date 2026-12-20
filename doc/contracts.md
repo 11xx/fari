@@ -118,7 +118,7 @@ object declaring `"schema": "fari.speak-request/1"`.
 Accepted fields:
 
 - `schema` (required): `"fari.speak-request/1"`. Any other string fails with `unsupported_schema`.
-- `text` or `text_file` (required, mutually exclusive): non-empty inline text or a UTF-8 file path.
+- `text`, `text_file`, `capture`, or `capture_file` (required, mutually exclusive): non-empty inline text, a UTF-8 file path, an inline `rotulus/capture-1` JSON object, or a path to a `rotulus/capture-1` JSON file.
 - `caller` (optional): string matching `^[a-z0-9][a-z0-9._-]{0,63}$`. Required when `operation_key` is set.
 - `operation_key` (optional): 1 to 128 printable single-line characters.
 - `tags` (optional): object mapping string keys matching `^[a-z0-9_.-]{1,64}$` to strings up to 256 characters, at most 32 entries. Default `{}`.
@@ -170,7 +170,7 @@ A request digest is `"sha256:"` followed by the lowercase hex SHA-256 of the
 canonical JSON (UTF-8, sorted keys, compact `","` and `":"` separators) of the
 validated normalized request with:
 
-- `text_file` replaced by `"text"` containing the file's UTF-8 contents;
+- `text_file` replaced by `"text"` containing the file's UTF-8 contents (or `capture_file` replaced by `"capture"` containing the validated capture record with resolved image paths);
 - schema defaults filled in;
 - `play` and `tags` excluded (they do not change synthesized output).
 

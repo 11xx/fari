@@ -7,13 +7,41 @@
     {
       "required": ["text"],
       "not": {
-        "required": ["text_file"]
+        "anyOf": [
+          {"required": ["text_file"]},
+          {"required": ["capture"]},
+          {"required": ["capture_file"]}
+        ]
       }
     },
     {
       "required": ["text_file"],
       "not": {
-        "required": ["text"]
+        "anyOf": [
+          {"required": ["text"]},
+          {"required": ["capture"]},
+          {"required": ["capture_file"]}
+        ]
+      }
+    },
+    {
+      "required": ["capture"],
+      "not": {
+        "anyOf": [
+          {"required": ["text"]},
+          {"required": ["text_file"]},
+          {"required": ["capture_file"]}
+        ]
+      }
+    },
+    {
+      "required": ["capture_file"],
+      "not": {
+        "anyOf": [
+          {"required": ["text"]},
+          {"required": ["text_file"]},
+          {"required": ["capture"]}
+        ]
       }
     }
   ],
@@ -29,6 +57,20 @@
       "minLength": 1
     },
     "text_file": {
+      "type": "string",
+      "minLength": 1
+    },
+    "capture": {
+      "type": "object",
+      "required": ["schema"],
+      "properties": {
+        "schema": {
+          "const": "rotulus/capture-1"
+        }
+      },
+      "additionalProperties": true
+    },
+    "capture_file": {
       "type": "string",
       "minLength": 1
     },

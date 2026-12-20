@@ -22,7 +22,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import catalog, config as configlib, ids, library, pipeline, policy, telemetry, usage
+from . import catalog, config as configlib, errors, ids, library, pipeline, policy, status as status_mod, telemetry, usage
 
 CONTRACT_SCHEMA = "rotulus/capture-1"
 
@@ -475,6 +475,203 @@ def _write_scroll_session(data: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise errors.FariError(errors.INVALID_REQUEST, f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def validate_capture_record(
+    raw_record: Any,
+    *,
+    base_dir: Path | None = None,
+    check_files: bool = True,
+) -> dict[str, Any]:
+    """Validate a ``rotulus/capture-1`` record and optionally resolve/check image paths."""
+    if not isinstance(raw_record, dict):
+        if hasattr(raw_record, "items"):
+            raw_record = dict(raw_record)
+        else:
+            raise errors.FariError(errors.INVALID_REQUEST, "capture record must be a JSON object")
+
+    if "schema" not in raw_record:
+        raise errors.FariError(
+            errors.INVALID_REQUEST,
+            "missing required field 'schema' in capture record",
+        )
+    raw_schema = raw_record["schema"]
+    if not isinstance(raw_schema, str):
+        raise errors.FariError(
+            errors.INVALID_REQUEST,
+            "capture field 'schema' must be a string",
+        )
+    if raw_schema != CONTRACT_SCHEMA:
+        raise errors.FariError(
+            errors.UNSUPPORTED_SCHEMA,
+            f"unsupported capture schema {raw_schema!r}; expected {CONTRACT_SCHEMA!r}",
+        )
+
+    record: dict[str, Any] = deepcopy(raw_record)
+    resolve_base = Path.cwd() if base_dir is None else base_dir
+
+    # Validate archive path (optional or null).
+    raw_path = record.get("path")
+    resolved_archive: str | None = None
+    if raw_path is not None:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                "capture field 'path' must be a non-empty string or null",
+            )
+        p = Path(raw_path).expanduser()
+        if check_files:
+            resolved_p = p.resolve() if p.is_absolute() else (resolve_base / p).resolve()
+            if not resolved_p.is_file():
+                raise errors.FariError(
+                    errors.INVALID_REQUEST,
+                    f"capture archive image not found: {resolved_p}",
+                )
+            resolved_archive = str(resolved_p)
+        else:
+            resolved_archive = raw_path
+    record["path"] = resolved_archive
+
+    # Validate gaps[].
+    raw_gaps = record.get("gaps", [])
+    if not isinstance(raw_gaps, list):
+        raise errors.FariError(errors.INVALID_REQUEST, "capture field 'gaps' must be a list")
+    clean_gaps: list[dict[str, Any]] = []
+    for idx, gap in enumerate(raw_gaps):
+        if not isinstance(gap, dict):
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"capture gaps[{idx}] must be a JSON object",
+            )
+        clean_gaps.append(gap)
+    record["gaps"] = clean_gaps
+
+    # Validate strips[].
+    raw_strips = record.get("strips", [])
+    if not isinstance(raw_strips, list):
+        raise errors.FariError(errors.INVALID_REQUEST, "capture field 'strips' must be a list")
+    clean_strips: list[dict[str, Any]] = []
+    for idx, strip in enumerate(raw_strips):
+        if not isinstance(strip, dict):
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"capture strips[{idx}] must be a JSON object",
+            )
+        raw_strip_path = strip.get("path")
+        if not isinstance(raw_strip_path, str) or not raw_strip_path.strip():
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"capture strips[{idx}].path must be a non-empty string",
+            )
+        if check_files:
+            sp = Path(raw_strip_path).expanduser()
+            resolved_sp = sp.resolve() if sp.is_absolute() else (resolve_base / sp).resolve()
+            if not resolved_sp.is_file():
+                raise errors.FariError(
+                    errors.INVALID_REQUEST,
+                    f"capture strip image not found: {resolved_sp}",
+                )
+            strip["path"] = str(resolved_sp)
+        clean_strips.append(strip)
+    record["strips"] = clean_strips
+
+    if not clean_strips and resolved_archive is None:
+        raise errors.FariError(
+            errors.INVALID_REQUEST,
+            "capture record must include at least one strip or a non-null 'path'",
+        )
+    return record
+
+
+def load_capture_record(source: str | Path) -> dict[str, Any]:
+    """Read and validate a ``rotulus/capture-1`` record from ``source`` or stdin (``-``)."""
+    src_str = str(source)
+    if src_str == "-":
+        raw = sys.stdin.read()
+        base_dir = Path.cwd()
+    else:
+        src_path = Path(src_str).expanduser()
+        if not src_path.is_file():
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"capture JSON file not found: {src_path}",
+            )
+        try:
+            raw = src_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as err:
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"capture file is not valid UTF-8: {err}",
+            ) from err
+        except OSError as err:
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"cannot read capture file {src_path}: {err}",
+            ) from err
+        base_dir = src_path.resolve().parent
+
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
+    except errors.FariError:
+        raise
+    except (ValueError, TypeError) as err:
+        raise errors.FariError(
+            errors.INVALID_REQUEST,
+            f"invalid JSON in capture record: {err}",
+        ) from err
+    return validate_capture_record(parsed, base_dir=base_dir, check_files=True)
+
+
+def _copy_capture_to_attachments(record: dict[str, Any], attachments_dir: Path) -> dict[str, Any]:
+    """Copy archive/strip images into ``attachments_dir`` and write normalized ``capture.json``."""
+    attachments_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stored = deepcopy(record)
+
+    archive_path_raw = stored.get("path")
+    if archive_path_raw:
+        src_archive = Path(archive_path_raw)
+        ext = src_archive.suffix
+        if not ext:
+            fmt = str(stored.get("format") or "").strip().lstrip(".")
+            ext = f".{fmt}" if fmt else ".png"
+        dst_archive = attachments_dir / f"capture{ext}"
+        if src_archive.resolve() != dst_archive.resolve():
+            shutil.copy2(src_archive, dst_archive)
+        stored["path"] = str(dst_archive)
+
+    strips = list(stored.get("strips") or [])
+    if strips:
+        strips_dir = attachments_dir / "strips"
+        strips_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        used_names: set[str] = set()
+        for idx, strip in enumerate(strips, start=1):
+            src_strip = Path(strip["path"])
+            candidate = src_strip.name or f"strip-{idx:04d}{src_strip.suffix or '.png'}"
+            if candidate in used_names:
+                stem = src_strip.stem or f"strip-{idx:04d}"
+                suffix = src_strip.suffix or ".png"
+                candidate = f"{stem}-{idx:04d}{suffix}"
+            used_names.add(candidate)
+            dst_strip = strips_dir / candidate
+            if src_strip.resolve() != dst_strip.resolve():
+                shutil.copy2(src_strip, dst_strip)
+            strip["path"] = str(dst_strip)
+        stored["strips"] = strips
+
+    cap_json = attachments_dir / "capture.json"
+    tmp_json = attachments_dir / f".capture.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    tmp_json.write_text(json.dumps(stored, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_json, cap_json)
+    return stored
+
+
 def speak_captured_record(
     record: dict[str, Any],
     configured: dict[str, dict[str, Any]],
@@ -483,8 +680,20 @@ def speak_captured_record(
     mode: str,
     binary_label: str = "rotulus",
     reading: library.Reading | None = None,
+    existing_take: library.Take | None = None,
     root: Path | str | None = None,
     keep: str | None = None,
+    speech_cfg: dict[str, dict[str, Any]] | None = None,
+    play: bool | None = None,
+    caller: str | None = None,
+    operation_key: str | None = None,
+    tags: dict[str, str] | None = None,
+    request_digest: str | None = None,
+    today: date | None = None,
+    route_catalog: dict[str, catalog.RouteSpec] | None = None,
+    status: status_mod.StatusEmitter | None = None,
+    surface: str | None = None,
+    pcm_fd: int | None = None,
 ) -> pipeline.Result:
     region_cfg = configured.get("region", configlib.DEFAULTS["region"])
     gaps = list(record.get("gaps", []))
@@ -520,6 +729,7 @@ def speak_captured_record(
         run_id=reading.id if reading is not None else (run_dir.name if run_dir is not None else None),
         ephemeral=(reading is None and run_dir is None) or keep == "nothing",
         keep_logs=keep_logs,
+        today=today,
     )
     if reading is not None:
         reading.attachments_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -529,32 +739,182 @@ def speak_captured_record(
     if not text.strip():
         raise RuntimeError("OCR found no text")
 
-    speech_cfg = build_region_speech_config(configured)
+    effective_speech_cfg = build_region_speech_config(configured) if speech_cfg is None else speech_cfg
     if reading is not None:
-        reading.manifest["title"] = library.title(text)
+        title = library.title(text)
+        reading.manifest["title"] = title
         reading.write_manifest()
+        if existing_take is not None:
+            existing_take.manifest["title"] = title
+            existing_take.write_manifest()
         return pipeline.speak(
             text,
-            speech_cfg,
+            effective_speech_cfg,
             source=f"region-{mode}",
-            surface="region",
+            play=play,
+            today=today,
+            route_catalog=route_catalog,
+            status=status,
+            surface=surface or "region",
+            pcm_fd=pcm_fd,
             root=reading.root,
             reading=reading,
+            existing_take=existing_take,
             kind="region",
             keep=keep,
             retain_source=True,
+            caller=caller,
+            operation_key=operation_key,
+            tags=tags,
+            request_digest=request_digest,
         )
     return pipeline.speak(
         text,
-        speech_cfg,
+        effective_speech_cfg,
         source=f"region-{mode}",
-        surface="region",
+        play=play,
+        today=today,
+        route_catalog=route_catalog,
+        status=status,
+        surface=surface or "region",
+        pcm_fd=pcm_fd,
         destination=run_dir,
         root=root,
         kind="region",
         keep=keep,
         retain_source=False,
+        caller=caller,
+        operation_key=operation_key,
+        tags=tags,
+        request_digest=request_digest,
     )
+
+
+def ingest_capture(
+    record: dict[str, Any],
+    configured: dict[str, dict[str, Any]],
+    *,
+    root: Path | str | None = None,
+    keep: str | None = None,
+    speech_cfg: dict[str, dict[str, Any]] | None = None,
+    play: bool | None = None,
+    reading: library.Reading | None = None,
+    existing_take: library.Take | None = None,
+    caller: str | None = None,
+    operation_key: str | None = None,
+    tags: dict[str, str] | None = None,
+    request_digest: str | None = None,
+    today: date | None = None,
+    route_catalog: dict[str, catalog.RouteSpec] | None = None,
+    status: status_mod.StatusEmitter | None = None,
+    surface: str | None = None,
+    pcm_fd: int | None = None,
+) -> tuple[dict[str, Any], library.Reading | None, pipeline.Result]:
+    """Ingest a validated ``rotulus/capture-1`` record, OCR it, and speak/retain it."""
+    region_cfg = configured.get("region", configlib.DEFAULTS["region"])
+    gaps = list(record.get("gaps", []))
+    if gaps and bool(region_cfg.get("refuse_gaps", False)):
+        raise errors.FariError(
+            errors.INVALID_REQUEST,
+            f"refusing capture with {len(gaps)} unrecovered tracking gap(s)",
+        )
+
+    lib_root = reading.root if reading is not None else library.resolve_root(root).path
+    resolved_keep = library.effective_keep(
+        lib_root,
+        str(configured.get("library", {}).get("keep", "everything")),
+        explicit_keep=keep,
+    )
+
+    if resolved_keep == "nothing":
+        result = speak_captured_record(
+            record,
+            configured,
+            run_dir=None,
+            mode="ingest",
+            root=lib_root,
+            keep="nothing",
+            speech_cfg=speech_cfg,
+            play=play,
+            caller=caller,
+            operation_key=operation_key,
+            tags=tags,
+            request_digest=request_digest,
+            today=today,
+            route_catalog=route_catalog,
+            status=status,
+            surface=surface,
+            pcm_fd=pcm_fd,
+        )
+        return record, None, result
+
+    active_reading = reading
+    if active_reading is None:
+        active_reading = library.create_reading(
+            lib_root,
+            kind="region",
+            source="region-ingest",
+            title_text="Region capture",
+            caller=caller,
+            tags=tags,
+        )
+    stored_record = _copy_capture_to_attachments(record, active_reading.attachments_dir)
+    result = speak_captured_record(
+        stored_record,
+        configured,
+        run_dir=None,
+        mode="ingest",
+        reading=active_reading,
+        existing_take=existing_take,
+        keep=resolved_keep,
+        speech_cfg=speech_cfg,
+        play=play,
+        caller=caller,
+        operation_key=operation_key,
+        tags=tags,
+        request_digest=request_digest,
+        today=today,
+        route_catalog=route_catalog,
+        status=status,
+        surface=surface,
+        pcm_fd=pcm_fd,
+    )
+    return stored_record, active_reading, result
+
+
+def cmd_ingest(
+    configured: dict[str, dict[str, Any]],
+    source: str | Path,
+    *,
+    root: Path | str | None = None,
+    keep: str | None = None,
+) -> dict[str, Any]:
+    """Load, validate, ingest, OCR, and speak a ``rotulus/capture-1`` JSON file or stdin (``-``)."""
+    record = load_capture_record(source)
+    stored_record, active_reading, result = ingest_capture(
+        record,
+        configured,
+        root=root,
+        keep=keep,
+    )
+    ocr_text = ""
+    if active_reading is not None:
+        ocr_path = active_reading.attachments_dir / "ocr.txt"
+        if ocr_path.is_file():
+            ocr_text = ocr_path.read_text(encoding="utf-8")
+    else:
+        ocr_text = result.speech
+    payload = dict(result.speak_result())
+    payload["geometry"] = stored_record.get("geometry")
+    payload["gap_count"] = len(stored_record.get("gaps") or ())
+    payload["strip_count"] = len(stored_record.get("strips") or ())
+    payload["text_chars"] = len(ocr_text)
+    payload["capture_path"] = (
+        str(active_reading.attachments_dir / "capture.json")
+        if active_reading is not None
+        else None
+    )
+    return payload
 
 
 def cmd_single(

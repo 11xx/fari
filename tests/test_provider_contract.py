@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from fari import api, cli, cli_output, config, contract, credentials, errors, export, library, pipeline, policy, protocol, usage
+from fari import api, cli, cli_output, config, contract, credentials, errors, export, library, pipeline, policy, protocol, region, usage
 from fari.adapters.fixture import FixtureAdapter
 from fari.adapters.http_transport import (
     HttpRequestError,
@@ -1002,3 +1002,161 @@ def test_v1_contract_freeze_guard():
     assert frozen_api_names <= exported, f"missing v1 fari.api exports: {sorted(frozen_api_names - exported)}"
     for name in frozen_api_names:
         assert hasattr(api, name), f"fari.api missing attribute {name!r}"
+
+
+# ---------------------------------------------------------------------------
+# 8. Additive rotulus/capture-1 support on fari.speak-request/1
+# ---------------------------------------------------------------------------
+
+
+def test_speak_request_capture_validation_and_mutual_exclusion(tmp_path):
+    valid_capture = {
+        "schema": "rotulus/capture-1",
+        "path": None,
+        "geometry": "0,0 100x100",
+        "gaps": [],
+        "strips": [{"index": 1, "path": "strip-0001.png", "cut_kind": "end"}],
+    }
+
+    # Inline capture validates cleanly and is idempotent.
+    norm_cap = api.validate_speak_request({"schema": "fari.speak-request/1", "capture": valid_capture})
+    assert norm_cap["capture"]["schema"] == "rotulus/capture-1"
+    assert api.validate_speak_request(norm_cap) == norm_cap
+
+    # capture_file validates cleanly.
+    norm_file = api.validate_speak_request(
+        {"schema": "fari.speak-request/1", "capture_file": "/tmp/cap.json"}
+    )
+    assert norm_file["capture_file"] == "/tmp/cap.json"
+
+    # Mutual exclusion across text, text_file, capture, capture_file.
+    for combo in (
+        {"text": "hi", "capture": valid_capture},
+        {"text_file": "/tmp/a.txt", "capture": valid_capture},
+        {"text": "hi", "capture_file": "/tmp/cap.json"},
+        {"text_file": "/tmp/a.txt", "capture_file": "/tmp/cap.json"},
+        {"capture": valid_capture, "capture_file": "/tmp/cap.json"},
+    ):
+        with pytest.raises(errors.FariError) as exc:
+            api.validate_speak_request({"schema": "fari.speak-request/1", **combo})
+        assert exc.value.code == errors.INVALID_REQUEST
+
+    # Wrong capture schema fails with unsupported_schema (exit 2).
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request(
+            {"schema": "fari.speak-request/1", "capture": {"schema": "other/1", "strips": []}}
+        )
+    assert exc.value.code == errors.UNSUPPORTED_SCHEMA
+    assert exc.value.exit_code == 2
+
+    # Non-object capture fails with invalid_request.
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({"schema": "fari.speak-request/1", "capture": "not-an-object"})
+    assert exc.value.code == errors.INVALID_REQUEST
+
+
+def test_speak_request_capture_and_capture_file_execution_and_replay(tmp_path, monkeypatch):
+    proj = tmp_path / "proj"
+    library.init_root(proj)
+
+    cap_dir = tmp_path / "cap"
+    strips_dir = cap_dir / "strips"
+    strips_dir.mkdir(parents=True)
+    strip_file = strips_dir / "strip-0001.png"
+    strip_file.write_bytes(b"PNG-STRIP")
+    archive_file = cap_dir / "archive.png"
+    archive_file.write_bytes(b"PNG-ARCHIVE")
+    cap_json = cap_dir / "capture.json"
+    cap_json.write_text(
+        json.dumps(
+            {
+                "schema": "rotulus/capture-1",
+                "path": "archive.png",
+                "format": "png",
+                "geometry": "10,20 300x400",
+                "gaps": [],
+                "strips": [{"index": 1, "path": "strips/strip-0001.png", "cut_kind": "end"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ocr_calls = {"count": 0}
+
+    def _fake_tesseract(path: Path, language: str = "eng", psm: int = 6, *, tsv: bool = False) -> str:
+        ocr_calls["count"] += 1
+        return "Captured via speak request.\n"
+
+    monkeypatch.setattr(region, "tesseract_strip", _fake_tesseract)
+
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["play"] = False
+    cfg["prep"]["enabled"] = False
+
+    req_file = {
+        "schema": "fari.speak-request/1",
+        "capture_file": str(cap_json),
+        "caller": "rotulus-client",
+        "operation_key": "cap-op-1",
+        "tags": {"kind": "shot"},
+        "root": str(proj),
+        "route": "fixture:silence",
+    }
+    first = api.speak_request(req_file, config=cfg)
+    assert first["replayed"] is False
+    assert first["reading_id"].startswith("reading_")
+    assert first["take_id"].startswith("take_")
+    assert first["route"] == "fixture:silence"
+    assert first["caller"] == "rotulus-client"
+    assert first["operation_key"] == "cap-op-1"
+    assert first["request_digest"].startswith("sha256:")
+    assert ocr_calls["count"] == 1
+
+    reading_dir = proj / "readings" / first["reading_id"]
+    reading_doc = json.loads((reading_dir / "reading.json").read_text("utf-8"))
+    assert reading_doc["kind"] == "region"
+    assert reading_doc["source"] == "region-ingest"
+    stored_cap = json.loads((reading_dir / "attachments" / "capture.json").read_text("utf-8"))
+    assert stored_cap["path"] == str(reading_dir / "attachments" / "capture.png")
+    assert Path(stored_cap["strips"][0]["path"]).is_file()
+
+    # Inline capture with identical resolved paths produces same digest and replays without OCR.
+    inline_req = {
+        "schema": "fari.speak-request/1",
+        "capture": {
+            "schema": "rotulus/capture-1",
+            "path": str(archive_file.resolve()),
+            "format": "png",
+            "geometry": "10,20 300x400",
+            "gaps": [],
+            "strips": [{"index": 1, "path": str(strip_file.resolve()), "cut_kind": "end"}],
+        },
+        "caller": "rotulus-client",
+        "operation_key": "cap-op-1",
+        "tags": {"kind": "replay"},
+        "root": str(proj),
+        "route": "fixture:silence",
+        "play": True,
+    }
+    replayed = api.speak_request(inline_req, config=cfg)
+    assert replayed["replayed"] is True
+    assert replayed["take_id"] == first["take_id"]
+    assert ocr_calls["count"] == 1
+
+    # Different geometry with same operation_key conflicts (exit 5).
+    conflict_req = {
+        **inline_req,
+        "capture": {**inline_req["capture"], "geometry": "99,99 300x400"},
+    }
+    with pytest.raises(api.FariError) as conflict:
+        api.speak_request(conflict_req, config=cfg)
+    assert conflict.value.code == errors.IDEMPOTENCY_CONFLICT
+    assert conflict.value.exit_code == 5
+
+    # Fresh inline capture request executes cleanly with caller and tags.
+    fresh_inline = {**inline_req, "operation_key": "cap-op-2", "play": False}
+    second = api.speak_request(fresh_inline, config=cfg)
+    assert second["replayed"] is False
+    assert second["reading_id"] != first["reading_id"]
+    assert ocr_calls["count"] == 2

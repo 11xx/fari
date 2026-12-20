@@ -1424,6 +1424,13 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         if run_dir is not None:
             print(run_dir)
         return 0
+    if action == "ingest":
+        payload = region.cmd_ingest(configured, args.capture_source, **region_extra)
+        if getattr(args, "json", False):
+            cli_output.emit_success(payload)
+        elif payload.get("reading_id") is not None and payload.get("root") is not None:
+            print(Path(payload["root"]) / "readings" / payload["reading_id"])
+        return 0
     if action == "scroll":
         return region.cmd_scroll_toggle(configured, geometry=args.geometry, **region_extra)
     if action == "cancel":
@@ -2943,12 +2950,21 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     for rname, rhelp in (
         ("single", "capture one selected region and speak its text"),
         ("scroll", "start a scrolling region capture, or finish the active one"),
+        ("ingest", "ingest a rotulus/capture-1 JSON file or stdin (-) and speak its text"),
         ("status", "show active scrolling region capture"),
         ("cancel", "cancel active scrolling region capture"),
         ("doctor", "check region capture and OCR dependencies"),
     ):
         rp = region_sub.add_parser(rname, help=rhelp, formatter_class=Help)
-        rp.add_argument("--geometry", help='logical Wayland region "X,Y WxH"')
+        if rname == "ingest":
+            rp.add_argument(
+                "capture_source",
+                metavar="CAPTURE_JSON",
+                help="path to a rotulus/capture-1 JSON file, or - for stdin",
+            )
+            rp.add_argument("--json", action="store_true", help="emit one fari.result/1 JSON envelope")
+        else:
+            rp.add_argument("--geometry", help='logical Wayland region "X,Y WxH"')
         rp.add_argument("--ocr", choices=("tesseract", "luna"), help="OCR backend")
         rp.add_argument("--language", help="Tesseract language")
         rp.add_argument("--psm", type=int, help="Tesseract page segmentation mode")
