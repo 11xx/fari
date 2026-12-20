@@ -8575,7 +8575,8 @@ static void draw_wrapped_hint(const player_app *app, draw_ctx *d, fari_rect r, c
         return;
     }
     float lh = font.size * app->ui_scale * 1.32f;
-    int max_lines = (int)floorf((r.h + 2.0f) / fmaxf(8.0f, lh));
+    /* A box at least 1.4 lines tall takes another line, matching how notes were sized. */
+    int max_lines = (int)floorf(r.h / fmaxf(8.0f, lh) + 0.6f);
     if (max_lines < 1) {
         max_lines = 1;
     }

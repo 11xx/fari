@@ -1349,7 +1349,7 @@ static fari_settings_speech_layout layout_settings_speech_inner(const fari_skin 
     L.has_sfx_key = (sfx_key != NULL);
     if (L.has_sfx_key) {
         y += 8.0f * s;
-        L.sfx_row = (fari_rect){body.x, y, body.w, sheet ? 50.0f * s : 46.0f * s};
+        L.sfx_row = (fari_rect){body.x, y, body.w, kokoro_h};
         if (cat != NULL && fari_setting_bool_can_reset(&cat->settings.speech_sound_effects)) {
             float rsz = 20.0f * s;
             float rx = settings_switch_reset_x(skin, m, L.sfx_row, rsz, s);
