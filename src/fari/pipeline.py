@@ -4622,6 +4622,21 @@ def _speak(
     actual_audio_path = (
         audio_path if (audio_path is not None and audio_path.is_file()) else None
     )
+    if (
+        isinstance(run, library.Take)
+        and resolved_keep != "nothing"
+        and actual_audio_path is not None
+        and frames_written > 0
+    ):
+        try:
+            from . import timing as timing_mod
+
+            timing_mod.compute_take_timing(
+                run,
+                cache_enabled=cache_enabled,
+            )
+        except Exception as timing_err:
+            notices.append(f"could not compute word timings: {timing_err}")
     speak_receipt = contract.build_speak_result(
         reading_id=active_reading.id if active_reading is not None else None,
         take_id=run_id,

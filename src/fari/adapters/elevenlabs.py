@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import threading
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,122 @@ def _trim_head(text: str, limit: int) -> str:
     return cleaned[:limit].rstrip()
 
 
+def _merge_alignment_track(
+    target: dict[str, list[Any]],
+    track: Mapping[str, Any],
+) -> None:
+    chars = track.get("characters")
+    starts = track.get("character_start_times_seconds")
+    ends = track.get("character_end_times_seconds")
+    if not (isinstance(chars, list) and isinstance(starts, list) and isinstance(ends, list)):
+        return
+    n = min(len(chars), len(starts), len(ends))
+    if n <= 0:
+        return
+    target["characters"].extend(str(chars[i]) for i in range(n))
+    target["character_start_times_seconds"].extend(float(starts[i]) for i in range(n))
+    target["character_end_times_seconds"].extend(float(ends[i]) for i in range(n))
+
+
+def _append_alignment_chunk(
+    chunk: Mapping[str, Any],
+    alignment_acc: dict[str, list[Any]],
+    normalized_acc: dict[str, list[Any]],
+    voice_segments_acc: list[dict[str, Any]],
+    seen_voice_keys: set[tuple[Any, ...]],
+) -> bytes:
+    raw_audio = chunk.get("audio_base64")
+    pcm = b""
+    if isinstance(raw_audio, str) and raw_audio:
+        pcm = base64.b64decode(raw_audio)
+    raw_align = chunk.get("alignment")
+    if isinstance(raw_align, Mapping):
+        _merge_alignment_track(alignment_acc, raw_align)
+    raw_norm = chunk.get("normalized_alignment")
+    if isinstance(raw_norm, Mapping):
+        _merge_alignment_track(normalized_acc, raw_norm)
+    raw_vs = chunk.get("voice_segments")
+    if isinstance(raw_vs, list):
+        for seg in raw_vs:
+            if not isinstance(seg, Mapping):
+                continue
+            key = (
+                seg.get("dialogue_input_index"),
+                seg.get("character_start_index"),
+                seg.get("character_end_index"),
+            )
+            if key in seen_voice_keys:
+                continue
+            seen_voice_keys.add(key)
+            voice_segments_acc.append(dict(seg))
+    return pcm
+
+
+def _finalize_alignment(
+    alignment_acc: dict[str, list[Any]],
+    normalized_acc: dict[str, list[Any]],
+    voice_segments_acc: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    if (
+        not alignment_acc["characters"]
+        and not normalized_acc["characters"]
+        and not voice_segments_acc
+    ):
+        return None
+    out: dict[str, Any] = {}
+    if alignment_acc["characters"]:
+        out["alignment"] = alignment_acc
+    if normalized_acc["characters"]:
+        out["normalized_alignment"] = normalized_acc
+    if voice_segments_acc:
+        voice_segments_acc.sort(
+            key=lambda item: (
+                float(item.get("start_time_seconds", 0.0)),
+                int(item.get("character_start_index", 0)),
+            )
+        )
+        out["voice_segments"] = voice_segments_acc
+    return out
+
+
+def parse_alignment_stream(raw_lines: Iterable[str | bytes]) -> tuple[bytes, dict[str, Any] | None]:
+    """Parse an ElevenLabs ``with-timestamps`` JSON or NDJSON response stream.
+
+    Returns ``(pcm_bytes, merged_alignment_dict_or_none)``. Handles both single
+    JSON responses and streaming newline-delimited JSON chunks.
+    """
+    alignment_acc: dict[str, list[Any]] = {
+        "characters": [],
+        "character_start_times_seconds": [],
+        "character_end_times_seconds": [],
+    }
+    normalized_acc: dict[str, list[Any]] = {
+        "characters": [],
+        "character_start_times_seconds": [],
+        "character_end_times_seconds": [],
+    }
+    voice_segments_acc: list[dict[str, Any]] = []
+    seen_voice_keys: set[tuple[Any, ...]] = set()
+    pcm_parts: list[bytes] = []
+
+    for raw in raw_lines:
+        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        stripped = text.strip()
+        if not stripped:
+            continue
+        parsed = json.loads(stripped)
+        if not isinstance(parsed, Mapping):
+            continue
+        pcm = _append_alignment_chunk(
+            parsed, alignment_acc, normalized_acc, voice_segments_acc, seen_voice_keys
+        )
+        if pcm:
+            pcm_parts.append(pcm)
+    return b"".join(pcm_parts), _finalize_alignment(
+        alignment_acc, normalized_acc, voice_segments_acc
+    )
+
+
 class ElevenLabsAdapter:
     """Streaming 24 kHz PCM adapter for direct ElevenLabs v4 and v4 Turbo routes."""
 
@@ -73,6 +190,7 @@ class ElevenLabsAdapter:
         caps_path: Path | None = None,
         environ: Mapping[str, str] | None = None,
         on_notice: Callable[[str], None] | None = None,
+        with_timestamps: bool = False,
     ) -> None:
         self.spec = spec
         self.credential = credential
@@ -85,6 +203,7 @@ class ElevenLabsAdapter:
         self.style = style
         self.cast = dict(cast or {})
         self.voice_settings = dict(voice_settings) if voice_settings else None
+        self.with_timestamps = bool(with_timestamps)
         self._client = client or PersistentHttpsClient(
             spec.base_url or DEFAULT_BASE_URL, timeout=timeout
         )
@@ -95,6 +214,7 @@ class ElevenLabsAdapter:
         self._tls = threading.local()
         self._last_usage: dict[str, Any] = {}
         self._last_cost_usd: float | None = None
+        self._last_alignment: dict[str, Any] | None = None
         self.last_notices: list[str] = []
 
     @property
@@ -114,6 +234,15 @@ class ElevenLabsAdapter:
     def last_cost_usd(self, value: float | None) -> None:
         self._tls.last_cost_usd = value
         self._last_cost_usd = value
+
+    @property
+    def last_alignment(self) -> dict[str, Any] | None:
+        return getattr(self._tls, "last_alignment", self._last_alignment)
+
+    @last_alignment.setter
+    def last_alignment(self, value: dict[str, Any] | None) -> None:
+        self._tls.last_alignment = value
+        self._last_alignment = value
 
     def close(self) -> None:
         self._client.close()
@@ -221,7 +350,12 @@ class ElevenLabsAdapter:
         assigned[speaker] = default_voice
         return default_voice
 
-    def build_request(self, request: SynthesisRequest) -> tuple[str, dict[str, Any]]:
+    def build_request(
+        self,
+        request: SynthesisRequest,
+        *,
+        with_timestamps: bool = False,
+    ) -> tuple[str, dict[str, Any]]:
         """Build ``(path_with_query, json_body)`` for speech or dialogue synthesis.
 
         Escapes literal ``<...>``, ``[...]``, and ``|...|`` in source text
@@ -230,8 +364,11 @@ class ElevenLabsAdapter:
         with ``inputs: [{text, voice_id}]`` and 100-character-capped ``previous_text``
         and ``future_text`` fields. Single-speaker requests use
         ``/text-to-speech/{voice_id}/stream`` with 100-character-capped
-        ``previous_text`` and ``next_text``. Request ids are never chained.
+        ``previous_text`` and ``next_text``. When ``with_timestamps`` is true,
+        targets the ``/with-timestamps`` JSON-stream endpoints. Request ids are
+        never chained.
         """
+        ts_suffix = "/with-timestamps" if with_timestamps else ""
         dialect = dialects.dialect_for_route(self.route, self.spec)
         non_empty = [seg for seg in request.segments if seg.text and seg.text.strip()]
         speakers: list[str] = []
@@ -270,7 +407,7 @@ class ElevenLabsAdapter:
                 payload["future_text"] = _trim_head(
                     request.next_text, DIALOGUE_CONTEXT_MAX_CHARS
                 )
-            return f"/text-to-dialogue/stream?{query}", payload
+            return f"/text-to-dialogue/stream{ts_suffix}?{query}", payload
 
         voice_name = default_voice
         if len(speakers) == 1 and not request.voice:
@@ -292,7 +429,7 @@ class ElevenLabsAdapter:
             payload["next_text"] = _trim_head(
                 request.next_text, DIALOGUE_CONTEXT_MAX_CHARS
             )
-        return f"/text-to-speech/{quote(voice_id, safe='')}/stream?{query}", payload
+        return f"/text-to-speech/{quote(voice_id, safe='')}/stream{ts_suffix}?{query}", payload
 
     def _record_and_emit_missing_permission(self, err: MissingPermissionError) -> None:
         newly, notice = credentials.record_missing_permission(
@@ -340,15 +477,17 @@ class ElevenLabsAdapter:
                 already_recorded=True,
             )
 
-        path, payload = self.build_request(request)
+        use_ts = self.with_timestamps
+        path, payload = self.build_request(request, with_timestamps=use_ts)
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
             "xi-api-key": self.credential.secret,
             "Content-Type": "application/json",
-            "Accept": "application/octet-stream",
+            "Accept": "application/json" if use_ts else "application/octet-stream",
         }
         self.last_usage = {}
         self.last_cost_usd = None
+        self.last_alignment = None
 
         def _stream() -> Iterator[bytes]:
             retry_attempt = 0
@@ -358,6 +497,18 @@ class ElevenLabsAdapter:
                 emitted_audio = False
                 total_bytes = 0
                 carry = b""
+                alignment_acc: dict[str, list[Any]] = {
+                    "characters": [],
+                    "character_start_times_seconds": [],
+                    "character_end_times_seconds": [],
+                }
+                normalized_acc: dict[str, list[Any]] = {
+                    "characters": [],
+                    "character_start_times_seconds": [],
+                    "character_end_times_seconds": [],
+                }
+                voice_segments_acc: list[dict[str, Any]] = []
+                seen_voice_keys: set[tuple[Any, ...]] = set()
                 try:
                     with self._client.request_stream(
                         "POST",
@@ -368,25 +519,87 @@ class ElevenLabsAdapter:
                         max_retries=max(0, DEFAULT_MAX_RETRIES - retry_attempt),
                     ) as (_, resp):
                         in_body = True
-                        while True:
-                            if cancel is not None and cancel.is_cancelled:
-                                break
-                            chunk = resp.read(4096)
-                            if not chunk:
-                                if cancel is None or not cancel.is_cancelled:
-                                    http_transport.raise_if_truncated_response(resp)
-                                break
-                            data = carry + chunk
-                            rem = len(data) % SAMPLE_WIDTH
-                            if rem:
-                                carry = data[-rem:]
-                                data = data[:-rem]
-                            else:
-                                carry = b""
-                            if data:
-                                emitted_audio = True
-                                total_bytes += len(data)
-                                yield data
+                        if use_ts:
+                            line_buf = b""
+                            while True:
+                                if cancel is not None and cancel.is_cancelled:
+                                    break
+                                chunk = resp.read(4096)
+                                if not chunk:
+                                    if cancel is None or not cancel.is_cancelled:
+                                        http_transport.raise_if_truncated_response(resp)
+                                    break
+                                line_buf += chunk
+                                while b"\n" in line_buf:
+                                    raw_line, line_buf = line_buf.split(b"\n", 1)
+                                    stripped = raw_line.strip()
+                                    if not stripped:
+                                        continue
+                                    parsed = json.loads(stripped.decode("utf-8"))
+                                    if not isinstance(parsed, Mapping):
+                                        continue
+                                    pcm = _append_alignment_chunk(
+                                        parsed,
+                                        alignment_acc,
+                                        normalized_acc,
+                                        voice_segments_acc,
+                                        seen_voice_keys,
+                                    )
+                                    data = carry + pcm
+                                    rem = len(data) % SAMPLE_WIDTH
+                                    if rem:
+                                        carry = data[-rem:]
+                                        data = data[:-rem]
+                                    else:
+                                        carry = b""
+                                    if data:
+                                        emitted_audio = True
+                                        total_bytes += len(data)
+                                        yield data
+                            if line_buf.strip() and not (cancel is not None and cancel.is_cancelled):
+                                parsed = json.loads(line_buf.decode("utf-8"))
+                                if isinstance(parsed, Mapping):
+                                    pcm = _append_alignment_chunk(
+                                        parsed,
+                                        alignment_acc,
+                                        normalized_acc,
+                                        voice_segments_acc,
+                                        seen_voice_keys,
+                                    )
+                                    data = carry + pcm
+                                    rem = len(data) % SAMPLE_WIDTH
+                                    if rem:
+                                        carry = data[-rem:]
+                                        data = data[:-rem]
+                                    else:
+                                        carry = b""
+                                    if data:
+                                        emitted_audio = True
+                                        total_bytes += len(data)
+                                        yield data
+                            self.last_alignment = _finalize_alignment(
+                                alignment_acc, normalized_acc, voice_segments_acc
+                            )
+                        else:
+                            while True:
+                                if cancel is not None and cancel.is_cancelled:
+                                    break
+                                chunk = resp.read(4096)
+                                if not chunk:
+                                    if cancel is None or not cancel.is_cancelled:
+                                        http_transport.raise_if_truncated_response(resp)
+                                    break
+                                data = carry + chunk
+                                rem = len(data) % SAMPLE_WIDTH
+                                if rem:
+                                    carry = data[-rem:]
+                                    data = data[:-rem]
+                                else:
+                                    carry = b""
+                                if data:
+                                    emitted_audio = True
+                                    total_bytes += len(data)
+                                    yield data
                     break
                 except InterruptedError:
                     raise
@@ -427,6 +640,21 @@ class ElevenLabsAdapter:
                 )
 
         yield _stream()
+
+    @contextmanager
+    def frames_with_timestamps(
+        self,
+        request: SynthesisRequest,
+        cancel: CancelToken | None = None,
+    ) -> Iterator[Iterator[bytes]]:
+        """Stream PCM from ElevenLabs ``/with-timestamps`` and store ``last_alignment``."""
+        prev = self.with_timestamps
+        self.with_timestamps = True
+        try:
+            with self.frames(request, cancel=cancel) as stream:
+                yield stream
+        finally:
+            self.with_timestamps = prev
 
 
 def fetch_subscription(

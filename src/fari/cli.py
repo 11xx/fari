@@ -52,6 +52,7 @@ from . import (
     status as status_mod,
     synth,
     telemetry,
+    timing as timing_mod,
     usage,
 )
 from .adapters import elevenlabs as elevenlabs_adapter
@@ -700,6 +701,40 @@ def export_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
     print(payload["path"])
     for message in payload["notices"]:
         print(f"fari: {message}", file=sys.stderr)
+    return 0
+
+
+def timing_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Compute or inspect word and point-cue timings for a retained take."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    take = library.find_take_for_ref(resolved.path, args.ref)
+    cache_enabled = bool(
+        configured.get("cache", config.DEFAULTS["cache"]).get("enabled", True)
+    )
+    payload = timing_mod.compute_take_timing(
+        take,
+        method=str(args.method),
+        recompute=bool(args.recompute),
+        cache_enabled=cache_enabled,
+    )
+    if args.json:
+        cli_output.emit_success(payload)
+        return 0
+    print(payload["path"])
+    sources_str = ", ".join(f"{k}={v}" for k, v in payload["sources"].items()) or "none"
+    print(
+        f"cues={payload['cue_count']} words={payload['word_count']} "
+        f"point_cues={payload['point_cue_count']} estimated={payload['estimated_count']} "
+        f"sources={sources_str}"
+    )
+    for cue in payload["cues"][:20]:
+        est_mark = " (est)" if cue["estimated"] else ""
+        print(
+            f"  {cue['start_seconds']:8.3f} -> {cue['end_seconds']:8.3f}  "
+            f"[{cue['source']}{est_mark}] {cue['speaker']}: {cue['display']}"
+        )
+    if payload["cue_count"] > 20:
+        print(f"  ... ({payload['cue_count'] - 20} more cues)")
     return 0
 
 
@@ -2713,6 +2748,44 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     )
     export_parser.set_defaults(handler=export_cmd, **_speech_defaults())
 
+    timing_parser = subcommands.add_parser(
+        "timing",
+        help="compute or inspect durable word and point-cue timings for a take",
+        description=(
+            "Compute or inspect per-take fari.timing/1 word and cue timings "
+            "(timing.jsonl) using provider alignment, espeak-ng DTW, pause "
+            "detection, or character-proportional fallback."
+        ),
+        epilog=_epilog(config_path),
+        formatter_class=Help,
+    )
+    timing_parser.add_argument(
+        "ref",
+        nargs="?",
+        default="latest",
+        metavar="REF",
+        help="latest, a reading or take TypeID, a unique prefix of its random part, or a path [latest]",
+    )
+    timing_parser.add_argument(
+        "--recompute",
+        action="store_true",
+        default=False,
+        help="recompute timings even if timing.jsonl already exists",
+    )
+    timing_parser.add_argument(
+        "--method",
+        choices=timing_mod.TIMING_METHODS,
+        default="auto",
+        help="alignment method [auto]",
+    )
+    timing_parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="emit timing summary and cues in a fari.result/1 envelope",
+    )
+    timing_parser.set_defaults(handler=timing_cmd, **_speech_defaults())
+
     script_parser = subcommands.add_parser(
         "script",
         help="inspect, edit, and re-render versioned reading scripts",
@@ -3307,6 +3380,7 @@ def main() -> None:
                 "cache",
                 "storage",
                 "export",
+                "timing",
             }
             and not (
                 getattr(arguments, "command", None) == "script"
