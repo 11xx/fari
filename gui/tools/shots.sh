@@ -174,10 +174,57 @@ cat >"$CAT_JSON" <<'EOF'
     "prep.fallback_entry": {"value": "gemini:gemini-3.5-flash-lite", "origin": "default", "config_value": ""},
     "speech.fallback_route": {"value": "openrouter:gemini-3.8-flash-lite-tts", "origin": "config", "config_value": "openrouter:gemini-3.8-flash-lite-tts"},
     "speech.local_fallback": {"value": true, "origin": "settings", "config_value": false},
+    "speech.sound_effects": {"value": false, "origin": "default", "config_value": false},
     "routing.zdr": {"value": true, "origin": "default", "config_value": true},
     "routing.training": {"value": "forbid", "origin": "config", "config_value": "forbid"},
     "routing.max_cost_usd": {"value": 0.05, "origin": "settings", "config_value": 0.25}
   },
+  "keys": [
+    {
+      "host": "openrouter.ai",
+      "provider": "openrouter",
+      "tier": "paid",
+      "configured": true,
+      "capabilities": [],
+      "missing_permissions": [],
+      "disabled_features": [],
+      "allowance": null
+    },
+    {
+      "host": "generativelanguage.googleapis.com",
+      "provider": "gemini",
+      "tier": "free",
+      "configured": true,
+      "capabilities": [],
+      "missing_permissions": [],
+      "disabled_features": [],
+      "allowance": null
+    },
+    {
+      "host": "api.elevenlabs.io",
+      "provider": "elevenlabs",
+      "tier": "free",
+      "configured": true,
+      "capabilities": ["tts", "sfx"],
+      "missing_permissions": ["voices_read"],
+      "disabled_features": ["voices_read"],
+      "allowance": {
+        "character_count": 0,
+        "character_limit": 10000,
+        "remaining": 10000
+      }
+    },
+    {
+      "host": "api.groq.com",
+      "provider": "groq",
+      "tier": "paid",
+      "configured": true,
+      "capabilities": [],
+      "missing_permissions": [],
+      "disabled_features": [],
+      "allowance": null
+    }
+  ],
   "prep_items": [
     {
       "backend": "openrouter",
