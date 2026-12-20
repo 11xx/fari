@@ -1715,6 +1715,8 @@ fari_settings_storage_layout fari_layout_settings_storage(const fari_skin *skin,
     fari_settings_storage_layout L = {0};
     bool sheet = settings_uses_sheet_header(skin);
     bool ios_sw = ((fari_switch_style)m.toggle == FARI_SWITCH_IOS);
+    /* Liquid's card has spare height, so its two-line rows get room above and below the hint. */
+    bool roomy = sheet && ios_sw;
     float pad_x = sheet ? 12.0f * s : 0.0f;
     float rsz = 20.0f * s;
     float y = body.y + 2.0f * s;
@@ -1724,14 +1726,14 @@ fari_settings_storage_layout fari_layout_settings_storage(const fari_skin *skin,
     float keep_x = body.x + pad_x;
     float keep_w = fmaxf(60.0f, body.w - 2.0f * pad_x);
     if (sheet) {
-        y += 6.0f * s;
+        y += roomy ? 8.0f * s : 6.0f * s;
     }
     L.keep_group = (fari_rect){keep_x, y, keep_w, 17.0f * s};
     if (cat != NULL && fari_setting_str_can_reset(&cat->settings.library_keep)) {
         L.keep_reset = (fari_rect){L.keep_group.x + L.keep_group.w - rsz,
                                    L.keep_group.y + (L.keep_group.h - rsz) * 0.5f, rsz, rsz};
     }
-    y += L.keep_group.h + 4.0f * s;
+    y += L.keep_group.h + (roomy ? 6.0f * s : 4.0f * s);
 
     float seg_h = sheet ? 26.0f * s : 27.0f * s;
     float seg_inset = sheet ? 2.0f * s : 0.0f;
@@ -1762,7 +1764,7 @@ fari_settings_storage_layout fari_layout_settings_storage(const fari_skin *skin,
 
     /* 2. Cost and timing log toggle row. */
     y += sheet ? 6.0f * s : 6.0f * s;
-    float logs_h = 38.0f * s;
+    float logs_h = roomy ? 46.0f * s : 38.0f * s;
     L.logs_row = (fari_rect){body.x, y, body.w, logs_h};
     if (cat != NULL && fari_setting_bool_can_reset(&cat->settings.logs_keep)) {
         float rx = settings_switch_reset_x(skin, m, L.logs_row, rsz, s);
@@ -1786,7 +1788,7 @@ fari_settings_storage_layout fari_layout_settings_storage(const fari_skin *skin,
     L.bar_track = (fari_rect){bar_x, y, bar_w, bar_h};
     y += bar_h + (sheet ? 5.0f * s : 8.0f * s);
 
-    float row_h = 30.0f * s;
+    float row_h = roomy ? 32.0f * s : 30.0f * s;
     L.row_lib = (fari_rect){body.x, y, body.w, row_h};
     y += row_h;
     L.row_audio = (fari_rect){body.x, y, body.w, row_h};
@@ -1812,7 +1814,7 @@ fari_settings_storage_layout fari_layout_settings_storage(const fari_skin *skin,
 
     /* 4. Drop old audio: toggle + day stepper (1 to 365). */
     y += sheet ? 6.0f * s : 8.0f * s;
-    float prune_h = sheet ? 38.0f * s : 40.0f * s;
+    float prune_h = roomy ? 46.0f * s : (sheet ? 38.0f * s : 40.0f * s);
     L.prune_row = (fari_rect){body.x, y, body.w, prune_h};
 
     float st_btn_w = 22.0f * s;
