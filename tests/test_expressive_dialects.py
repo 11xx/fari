@@ -19,6 +19,7 @@ from fari import (
     catalog,
     config,
     credentials,
+    library,
     pipeline,
     playback,
     prep,
@@ -215,7 +216,7 @@ def test_gemini_direct_two_speaker_run_three_speaker_split_per_turn_style_angle_
         cfg["speech"]["local_fallback"] = False
         cfg["speech"]["expression"] = "directed"
         cfg["speech"]["max_in_flight"] = 1
-        cfg["artifacts"]["audio_format"] = "wav"
+        cfg["library"]["keep"] = "everything"
         cfg["routing"]["zdr"] = False
         cfg["prep"].update(enabled=True, backend="openrouter")
         cfg["keys"] = {
@@ -305,7 +306,9 @@ def test_gemini_direct_two_speaker_run_three_speaker_split_per_turn_style_angle_
         ]
 
         # Segment.text in script.json stays pure verbatim spoken text (no escaping, no angle tags).
-        saved_script = script.read_script(result.run_path / "script.json")
+        take = library.Take.open_path(result.run_path)
+        assert take.script_path is not None
+        saved_script = script.read_script(take.script_path)
         assert len(saved_script) == 7
         assert saved_script[0].text == "The note [sic] named Pneuma and Vec<T>."
         assert saved_script[1].text == '"Pneuma!" Xyris called |mm-hmm|.'
@@ -443,7 +446,7 @@ def test_elevenlabs_dialogue_char_cap_context_and_escaping(tmp_path, monkeypatch
         cfg["speech"]["local_fallback"] = False
         cfg["speech"]["expression"] = "directed"
         cfg["speech"]["max_in_flight"] = 1
-        cfg["artifacts"]["audio_format"] = "wav"
+        cfg["library"]["keep"] = "everything"
         cfg["routing"]["zdr"] = False
         cfg["routing"]["training"] = "allow"
         cfg["routing"]["max_cost_usd"] = 1.0
@@ -495,7 +498,9 @@ def test_elevenlabs_dialogue_char_cap_context_and_escaping(tmp_path, monkeypatch
         assert "future_text" not in body2
 
         # Lexicon recorded in brief.json and NOT injected into ElevenLabs text.
-        brief_json = json.loads((result.run_path / "brief.json").read_text(encoding="utf-8"))
+        take = library.Take.open_path(result.run_path)
+        assert take.brief_path is not None
+        brief_json = json.loads(take.brief_path.read_text(encoding="utf-8"))
         assert brief_json["lexicon"] == {"Oakhaven": "OAK-hay-ven"}
         assert "OAK-hay-ven" not in json.dumps(received)
     finally:
@@ -718,7 +723,8 @@ def test_s9_window_packed_order_and_mid_run_fallback_reissues_by_segment(tmp_pat
         cfg["speech"]["local_fallback"] = False
         cfg["speech"]["expression"] = "directed"
         cfg["speech"]["max_in_flight"] = 3
-        cfg["artifacts"]["audio_format"] = "wav"
+        cfg["library"]["keep"] = "everything"
+        monkeypatch.setattr(pipeline.audio, "retained_format", lambda req: ("wav", None))
         cfg["routing"]["zdr"] = False
         cfg["prep"].update(enabled=True, backend="openrouter")
         cfg["keys"] = {

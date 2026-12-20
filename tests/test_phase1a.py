@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from fari import adapters, api, artifacts, cli, config, pipeline, script, synth, usage
+from fari import adapters, api, cli, config, library, pipeline, script, synth, usage
 
 
 def test_fixture_route_never_touches_kokoro_or_synth_env(tmp_path, monkeypatch):
@@ -27,7 +27,8 @@ def test_fixture_route_never_touches_kokoro_or_synth_env(tmp_path, monkeypatch):
     assert result.synth_source == "fixture"
     assert result.audio_seconds > 0
     assert result.run_path is not None
-    manifest = json.loads((result.run_path / "manifest.json").read_text())
+    manifest = json.loads((result.run_path / "take.json").read_text())
+    assert manifest["schema"] == library.TAKE_SCHEMA
     assert manifest["synthesizer"]["route"] == "fixture:silence"
     assert manifest["synthesizer"]["engine"] == "fixture"
 
@@ -45,7 +46,9 @@ def test_script_and_timeline_artifacts_and_render_keys(tmp_path, monkeypatch):
 
     result = pipeline.speak("Yes.\n\nYes.", configured)
     assert result.run_path is not None
-    script_data = json.loads((result.run_path / "script.json").read_text())
+    take = library.Take.open_path(result.run_path)
+    assert take.script_path is not None
+    script_data = json.loads(take.script_path.read_text())
     assert script_data["schema"] == script.SCRIPT_SCHEMA
     segs = script_data["segments"]
     assert len(segs) == 2
@@ -106,11 +109,11 @@ def test_ephemeral_run_records_content_free_receipt_only(tmp_path, monkeypatch):
     configured = copy.deepcopy(config.DEFAULTS)
     configured["speech"]["route"] = "fixture:silence"
     configured["speech"]["play"] = False
-    configured["artifacts"]["retain"] = False
+    configured["library"]["keep"] = "nothing"
 
     result = pipeline.speak(secret_phrase, configured)
     assert result.run_path is None
-    assert not (artifacts.data_root() / "runs").exists()
+    assert not library.default_root().exists()
     assert len(result.timeline) == 1
 
     ledger = usage.ledger_path()
@@ -263,7 +266,7 @@ def test_ephemeral_local_run_tolerates_unwritable_data_dir(tmp_path, monkeypatch
         cfg = api.default_config()
         cfg["speech"]["route"] = "fixture:silence"
         cfg["speech"]["play"] = False
-        cfg["artifacts"]["retain"] = False
+        cfg["library"]["keep"] = "nothing"
         result = pipeline.speak("Readonly ephemeral check.", cfg)
         assert result.audio_seconds > 0
         assert any("could not record usage receipt" in n for n in result.notices)
@@ -298,7 +301,7 @@ def test_cancel_closer_non_oserror_does_not_skip_remaining_or_mask_failure(tmp_p
     monkeypatch.setattr(adapters, "resolve", lambda c, kokoro_builder=None: FailingAdapter())
     with pytest.raises(RuntimeError, match="original failure"):
         pipeline.speak("Failure with bad closer.", cfg)
-    latest = artifacts.find("latest")
+    latest = library.find_take_for_replay(library.default_root(), "latest")
     assert latest.manifest["phase"] == "failed"
     assert "original failure" in latest.manifest["error"]
 

@@ -17,13 +17,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import artifacts
+from . import library
 
 SCHEMA = "fari/receipt-1"
 
 
 def ledger_path() -> Path:
-    return artifacts.data_root() / "usage.jsonl"
+    return library.data_root() / "usage.jsonl"
 
 
 def key_fingerprint(secret: str) -> str:

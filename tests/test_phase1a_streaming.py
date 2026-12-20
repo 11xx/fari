@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from fari import adapters, api, cli, config, pipeline, prep, script, synth, text as textlib, usage
+from fari import adapters, api, cli, config, library, pipeline, prep, script, synth, text as textlib, usage
 
 
 def test_streaming_source_speaks_before_upstream_finishes():
@@ -44,9 +44,10 @@ def test_streaming_source_speaks_before_upstream_finishes():
 
     assert events.index("synth:First") < events.index("yield-2")
     assert result.run_path is not None
-    manifest = json.loads((result.run_path / "manifest.json").read_text())
+    take = library.Take.open_path(result.run_path)
+    manifest = json.loads((result.run_path / "take.json").read_text())
     assert manifest["settings"]["chunks"] == len(result.segments) == 2
-    assert "Second paragraph" in (result.run_path / "source.txt").read_text()
+    assert "Second paragraph" in take.reading.source_path.read_text()
 
 
 def test_empty_streaming_source_is_refused():

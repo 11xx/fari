@@ -18,9 +18,14 @@ fari stop
 
 # Speak an argument, a file, or a pipe.
 fari speak "The harbour was still."
-fari speak -e "Nothing worth keeping."
+fari speak --keep nothing "Nothing worth keeping."
 fari speak -i chapter.txt
 pandoc -t plain paper.md | fari speak
+
+# Initialize a project root and inspect its readings.
+fari init
+fari readings
+fari library info
 
 # Prepare text with a model before speaking.
 fari speak --prep -i scan.txt
@@ -132,39 +137,58 @@ machine api.openai.com login apikey password ...
 machine api.elevenlabs.io login apikey password ...
 ```
 
-## Runs
+## Library and readings
 
-Unless the run is ephemeral, every run keeps a directory under
-`${XDG_DATA_HOME:-~/.local/share}/fari/runs/` holding the exact `source.txt`, the
-`speech.txt` that was actually spoken, `script.json`, `timeline.jsonl`, the
-audio, and a `manifest.json`. The audio is Opus at `artifacts.opus_bitrate`
-(24 kbps), encoded from the stream as it is spoken: about 10 MB an hour, where
-WAV would take 165 MB. `speech.txt` grows chunk by chunk and `timeline.jsonl`
-appends one entry per completed segment, so a run cut off midway still records
-what was spoken. `latest` points at the most recent run.
+Spoken readings live in the active library root: `--root DIR`, then `FARI_ROOT`,
+then upward discovery from the current directory to the nearest `fari.json`
+marker (stopping at `archive.json` or `ytev.toml` boundaries), and finally the
+default library at `${XDG_DATA_HOME:-~/.local/share}/fari/library`. Run
+`fari init [DIR]` to create a project root with `fari.json`; a project root may
+also hold `cast.toml` (speaker voice pins overriding user settings per speaker)
+and `lexicon.toml` (`[words]` respellings overriding prep-generated brief
+entries).
 
-Every run — including ephemeral and embedded runs — appends one content-free
-usage receipt to `${XDG_DATA_HOME:-~/.local/share}/fari/usage.jsonl` (summarized
-with `fari usage`). External embedders import from `fari.api`.
+Each reading stores its source text (`source.txt`), region capture files
+(`attachments/`), performance scripts (`scripts/<script_id>/script.json` and
+optional `brief.json`), and takes (`takes/<take_id>/take.json`, `speech.txt`,
+`timeline.jsonl`, and `audio.opus` encoded at `library.opus_bitrate`, 24 kbps
+by default, falling back to WAV with a notice if `ffmpeg` is absent). `latest`
+is a relative symlink to the newest take, and `library.sqlite3` is an
+expendable WAL index rebuilt automatically from manifests if missing, corrupt,
+or out of date.
 
-The manifest names the run by its opening words and records what produced the
-audio (engine, pinned model revision, voice, language and rate), the audio
-format, per-chunk preparation outcomes, timings, and how the run ended:
-`complete`; `stopped` when the listener closed the player, which also stops
-synthesis; `interrupted` by Ctrl-C, a closed terminal or a kill; or `failed`,
-with the error. A run whose process vanished without saying any of these lists
-as `abandoned`.
+Retention is controlled by `[library] keep` (`everything`, `text`, or
+`nothing`), an optional `"keep"` field in `fari.json` (which overrides settings
+but not `--keep`), and `fari speak --keep LEVEL`:
+
+- `everything`: keep manifests, source, script, timeline, speech text, and
+  `audio.opus`.
+- `text`: keep manifests, source, script, timeline, and speech text without
+  writing an audio file (PCM still streams to the player).
+- `nothing`: keep nothing in the library; transient working files live under
+  `$XDG_RUNTIME_DIR/fari/work/<take_id>/` (mode `0700`) and are removed when
+  the process ends.
+
+Content-free usage receipts (`${XDG_DATA_HOME:-~/.local/share}/fari/usage.jsonl`,
+summarized with `fari usage`) and run telemetry
+(`${XDG_STATE_HOME:-~/.local/state}/fari/telemetry.jsonl`, inspected with
+`fari logs`) are controlled independently by `[logs] keep` (default `true`).
+External embedders import from `fari.api`.
+
+Each take manifest (`take.json`) freezes the resolved `cast` and merged
+`lexicon` (with its `sha256:` digest) along with synthesizer metadata, timings,
+preparation outcomes, notices, usage totals, and terminal phase: `complete`,
+`stopped` (player closed), `interrupted` (Ctrl-C, SIGHUP, or SIGTERM), or
+`failed`. A take whose process vanished in a live phase lists as `abandoned`.
 
 ```sh
-fari runs                     # id, state, length and opening words, oldest first
-fari replay                   # play the latest run again; no synthesis involved
-fari replay 69fbca --speed 2  # any run, by either end of its id
-fari runs compact             # re-encode runs kept as WAV into Opus
+fari init                     # initialize a project root in the current directory
+fari readings                 # newest first: id, state, take count, length, title
+fari replay                   # play the latest take again without synthesis
+fari replay <ref> --speed 2   # replay by reading/take TypeID, random prefix, or path
+fari library info             # root, project id, reading/take counts, bytes on disk
+fari library reindex          # rebuild library.sqlite3 from manifests
 ```
-
-`--ephemeral` (`-e`) keeps none of it — no directory, no source, no speech, no
-audio, no manifest — for the throwaway line that is not worth a record.
-`artifacts.retain = false` makes that the standing behaviour.
 
 ## Playback
 
@@ -283,9 +307,12 @@ cover = ""
 [daemon]
 idle_timeout = 600.0
 
-[artifacts]
-audio_format = "opus"
+[library]
+keep = "everything"
 opus_bitrate = 24
+
+[logs]
+keep = true
 
 [routing]
 zdr = true
@@ -416,8 +443,8 @@ Synthesis is local. Daemon and one-shot processes, including those started by
 initializes. Runtime probes and setup enforce the same policy. Speech checks the
 model, tokenizer and each requested voice against pinned SHA-256 digests before
 loading them. A missing or corrupt asset fails locally. Text preparation is a
-separate choice. Use `--prep none` for local preparation and `--no-retain` to
-skip retaining the run.
+separate choice. Use `--prep none` for local preparation and `--keep nothing`
+to skip writing library files.
 
 Run `make synth` with network access to provision or update synthesis. The
 installer selects compatible wheels from the locked requirements, verifies the

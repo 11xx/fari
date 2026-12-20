@@ -20,7 +20,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import artifacts, casting, catalog, credentials, dialects, prep, script, telemetry
+from . import casting, catalog, credentials, dialects, library, prep, script, telemetry
 from . import config as configlib
 from .protocol import CHANNELS, SAMPLE_RATE, SAMPLE_WIDTH
 
@@ -742,22 +742,28 @@ def _build_snapshot_settings(
     return out
 
 
-def _resolve_latest_run_dir(environ: dict[str, str] | None = None) -> Path | None:
-    """Locate the latest retained run directory using ``environ`` or process XDG_DATA_HOME."""
-    if environ is not None and environ.get("XDG_DATA_HOME"):
-        root = Path(environ["XDG_DATA_HOME"]) / "fari"
-    else:
-        root = artifacts.data_root()
-    latest = root / "latest"
-    if latest.exists():
-        resolved = latest.resolve()
-        if resolved.is_dir():
-            return resolved
-    runs_dir = root / "runs"
-    if not runs_dir.is_dir():
+def _resolve_latest_take(environ: dict[str, str] | None = None) -> library.Take | None:
+    """Locate the latest retained take in the active library root."""
+    try:
+        root = library.resolve_root(environ=environ).path
+    except library.LibraryError:
         return None
-    candidates = [p for p in sorted(runs_dir.iterdir()) if p.is_dir()]
-    return candidates[-1] if candidates else None
+    take = library.latest_take(root)
+    if take is not None:
+        return take
+    readings = library.list_readings(root, limit=1)
+    if not readings:
+        return None
+    latest_take_id = readings[0].get("latest_take_id")
+    if not latest_take_id:
+        return None
+    candidate = root / "readings" / str(readings[0]["id"]) / "takes" / str(latest_take_id)
+    if (candidate / "take.json").is_file():
+        try:
+            return library.Take.open_path(candidate, root=root)
+        except (OSError, ValueError, library.LibraryError):
+            return None
+    return None
 
 
 def _join_label_list(names: list[str]) -> str:
@@ -979,19 +985,11 @@ def _build_snapshot_cast(
             summary_out[fam] = f"Narrator {narrator_label}, others chosen per reading"
 
     last_reading: dict[str, Any] | None = None
-    latest_dir = _resolve_latest_run_dir(environ)
-    if latest_dir is not None:
-        brief = script.read_brief(latest_dir / "brief.json")
+    latest_take = _resolve_latest_take(environ)
+    if latest_take is not None and latest_take.brief_path is not None:
+        brief = script.read_brief(latest_take.brief_path)
         if brief is not None:
-            run_id = latest_dir.name
-            manifest_path = latest_dir / "manifest.json"
-            if manifest_path.is_file():
-                try:
-                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                    if isinstance(manifest, dict) and manifest.get("id"):
-                        run_id = str(manifest["id"])
-                except (OSError, json.JSONDecodeError):
-                    pass
+            run_id = latest_take.id
             speakers_rows: list[dict[str, Any]] = []
             for member in brief.cast:
                 if not member.name:

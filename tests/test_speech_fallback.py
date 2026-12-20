@@ -23,6 +23,7 @@ from fari import (
     cli,
     config,
     credentials,
+    library,
     pipeline,
     playback,
     policy,
@@ -328,9 +329,10 @@ def test_chunk2_network_error_falls_back_sticky_records_telemetry_and_manifest_a
     assert fb_events[0]["run_id"] is not None
     assert "fallback" in telemetry.format_event(fb_events[0])
 
-    # Run record (manifest, script.json, timeline.jsonl) records route per segment
+    # Run record (take.json, script.json, timeline.jsonl) records route per segment
     assert result.run_path is not None
-    manifest = json.loads((result.run_path / "manifest.json").read_text(encoding="utf-8"))
+    take = library.Take.open_path(result.run_path)
+    manifest = json.loads((result.run_path / "take.json").read_text(encoding="utf-8"))
     assert [seg["route"] for seg in manifest["segments"]] == [
         primary_spec.route,
         fallback_spec.route,
@@ -344,7 +346,8 @@ def test_chunk2_network_error_falls_back_sticky_records_telemetry_and_manifest_a
             "chunk_index": 2,
         }
     ]
-    script_data = json.loads((result.run_path / "script.json").read_text(encoding="utf-8"))
+    assert take.script_path is not None
+    script_data = json.loads(take.script_path.read_text(encoding="utf-8"))
     assert [seg["route"] for seg in script_data["segments"]] == [
         primary_spec.route,
         fallback_spec.route,
@@ -775,7 +778,8 @@ def test_fallback_at_different_sample_rate_resamples_frames_to_run_rate_and_uses
         fallback_spec.route: "sage",
     }
     cfg["speech"]["play"] = False
-    cfg["artifacts"]["audio_format"] = "wav"
+    cfg["library"]["keep"] = "everything"
+    monkeypatch.setattr(pipeline.audio, "retained_format", lambda req: ("wav", None))
 
     res = pipeline.speak(
         "First paragraph here.\n\nSecond paragraph here.",

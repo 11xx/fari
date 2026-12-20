@@ -282,7 +282,8 @@ def test_window_midstream_availability_failure_keeps_audio_marks_partial_and_rep
     cfg["speech"]["fallback_route"] = fallback_spec.route
     cfg["speech"]["play"] = False
     cfg["speech"]["max_in_flight"] = 3
-    cfg["artifacts"]["audio_format"] = "wav"
+    cfg["library"]["keep"] = "everything"
+    monkeypatch.setattr(pipeline.audio, "retained_format", lambda req: ("wav", None))
 
     res = pipeline.speak(
         _three_chunks(),
@@ -392,7 +393,8 @@ def test_window_fast_midstream_failure_falls_back_to_kokoro_sequentially(monkeyp
     cfg["speech"]["local_fallback"] = True
     cfg["speech"]["play"] = False
     cfg["speech"]["max_in_flight"] = 3
-    cfg["artifacts"]["audio_format"] = "wav"
+    cfg["library"]["keep"] = "everything"
+    monkeypatch.setattr(pipeline.audio, "retained_format", lambda req: ("wav", None))
 
     res = pipeline.speak(
         _three_chunks(),
@@ -473,7 +475,8 @@ def test_sequential_midstream_availability_failure_keeps_audio_resamples_and_rep
     cfg["speech"]["route"] = primary_spec.route
     cfg["speech"]["fallback_route"] = fallback_spec.route
     cfg["speech"]["play"] = False
-    cfg["artifacts"]["audio_format"] = "wav"
+    cfg["library"]["keep"] = "everything"
+    monkeypatch.setattr(pipeline.audio, "retained_format", lambda req: ("wav", None))
 
     # Passing an iterator forces the sequential path (render window off).
     stream_input = iter([part + "\n\n" for part in _three_chunks().split("\n\n")])
@@ -645,7 +648,8 @@ def test_non_availability_midstream_error_fails_with_partial_timeline_closed(
     cfg["speech"]["local_fallback"] = True
     cfg["speech"]["play"] = False
     cfg["speech"]["max_in_flight"] = 2
-    cfg["artifacts"]["audio_format"] = "wav"
+    cfg["library"]["keep"] = "everything"
+    monkeypatch.setattr(pipeline.audio, "retained_format", lambda req: ("wav", None))
 
     dest = tmp_path / "run-http400"
     text = "Chunk 1 fails with HTTP 400 mid-stream.\n\nChunk 2 should never play."
@@ -697,7 +701,8 @@ def test_midstream_availability_error_without_fallback_fails_with_partial_timeli
     cfg["speech"]["local_fallback"] = False
     cfg["speech"]["play"] = False
     cfg["speech"]["max_in_flight"] = 2
-    cfg["artifacts"]["audio_format"] = "wav"
+    cfg["library"]["keep"] = "everything"
+    monkeypatch.setattr(pipeline.audio, "retained_format", lambda req: ("wav", None))
 
     dest = tmp_path / "run-no-fallback"
     text = "Chunk 1 fails with no fallback."
@@ -829,7 +834,8 @@ def test_cascading_midstream_failures_record_each_partial_and_finish_on_kokoro(
     cfg["speech"]["local_fallback"] = True
     cfg["speech"]["play"] = False
     cfg["speech"]["max_in_flight"] = 2
-    cfg["artifacts"]["audio_format"] = "wav"
+    cfg["library"]["keep"] = "everything"
+    monkeypatch.setattr(pipeline.audio, "retained_format", lambda req: ("wav", None))
 
     text = "Chunk 1 cascades twice before Kokoro.\n\nChunk 2 completes on Kokoro."
     source_input: str | Any = iter([p + "\n\n" for p in text.split("\n\n")]) if use_stream else text

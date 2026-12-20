@@ -22,7 +22,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import artifacts, catalog, config as configlib, pipeline, policy, telemetry, usage
+from . import catalog, config as configlib, ids, library, pipeline, policy, telemetry, usage
 
 CONTRACT_SCHEMA = "rotulus/capture-1"
 
@@ -55,20 +55,23 @@ def legacy_runs_root() -> Path:
     return base / "tts-region" / "runs"
 
 
-def list_region_runs() -> list[Path]:
-    """List region runs across both current fari runs and legacy tts-region runs."""
+def list_region_runs(root: Path | str | None = None) -> list[Path]:
+    """List region readings in the resolved library root and legacy tts-region runs."""
     found: list[Path] = []
-    fari_runs = artifacts.data_root() / "runs"
-    if fari_runs.is_dir():
-        for entry in fari_runs.iterdir():
-            if entry.is_dir() and "-region" in entry.name:
-                found.append(entry)
+    try:
+        lib_root = library.resolve_root(root).path
+    except library.LibraryError:
+        lib_root = None
+    if lib_root is not None:
+        found.extend(r.path for r in library.list_region_readings(lib_root))
+    legacy_found: list[Path] = []
     legacy = legacy_runs_root()
     if legacy.is_dir():
         for entry in legacy.iterdir():
             if entry.is_dir() and (entry / "manifest.json").exists():
-                found.append(entry)
-    found.sort(key=lambda p: p.name, reverse=True)
+                legacy_found.append(entry)
+    legacy_found.sort(key=lambda p: p.name, reverse=True)
+    found.extend(legacy_found)
     return found
 
 
@@ -232,27 +235,29 @@ def recognize_strips(
     ephemeral: bool = False,
     max_workers: int = 4,
     today: date | None = None,
+    keep_logs: bool = True,
 ) -> str:
     """Run privacy-gated ordered OCR over ``rotulus/capture-1`` strips and record a usage receipt."""
     pol = priv_policy or policy.PrivacyPolicy()
     try:
         pol_label, tier, claims_dict = check_ocr_policy(backend, pol, today=today)
     except policy.PolicyError as err:
-        try:
-            telemetry.record(
-                telemetry.TelemetryEvent(
-                    surface="region",
-                    route=f"ocr:{backend}",
-                    prep_backend="none",
-                    outcome="refused",
-                    exit_code=2,
-                    run_id=run_id,
-                    error_class=type(err).__name__,
-                    error_message=str(err),
+        if keep_logs:
+            try:
+                telemetry.record(
+                    telemetry.TelemetryEvent(
+                        surface="region",
+                        route=f"ocr:{backend}",
+                        prep_backend="none",
+                        outcome="refused",
+                        exit_code=2,
+                        run_id=run_id,
+                        error_class=type(err).__name__,
+                        error_message=str(err),
+                    )
                 )
-            )
-        except OSError:
-            pass
+            except OSError:
+                pass
         raise
     if not strips:
         return ""
@@ -332,28 +337,29 @@ def recognize_strips(
         raise
     finally:
         cost_basis = "local" if backend == "tesseract" else "subscription"
-        try:
-            usage.record(
-                usage.Receipt(
-                    stage="ocr",
-                    route=f"ocr:{backend}",
-                    model="tesseract" if backend == "tesseract" else "gpt-5.6-luna",
-                    key_fingerprint=None,
-                    declared_tier=tier,
-                    privacy_claims=claims_dict,
-                    policy_satisfied=pol_label,
-                    cost_basis=cost_basis,
-                    estimated_units={"strips": len(strips)},
-                    actual_units={"strips": len(strips), "chars": len(text_out)},
-                    estimated_usd=0.0,
-                    actual_usd=0.0,
-                    run_id=run_id,
-                    ephemeral=ephemeral,
-                    outcome=outcome,
+        if keep_logs:
+            try:
+                usage.record(
+                    usage.Receipt(
+                        stage="ocr",
+                        route=f"ocr:{backend}",
+                        model="tesseract" if backend == "tesseract" else "gpt-5.6-luna",
+                        key_fingerprint=None,
+                        declared_tier=tier,
+                        privacy_claims=claims_dict,
+                        policy_satisfied=pol_label,
+                        cost_basis=cost_basis,
+                        estimated_units={"strips": len(strips)},
+                        actual_units={"strips": len(strips), "chars": len(text_out)},
+                        estimated_usd=0.0,
+                        actual_usd=0.0,
+                        run_id=run_id,
+                        ephemeral=ephemeral,
+                        outcome=outcome,
+                    )
                 )
-            )
-        except OSError:
-            pass
+            except OSError:
+                pass
 
 
 def build_region_speech_config(configured: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -365,9 +371,10 @@ def build_region_speech_config(configured: dict[str, dict[str, Any]]) -> dict[st
     """
     region_cfg = configured.get("region", configlib.DEFAULTS["region"])
     speech_cfg = deepcopy(configlib.DEFAULTS)
-    # Preserve daemon/keys/setups/cast/artifacts from user config, but keep route local by default.
+    # Preserve daemon/keys/setups/cast/library/logs from user config, keeping route local by default.
     speech_cfg["daemon"] = deepcopy(configured.get("daemon", configlib.DEFAULTS["daemon"]))
-    speech_cfg["artifacts"] = deepcopy(configured.get("artifacts", configlib.DEFAULTS["artifacts"]))
+    speech_cfg["library"] = deepcopy(configured.get("library", configlib.DEFAULTS["library"]))
+    speech_cfg["logs"] = deepcopy(configured.get("logs", configlib.DEFAULTS["logs"]))
     speech_cfg["prep"] = deepcopy(configured.get("prep", configlib.DEFAULTS["prep"]))
     speech_cfg["routing"] = deepcopy(configured.get("routing", configlib.DEFAULTS["routing"]))
     for nested in ("setups", "cast", "keys", "prep_entries"):
@@ -475,6 +482,9 @@ def speak_captured_record(
     run_dir: Path | None,
     mode: str,
     binary_label: str = "rotulus",
+    reading: library.Reading | None = None,
+    root: Path | str | None = None,
+    keep: str | None = None,
 ) -> pipeline.Result:
     region_cfg = configured.get("region", configlib.DEFAULTS["region"])
     gaps = list(record.get("gaps", []))
@@ -500,27 +510,49 @@ def speak_captured_record(
         public_preview=bool(routing.get("public_preview", False)),
     )
     ocr_backend = str(region_cfg.get("ocr", "tesseract"))
+    keep_logs = bool(configured.get("logs", {}).get("keep", True))
     text = recognize_strips(
         strips,
         ocr_backend,
         language=str(region_cfg.get("language", "eng")),
         psm=int(region_cfg.get("psm", 6)),
         priv_policy=priv_policy,
-        run_id=run_dir.name if run_dir is not None else None,
-        ephemeral=run_dir is None,
+        run_id=reading.id if reading is not None else (run_dir.name if run_dir is not None else None),
+        ephemeral=(reading is None and run_dir is None) or keep == "nothing",
+        keep_logs=keep_logs,
     )
-    if run_dir is not None:
+    if reading is not None:
+        reading.attachments_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (reading.attachments_dir / "ocr.txt").write_text(text, encoding="utf-8")
+    elif run_dir is not None:
         (run_dir / "ocr.txt").write_text(text, encoding="utf-8")
     if not text.strip():
         raise RuntimeError("OCR found no text")
 
     speech_cfg = build_region_speech_config(configured)
+    if reading is not None:
+        reading.manifest["title"] = library.title(text)
+        reading.write_manifest()
+        return pipeline.speak(
+            text,
+            speech_cfg,
+            source=f"region-{mode}",
+            surface="region",
+            root=reading.root,
+            reading=reading,
+            kind="region",
+            keep=keep,
+            retain_source=True,
+        )
     return pipeline.speak(
         text,
         speech_cfg,
         source=f"region-{mode}",
         surface="region",
         destination=run_dir,
+        root=root,
+        kind="region",
+        keep=keep,
         retain_source=False,
     )
 
@@ -530,24 +562,66 @@ def cmd_single(
     *,
     geometry: str | None = None,
     binary: str | None = None,
-) -> Path:
+    root: Path | str | None = None,
+    keep: str | None = None,
+) -> Path | None:
     selected = resolve_geometry(geometry)
     region_cfg = configured.get("region", configlib.DEFAULTS["region"])
     img_fmt = str(region_cfg.get("image_format", "png"))
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    run_id = f"{stamp}-{secrets.token_hex(3)}-region-single"
-    run_dir = artifacts.data_root() / "runs" / run_id
-    run_dir.mkdir(mode=0o700, parents=True)
+    lib_root = library.resolve_root(root).path
+    resolved_keep = library.effective_keep(
+        lib_root,
+        str(configured.get("library", {}).get("keep", "everything")),
+        explicit_keep=keep,
+    )
+    if resolved_keep == "nothing":
+        work_dir = library.create_work_dir(ids.new_id("take"))
+        try:
+            record = run_capture_shot(
+                selected,
+                work_dir / f"capture.{img_fmt}",
+                img_fmt,
+                work_dir / "strips",
+                work_dir / "capture.json",
+                binary=binary,
+            )
+            speak_captured_record(
+                record,
+                configured,
+                run_dir=None,
+                mode="single",
+                root=lib_root,
+                keep="nothing",
+            )
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        return None
+
+    reading = library.create_reading(
+        lib_root,
+        kind="region",
+        source="region-single",
+        title_text="Region capture",
+    )
+    attachments = reading.attachments_dir
+    attachments.mkdir(mode=0o700, parents=True, exist_ok=True)
     record = run_capture_shot(
         selected,
-        run_dir / f"capture.{img_fmt}",
+        attachments / f"capture.{img_fmt}",
         img_fmt,
-        run_dir / "strips",
-        run_dir / "capture.json",
+        attachments / "strips",
+        attachments / "capture.json",
         binary=binary,
     )
-    speak_captured_record(record, configured, run_dir=run_dir, mode="single")
-    return run_dir
+    speak_captured_record(
+        record,
+        configured,
+        run_dir=None,
+        mode="single",
+        reading=reading,
+        keep=resolved_keep,
+    )
+    return reading.path
 
 
 def cmd_scroll_toggle(
@@ -555,6 +629,8 @@ def cmd_scroll_toggle(
     *,
     geometry: str | None = None,
     binary: str | None = None,
+    root: Path | str | None = None,
+    keep: str | None = None,
 ) -> int:
     active = read_scroll_session()
     if active is not None:
@@ -571,51 +647,86 @@ def cmd_scroll_toggle(
     selected = resolve_geometry(geometry)
     region_cfg = configured.get("region", configlib.DEFAULTS["region"])
     img_fmt = str(region_cfg.get("image_format", "png"))
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    run_id = f"{stamp}-{secrets.token_hex(3)}-region-scroll"
-    run_dir = artifacts.data_root() / "runs" / run_id
-    run_dir.mkdir(mode=0o700, parents=True)
-    (run_dir / "worker-config.json").write_text(
+    lib_root = library.resolve_root(root).path
+    resolved_keep = library.effective_keep(
+        lib_root,
+        str(configured.get("library", {}).get("keep", "everything")),
+        explicit_keep=keep,
+    )
+    if resolved_keep == "nothing":
+        work_id = ids.new_id("take")
+        worker_dir = library.create_work_dir(work_id)
+        reading_id = work_id
+        attachments = worker_dir
+        is_ephemeral = True
+    else:
+        reading = library.create_reading(
+            lib_root,
+            kind="region",
+            source="region-scroll",
+            title_text="Region scroll capture",
+        )
+        reading_id = reading.id
+        worker_dir = reading.path
+        attachments = reading.attachments_dir
+        attachments.mkdir(mode=0o700, parents=True, exist_ok=True)
+        is_ephemeral = False
+
+    (attachments / "worker-config.json").write_text(
         json.dumps(
             {
                 "geometry": selected,
                 "image_format": img_fmt,
                 "binary": binary or capture_binary(),
                 "configured": configured,
+                "root": str(lib_root),
+                "keep": resolved_keep,
+                "ephemeral": is_ephemeral,
             }
         ),
         encoding="utf-8",
     )
-    log_path = run_dir / "worker.log"
+    log_path = attachments / "worker.log"
     with log_path.open("ab", buffering=0) as log_stream:
         proc = subprocess.Popen(
-            [sys.executable, "-m", "fari.region", "_worker", str(run_dir)],
+            [sys.executable, "-m", "fari.region", "_worker", str(worker_dir)],
             stdin=subprocess.DEVNULL,
             stdout=log_stream,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
     _write_scroll_session(
-        {"id": run_id, "pid": proc.pid, "run_path": str(run_dir), "geometry": selected, "phase": "capturing"}
+        {
+            "id": reading_id,
+            "pid": proc.pid,
+            "run_path": "" if is_ephemeral else str(worker_dir),
+            "geometry": selected,
+            "phase": "capturing",
+        }
     )
     notify("Scroll capture starting", "Wait for the outline before scrolling")
-    print(run_dir)
+    if not is_ephemeral:
+        print(worker_dir)
     return 0
 
 
-def _run_scroll_worker(run_dir: Path) -> int:
-    meta = json.loads((run_dir / "worker-config.json").read_text(encoding="utf-8"))
+def _run_scroll_worker(worker_dir: Path) -> int:
+    is_reading = (worker_dir / "reading.json").is_file()
+    attachments = (worker_dir / "attachments") if is_reading else worker_dir
+    meta = json.loads((attachments / "worker-config.json").read_text(encoding="utf-8"))
     configured = meta["configured"]
     region_cfg = configured.get("region", configlib.DEFAULTS["region"])
     exe = meta["binary"]
-    ready_file = runtime_root() / f"ready-{run_dir.name}"
-    result_json = run_dir / "capture.json"
+    keep = meta.get("keep")
+    is_ephemeral = bool(meta.get("ephemeral", False))
+    ready_file = runtime_root() / f"ready-{worker_dir.name}"
+    result_json = attachments / "capture.json"
     cmd = [
         exe, "scroll", "--foreground",
         "--geometry", meta["geometry"],
-        "-o", str(run_dir / f"scroll.{meta['image_format']}"),
+        "-o", str(attachments / f"scroll.{meta['image_format']}"),
         "--format", meta["image_format"],
-        "--strips-dir", str(run_dir / "strips"),
+        "--strips-dir", str(attachments / "strips"),
         "--result-json", str(result_json),
         "--ready-file", str(ready_file),
         "--copy", "none",
@@ -641,13 +752,24 @@ def _run_scroll_worker(run_dir: Path) -> int:
             notify("Scroll capture failed", stderr.strip() or f"exit {child.returncode}", urgency="critical")
             return 1
         record = json.loads(result_json.read_text(encoding="utf-8"))
-        speak_captured_record(record, configured, run_dir=run_dir, mode="scroll")
+        reading = library.Reading.open_path(worker_dir) if is_reading else None
+        speak_captured_record(
+            record,
+            configured,
+            run_dir=None,
+            mode="scroll",
+            reading=reading,
+            root=meta.get("root"),
+            keep=keep,
+        )
         return 0
     finally:
         ready_file.unlink(missing_ok=True)
         sess = read_scroll_session()
         if sess and int(sess.get("pid", 0)) == os.getpid():
             _session_path().unlink(missing_ok=True)
+        if is_ephemeral:
+            shutil.rmtree(worker_dir, ignore_errors=True)
 
 
 def cmd_cancel() -> int:

@@ -27,6 +27,7 @@ from . import prep
 
 DEFAULT_IDLE_TIMEOUT = 120.0
 EXPRESSION_LEVELS: tuple[str, ...] = ("clean", "speakers", "directed")
+KEEP_LEVELS: tuple[str, ...] = ("everything", "text", "nothing")
 
 DEFAULTS: dict[str, dict[str, Any]] = {
     "prep": {
@@ -97,12 +98,16 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "idle_timeout": DEFAULT_IDLE_TIMEOUT,
         "startup_timeout": 60.0,
     },
-    "artifacts": {
-        "retain": True,
+    "library": {
+        # Retention level for spoken readings: everything, text, or nothing.
+        "keep": "everything",
         # Kokoro speaks 24 kHz mono, which Opus carries at 24 kbps without
         # audible loss: about 10 MB an hour, where WAV takes 165 MB.
-        "audio_format": "opus",
         "opus_bitrate": 24,
+    },
+    "logs": {
+        # Append content-free usage and telemetry records when true.
+        "keep": True,
     },
     "routing": {
         # Cloud routes default to zero data retention and forbid training.
@@ -287,6 +292,8 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
             raise ValueError(f"{name} must be a whole number, not {value!r}") from None
         if section == "speech" and key == "max_in_flight" and not (1 <= num_int <= 4):
             raise ValueError(f"{name} must be between 1 and 4, not {value!r}")
+        if section == "library" and key == "opus_bitrate" and num_int <= 0:
+            raise ValueError(f"{name} must be positive, not {value!r}")
         return num_int
     if isinstance(value, (dict, list)):
         raise ValueError(f"{name} must be text, not {value!r}")
@@ -295,6 +302,12 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
         norm = text_val.strip().lower()
         if norm not in EXPRESSION_LEVELS:
             allowed = ", ".join(EXPRESSION_LEVELS)
+            raise ValueError(f"{name} must be one of {allowed}, not {value!r}")
+        return norm
+    if section == "library" and key == "keep":
+        norm = text_val.strip().lower()
+        if norm not in KEEP_LEVELS:
+            allowed = ", ".join(KEEP_LEVELS)
             raise ValueError(f"{name} must be one of {allowed}, not {value!r}")
         return norm
     return text_val

@@ -18,7 +18,7 @@ def settings(monkeypatch):
     monkeypatch.setenv("FARI_SYNTH_PYTHON", sys.executable)
     settings = copy.deepcopy(config.DEFAULTS)
     settings["speech"]["play"] = False
-    settings["artifacts"]["retain"] = False
+    settings["library"]["keep"] = "nothing"
 
     @contextmanager
     def fake_oneshot(python, request, on_closer=None):
@@ -91,6 +91,7 @@ def test_startup_overlaps_chunking_and_failure_is_paid_once(settings, monkeypatc
 def test_player_closes_even_if_encoder_cleanup_fails(settings, monkeypatch):
     closed = []
     settings["daemon"]["enabled"] = False
+    settings["library"]["keep"] = "everything"
 
     class Sink:
         stopped = False

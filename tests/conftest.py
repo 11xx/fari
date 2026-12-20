@@ -19,6 +19,7 @@ def isolate_data_home(tmp_path):
     patch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
     patch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
     patch.setenv("AUTHINFO", str(tmp_path / "authinfo-missing"))
+    patch.delenv("FARI_ROOT", raising=False)
     yield
     patch.undo()
 

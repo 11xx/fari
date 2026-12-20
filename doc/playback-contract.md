@@ -15,7 +15,7 @@ This document specifies the four published playback interfaces between the `fari
 - **Framed chunks:** repeated `<I` (`uint32` little-endian payload byte length) followed by exact PCM bytes.
 - **Clean EOF:** `<I` length `0`.
 
-Non-Opus sample rates (such as `44100` Hz) are resampled to an Opus-valid rate (`48000` Hz) when encoding retained Opus artifacts. Plain `mpv` fallback receives raw `s16le` PCM with `--demuxer-rawaudio-rate=<sample_rate>`.
+Non-Opus sample rates (such as `44100` Hz) are resampled to an Opus-valid rate (`48000` Hz) when encoding retained Opus takes. Plain `mpv` fallback receives raw `s16le` PCM with `--demuxer-rawaudio-rate=<sample_rate>`.
 
 ## 2. Runtime Session File (`$XDG_RUNTIME_DIR/fari/session.json`)
 
@@ -28,10 +28,10 @@ While a player is active, `fari` atomically publishes `$XDG_RUNTIME_DIR/fari/ses
   "player_kind": "mpv",
   "route": "local:kokoro",
   "setup": "",
-  "run_path": "/path/to/run",
+  "run_path": "/path/to/take",
   "sample_rate": 24000,
   "control_socket": "/run/user/1000/fari/player-12345.sock",
-  "timeline_path": "/path/to/run/timeline.jsonl",
+  "timeline_path": "/path/to/take/timeline.jsonl",
   "linger_seconds": 600.0,
   "started_at": "2026-12-18T13:00:00+00:00"
 }

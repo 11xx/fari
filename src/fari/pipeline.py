@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import http.client
 import itertools
+import shutil
 import socket
 import ssl
 import threading
@@ -26,13 +27,14 @@ from typing import Any
 
 from . import (
     adapters,
-    artifacts,
     audio,
     casting,
     catalog,
     config as configlib,
     credentials,
     dialects,
+    ids,
+    library,
     playback as playback_mod,
     policy,
     prep,
@@ -97,6 +99,9 @@ class Result:
     segments: list[script.Segment] = field(default_factory=list)
     timeline: list[script.TimelineEntry] = field(default_factory=list)
     brief: script.DocumentBrief | None = None
+    reading_id: str | None = None
+    take_id: str | None = None
+    script_id: str | None = None
 
     @property
     def fallbacks(self) -> list[str]:
@@ -184,12 +189,12 @@ def _prepared(
 
 
 def _place(
-    run: artifacts.Run | artifacts.NullRun,
+    run: library.Take | library.NullTake,
     directory: Path | None,
     name: str,
     filename: str,
 ) -> Path | None:
-    """Register an artifact with the run and return where to write it."""
+    """Register an artifact with the take and return where to write it."""
     run.artifact(name, filename)
     return None if directory is None else directory / filename
 
@@ -264,7 +269,10 @@ def _record_prep_receipts(
     outcome: str,
     notices: list[str],
     prep_policies: dict[str, _PrepBackendPolicy] | None = None,
+    keep_logs: bool = True,
 ) -> None:
+    if not keep_logs:
+        return
     policies = prep_policies or {}
     grouped: dict[tuple[str, str], dict[str, int]] = {}
     for item in results:
@@ -539,7 +547,10 @@ def _safe_record_telemetry(
     speech_peak_in_flight: int | None = None,
     speech_rate_limit_shrinks: int | None = None,
     extra_secrets: tuple[str, ...] = (),
+    keep_logs: bool = True,
 ) -> None:
+    if not keep_logs:
+        return
     try:
         telemetry.record(
             telemetry.TelemetryEvent(
@@ -718,7 +729,10 @@ def _safe_record_fallback_telemetry(
     prep_backend: str,
     run_id: str | None = None,
     extra_secrets: tuple[str, ...] = (),
+    keep_logs: bool = True,
 ) -> None:
+    if not keep_logs:
+        return
     try:
         telemetry.record(
             telemetry.SpeechFallbackEvent(
@@ -923,26 +937,58 @@ def speak(
     status: status_mod.StatusEmitter | None = None,
     surface: str | None = None,
     pcm_fd: int | None = None,
+    root: Path | str | None = None,
+    keep: str | None = None,
+    kind: str = "speak",
+    reading: library.Reading | None = None,
 ) -> Result:
     """Speak ``source_text`` (string or stream), returning once synthesis completes.
 
-    ``destination`` lets an embedding program own the run directory: artifacts
-    are written there and reported back, and no separate run is recorded. Such a
-    caller often already keeps the input under a name of its own, and clears
-    ``retain_source`` rather than have the same text stored twice.
+    ``destination`` lets an embedding program own the output directory: files
+    are written there and reported back, and no library record is created. Such
+    a caller often already keeps the input under a name of its own, and clears
+    ``retain_source`` rather than storing the same text twice.
     """
     timings = Timings(started=time.monotonic())
     resolved_surface = telemetry.infer_surface(source, surface)
     resolved_cfg = deepcopy(configuration)
+    keep_logs = bool(resolved_cfg.get("logs", {}).get("keep", True))
     requested_route = str(resolved_cfg.get("speech", {}).get("route", "local:kokoro") or "local:kokoro")
     requested_prep = _requested_prep_label(resolved_cfg)
     pcm_fd_handed_off = False
+    lib_root: Path | None = None
+    project_lexicon: dict[str, str] = {}
+    resolved_keep = str(resolved_cfg.get("library", {}).get("keep", "everything"))
     try:
         setup_name = str(resolved_cfg.get("routing", {}).get("setup", "")).strip()
         if setup_name:
             configlib.apply_setup(resolved_cfg, setup_name)
         requested_route = str(resolved_cfg.get("speech", {}).get("route", "local:kokoro") or "local:kokoro")
         requested_prep = _requested_prep_label(resolved_cfg)
+        keep_logs = bool(resolved_cfg.get("logs", {}).get("keep", True))
+
+        if destination is None:
+            if reading is not None:
+                lib_root = reading.root
+            else:
+                lib_root = library.resolve_root(root).path
+            project_cast = library.load_project_cast(lib_root)
+            if project_cast:
+                resolved_cfg["cast"] = library.merge_cast_pins(
+                    resolved_cfg.get("cast"), project_cast
+                )
+            project_lexicon = library.load_project_lexicon(lib_root)
+            resolved_keep = library.effective_keep(
+                lib_root,
+                str(resolved_cfg.get("library", {}).get("keep", "everything")),
+                explicit_keep=keep,
+            )
+        elif keep is not None:
+            norm_keep = str(keep).strip().lower()
+            if norm_keep not in library.KEEP_LEVELS:
+                allowed = ", ".join(library.KEEP_LEVELS)
+                raise ValueError(f"keep must be one of {allowed}, not {keep!r}")
+            resolved_keep = norm_keep
 
         clip = textlib.parse_clip(str(resolved_cfg["speech"].get("clip", "")))
         now_date = date.today() if today is None else today
@@ -1068,6 +1114,7 @@ def speak(
             stage_timings=timings.report(),
             error_class=err_cls,
             error_message=err_msg,
+            keep_logs=keep_logs,
         )
         try:
             setattr(error, "_fari_telemetry_recorded", True)
@@ -1153,6 +1200,12 @@ def speak(
                 prep_targets=prep_targets,
                 pcm_fd=pcm_fd,
                 preconnect_cancel=preconnect_cancel,
+                lib_root=lib_root,
+                resolved_keep=resolved_keep,
+                kind=kind,
+                existing_reading=reading,
+                project_lexicon=project_lexicon,
+                keep_logs=keep_logs,
             )
     finally:
         preconnect_cancel.cancel()
@@ -1337,11 +1390,19 @@ def _speak(
     prep_targets: tuple[prep.PrepTarget, prep.PrepTarget | None, str] | None = None,
     pcm_fd: int | None = None,
     preconnect_cancel: CancelToken | None = None,
+    lib_root: Path | None = None,
+    resolved_keep: str = "everything",
+    kind: str = "speak",
+    existing_reading: library.Reading | None = None,
+    project_lexicon: dict[str, str] | None = None,
+    keep_logs: bool = True,
 ) -> Result:
     prep_config = configuration["prep"]
     speech_config = configuration["speech"]
-    artifact_config = configuration["artifacts"]
+    library_config = configuration.get("library", configlib.DEFAULTS["library"])
+    opus_bitrate = int(library_config.get("opus_bitrate", 24))
     daemon_config = configuration["daemon"]
+    proj_lexicon = dict(project_lexicon or {})
     should_play = speech_config["play"] if play is None else play
     local_fallback = bool(speech_config.get("local_fallback", True))
     is_streaming = not isinstance(stream_source, str)
@@ -1386,49 +1447,6 @@ def _speak(
             raise ValueError(f"clip duration {clip[1]}s is shorter than one audio sample at {sample_rate} Hz")
         max_audio_bytes = max_samples * SAMPLE_WIDTH
 
-    run_cancel = CancelToken()
-    caller_cancel = cancel
-
-    audio_format, downgrade = audio.retained_format(str(artifact_config["audio_format"]))
-    run: artifacts.Run | artifacts.NullRun
-    identity = active.identity
-    if destination is not None:
-        # An embedding caller keeps its own record of the run, so this one
-        # writes its files into the caller's directory and claims no manifest.
-        destination.mkdir(parents=True, exist_ok=True)
-        run = artifacts.NullRun()
-        directory: Path | None = destination
-    elif artifact_config["retain"]:
-        run = artifacts.Run.create(
-            source,
-            _settings(configuration, initial_chunk_count),
-            title=artifacts.title(opening_text),
-            synthesizer=identity,
-            audio=_audio(audio_format, int(artifact_config["opus_bitrate"])),
-        )
-        directory = run.path
-    else:
-        run = artifacts.NullRun()
-        directory = None
-
-    notices = list(preflight_notices)
-    if downgrade and directory is not None:
-        notices.append(downgrade)
-    source_path: Path | None = None
-    if retain_source:
-        source_path = _place(run, directory, "source", "source.txt")
-        if source_path is not None and not is_streaming:
-            assert isinstance(stream_source, str)
-            source_path.write_text(stream_source, encoding="utf-8")
-
-    if is_streaming:
-        assert not isinstance(stream_source, str)
-        teed = _tee_source(stream_source, source_path if retain_source else None, source_chars)
-        unit_stream = textlib.iter_chunks(teed, chunk_limit)
-        if clip is not None and clip[0] == "chars":
-            unit_stream = textlib.clip_chars(unit_stream, int(clip[1]))
-        parts_iter = textlib.iter_ramp(unit_stream, first_limit, chunk_limit)
-
     expression = str(speech_config.get("expression", "directed") or "directed").strip().lower()
     active_prep_backend = (
         (prep_targets[0].backend or "none") if prep_targets is not None else prep_backend
@@ -1445,19 +1463,118 @@ def _speak(
     )
     active_dialect = dialects.dialect_for_route(active.route, active.spec)
 
-    audio_path = _place(run, directory, "audio", audio.audio_filename(audio_format))
-    speech_path = _place(run, directory, "speech", "speech.txt")
-    script_path = _place(run, directory, "script", "script.json") if directory is not None else None
-    brief_path = (
-        _place(run, directory, "brief", "brief.json")
-        if (directory is not None and expressive_mode)
-        else None
+    run_cancel = CancelToken()
+    caller_cancel = cancel
+
+    wants_audio_file = (
+        (destination is not None and resolved_keep != "text")
+        or (destination is None and resolved_keep == "everything")
     )
-    timeline_path = (
-        _place(run, directory, "timeline", "timeline.jsonl") if directory is not None else None
-    )
+    if wants_audio_file:
+        audio_format, downgrade = audio.retained_format("opus")
+    else:
+        audio_format, downgrade = None, None
+
+    run: library.Take | library.NullTake
+    active_reading: library.Reading | None = None
+    active_script_id: str | None = None
+    work_dir: Path | None = None
+    identity = active.identity
+    source_path: Path | None = None
+    speech_path: Path | None = None
+    script_path: Path | None = None
+    brief_path: Path | None = None
+    timeline_path: Path | None = None
+    audio_path: Path | None = None
+
+    if destination is not None:
+        # An embedding caller owns its output directory and records no library entries.
+        destination.mkdir(parents=True, exist_ok=True)
+        run = library.NullTake()
+        directory: Path | None = destination
+        if retain_source:
+            source_path = destination / "source.txt"
+        speech_path = destination / "speech.txt"
+        script_path = destination / "script.json"
+        brief_path = (destination / "brief.json") if expressive_mode else None
+        timeline_path = destination / "timeline.jsonl"
+        audio_path = (destination / audio.audio_filename(audio_format)) if audio_format is not None else None
+    elif resolved_keep in {"everything", "text"}:
+        assert lib_root is not None
+        active_script_id = ids.new_id("script")
+        initial_source_text = (
+            stream_source
+            if (retain_source and not is_streaming and isinstance(stream_source, str))
+            else None
+        )
+        if existing_reading is not None:
+            active_reading = existing_reading
+            if initial_source_text is not None:
+                active_reading.source_path.write_text(initial_source_text, encoding="utf-8")
+                active_reading.set_source_digest(library.text_digest(initial_source_text))
+        else:
+            active_reading = library.create_reading(
+                lib_root,
+                kind=kind,
+                source=source,
+                title_text=library.title(opening_text),
+                source_text=initial_source_text,
+            )
+        script_dir = active_reading.add_script(active_script_id, parent=None)
+        audio_meta = _audio(audio_format, opus_bitrate) if audio_format is not None else None
+        take = library.create_take(
+            active_reading,
+            script_id=active_script_id,
+            keep=resolved_keep,
+            settings=_settings(configuration, initial_chunk_count),
+            synthesizer=identity,
+            audio_meta=audio_meta,
+            source=source,
+            title_text=library.title(opening_text),
+            lexicon=proj_lexicon,
+        )
+        run = take
+        directory = take.path
+        if retain_source:
+            source_path = active_reading.source_path
+            take.artifact("source", "../../source.txt")
+        script_path = script_dir / "script.json"
+        take.artifact("script", f"../../scripts/{active_script_id}/script.json")
+        if expressive_mode:
+            brief_path = script_dir / "brief.json"
+            take.artifact("brief", f"../../scripts/{active_script_id}/brief.json")
+        speech_path = take.path / "speech.txt"
+        take.artifact("speech", "speech.txt")
+        timeline_path = take.path / "timeline.jsonl"
+        take.artifact("timeline", "timeline.jsonl")
+        if audio_format is not None:
+            audio_name = audio.audio_filename(audio_format)
+            audio_path = take.path / audio_name
+            take.artifact("audio", audio_name)
+    else:
+        ephemeral_take_id = ids.new_id("take")
+        work_dir = library.create_work_dir(ephemeral_take_id)
+        run = library.NullTake()
+        directory = None
+
+    notices = list(preflight_notices)
+    if downgrade and audio_path is not None:
+        notices.append(downgrade)
+    if destination is not None and source_path is not None and not is_streaming:
+        assert isinstance(stream_source, str)
+        source_path.write_text(stream_source, encoding="utf-8")
+
+    if is_streaming:
+        assert not isinstance(stream_source, str)
+        teed = _tee_source(stream_source, source_path if retain_source else None, source_chars)
+        unit_stream = textlib.iter_chunks(teed, chunk_limit)
+        if clip is not None and clip[0] == "chars":
+            unit_stream = textlib.clip_chars(unit_stream, int(clip[1]))
+        parts_iter = textlib.iter_ramp(unit_stream, first_limit, chunk_limit)
+
     run_brief = script.DocumentBrief()
     casters: dict[tuple[str, str], casting.RunCaster] = {}
+    frozen_cast: dict[str, dict[str, str]] = {}
 
     player = None
     spoken: list[str] = []
@@ -1536,7 +1653,7 @@ def _speak(
 
     _attach_retry_warmup(active)
 
-    run_id_early = run.manifest.get("id") if isinstance(run, artifacts.Run) else None
+    run_id_early = run.manifest.get("id") if isinstance(run, library.Take) else None
 
     def _record_switch(
         from_route: str,
@@ -1590,6 +1707,7 @@ def _speak(
             prep_backend=prep_backend,
             run_id=run_id_early,
             extra_secrets=tuple(extra_secrets),
+            keep_logs=keep_logs,
         )
 
     try:
@@ -1620,7 +1738,7 @@ def _speak(
                 return lambda actual: cost_guard.settle_prep_chunk(reserved, actual)
 
             notices_lock = threading.Lock()
-            active_run_id = run.manifest.get("id") if isinstance(run, artifacts.Run) else None
+            active_run_id = run.manifest.get("id") if isinstance(run, library.Take) else None
 
             def _on_pin_notice(message: str) -> None:
                 with notices_lock:
@@ -1653,6 +1771,7 @@ def _speak(
                     run_id=active_run_id,
                     on_notice=_on_pin_notice,
                     extra_secrets=tuple(extra_secrets),
+                    keep_logs=keep_logs,
                 )
                 if (
                     primary_target.backend == "openrouter"
@@ -1671,6 +1790,7 @@ def _speak(
                     run_id=active_run_id,
                     on_notice=_on_pin_notice,
                     extra_secrets=tuple(extra_secrets),
+                    keep_logs=keep_logs,
                 )
                 if (
                     fallback_target is not None
@@ -1730,11 +1850,15 @@ def _speak(
                     )
             for pf_from, pf_to, pf_reason in preflight_switches:
                 _record_switch(pf_from, pf_to, pf_reason, 0)
-            sink = audio.open_sink(
-                audio_path,
-                audio_format,
-                int(artifact_config["opus_bitrate"]),
-                sample_rate,
+            sink = (
+                audio.open_sink(
+                    audio_path,
+                    audio_format,
+                    opus_bitrate,
+                    sample_rate,
+                )
+                if (audio_path is not None and audio_format is not None)
+                else None
             )
             if sink is not None:
                 stack.callback(sink.close)
@@ -1969,9 +2093,13 @@ def _speak(
                         source_span=item.source_span,
                         route=st.route,
                     )
+                    frozen_cast["narrator"] = {
+                        "family": casting.route_family(st.spec),
+                        "voice": st.voice_name,
+                    }
                     return seg, st.voice_name, st.lang_code
 
-                _, caster = _caster_for_state(st)
+                family, caster = _caster_for_state(st)
                 canonical_speaker = run_brief.canonical_speaker(item.speaker)
                 is_narr = (
                     bool(run_brief.narrator)
@@ -1983,6 +2111,10 @@ def _speak(
                     is_narrator=is_narr,
                     brief=run_brief,
                 )
+                frozen_cast[canonical_speaker] = {
+                    "family": family,
+                    "voice": seg_voice,
+                }
                 if brief_path is not None:
                     script.write_brief(brief_path, run_brief)
                 seg_lang = (
@@ -2042,11 +2174,11 @@ def _speak(
                         first_lang = seg_lang
                     if seg.speaker and seg_voice and seg.speaker not in speaker_voices_map:
                         speaker_voices_map[seg.speaker] = seg_voice
-                lexicon_pairs = (
-                    tuple(run_brief.lexicon.items())
-                    if (expressive_mode and run_brief.lexicon)
-                    else ()
+                merged_lex = library.merge_lexicon(
+                    run_brief.lexicon if expressive_mode else {},
+                    proj_lexicon,
                 )
+                lexicon_pairs = tuple(merged_lex.items()) if merged_lex else ()
                 req = SynthesisRequest(
                     segments=tuple(built_segs),
                     voice=first_voice,
@@ -3198,18 +3330,36 @@ def _speak(
         outcome = "interrupted"
         telemetry_error = error
         run_cancel.cancel()
+        merged_lex = library.merge_lexicon(run_brief.lexicon if expressive_mode else {}, proj_lexicon)
         run.phase(
             "interrupted",
             audio_seconds=_seconds(frames_written, sample_rate),
             segments=[{"id": seg.id, "route": seg.route} for seg in segments],
-            **({"speech_fallbacks": speech_fallbacks} if speech_fallbacks else {}),
+            notices=list(notices),
+            cast=dict(frozen_cast),
+            lexicon={
+                "words": dict(sorted(merged_lex.items())),
+                "digest": library.lexicon_digest(merged_lex),
+            },
+            speech_fallbacks=speech_fallbacks,
         )
         raise
     except BaseException as error:
         outcome = "failed"
         telemetry_error = error
         run_cancel.cancel()
-        run.fail(error)
+        merged_lex = library.merge_lexicon(run_brief.lexicon if expressive_mode else {}, proj_lexicon)
+        run.phase(
+            "failed",
+            error=str(error),
+            notices=list(notices),
+            cast=dict(frozen_cast),
+            lexicon={
+                "words": dict(sorted(merged_lex.items())),
+                "digest": library.lexicon_digest(merged_lex),
+            },
+            speech_fallbacks=speech_fallbacks,
+        )
         raise
     finally:
         for st in used_routes:
@@ -3222,7 +3372,9 @@ def _speak(
         _close_adapter_quietly(unused_warm)
         if warm_pool is not None:
             warm_pool.shutdown(wait=False, cancel_futures=True)
-        run_id = run.manifest.get("id") if isinstance(run, artifacts.Run) else None
+        if work_dir is not None:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        run_id = run.manifest.get("id") if isinstance(run, library.Take) else None
         receipt_states = [
             st
             for st in used_routes
@@ -3233,44 +3385,45 @@ def _speak(
         ]
         if not receipt_states:
             receipt_states = [active]
-        for st in receipt_states:
-            st_seconds = _seconds(st.audio_bytes_rendered, sample_rate)
-            st_actual_usd = (
-                st.cost_guard.actual_synth_usd + st.cost_guard.reserved_synth_usd
-            )
-            key_fp_fn = getattr(st.adapter, "key_fingerprint", None)
-            cred_src_fn = getattr(st.adapter, "credential_source", None)
-            receipt = usage.Receipt(
-                stage="synth",
-                route=st.route,
-                model=st.model_id,
-                key_fingerprint=key_fp_fn() if callable(key_fp_fn) else None,
-                credential_source=cred_src_fn() if callable(cred_src_fn) else None,
-                declared_tier=st.adapter.declared_tier(),
-                privacy_claims=st.adapter.privacy_claims(),
-                policy_satisfied=st.policy_label,
-                cost_basis=st.adapter.cost_basis(),
-                estimated_units={
-                    "chars": source_chars[0] if len(receipt_states) == 1 else st.chars_rendered
-                },
-                actual_units={
-                    "chars": st.chars_rendered,
-                    "audio_seconds": round(st_seconds, 3),
-                },
-                estimated_usd=round(st.cost_guard.estimated_synth_usd, 6),
-                actual_usd=round(st_actual_usd, 6),
-                run_id=run_id,
-                ephemeral=directory is None,
-                outcome=outcome,
-            )
-            try:
-                usage.record(receipt)
-            except OSError as ledger_error:
-                if st.adapter.cost_basis() == "metered":
-                    if outcome in {"complete", "stopped"}:
-                        raise
-                else:
-                    notices.append(f"could not record usage receipt: {ledger_error}")
+        if keep_logs:
+            for st in receipt_states:
+                st_seconds = _seconds(st.audio_bytes_rendered, sample_rate)
+                st_actual_usd = (
+                    st.cost_guard.actual_synth_usd + st.cost_guard.reserved_synth_usd
+                )
+                key_fp_fn = getattr(st.adapter, "key_fingerprint", None)
+                cred_src_fn = getattr(st.adapter, "credential_source", None)
+                receipt = usage.Receipt(
+                    stage="synth",
+                    route=st.route,
+                    model=st.model_id,
+                    key_fingerprint=key_fp_fn() if callable(key_fp_fn) else None,
+                    credential_source=cred_src_fn() if callable(cred_src_fn) else None,
+                    declared_tier=st.adapter.declared_tier(),
+                    privacy_claims=st.adapter.privacy_claims(),
+                    policy_satisfied=st.policy_label,
+                    cost_basis=st.adapter.cost_basis(),
+                    estimated_units={
+                        "chars": source_chars[0] if len(receipt_states) == 1 else st.chars_rendered
+                    },
+                    actual_units={
+                        "chars": st.chars_rendered,
+                        "audio_seconds": round(st_seconds, 3),
+                    },
+                    estimated_usd=round(st.cost_guard.estimated_synth_usd, 6),
+                    actual_usd=round(st_actual_usd, 6),
+                    run_id=run_id,
+                    ephemeral=directory is None,
+                    outcome=outcome,
+                )
+                try:
+                    usage.record(receipt)
+                except OSError as ledger_error:
+                    if st.adapter.cost_basis() == "metered":
+                        if outcome in {"complete", "stopped"}:
+                            raise
+                    else:
+                        notices.append(f"could not record usage receipt: {ledger_error}")
         _record_prep_receipts(
             results,
             run_id=run_id,
@@ -3278,6 +3431,7 @@ def _speak(
             outcome=outcome,
             notices=notices,
             prep_policies=prep_policies,
+            keep_logs=keep_logs,
         )
         if telemetry_error is not None:
             timings.completed = timings.mark()
@@ -3312,6 +3466,7 @@ def _speak(
                 speech_peak_in_flight=peak_in_flight,
                 speech_rate_limit_shrinks=rate_limit_shrinks,
                 extra_secrets=tuple(extra_secrets),
+                keep_logs=keep_logs,
             )
             try:
                 setattr(telemetry_error, "_fari_telemetry_recorded", True)
@@ -3322,22 +3477,47 @@ def _speak(
             "the synthesis daemon was unavailable. Using a fresh process can delay speech. "
             "Check `fari status` for the log location."
         )
+    if is_streaming and active_reading is not None and source_path is not None and source_path.is_file():
+        active_reading.set_source_digest(library.text_digest(source_path.read_text(encoding="utf-8")))
     speech = "\n\n".join(part for part in spoken if part) + "\n"
     stopped = outcome == "stopped"
     timings.completed = timings.mark()
     seconds = _seconds(frames_written, sample_rate)
-    run_id = run.manifest.get("id") if isinstance(run, artifacts.Run) else None
-    if isinstance(run, artifacts.Run) and run.manifest["settings"].get("chunks") is None:
+    run_id = run.manifest.get("id") if isinstance(run, library.Take) else None
+    if isinstance(run, library.Take) and run.manifest["settings"].get("chunks") is None:
         run.manifest["settings"]["chunks"] = len(segments)
     run_prep_entry, run_prep_fallback_used = _summarize_prep_outcome(results)
+    merged_lex = library.merge_lexicon(run_brief.lexicon if expressive_mode else {}, proj_lexicon)
+    if not frozen_cast:
+        frozen_cast["narrator"] = {
+            "family": casting.route_family(active.spec),
+            "voice": active.voice_name,
+        }
+    synth_usd_total = round(
+        sum(st.cost_guard.actual_synth_usd + st.cost_guard.reserved_synth_usd for st in used_routes),
+        6,
+    )
+    prep_usd_total = round(cost_guard.actual_prep_usd + cost_guard.reserved_prep_usd, 6)
+    usage_totals = {
+        "synth_usd": synth_usd_total,
+        "prep_usd": prep_usd_total,
+        "total_usd": round(synth_usd_total + prep_usd_total, 6),
+        "chars": sum(st.chars_rendered for st in used_routes),
+    }
     manifest_extra: dict[str, Any] = {
         "segments": [{"id": seg.id, "route": seg.route} for seg in segments],
+        "notices": list(notices),
+        "speech_fallbacks": speech_fallbacks,
+        "usage": usage_totals,
+        "cast": dict(frozen_cast),
+        "lexicon": {
+            "words": dict(sorted(merged_lex.items())),
+            "digest": library.lexicon_digest(merged_lex),
+        },
     }
-    if speech_fallbacks:
-        manifest_extra["speech_fallbacks"] = speech_fallbacks
     run.phase(
         "stopped" if stopped else "complete",
-        completed_at=datetime.now(UTC).isoformat(),
+        completed_at=library.utc_iso(),
         timings=timings.report(),
         audio_seconds=round(seconds, 3),
         synthesis=active.adapter.source,
@@ -3358,6 +3538,9 @@ def _speak(
         segments=segments,
         timeline=list(timeline_writer.entries),
         brief=run_brief if expressive_mode else None,
+        reading_id=active_reading.id if active_reading is not None else None,
+        take_id=run_id,
+        script_id=active_script_id,
     )
     # Synthesis outruns playback by roughly sevenfold, so the pipeline finishes
     # with most of the audio still unheard. Waiting keeps a foreground command
@@ -3387,6 +3570,7 @@ def _speak(
         speech_peak_in_flight=peak_in_flight,
         speech_rate_limit_shrinks=rate_limit_shrinks,
         extra_secrets=tuple(extra_secrets),
+        keep_logs=keep_logs,
     )
     return result
 
@@ -3420,5 +3604,6 @@ def _settings(configuration: dict[str, Any], chunks: int | None) -> dict[str, An
         "chunks": chunks,
         "prep": dict(configuration["prep"]),
         "speech": dict(configuration["speech"]),
-        "artifacts": dict(configuration["artifacts"]),
+        "library": dict(configuration.get("library", configlib.DEFAULTS["library"])),
+        "logs": dict(configuration.get("logs", configlib.DEFAULTS["logs"])),
     }

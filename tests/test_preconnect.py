@@ -548,7 +548,7 @@ def test_pipeline_preconnects_prep_and_speech_hosts_concurrently_and_reuses(tmp_
         cfg["prep"]["model"] = "deepseek/deepseek-v4.1-flash-1214"
         cfg["prep"]["concurrency"] = 1
         cfg["prep"]["max_in_flight"] = 1
-        cfg["artifacts"]["retain"] = False
+        cfg["library"]["keep"] = "nothing"
 
         res = pipeline.speak(
             "The harbour was still at first light, and the ferry horn carried across the bay.",
@@ -649,7 +649,7 @@ def test_pipeline_same_host_prep_and_speech_opens_one_connection(tmp_path, monke
         cfg["prep"]["enabled"] = True
         cfg["prep"]["backend"] = "openrouter"
         cfg["prep"]["model"] = "deepseek/deepseek-v4.1-flash-1214"
-        cfg["artifacts"]["retain"] = False
+        cfg["library"]["keep"] = "nothing"
 
         res = pipeline.speak(
             "Short sentence sharing one host for prep and speech.",
@@ -721,7 +721,7 @@ def test_failed_preconnect_falls_back_silently(tmp_path, monkeypatch):
         cfg["speech"]["play"] = False
         cfg["speech"]["local_fallback"] = False
         cfg["prep"]["enabled"] = False
-        cfg["artifacts"]["retain"] = False
+        cfg["library"]["keep"] = "nothing"
 
         res = pipeline.speak(
             "Fallback path still works when pre-open fails.",
@@ -753,7 +753,7 @@ def test_no_preconnect_for_local_fixture_prep_none_or_cancelled(tmp_path, monkey
     cfg["speech"]["route"] = "fixture:silence"
     cfg["speech"]["play"] = False
     cfg["prep"]["enabled"] = False
-    cfg["artifacts"]["retain"] = False
+    cfg["library"]["keep"] = "nothing"
     pipeline.speak("Fixture silence with prep none.", cfg)
     assert calls == []
 
@@ -787,7 +787,7 @@ def test_no_preconnect_for_local_fixture_prep_none_or_cancelled(tmp_path, monkey
     local_cfg["speech"]["play"] = False
     local_cfg["daemon"]["enabled"] = False
     local_cfg["prep"]["enabled"] = False
-    local_cfg["artifacts"]["retain"] = False
+    local_cfg["library"]["keep"] = "nothing"
     pipeline.speak("Local route with prep none.", local_cfg)
     assert calls == []
 
@@ -830,7 +830,7 @@ def test_no_preconnect_for_local_fixture_prep_none_or_cancelled(tmp_path, monkey
         cloud_cfg["prep"]["enabled"] = True
         cloud_cfg["prep"]["backend"] = "openrouter"
         cloud_cfg["prep"]["model"] = "deepseek/deepseek-v4.1-flash-1214"
-        cloud_cfg["artifacts"]["retain"] = False
+        cloud_cfg["library"]["keep"] = "nothing"
 
         cancelled = CancelToken()
         cancelled.cancel()

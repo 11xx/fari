@@ -738,7 +738,7 @@ def test_pipeline_emits_first_audio_before_gemini_sse_chunk_completes(tmp_path, 
         cfg["speech"]["local_fallback"] = False
         cfg["speech"]["max_in_flight"] = 3
         cfg["prep"]["enabled"] = False
-        cfg["artifacts"]["retain"] = False
+        cfg["library"]["keep"] = "nothing"
 
         res = pipeline.speak(
             "Streaming first audio arrives early.",

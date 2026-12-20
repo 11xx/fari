@@ -13,12 +13,14 @@ from typing import Any, Protocol
 
 from . import (
     adapters,
-    artifacts,
     audio,
+    casting,
     catalog,
     config as configlib,
     credentials,
+    ids,
     jobs,
+    library,
     policy,
     prep,
     script,
@@ -274,8 +276,10 @@ def submit_job(
     today: date | None = None,
     route_catalog: dict[str, catalog.RouteSpec] | None = None,
     adapter_factory: BatchAdapterFactory = default_batch_adapter_factory,
+    root: Path | str | None = None,
+    keep: str | None = None,
 ) -> jobs.JobRecord:
-    """Validate policy & ceiling, create durable run + job.json, and submit batch segments."""
+    """Validate policy & ceiling, create reading + take + job.json, and submit batch segments."""
     if not source_text.strip():
         raise ValueError("no text to submit")
     resolved_cfg = deepcopy(configuration)
@@ -283,8 +287,16 @@ def submit_job(
     if setup_name:
         configlib.apply_setup(resolved_cfg, setup_name)
 
-    if not resolved_cfg.get("artifacts", {}).get("retain", True):
-        raise policy.PolicyError("batch jobs require retained run directories; --ephemeral is not supported")
+    lib_root = library.resolve_root(root).path
+    resolved_keep = library.effective_keep(
+        lib_root,
+        str(resolved_cfg.get("library", {}).get("keep", "everything")),
+        explicit_keep=keep,
+    )
+    if resolved_keep != "everything":
+        raise policy.PolicyError(
+            "batch jobs require library.keep = 'everything'; --keep text/nothing is not supported"
+        )
 
     now_date = date.today() if today is None else today
     spec, cred = _resolve_batch_spec_and_cred(resolved_cfg, route_catalog=route_catalog)
@@ -328,31 +340,51 @@ def submit_job(
     lang = str(speech_cfg.get("gen_lang", "a"))
     model_str = f"{spec.model}@{spec.model_revision}" if spec.model_revision else spec.model
 
-    art_cfg = resolved_cfg["artifacts"]
-    audio_format, _ = audio.retained_format(str(art_cfg["audio_format"]))
-    run = artifacts.Run.create(
-        source,
-        {
+    lib_cfg = resolved_cfg.get("library", configlib.DEFAULTS["library"])
+    opus_bitrate = int(lib_cfg.get("opus_bitrate", 24))
+    audio_format, downgrade = audio.retained_format("opus")
+    reading = library.create_reading(
+        lib_root,
+        kind="batch",
+        source=source,
+        title_text=library.title(source_text),
+        source_text=source_text,
+    )
+    script_id = ids.new_id("script")
+    script_dir = reading.add_script(script_id, parent=None)
+    proj_lexicon = library.load_project_lexicon(lib_root)
+    audio_meta: dict[str, Any] = {"format": audio_format}
+    if audio_format == "opus":
+        audio_meta["bitrate"] = opus_bitrate
+    take = library.create_take(
+        reading,
+        script_id=script_id,
+        keep="everything",
+        settings={
             "chunks": len(parts),
             "mode": "batch",
             "prep": dict(resolved_cfg["prep"]),
             "speech": dict(speech_cfg),
-            "artifacts": dict(art_cfg),
+            "library": dict(lib_cfg),
+            "logs": dict(resolved_cfg.get("logs", configlib.DEFAULTS["logs"])),
         },
-        title=artifacts.title(source_text),
         synthesizer={
             "engine": spec.adapter,
+            "route": spec.route,
             "provider": spec.provider,
             "model": model_str,
             "voice": voice,
             "sample_rate": spec.sample_rate,
         },
-        audio={"format": audio_format, "bitrate": int(art_cfg["opus_bitrate"])},
+        audio_meta=audio_meta,
+        source=source,
+        title_text=library.title(source_text),
+        cast={"narrator": {"family": casting.route_family(spec), "voice": voice}},
+        lexicon=proj_lexicon,
     )
-    (run.path / "source.txt").write_text(source_text, encoding="utf-8")
-    run.artifact("source", "source.txt")
-    run.artifact("job", "job.json")
-    run.artifact("script", "script.json")
+    take.artifact("source", "../../source.txt")
+    take.artifact("job", "job.json")
+    take.artifact("script", f"../../scripts/{script_id}/script.json")
 
     segments: list[jobs.JobSegment] = []
     script_segments: list[script.Segment] = []
@@ -392,11 +424,11 @@ def submit_job(
                 style=style,
             )
         )
-    script.write_script(run.path / "script.json", script_segments)
+    script.write_script(script_dir / "script.json", script_segments)
 
     job = jobs.JobRecord(
-        job_id=str(run.manifest["id"]),
-        run_path=str(run.path),
+        job_id=take.id,
+        run_path=str(take.path),
         route=spec.route,
         model=model_str,
         voice=voice,
@@ -410,7 +442,7 @@ def submit_job(
         reserved_ceiling_usd=reserved_ceiling,
         estimated_usd=est_usd,
         audio_format=audio_format,
-        opus_bitrate=int(art_cfg["opus_bitrate"]),
+        opus_bitrate=opus_bitrate,
         verify_hook=verify_hook,
         segments=segments,
     )
@@ -424,7 +456,11 @@ def submit_job(
         seg.state = "submitted"
         seg.provider_request_id = provider_id
     jobs.save_job(job)
-    run.phase("submitted", provider_batch_id=provider_id)
+    take.phase(
+        "submitted",
+        provider_batch_id=provider_id,
+        notices=[downgrade] if downgrade else [],
+    )
     return job
 
 
@@ -487,13 +523,10 @@ def _assemble_completed_job(job: jobs.JobRecord, run_dir: Path) -> None:
         job.status = "complete"
     jobs.save_job(job)
 
-    manifest_path = run_dir / "manifest.json"
-    if manifest_path.exists():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest["phase"] = "complete"
-        manifest["completed_at"] = datetime.now(UTC).isoformat()
-        manifest["audio_seconds"] = round(total_samples / job.sample_rate, 3)
-        manifest.setdefault("artifacts", {}).update(
+    take_path = run_dir / "take.json"
+    if take_path.exists():
+        take = library.Take.open_path(run_dir)
+        take.manifest.setdefault("artifacts", {}).update(
             {
                 "audio": audio_name,
                 "speech": "speech.txt",
@@ -501,35 +534,47 @@ def _assemble_completed_job(job: jobs.JobRecord, run_dir: Path) -> None:
                 "job": "job.json",
             }
         )
-        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        take.phase(
+            "complete",
+            completed_at=library.utc_iso(),
+            audio_seconds=round(total_samples / job.sample_rate, 3),
+            usage={
+                "synth_usd": round(job.settled_usd, 6),
+                "prep_usd": 0.0,
+                "total_usd": round(job.settled_usd, 6),
+                "chars": sum(len(s.text) for s in job.segments if s.state in {"complete", "verified"}),
+            },
+        )
+        take.link_latest()
 
 
-def _settle_batch_receipt(job: jobs.JobRecord, *, outcome: str) -> None:
+def _settle_batch_receipt(job: jobs.JobRecord, *, outcome: str, keep_logs: bool = True) -> None:
     if job.receipt_settled:
         return
     settled = round(sum(seg.actual_usd for seg in job.segments if seg.state in {"complete", "verified"}), 6)
     job.settled_usd = settled
     total_chars = sum(len(seg.text) for seg in job.segments if seg.state in {"complete", "verified"})
     total_secs = round(sum(seg.audio_seconds for seg in job.segments if seg.state in {"complete", "verified"}), 3)
-    usage.record(
-        usage.Receipt(
-            stage="synth",
-            route=job.route,
-            model=job.model,
-            key_fingerprint=job.key_fingerprint,
-            declared_tier=job.declared_tier,
-            privacy_claims=dict(job.privacy_claims),
-            policy_satisfied=job.policy_satisfied,
-            cost_basis="metered",
-            estimated_units={"chars": sum(len(s.text) for s in job.segments), "segments": len(job.segments)},
-            actual_units={"chars": total_chars, "audio_seconds": total_secs},
-            estimated_usd=round(job.estimated_usd, 6),
-            actual_usd=settled,
-            run_id=job.job_id,
-            ephemeral=False,
-            outcome=outcome,
+    if keep_logs:
+        usage.record(
+            usage.Receipt(
+                stage="synth",
+                route=job.route,
+                model=job.model,
+                key_fingerprint=job.key_fingerprint,
+                declared_tier=job.declared_tier,
+                privacy_claims=dict(job.privacy_claims),
+                policy_satisfied=job.policy_satisfied,
+                cost_basis="metered",
+                estimated_units={"chars": sum(len(s.text) for s in job.segments), "segments": len(job.segments)},
+                actual_units={"chars": total_chars, "audio_seconds": total_secs},
+                estimated_usd=round(job.estimated_usd, 6),
+                actual_usd=settled,
+                run_id=job.job_id,
+                ephemeral=False,
+                outcome=outcome,
+            )
         )
-    )
     job.receipt_settled = True
     jobs.save_job(job)
 
@@ -550,6 +595,7 @@ def fetch_job(
         return job
 
     now_date = date.today() if today is None else today
+    keep_logs = bool(configuration.get("logs", {}).get("keep", True))
     cfg = deepcopy(configuration)
     cfg["speech"]["route"] = job.route
     spec, cred = _resolve_batch_spec_and_cred(cfg, route_catalog=route_catalog)
@@ -568,7 +614,7 @@ def fetch_job(
                 seg.error = poll.error or "batch job expired"
         job.status = "expired"
         jobs.save_job(job)
-        _settle_batch_receipt(job, outcome="failed")
+        _settle_batch_receipt(job, outcome="failed", keep_logs=keep_logs)
         return job
 
     if poll.state == "cancelled":
@@ -577,7 +623,7 @@ def fetch_job(
                 seg.state = "cancelled"
         job.status = "cancelled"
         jobs.save_job(job)
-        _settle_batch_receipt(job, outcome="stopped")
+        _settle_batch_receipt(job, outcome="stopped", keep_logs=keep_logs)
         return job
 
     run_dir = Path(job.run_path)
@@ -633,14 +679,14 @@ def fetch_job(
     )
     if all(seg.state in {"complete", "verified"} for seg in job.segments):
         _assemble_completed_job(job, run_dir)
-        _settle_batch_receipt(job, outcome="complete")
+        _settle_batch_receipt(job, outcome="complete", keep_logs=keep_logs)
     elif any(seg.state in {"complete", "verified"} for seg in job.segments):
         job.status = "partial"
         jobs.save_job(job)
     else:
         job.status = "failed"
         jobs.save_job(job)
-        _settle_batch_receipt(job, outcome="failed")
+        _settle_batch_receipt(job, outcome="failed", keep_logs=keep_logs)
     return job
 
 
@@ -666,11 +712,12 @@ def resume_job(
                 seg.state = "failed"
                 seg.error = "cached segment file missing or hash mismatch"
 
+    keep_logs = bool(configuration.get("logs", {}).get("keep", True))
     todo = [seg for seg in job.segments if seg.state in {"pending", "failed", "expired"}]
     if not todo:
         if job.status not in {"complete", "verified"}:
             _assemble_completed_job(job, run_dir)
-            _settle_batch_receipt(job, outcome="complete")
+            _settle_batch_receipt(job, outcome="complete", keep_logs=keep_logs)
         return job
 
     now_date = date.today() if today is None else today
@@ -739,25 +786,26 @@ def resume_job(
             rt_spend += seg_cost
             rt_chars += len(seg.text)
             rt_secs += secs
-        usage.record(
-            usage.Receipt(
-                stage="synth",
-                route=job.route,
-                model=job.model,
-                key_fingerprint=cred.fingerprint,
-                declared_tier=cred.declared_tier,
-                privacy_claims=claims.as_dict(),
-                policy_satisfied=rt_policy_label,
-                cost_basis="metered",
-                estimated_units={"chars": remaining_chars, "mode": "batch-realtime-fallback"},
-                actual_units={"chars": rt_chars, "audio_seconds": round(rt_secs, 3)},
-                estimated_usd=round(guard.estimated_synth_usd, 6),
-                actual_usd=round(rt_spend, 6),
-                run_id=job.job_id,
-                ephemeral=False,
-                outcome="complete",
+        if keep_logs:
+            usage.record(
+                usage.Receipt(
+                    stage="synth",
+                    route=job.route,
+                    model=job.model,
+                    key_fingerprint=cred.fingerprint,
+                    declared_tier=cred.declared_tier,
+                    privacy_claims=claims.as_dict(),
+                    policy_satisfied=rt_policy_label,
+                    cost_basis="metered",
+                    estimated_units={"chars": remaining_chars, "mode": "batch-realtime-fallback"},
+                    actual_units={"chars": rt_chars, "audio_seconds": round(rt_secs, 3)},
+                    estimated_usd=round(guard.estimated_synth_usd, 6),
+                    actual_usd=round(rt_spend, 6),
+                    run_id=job.job_id,
+                    ephemeral=False,
+                    outcome="complete",
+                )
             )
-        )
         job.settled_usd = round(sum(s.actual_usd for s in job.segments if s.state in {"complete", "verified"}), 6)
         _assemble_completed_job(job, run_dir)
         job.receipt_settled = True
@@ -818,5 +866,9 @@ def cancel_job(
             seg.state = "cancelled"
     job.status = "cancelled"
     jobs.save_job(job)
-    _settle_batch_receipt(job, outcome="stopped")
+    _settle_batch_receipt(
+        job,
+        outcome="stopped",
+        keep_logs=bool(configuration.get("logs", {}).get("keep", True)),
+    )
     return job

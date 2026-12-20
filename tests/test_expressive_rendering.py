@@ -17,6 +17,7 @@ from fari import (
     casting,
     catalog,
     config,
+    library,
     pipeline,
     prep,
     protocol,
@@ -226,7 +227,7 @@ def test_directed_kokoro_renders_per_segment_voices_pause_silence_timeline_and_m
     cfg["speech"]["route"] = "local:kokoro"
     cfg["speech"]["play"] = False
     cfg["speech"]["expression"] = "directed"
-    cfg["artifacts"]["audio_format"] = "wav"
+    cfg["library"]["keep"] = "everything"
     cfg["prep"].update(
         enabled=True,
         backend="openrouter",
@@ -284,7 +285,9 @@ def test_directed_kokoro_renders_per_segment_voices_pause_silence_timeline_and_m
     assert (torin_entry["end_sample"] - torin_entry["start_sample"]) == 2400 + 7200 + 2400
 
     # brief.json stored beside script.json with merged chunk 3 speaker and cast voices.
-    brief_data = json.loads((result.run_path / "brief.json").read_text(encoding="utf-8"))
+    take = library.Take.open_path(result.run_path)
+    assert take.brief_path is not None
+    brief_data = json.loads(take.brief_path.read_text(encoding="utf-8"))
     assert brief_data["schema"] == "fari/brief-1"
     cast_by_name = {m["name"]: m for m in brief_data["cast"]}
     assert set(cast_by_name) == {"narrator", "Mara", "Torin", "Bram"}
@@ -454,7 +457,8 @@ def test_s9_render_window_preserves_order_and_voices_for_multi_segment_chunks(tm
     cfg["speech"]["play"] = False
     cfg["speech"]["expression"] = "directed"
     cfg["speech"]["max_in_flight"] = 3
-    cfg["artifacts"]["audio_format"] = "wav"
+    cfg["library"]["keep"] = "everything"
+    monkeypatch.setattr(pipeline.audio, "retained_format", lambda req: ("wav", None))
     cfg["prep"].update(enabled=True, backend="openrouter")
     cfg["cast"] = {
         "Mara": {"voices": {"gemini": "Leda"}},

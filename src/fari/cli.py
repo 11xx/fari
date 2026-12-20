@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any
 
 from . import (
-    artifacts,
     audio,
     batch,
     casting,
@@ -28,6 +27,7 @@ from . import (
     config,
     credentials,
     jobs,
+    library,
     pipeline,
     playback as playback_mod,
     policy,
@@ -114,9 +114,8 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
             "public_preview": True if args.public_preview else None,
             "max_cost_usd": args.max_cost,
         },
-        "artifacts": {
-            "retain": None if args.ephemeral is False else False,
-            "audio_format": args.audio_format,
+        "library": {
+            "keep": getattr(args, "keep", None),
             "opus_bitrate": args.opus_bitrate,
         },
         "daemon": {"enabled": None if args.no_daemon is False else False},
@@ -173,6 +172,8 @@ def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> in
             status=emitter,
             surface=getattr(args, "surface", None),
             pcm_fd=getattr(args, "pcm_fd", None),
+            root=getattr(args, "root", None),
+            keep=getattr(args, "keep", None),
         )
     finally:
         if owned_emitter and emitter is not None:
@@ -183,17 +184,17 @@ def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> in
     for message in result.notices:
         print(f"fari: {message}", file=sys.stderr)
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "run": str(result.run_path) if result.run_path else None,
-                    "synthesis": result.synth_source,
-                    "audio_seconds": round(result.audio_seconds, 3),
-                    **result.timings.report(),
-                },
-                indent=2,
-            )
-        )
+        payload: dict[str, Any] = {
+            "run": str(result.run_path) if result.run_path else None,
+            "synthesis": result.synth_source,
+            "audio_seconds": round(result.audio_seconds, 3),
+            **result.timings.report(),
+        }
+        if result.reading_id is not None:
+            payload["reading_id"] = result.reading_id
+        if result.take_id is not None:
+            payload["take_id"] = result.take_id
+        print(json.dumps(payload, indent=2))
     elif result.run_path is not None:
         print(result.run_path)
     return 0
@@ -206,49 +207,84 @@ def _duration(seconds: object) -> str:
     return f"{minutes}:{remainder:02d}"
 
 
-def runs(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
-    if args.action == "compact":
-        return compact(args, configured)
-    summaries = [run.summary() for run in artifacts.runs()]
+def init_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Initialize a fari project root."""
+    target = library.resolve_init_target(args.dir, getattr(args, "root", None))
+    manifest, created = library.init_root(target)
+    if args.json:
+        payload: dict[str, Any] = {
+            "root": str(target),
+            "project_id": manifest["project_id"],
+            "created_at": manifest["created_at"],
+            "created": created,
+        }
+        if "keep" in manifest and manifest["keep"] is not None:
+            payload["keep"] = manifest["keep"]
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+    verb = "initialized" if created else "already initialized"
+    print(f"{verb} {manifest['project_id']} at {target}")
+    return 0
+
+
+def readings_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """List readings in the resolved root, newest first."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    summaries = library.list_readings(resolved.path, limit=args.limit)
     if args.json:
         print(json.dumps(summaries, indent=2, ensure_ascii=False))
         return 0
     for summary in summaries:
+        count = summary["take_count"]
+        takes_label = f"{count} {'take' if count == 1 else 'takes'}"
         print(
-            f"{summary['id']}  {summary['state']:<11} "
+            f"{summary['id']}  {summary['state']:<11} {takes_label:<8} "
             f"{_duration(summary['audio_seconds']):>6}  {summary['title']}"
         )
     return 0
 
 
-def compact(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
-    """Re-encode retained WAV audio as Opus, reporting what it saved."""
-    bitrate = int(configured["artifacts"]["opus_bitrate"])
-    selected = [artifacts.find(name) for name in args.runs] if args.runs else artifacts.runs()
-    saved = 0
-    for run in selected:
-        sizes = artifacts.compact(run, bitrate)
-        if sizes is None:
-            continue
-        before, after = sizes
-        saved += before - after
-        print(f"{run.path.name}  {before / 1e6:.1f} MB -> {after / 1e6:.1f} MB")
-    print(f"saved {saved / 1e6:.1f} MB")
-    return 0
+def library_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Inspect or reindex the resolved fari library."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    action = args.library_action
+    if action == "reindex":
+        report = library.reindex(resolved.path)
+        if args.json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            return 0
+        print(
+            f"reindexed {report['readings']} readings, {report['takes']} takes "
+            f"in {report['root']} ({report['project_id']})"
+        )
+        return 0
+    if action == "info":
+        info = library.library_info(resolved)
+        if args.json:
+            print(json.dumps(info, indent=2, ensure_ascii=False))
+            return 0
+        print(f"root: {info['root']} ({info['source']})")
+        print(f"project_id: {info['project_id'] or 'uninitialized'}")
+        print(f"readings: {info['readings']}")
+        print(f"takes: {info['takes']}")
+        print(f"bytes: {info['bytes']}")
+        return 0
+    raise ValueError(f"unknown library action: {action}")
 
 
 def replay(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
-    """Play a retained run's audio, which needs no synthesis at all."""
-    run = artifacts.find(args.run)
-    recording = run.audio
+    """Play a retained take's audio without synthesis."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    take = library.find_take_for_replay(resolved.path, args.ref)
+    recording = take.audio
     if recording is None:
-        raise FileNotFoundError(f"run {run.path.name} kept no audio")
-    print(f"{run.path.name}  {run.title}", file=sys.stderr)
+        raise FileNotFoundError(f"take {take.id} kept no audio")
+    print(f"{take.id}  {take.title}", file=sys.stderr)
     player_opts = pipeline.playback(configured["speech"])
     player_opts.update(
-        route=str(run.manifest.get("synthesizer", {}).get("route", "replay")),
-        run_path=run.path,
-        timeline_path=(run.path / "timeline.jsonl") if (run.path / "timeline.jsonl").exists() else None,
+        route=take.route or "replay",
+        run_path=take.path,
+        timeline_path=take.timeline_path,
         explicit_speed=args.speed is not None,
     )
     player = audio.Player(**player_opts)
@@ -585,7 +621,7 @@ def preview_voice(
     preview_cfg = deepcopy(configured)
     preview_cfg["routing"]["setup"] = ""
     preview_cfg["prep"]["enabled"] = False
-    preview_cfg["artifacts"]["retain"] = False
+    preview_cfg["library"]["keep"] = "nothing"
     speech_cfg = preview_cfg["speech"]
     speech_cfg["route"] = spec.route
     speech_cfg["fallback_route"] = ""
@@ -606,6 +642,7 @@ def preview_voice(
         source="voice-preview",
         today=today,
         route_catalog=route_catalog,
+        keep="nothing",
     )
     return spec, canonical, result
 
@@ -707,7 +744,14 @@ def _print_job_summary(job: jobs.JobRecord, *, as_json: bool) -> None:
 
 def batch_submit_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
     source_text = " ".join(args.words) if args.words else read_input(args.input)
-    job = batch.submit_job(source_text, configured, source=args.source, verify_hook=args.verify_hook)
+    job = batch.submit_job(
+        source_text,
+        configured,
+        source=args.source,
+        verify_hook=args.verify_hook,
+        root=getattr(args, "root", None),
+        keep=getattr(args, "keep", None),
+    )
     _print_job_summary(job, as_json=args.json)
     return 0
 
@@ -774,12 +818,18 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         region_cfg["overlay"] = args.overlay
 
     action = args.region_action
+    region_extra: dict[str, Any] = {}
+    if getattr(args, "root", None) is not None:
+        region_extra["root"] = args.root
+    if getattr(args, "keep", None) is not None:
+        region_extra["keep"] = args.keep
     if action == "single":
-        run_dir = region.cmd_single(configured, geometry=args.geometry)
-        print(run_dir)
+        run_dir = region.cmd_single(configured, geometry=args.geometry, **region_extra)
+        if run_dir is not None:
+            print(run_dir)
         return 0
     if action == "scroll":
-        return region.cmd_scroll_toggle(configured, geometry=args.geometry)
+        return region.cmd_scroll_toggle(configured, geometry=args.geometry, **region_extra)
     if action == "cancel":
         return region.cmd_cancel()
     if action == "status":
@@ -839,9 +889,8 @@ def _collect_cli_overrides(
             "public_preview": True if args.public_preview else None,
             "max_cost_usd": args.max_cost,
         },
-        "artifacts": {
-            "retain": None if args.ephemeral is False else False,
-            "audio_format": args.audio_format,
+        "library": {
+            "keep": getattr(args, "keep", None),
             "opus_bitrate": args.opus_bitrate,
         },
         "daemon": {"enabled": None if args.no_daemon is False else False},
@@ -1208,10 +1257,11 @@ def sfx_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         ephemeral=True,
         outcome="complete",
     )
-    try:
-        usage.record(receipt)
-    except OSError:
-        pass
+    if bool(configured.get("logs", {}).get("keep", True)):
+        try:
+            usage.record(receipt)
+        except OSError:
+            pass
 
     if args.json:
         print(
@@ -1290,7 +1340,9 @@ def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         ("configured key-tier fingerprints match", not key_warnings, False),
     ]
     ui_bin = playback_mod.fari_ui_binary()
+    resolved_root = library.resolve_root(getattr(args, "root", None))
     print(f"config: {args.config_path}")
+    print(f"library: {resolved_root.path} ({resolved_root.source})")
     print(f"route: {configured['speech'].get('route', 'local:kokoro')}")
     print(f"prep: {'enabled' if prep_enabled else 'disabled'} ({backend})")
     print(f"zdr: {configured.get('routing', {}).get('zdr', True)}")
@@ -1391,9 +1443,13 @@ def _normalize_prep_argv(args: list[str]) -> list[str]:
             out.extend(args[i:])
             break
         if not subcommand_seen:
-            if tok == "--config" and i + 1 < n:
+            if tok in {"--config", "--root"} and i + 1 < n:
                 out.extend(args[i : i + 2])
                 i += 2
+                continue
+            if tok.startswith(("--config=", "--root=")):
+                out.append(tok)
+                i += 1
                 continue
             if tok.startswith("-"):
                 out.append(tok)
@@ -1717,31 +1773,18 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
         help=switch("speech", "play", "synthesize without playing", "playing"),
     )
 
-    retention = parser.add_argument_group("artifacts")
+    retention = parser.add_argument_group("library")
     retention.add_argument(
-        "--audio-format",
-        choices=("wav", "opus"),
-        help=about("artifacts", "audio_format", "format the retained audio is written in"),
+        "--keep",
+        choices=config.KEEP_LEVELS,
+        metavar="LEVEL",
+        help=about("library", "keep", "retention level: everything, text, or nothing"),
     )
     retention.add_argument(
         "--opus-bitrate",
         type=int,
         metavar="KBPS",
-        help=about("artifacts", "opus_bitrate", "bitrate for Opus audio"),
-    )
-    retention.add_argument(
-        "-e",
-        "--ephemeral",
-        "--no-retain",
-        action="store_true",
-        dest="ephemeral",
-        help=switch(
-            "artifacts",
-            "retain",
-            "speak without keeping anything: no run directory, no source, "
-            "speech, audio, or manifest",
-            "retaining",
-        ),
+        help=about("library", "opus_bitrate", "bitrate for Opus audio"),
     )
 
     resident = parser.add_argument_group("daemon")
@@ -1770,8 +1813,10 @@ def _epilog(config_path: Path) -> str:
 a value in [brackets] is what the first four layers resolve that setting to
 now, so this listing describes the command as it is about to behave.
 
-runs are kept under {artifacts.runs_root()}, with `latest` pointing at the
-most recent one; `fari runs` lists them and `fari replay` plays one again.
+readings are stored in the active project root (or {library.default_root()}),
+with `latest` pointing at the most recent take; `fari readings` lists them,
+`fari replay` plays a take again, `fari init` creates a project root, and
+`fari library info` reports root totals.
 `fari config explain` reports each setting's effective value and origin layer.
 `fari doctor` checks what a run needs before it starts."""
 
@@ -1794,6 +1839,13 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         dest="config_path",
         metavar="FILE",
         help=f"configuration file to read [{config_path}]",
+    )
+    root.add_argument(
+        "--root",
+        default=None,
+        dest="root",
+        metavar="DIR",
+        help="library or project root directory (overrides FARI_ROOT and discovery)",
     )
     root.add_argument(
         "--debug",
@@ -1871,43 +1923,74 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     add_speech_options(say, settings)
     say.set_defaults(handler=speak)
 
-    listing = subcommands.add_parser(
-        "runs",
-        help="list retained runs, or compact their audio",
+    init_parser = subcommands.add_parser(
+        "init",
+        help="initialize a fari project root",
         description=(
-            "List retained runs, oldest first: id, state, length and opening words.\n"
-            "A run whose process ended without recording an outcome is abandoned.\n\n"
-            "compact re-encodes WAV audio as Opus at artifacts.opus_bitrate, then\n"
-            "removes the WAV."
+            "Create fari.json in DIR (defaulting to the current directory, or --root). "
+            "Idempotent for an existing fari project; refuses symlinks and nested or "
+            "foreign archive roots."
         ),
         formatter_class=Help,
     )
-    listing.add_argument(
-        "action",
+    init_parser.add_argument(
+        "dir",
         nargs="?",
-        choices=("list", "compact"),
-        default="list",
-        metavar="ACTION",
-        help="list or compact [list]",
+        default=None,
+        metavar="DIR",
+        help="directory to initialize [current directory]",
     )
-    listing.add_argument(
-        "runs", nargs="*", metavar="RUN", help="runs to compact; omit for every run"
+    init_parser.add_argument("--json", action="store_true", help="emit project metadata as JSON")
+    init_parser.set_defaults(handler=init_cmd, **_speech_defaults())
+
+    listing = subcommands.add_parser(
+        "readings",
+        help="list readings in the resolved library root",
+        description=(
+            "List readings in the resolved root, newest first: id, latest take state, "
+            "take count, audio length, and title."
+        ),
+        formatter_class=Help,
     )
-    listing.add_argument("--json", action="store_true", help="list the runs as JSON")
-    listing.set_defaults(handler=runs, **_speech_defaults())
+    listing.add_argument("--limit", type=int, default=None, metavar="N", help="maximum readings to show")
+    listing.add_argument("--json", action="store_true", help="list readings as JSON")
+    listing.set_defaults(handler=readings_cmd, **_speech_defaults())
+
+    lib_parser = subcommands.add_parser(
+        "library",
+        help="inspect or rebuild the library index",
+        formatter_class=Help,
+    )
+    lib_sub = lib_parser.add_subparsers(dest="library_action", required=True)
+    lib_info = lib_sub.add_parser(
+        "info",
+        help="report the resolved root, project id, reading and take counts, and bytes",
+        formatter_class=Help,
+    )
+    lib_info.add_argument("--json", action="store_true", help="emit library info as JSON")
+    lib_info.set_defaults(handler=library_cmd, **_speech_defaults())
+
+    lib_reindex = lib_sub.add_parser(
+        "reindex",
+        help="rebuild library.sqlite3 from reading and take manifests",
+        formatter_class=Help,
+    )
+    lib_reindex.add_argument("--json", action="store_true", help="emit reindex counts as JSON")
+    lib_reindex.set_defaults(handler=library_cmd, **_speech_defaults())
 
     again = subcommands.add_parser(
         "replay",
-        help="play a retained run again, without synthesizing",
-        description="Play a retained run's audio through the configured player.",
+        help="play a retained take again, without synthesizing",
+        description="Play a retained take's audio through the configured player.",
         epilog=_epilog(config_path),
         formatter_class=Help,
     )
     again.add_argument(
-        "run",
+        "ref",
         nargs="?",
         default="latest",
-        help="latest, a run directory, or enough of an id to name one [latest]",
+        metavar="REF",
+        help="latest, a reading or take TypeID, a unique prefix of its random part, or a path [latest]",
     )
     again.set_defaults(handler=replay, **_speech_defaults())
     add_playback_options(again, settings)
@@ -1999,8 +2082,12 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         action="store_true",
         help="acknowledge provider batch input retention (still requires training_claim == none)",
     )
-    b_submit.add_argument("--ephemeral", action="store_true", help="explicitly rejected for batch jobs")
-    b_submit.add_argument("--audio-format", choices=("opus", "wav"), help="assembled output audio format")
+    b_submit.add_argument(
+        "--keep",
+        choices=config.KEEP_LEVELS,
+        metavar="LEVEL",
+        help="retention level (batch jobs require everything)",
+    )
     b_submit.add_argument("--opus-bitrate", type=int, help="Opus bitrate in kbps")
     b_submit.add_argument("--verify-hook", default="none", help="optional post-assembly verify stage hook")
     b_submit.add_argument("--json", action="store_true", help="emit job record as JSON")
@@ -2099,6 +2186,7 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
             help="model for the region preparation backend; unset uses its curated default",
         )
         rp.add_argument("--no-play", action="store_true", help="save audio without playing")
+        rp.add_argument("--keep", choices=config.KEEP_LEVELS, metavar="LEVEL", help="retention level")
         rp.add_argument("--voice", dest="gen_voice", help="voice override")
         rp.add_argument("--speed", type=float, help="playback speed override")
         rp.add_argument("--window", action=argparse.BooleanOptionalAction, default=None)
@@ -2268,8 +2356,8 @@ def _speech_defaults() -> dict[str, Any]:
         "max_cost": None, "zdr": None, "allow_training": False,
         "allow_batch_retention": False,
         "allow_subscription_prep": False, "public_preview": False,
-        "audio_format": None, "opus_bitrate": None,
-        "no_play": False, "detach": False, "ephemeral": False, "no_daemon": False,
+        "keep": None, "opus_bitrate": None,
+        "no_play": False, "detach": False, "no_daemon": False,
     }  # fmt: skip
 
 
@@ -2318,6 +2406,7 @@ def _emit_cli_failure(
             exit_code=exit_code,
             error_class=err_cls,
             error_message=err_msg,
+            keep_logs=bool((configured or {}).get("logs", {}).get("keep", True)),
         )
 
 
@@ -2326,6 +2415,7 @@ def main() -> None:
     signal.signal(signal.SIGHUP, interrupt)
     preliminary = argparse.ArgumentParser(add_help=False)
     preliminary.add_argument("--config", type=Path)
+    preliminary.add_argument("--root", default=None)
     preliminary.add_argument("--debug", action="store_true", default=False)
     known, _ = preliminary.parse_known_args()
     debug = bool(known.debug)
@@ -2344,6 +2434,9 @@ def main() -> None:
             "start",
             "stop",
             "status",
+            "init",
+            "library",
+            "readings",
         }:
             playback_mod.refresh_ui_snapshot(configured)
         status_fd = getattr(arguments, "status_fd", None)

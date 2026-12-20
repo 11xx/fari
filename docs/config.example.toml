@@ -150,16 +150,23 @@
 # startup_timeout = 60.0
 
 # ---------------------------------------------------------------------------
-# [artifacts] What a reading leaves behind
+# [library] Reading storage and retention
 # ---------------------------------------------------------------------------
-[artifacts]
-# Keep each run (text, script, timeline, audio) under the data directory.
-# retain = true
+[library]
+# Retention level: "everything" (text, scripts, timeline, audio.opus),
+# "text" (text, scripts, timeline, manifests without audio), or "nothing".
+# keep = "everything"
 
-# Retained audio format and bitrate: Opus at 24 kbps carries Kokoro's 24 kHz
-# mono without audible loss, about 10 MB an hour.
-# audio_format = "opus"
+# Opus bitrate in kbps: 24 kbps carries Kokoro's 24 kHz mono without audible
+# loss, about 10 MB an hour.
 # opus_bitrate = 24
+
+# ---------------------------------------------------------------------------
+# [logs] Content-free usage and telemetry logs
+# ---------------------------------------------------------------------------
+[logs]
+# Append content-free usage receipts and run telemetry when true.
+# keep = true
 
 # ---------------------------------------------------------------------------
 # [routing] Privacy and cost policy for anything that leaves the machine

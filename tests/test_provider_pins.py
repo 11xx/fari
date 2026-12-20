@@ -344,7 +344,7 @@ def test_different_provider_marks_pin_ended_once_warns_emits_telemetry_and_drops
         chunk_chars=30,
     )
     cfg["speech"]["play"] = False
-    cfg["artifacts"]["retain"] = False
+    cfg["library"]["keep"] = "nothing"
 
     status_events: list[dict[str, Any]] = []
     emitter = status.StatusEmitter(sink=status_events.append)
@@ -389,7 +389,7 @@ def test_different_provider_marks_pin_ended_once_warns_emits_telemetry_and_drops
     cfg2, _ = config.load(tmp_path / "config.toml")
     cfg2["prep"].update(enabled=True, backend="openrouter", entry=ENTRY_ID)
     cfg2["speech"]["play"] = False
-    cfg2["artifacts"]["retain"] = False
+    cfg2["library"]["keep"] = "nothing"
     res2 = pipeline.speak("Next reading.", cfg2)
     assert len(sent_bodies) == 1
     assert "order" not in sent_bodies[0]["provider"]
@@ -648,7 +648,7 @@ def test_custom_openrouter_entry_pin_unpin_and_cli_stderr_notice(
     monkeypatch.setattr(prep, "_post", fake_post)
     reloaded, _ = config.load(cfg_path)
     speak_parser = cli.build_parser(cfg_path, reloaded)
-    speak_args = speak_parser.parse_args(["speak", "--no-play", "--ephemeral", "Hello world."])
+    speak_args = speak_parser.parse_args(["speak", "--no-play", "--keep", "nothing", "Hello world."])
     cli.apply_overrides(reloaded, speak_args)
     assert speak_args.handler(speak_args, reloaded) == 0
     captured = capsys.readouterr()

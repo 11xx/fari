@@ -104,8 +104,12 @@ rjson.write_text(json.dumps({{
     cfg["speech"]["play"] = False
 
     run_dir = region.cmd_single(cfg, geometry="0,0 100x100", binary=str(fake_bin))
-    assert (run_dir / "ocr.txt").read_text(encoding="utf-8") == "Captured region prose.\n"
-    assert (run_dir / "speech.txt").exists()
+    assert run_dir is not None
+    assert (run_dir / "attachments" / "ocr.txt").read_text(encoding="utf-8") == "Captured region prose.\n"
+    assert (run_dir / "source.txt").read_text(encoding="utf-8") == "Captured region prose.\n"
+    take_dirs = list((run_dir / "takes").iterdir())
+    assert len(take_dirs) == 1
+    assert (take_dirs[0] / "speech.txt").exists()
 
     # Legacy $XDG_DATA_HOME/tts-region/runs/ remains discoverable alongside new fari region runs.
     legacy_run = region.legacy_runs_root() / "20260101T000000Z-abc123-single"

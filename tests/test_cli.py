@@ -40,19 +40,24 @@ def test_the_switches_that_only_ever_turn_things_off():
     configured = copy.deepcopy(config.DEFAULTS)
     cli.apply_overrides(
         configured,
-        parse("speak", "--no-play", "--no-retain", "--no-daemon", "--detach", "hi"),
+        parse("speak", "--no-play", "--keep", "nothing", "--no-daemon", "--detach", "hi"),
     )
     assert configured["speech"]["play"] is False
     assert configured["speech"]["wait"] is False
-    assert configured["artifacts"]["retain"] is False
+    assert configured["library"]["keep"] == "nothing"
     assert configured["daemon"]["enabled"] is False
 
 
-def test_an_ephemeral_run_keeps_nothing():
-    for option in ("--ephemeral", "-e", "--no-retain"):
+def test_keep_levels_and_removed_flags():
+    for level in ("everything", "text", "nothing"):
         configured = copy.deepcopy(config.DEFAULTS)
-        cli.apply_overrides(configured, parse("speak", option, "hi"))
-        assert configured["artifacts"]["retain"] is False
+        cli.apply_overrides(configured, parse("speak", "--keep", level, "hi"))
+        assert configured["library"]["keep"] == level
+    for removed in ("--ephemeral", "-e", "--no-retain"):
+        with pytest.raises(SystemExit):
+            parse("speak", removed, "hi")
+    with pytest.raises(SystemExit):
+        parse("runs")
 
 
 def test_no_unwrap_is_distinguishable_from_unset():
@@ -291,13 +296,13 @@ def test_environment_values_take_the_type_of_the_setting():
             "FARI_SPEECH_WINDOW": "yes",
             "FARI_DAEMON_ENABLED": "0",
             "FARI_PREP_CHUNK_CHARS": "900",
-            "FARI_ARTIFACTS_OPUS_BITRATE": "64",
+            "FARI_LIBRARY_OPUS_BITRATE": "64",
         },
     )
     assert configured["speech"]["window"] is True
     assert configured["daemon"]["enabled"] is False
     assert configured["prep"]["chunk_chars"] == 900
-    assert configured["artifacts"]["opus_bitrate"] == 64
+    assert configured["library"]["opus_bitrate"] == 64
 
 
 def test_a_setting_that_cannot_take_the_value_is_reported():
@@ -402,11 +407,23 @@ class RecordingPlayer:
 def test_replay_plays_the_retained_audio_without_synthesis(tmp_path, monkeypatch):
     import wave
 
-    from fari import artifacts
+    from fari import library
 
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
-    run = artifacts.Run.create("text", {}, title="Kept.")
-    with wave.open(str(run.artifact("audio", "audio.wav")), "wb") as recording:
+    reading = library.create_reading(
+        library.default_root(), kind="speak", source="text", title_text="Kept.", source_text="Kept."
+    )
+    take = library.create_take(
+        reading,
+        script_id=None,
+        keep="everything",
+        settings={},
+        synthesizer={"route": "local:kokoro"},
+        audio_meta={"format": "wav"},
+        source="text",
+        title_text="Kept.",
+    )
+    with wave.open(str(take.artifact("audio", "audio.wav")), "wb") as recording:
         recording.setnchannels(1)
         recording.setsampwidth(2)
         recording.setframerate(24_000)
@@ -445,14 +462,30 @@ def test_a_synthesis_failure_is_one_line_naming_it(tmp_path, monkeypatch, capsys
     assert capsys.readouterr().err == "fari: synthesis failed: ImportError: import numpy failed\n"
 
 
-def test_runs_lists_one_line_per_run(tmp_path, monkeypatch, capsys):
-    from fari import artifacts
+def test_readings_lists_one_line_per_reading(tmp_path, monkeypatch, capsys):
+    from fari import library
 
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
-    run = artifacts.Run.create("text", {}, title="The harbour was still.")
-    run.phase("complete", audio_seconds=75.2)
-    args = parse("runs")
+    reading = library.create_reading(
+        library.default_root(),
+        kind="speak",
+        source="text",
+        title_text="The harbour was still.",
+        source_text="The harbour was still.",
+    )
+    take = library.create_take(
+        reading,
+        script_id=None,
+        keep="everything",
+        settings={},
+        synthesizer={"route": "local:kokoro"},
+        audio_meta={"format": "opus", "bitrate": 24},
+        source="text",
+        title_text="The harbour was still.",
+    )
+    take.phase("complete", audio_seconds=75.2)
+    args = parse("readings")
     assert args.handler(args, copy.deepcopy(config.DEFAULTS)) == 0
     line = capsys.readouterr().out.strip()
-    assert line.startswith(run.path.name)
+    assert line.startswith(reading.id)
     assert "complete" in line and "1:15" in line and line.endswith("The harbour was still.")

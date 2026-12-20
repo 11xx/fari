@@ -1,0 +1,1484 @@
+"""Project roots, library layout, manifests, and rebuildable SQLite index."""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+import stat
+import tempfile
+import tomllib
+from collections.abc import Callable, Mapping
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from . import ids
+
+PROJECT_SCHEMA = "fari.project/1"
+READING_SCHEMA = "fari.reading/1"
+TAKE_SCHEMA = "fari.take/1"
+INDEX_SCHEMA_VERSION = 1
+
+KEEP_LEVELS: tuple[str, ...] = ("everything", "text", "nothing")
+READING_KINDS: frozenset[str] = frozenset({"speak", "region", "batch"})
+
+# Phases a take passes through while its process is alive. A take left in one by
+# a process that has exited was cut off without recording a terminal outcome.
+LIVE_PHASES: frozenset[str] = frozenset({"created", "speaking"})
+
+MARKER = "fari.json"
+LOCK_FILE = "fari.lock"
+INDEX_FILE = "library.sqlite3"
+ARCHIVE_MARKER = "archive.json"
+YTEV_MARKER = "ytev.toml"
+CAST_FILE = "cast.toml"
+LEXICON_FILE = "lexicon.toml"
+
+_INDEX_SCHEMA = """
+CREATE TABLE meta (
+    schema_version INTEGER NOT NULL
+);
+
+CREATE TABLE readings (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    source_digest TEXT NOT NULL,
+    latest_take_id TEXT
+);
+
+CREATE TABLE takes (
+    id TEXT PRIMARY KEY,
+    reading_id TEXT NOT NULL,
+    script_id TEXT,
+    created_at TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    keep TEXT NOT NULL,
+    route TEXT NOT NULL,
+    audio_seconds REAL,
+    bytes INTEGER NOT NULL
+);
+
+CREATE INDEX takes_by_reading ON takes (reading_id, created_at);
+CREATE INDEX readings_by_created ON readings (created_at);
+"""
+
+
+class LibraryError(ValueError):
+    """Raised when a library root, project marker, or layout invariant fails."""
+
+
+@dataclass(frozen=True)
+class ResolvedRoot:
+    """Resolved library root path paired with how it was chosen."""
+
+    path: Path
+    source: str  # "flag" | "env" | "discovered" | "default"
+
+
+def utc_iso(moment: datetime | None = None) -> str:
+    """Format a UTC timestamp as an ISO-8601 string with a trailing ``Z``."""
+    dt = datetime.now(UTC) if moment is None else moment
+    dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def data_root(environ: Mapping[str, str] | None = None) -> Path:
+    """Return ``$XDG_DATA_HOME/fari`` (defaulting to ``~/.local/share/fari``)."""
+    env = os.environ if environ is None else environ
+    raw = (env.get("XDG_DATA_HOME") or "").strip()
+    base = Path(raw).expanduser() if raw else (Path.home() / ".local" / "share")
+    return Path(os.path.abspath(str(base / "fari")))
+
+
+def default_root(environ: Mapping[str, str] | None = None) -> Path:
+    """Return the default library root at ``$XDG_DATA_HOME/fari/library``."""
+    return data_root(environ) / "library"
+
+
+def work_root(environ: Mapping[str, str] | None = None) -> Path:
+    """Return the transient runtime directory for ``keep = 'nothing'`` takes."""
+    env = os.environ if environ is None else environ
+    raw = (env.get("XDG_RUNTIME_DIR") or "").strip()
+    if raw:
+        return Path(os.path.abspath(str(Path(raw).expanduser() / "fari" / "work")))
+    return Path(f"/tmp/fari-work-{os.getuid()}")
+
+
+def create_work_dir(take_id: str, environ: Mapping[str, str] | None = None) -> Path:
+    """Create a mode-0700 transient working directory for one ``keep = 'nothing'`` take."""
+    root = work_root(environ)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = root / take_id
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def title(text: str, limit: int = 60) -> str:
+    """The opening words of ``text`` on one line, cut at a word boundary."""
+    words = " ".join(text.split())
+    if len(words) <= limit:
+        return words
+    cut = words.rfind(" ", 0, limit)
+    return words[: cut if cut > 0 else limit].rstrip(" ,;:") + "…"
+
+
+def process_alive(pid: object) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def text_digest(text: str) -> str:
+    """Return the ``sha256:`` digest of UTF-8 text."""
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def lexicon_digest(words: Mapping[str, str]) -> str:
+    """Return a deterministic ``sha256:`` digest of a word-to-respelling map."""
+    canonical = json.dumps(
+        {str(k): str(v) for k, v in sorted(words.items())},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically write JSON to ``path`` via sibling temp file, fsync, and replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _absolute(path: Path | str, *, base: Path | None = None) -> Path:
+    raw = Path(os.path.expanduser(str(path)))
+    if not raw.is_absolute():
+        anchor = Path.cwd() if base is None else base
+        raw = anchor / raw
+    return Path(os.path.abspath(str(raw)))
+
+
+def _resolved_spelling(path: Path) -> Path:
+    """Resolve existing parent symlinks while preserving non-existent tail components."""
+    parts = list(path.parts)
+    if not parts:
+        return path
+    cur = Path(parts[0])
+    for part in parts[1:]:
+        cur = cur / part
+        if cur.exists() or cur.is_symlink():
+            try:
+                cur = cur.resolve()
+            except OSError:
+                pass
+    return cur
+
+
+def _same_path(first: Path, second: Path) -> bool:
+    return _resolved_spelling(_absolute(first)) == _resolved_spelling(_absolute(second))
+
+
+def _is_regular(path: Path) -> bool:
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
+def _describe_archive_marker(directory: Path) -> str:
+    marker = directory / ARCHIVE_MARKER
+    try:
+        if not _is_regular(marker):
+            return f"{ARCHIVE_MARKER} (not a regular file)"
+        doc = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return f"{ARCHIVE_MARKER} (unreadable)"
+    if not isinstance(doc, dict):
+        return f"{ARCHIVE_MARKER} (invalid)"
+    schema = doc.get("schema")
+    if isinstance(schema, str) and schema.startswith("mediahold.archive/"):
+        return f"mediahold ({ARCHIVE_MARKER}, schema {schema!r})"
+    if isinstance(schema, str) and schema.startswith("gramvault-archive/"):
+        return f"gramvault ({ARCHIVE_MARKER}, schema {schema!r})"
+    return f"foreign archive ({ARCHIVE_MARKER}, schema {schema!r})"
+
+
+def _describe_foreign_markers(directory: Path) -> list[str]:
+    found: list[str] = []
+    if os.path.lexists(directory / ARCHIVE_MARKER):
+        found.append(_describe_archive_marker(directory))
+    if os.path.lexists(directory / YTEV_MARKER):
+        found.append(f"ytev ({YTEV_MARKER})")
+    return found
+
+
+def _check_mixed_markers(directory: Path) -> None:
+    has_fari = os.path.lexists(directory / MARKER)
+    foreign = _describe_foreign_markers(directory)
+    if has_fari and foreign:
+        others = " and ".join(foreign)
+        raise LibraryError(f"{directory}: conflicting root markers: {MARKER} and {others}")
+
+
+def read_project_manifest(root: Path) -> dict[str, Any]:
+    """Read and validate ``fari.json`` in ``root``."""
+    _check_mixed_markers(root)
+    marker = root / MARKER
+    if not _is_regular(marker):
+        raise LibraryError(f"{root}: invalid {MARKER}: expected a regular file")
+    try:
+        doc = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        raise LibraryError(f"{root}: invalid {MARKER}: {err}") from err
+    if not isinstance(doc, dict):
+        raise LibraryError(f"{root}: invalid {MARKER}: expected a JSON object")
+    schema = doc.get("schema")
+    if schema != PROJECT_SCHEMA:
+        raise LibraryError(
+            f"{root}: unsupported {MARKER} schema {schema!r}; expected {PROJECT_SCHEMA!r}"
+        )
+    project_id = doc.get("project_id")
+    try:
+        ids.parse_id(str(project_id or ""), prefix="project")
+    except ValueError as err:
+        raise LibraryError(f"{root}: invalid project_id in {MARKER}: {err}") from err
+    created_at = doc.get("created_at")
+    if not isinstance(created_at, str) or not created_at.strip():
+        raise LibraryError(f"{root}: missing created_at in {MARKER}")
+    if "keep" in doc and doc["keep"] is not None:
+        keep_val = str(doc["keep"]).strip().lower()
+        if keep_val not in KEEP_LEVELS:
+            allowed = ", ".join(KEEP_LEVELS)
+            raise LibraryError(f"{root}: invalid keep {doc['keep']!r} in {MARKER}; expected {allowed}")
+        doc["keep"] = keep_val
+    return doc
+
+
+def _validate_explicit_root(target: Path, default_lib: Path) -> None:
+    if os.path.lexists(target):
+        if target.is_symlink() or not target.is_dir():
+            raise LibraryError(f"{target}: library root must be a directory")
+        _check_mixed_markers(target)
+        foreign = _describe_foreign_markers(target)
+        if foreign:
+            raise LibraryError(f"{target}: directory belongs to {' and '.join(foreign)}, not fari")
+    if os.path.lexists(target / MARKER):
+        read_project_manifest(target)
+        return
+    if _same_path(target, default_lib):
+        return
+    raise LibraryError(f"no initialized fari root at {target}; run 'fari init'")
+
+
+def resolve_root(
+    flag: Path | str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+) -> ResolvedRoot:
+    """Resolve the active library root: ``--root`` > ``FARI_ROOT`` > discovery > default."""
+    env = os.environ if environ is None else environ
+    default_lib = default_root(env)
+
+    if flag is not None:
+        raw_flag = str(flag)
+        if not raw_flag.strip():
+            raise LibraryError("--root must not be empty")
+        target = _absolute(raw_flag, base=cwd)
+        _validate_explicit_root(target, default_lib)
+        return ResolvedRoot(target, "flag")
+
+    if "FARI_ROOT" in env:
+        raw_env = env["FARI_ROOT"]
+        if not raw_env.strip():
+            raise LibraryError("FARI_ROOT must not be empty")
+        target = _absolute(raw_env, base=cwd)
+        _validate_explicit_root(target, default_lib)
+        return ResolvedRoot(target, "env")
+
+    start = (Path.cwd() if cwd is None else cwd).resolve()
+    for directory in (start, *start.parents):
+        _check_mixed_markers(directory)
+        if os.path.lexists(directory / MARKER):
+            read_project_manifest(directory)
+            return ResolvedRoot(directory, "discovered")
+        if os.path.lexists(directory / ARCHIVE_MARKER) or os.path.lexists(directory / YTEV_MARKER):
+            return ResolvedRoot(default_lib, "default")
+
+    return ResolvedRoot(default_lib, "default")
+
+
+def resolve_init_target(
+    positional: Path | str | None = None,
+    flag: Path | str | None = None,
+    *,
+    cwd: Path | None = None,
+) -> Path:
+    """Resolve the directory targeted by ``fari init [DIR]`` and optional ``--root``."""
+    if positional is not None and not str(positional).strip():
+        raise LibraryError("init directory must not be empty")
+    if flag is not None and not str(flag).strip():
+        raise LibraryError("--root must not be empty")
+
+    base = Path.cwd() if cwd is None else cwd
+    if positional is None and flag is None:
+        return _absolute(base)
+
+    chosen = positional if positional is not None else flag
+    assert chosen is not None
+    target = _absolute(chosen, base=base)
+    if positional is not None and flag is not None:
+        other = _absolute(flag, base=base)
+        if _resolved_spelling(target) != _resolved_spelling(other):
+            raise LibraryError("init directory conflicts with --root")
+    return target
+
+
+def _check_init_target_type(target: Path) -> None:
+    if target.is_symlink():
+        raise LibraryError(f"{target}: init target must not be a symlink")
+    if os.path.lexists(target) and not target.is_dir():
+        raise LibraryError(f"{target}: init target must be a directory")
+
+
+def _check_init_boundaries(target: Path) -> None:
+    if os.path.lexists(target):
+        _check_mixed_markers(target)
+        foreign = _describe_foreign_markers(target)
+        if foreign:
+            raise LibraryError(
+                f"{target}: cannot initialize a fari project inside {' and '.join(foreign)}"
+            )
+    parent = _resolved_spelling(target.parent)
+    for ancestor in (parent, *parent.parents):
+        _check_mixed_markers(ancestor)
+        if os.path.lexists(ancestor / MARKER):
+            raise LibraryError(
+                f"{target}: cannot nest a fari project inside existing fari project at {ancestor}"
+            )
+        foreign = _describe_foreign_markers(ancestor)
+        if foreign:
+            raise LibraryError(
+                f"{target}: cannot initialize inside {' and '.join(foreign)} at {ancestor}"
+            )
+
+
+def init_root(
+    target: Path | str,
+    *,
+    clock: Callable[[], datetime] | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Initialize a fari project root idempotently under an exclusive ``fari.lock``."""
+    root = _absolute(target)
+    _check_init_target_type(root)
+    _check_init_boundaries(root)
+
+    if not os.path.lexists(root):
+        root.mkdir(parents=True, exist_ok=True)
+    _check_init_target_type(root)
+
+    lock_path = root / LOCK_FILE
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o666)
+    except OSError as err:
+        raise LibraryError(f"{root}: cannot open {LOCK_FILE}: {err}") from err
+
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise LibraryError(f"{lock_path}: expected a regular lock file")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            _check_init_boundaries(root)
+            if os.path.lexists(root / MARKER):
+                return read_project_manifest(root), False
+            moment = clock() if clock is not None else datetime.now(UTC)
+            manifest = {
+                "schema": PROJECT_SCHEMA,
+                "project_id": ids.new_id("project", at=moment if clock is not None else None),
+                "created_at": utc_iso(moment),
+            }
+            write_json_atomic(root / MARKER, manifest)
+            return manifest, True
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def ensure_initialized(
+    root: Path,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Return the validated ``fari.json`` manifest, auto-initializing the default root."""
+    if os.path.lexists(root / MARKER):
+        return read_project_manifest(root)
+    if _same_path(root, default_root(environ)):
+        manifest, _ = init_root(root)
+        return manifest
+    raise LibraryError(f"no initialized fari root at {root}; run 'fari init'")
+
+
+def effective_keep(
+    root: Path,
+    configured_keep: str,
+    *,
+    explicit_keep: str | None = None,
+) -> str:
+    """Resolve effective retention level: flag > project ``fari.json`` > settings."""
+    if explicit_keep is not None:
+        norm = str(explicit_keep).strip().lower()
+        if norm not in KEEP_LEVELS:
+            allowed = ", ".join(KEEP_LEVELS)
+            raise ValueError(f"keep must be one of {allowed}, not {explicit_keep!r}")
+        return norm
+    if os.path.lexists(root / MARKER):
+        doc = read_project_manifest(root)
+        if doc.get("keep") is not None:
+            return str(doc["keep"])
+    norm_cfg = str(configured_keep).strip().lower()
+    if norm_cfg not in KEEP_LEVELS:
+        allowed = ", ".join(KEEP_LEVELS)
+        raise ValueError(f"library.keep must be one of {allowed}, not {configured_keep!r}")
+    return norm_cfg
+
+
+def load_project_cast(root: Path) -> dict[str, dict[str, dict[str, str]]]:
+    """Load optional project-level ``cast.toml`` (same ``[cast."<Speaker>".voices]`` shape)."""
+    path = root / CAST_FILE
+    if not path.is_file():
+        return {}
+    try:
+        parsed = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as err:
+        raise LibraryError(f"{path}: invalid TOML: {err}") from err
+    if not parsed:
+        return {}
+    unknown_top = set(parsed) - {"cast"}
+    if unknown_top:
+        names = ", ".join(sorted(unknown_top))
+        raise LibraryError(f"{path}: unexpected top-level section(s): {names}")
+    raw_cast = parsed.get("cast", {})
+    if not isinstance(raw_cast, dict):
+        raise LibraryError(f"{path}: [cast] must be a table")
+    out: dict[str, dict[str, dict[str, str]]] = {}
+    for speaker, entry in raw_cast.items():
+        if not isinstance(entry, dict):
+            raise LibraryError(f"{path}: cast.{speaker} must be a table")
+        unknown_fields = set(entry) - {"voices"}
+        if unknown_fields:
+            names = ", ".join(sorted(unknown_fields))
+            raise LibraryError(f"{path}: unknown field(s) in cast.{speaker}: {names}")
+        raw_voices = entry.get("voices", {})
+        if not isinstance(raw_voices, dict):
+            raise LibraryError(f"{path}: cast.{speaker}.voices must be a table")
+        voices: dict[str, str] = {}
+        for fam, voice in raw_voices.items():
+            if not isinstance(voice, str):
+                raise LibraryError(f"{path}: cast.{speaker}.voices.{fam} must be text")
+            fam_s, voice_s = str(fam).strip(), voice.strip()
+            if fam_s and voice_s:
+                voices[fam_s] = voice_s
+        if voices:
+            out[str(speaker).strip()] = {"voices": voices}
+    return out
+
+
+def merge_cast_pins(
+    user_cast: Mapping[str, Any] | None,
+    project_cast: Mapping[str, Any] | None,
+) -> dict[str, dict[str, dict[str, str]]]:
+    """Merge user settings cast pins with project ``cast.toml`` pins (project wins per speaker)."""
+    merged: dict[str, dict[str, dict[str, str]]] = {}
+    lower_to_key: dict[str, str] = {}
+    for source in (user_cast or {}, project_cast or {}):
+        if not isinstance(source, Mapping):
+            continue
+        for speaker, entry in source.items():
+            if not isinstance(entry, Mapping):
+                continue
+            raw_voices = entry.get("voices")
+            if not isinstance(raw_voices, Mapping):
+                continue
+            cleaned_speaker = str(speaker).strip()
+            if not cleaned_speaker:
+                continue
+            key_lower = cleaned_speaker.lower()
+            existing_key = lower_to_key.get(key_lower)
+            if existing_key is None:
+                merged[cleaned_speaker] = {"voices": {}}
+                lower_to_key[key_lower] = cleaned_speaker
+                target_voices = merged[cleaned_speaker]["voices"]
+            else:
+                target_voices = merged[existing_key]["voices"]
+            for fam, voice in raw_voices.items():
+                fam_s = str(fam).strip()
+                voice_s = str(voice).strip()
+                if fam_s and voice_s:
+                    target_voices[fam_s] = voice_s
+    return merged
+
+
+def load_project_lexicon(root: Path) -> dict[str, str]:
+    """Load optional project-level ``lexicon.toml`` (``[words]`` word-to-respelling table)."""
+    path = root / LEXICON_FILE
+    if not path.is_file():
+        return {}
+    try:
+        parsed = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as err:
+        raise LibraryError(f"{path}: invalid TOML: {err}") from err
+    if not parsed:
+        return {}
+    unknown_top = set(parsed) - {"words"}
+    if unknown_top:
+        names = ", ".join(sorted(unknown_top))
+        raise LibraryError(f"{path}: unexpected top-level section(s): {names}")
+    raw_words = parsed.get("words", {})
+    if not isinstance(raw_words, dict):
+        raise LibraryError(f"{path}: [words] must be a table")
+    words: dict[str, str] = {}
+    for word, respelling in raw_words.items():
+        if not isinstance(respelling, str):
+            raise LibraryError(f"{path}: words.{word} must be text")
+        w, r = str(word).strip(), respelling.strip()
+        if w and r:
+            words[w] = r
+    return words
+
+
+def merge_lexicon(
+    brief_lexicon: Mapping[str, str] | None,
+    project_lexicon: Mapping[str, str] | None,
+) -> dict[str, str]:
+    """Merge prep brief lexicon with project lexicon (project entries override per word)."""
+    merged: dict[str, str] = {}
+    lower_to_key: dict[str, str] = {}
+    for word, respelling in (brief_lexicon or {}).items():
+        w, r = str(word).strip(), str(respelling).strip()
+        if w and r:
+            merged[w] = r
+            lower_to_key[w.lower()] = w
+    for word, respelling in (project_lexicon or {}).items():
+        w, r = str(word).strip(), str(respelling).strip()
+        if not w or not r:
+            continue
+        existing = lower_to_key.get(w.lower())
+        if existing is not None and existing != w:
+            del merged[existing]
+        merged[w] = r
+        lower_to_key[w.lower()] = w
+    return merged
+
+
+def _dir_bytes(path: Path) -> int:
+    if not path.is_dir():
+        return 0
+    total = 0
+    for root_dir, _, filenames in os.walk(path):
+        for name in filenames:
+            try:
+                st = os.lstat(os.path.join(root_dir, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+    return total
+
+
+@dataclass
+class Reading:
+    """One reading directory under ``<root>/readings/<reading_id>``."""
+
+    root: Path
+    path: Path
+    manifest: dict[str, Any]
+
+    @property
+    def id(self) -> str:
+        return str(self.manifest["id"])
+
+    @property
+    def project_id(self) -> str:
+        return str(self.manifest["project_id"])
+
+    @property
+    def title(self) -> str:
+        if self.manifest.get("title"):
+            return str(self.manifest["title"])
+        if self.source_path.is_file():
+            with self.source_path.open(encoding="utf-8", errors="replace") as handle:
+                return title(handle.read(4096))
+        return ""
+
+    @property
+    def kind(self) -> str:
+        return str(self.manifest.get("kind", "speak"))
+
+    @property
+    def created_at(self) -> str:
+        return str(self.manifest.get("created_at", ""))
+
+    @property
+    def source(self) -> str:
+        return str(self.manifest.get("source", ""))
+
+    @property
+    def source_digest(self) -> str:
+        return str(self.manifest.get("source_digest", ""))
+
+    @property
+    def source_path(self) -> Path:
+        return self.path / "source.txt"
+
+    @property
+    def attachments_dir(self) -> Path:
+        return self.path / "attachments"
+
+    @property
+    def scripts_dir(self) -> Path:
+        return self.path / "scripts"
+
+    @property
+    def takes_dir(self) -> Path:
+        return self.path / "takes"
+
+    def script_dir(self, script_id: str) -> Path:
+        return self.scripts_dir / script_id
+
+    def take_dir(self, take_id: str) -> Path:
+        return self.takes_dir / take_id
+
+    def add_script(
+        self,
+        script_id: str,
+        *,
+        created_at: str | None = None,
+        parent: str | None = None,
+    ) -> Path:
+        entries = self.manifest.setdefault("scripts", [])
+        if not any(isinstance(e, dict) and e.get("id") == script_id for e in entries):
+            entries.append(
+                {
+                    "id": script_id,
+                    "created_at": created_at or utc_iso(),
+                    "parent": parent,
+                }
+            )
+        sdir = self.script_dir(script_id)
+        sdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.write_manifest()
+        return sdir
+
+    def add_take(self, take_id: str) -> None:
+        takes = self.manifest.setdefault("takes", [])
+        if take_id not in takes:
+            takes.append(take_id)
+        self.write_manifest()
+
+    def set_source_digest(self, digest: str) -> None:
+        self.manifest["source_digest"] = digest
+        self.write_manifest()
+
+    def write_manifest(self, *, update_index: bool = True) -> None:
+        write_json_atomic(self.path / "reading.json", self.manifest)
+        if update_index:
+            upsert_reading(self.root, self)
+
+    @classmethod
+    def open(cls, root: Path, reading_id: str) -> Reading:
+        return cls.open_path(root / "readings" / reading_id, root=root)
+
+    @classmethod
+    def open_path(cls, path: Path, *, root: Path | None = None) -> Reading:
+        manifest = json.loads((path / "reading.json").read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or manifest.get("schema") != READING_SCHEMA:
+            raise LibraryError(f"{path}: invalid reading.json")
+        resolved_root = path.parent.parent if root is None else root
+        return cls(root=resolved_root, path=path, manifest=manifest)
+
+
+@dataclass
+class Take:
+    """One take directory under ``<root>/readings/<reading_id>/takes/<take_id>``."""
+
+    root: Path
+    reading: Reading
+    path: Path
+    manifest: dict[str, Any]
+
+    @property
+    def id(self) -> str:
+        return str(self.manifest["id"])
+
+    @property
+    def reading_id(self) -> str:
+        return str(self.manifest["reading_id"])
+
+    @property
+    def script_id(self) -> str | None:
+        val = self.manifest.get("script_id")
+        return str(val) if val else None
+
+    @property
+    def keep(self) -> str:
+        return str(self.manifest.get("keep", "everything"))
+
+    @property
+    def created_at(self) -> str:
+        return str(self.manifest.get("created_at", ""))
+
+    @property
+    def state(self) -> str:
+        phase = str(self.manifest.get("phase", "unknown"))
+        if phase in LIVE_PHASES and not process_alive(self.manifest.get("pid")):
+            return "abandoned"
+        return phase
+
+    @property
+    def title(self) -> str:
+        if self.manifest.get("title"):
+            return str(self.manifest["title"])
+        if self.reading.title:
+            return self.reading.title
+        speech = self.speech_path
+        if speech is not None and speech.is_file():
+            with speech.open(encoding="utf-8", errors="replace") as handle:
+                return title(handle.read(4096))
+        return ""
+
+    @property
+    def audio(self) -> Path | None:
+        filename = (self.manifest.get("artifacts") or {}).get("audio")
+        if filename:
+            candidate = self.path / filename
+            if candidate.is_file():
+                return candidate
+        for fallback in ("audio.opus", "audio.wav"):
+            candidate = self.path / fallback
+            if candidate.is_file():
+                return candidate
+        return None
+
+    @property
+    def speech_path(self) -> Path | None:
+        candidate = self.path / "speech.txt"
+        return candidate if candidate.is_file() else None
+
+    @property
+    def timeline_path(self) -> Path | None:
+        candidate = self.path / "timeline.jsonl"
+        return candidate if candidate.is_file() else None
+
+    @property
+    def script_path(self) -> Path | None:
+        if not self.script_id:
+            return None
+        candidate = self.reading.script_dir(self.script_id) / "script.json"
+        return candidate if candidate.is_file() else None
+
+    @property
+    def brief_path(self) -> Path | None:
+        if not self.script_id:
+            return None
+        candidate = self.reading.script_dir(self.script_id) / "brief.json"
+        return candidate if candidate.is_file() else None
+
+    @property
+    def route(self) -> str:
+        synth_meta = self.manifest.get("synthesizer")
+        if isinstance(synth_meta, dict) and synth_meta.get("route"):
+            return str(synth_meta["route"])
+        settings = self.manifest.get("settings")
+        if isinstance(settings, dict):
+            speech = settings.get("speech")
+            if isinstance(speech, dict) and speech.get("route"):
+                return str(speech["route"])
+        return ""
+
+    def artifact(self, name: str, relpath: str) -> Path:
+        self.manifest.setdefault("artifacts", {})[name] = relpath
+        self.write_manifest()
+        return (self.path / relpath).resolve()
+
+    def phase(self, phase: str, **fields: Any) -> None:
+        self.manifest["phase"] = phase
+        self.manifest.update(fields)
+        self.write_manifest()
+
+    def fail(self, error: BaseException | str) -> None:
+        self.phase("failed", error=str(error))
+
+    def write_manifest(self, *, update_index: bool = True) -> None:
+        write_json_atomic(self.path / "take.json", self.manifest)
+        if update_index:
+            upsert_take(self.root, self)
+
+    def link_latest(self) -> Path:
+        return link_latest(self.root, self.reading_id, self.id)
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "reading_id": self.reading_id,
+            "script_id": self.script_id,
+            "state": self.state,
+            "keep": self.keep,
+            "audio_seconds": self.manifest.get("audio_seconds"),
+            "title": self.title,
+            "path": str(self.path),
+        }
+
+    @classmethod
+    def open_path(cls, path: Path, *, root: Path | None = None) -> Take:
+        manifest = json.loads((path / "take.json").read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or manifest.get("schema") != TAKE_SCHEMA:
+            raise LibraryError(f"{path}: invalid take.json")
+        reading_path = path.parent.parent
+        resolved_root = reading_path.parent.parent if root is None else root
+        reading = Reading.open_path(reading_path, root=resolved_root)
+        return cls(root=resolved_root, reading=reading, path=path, manifest=manifest)
+
+
+class NullTake:
+    """Stand-in used when ``keep == 'nothing'`` or an embedding caller owns ``destination``."""
+
+    path: Path | None = None
+    manifest: dict[str, Any] = {}
+
+    def artifact(self, name: str, relpath: str) -> None:
+        return None
+
+    def phase(self, phase: str, **fields: Any) -> None:
+        return None
+
+    def fail(self, error: BaseException | str) -> None:
+        return None
+
+    def write_manifest(self, *, update_index: bool = True) -> None:
+        return None
+
+
+def link_latest(root: Path, reading_id: str, take_id: str) -> Path:
+    """Atomically swap ``<root>/latest`` to a relative symlink targeting one take."""
+    latest = root / "latest"
+    relative_target = Path("readings") / reading_id / "takes" / take_id
+    temporary = root / f".latest-{os.getpid()}-{secrets.token_hex(3)}"
+    try:
+        temporary.symlink_to(relative_target)
+        os.replace(temporary, latest)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    return latest
+
+
+def create_reading(
+    root: Path,
+    *,
+    kind: str,
+    source: str,
+    title_text: str,
+    source_text: str | None = None,
+    created_at: datetime | None = None,
+    environ: Mapping[str, str] | None = None,
+    update_index: bool = True,
+) -> Reading:
+    """Create a new reading directory and manifest in ``root``."""
+    if kind not in READING_KINDS:
+        allowed = ", ".join(sorted(READING_KINDS))
+        raise ValueError(f"unknown reading kind {kind!r}; expected one of: {allowed}")
+    project = ensure_initialized(root, environ=environ)
+    moment = datetime.now(UTC) if created_at is None else created_at
+    reading_id = ids.new_id("reading", at=created_at)
+    reading_dir = root / "readings" / reading_id
+    reading_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    digest = text_digest(source_text) if source_text is not None else text_digest("")
+    manifest: dict[str, Any] = {
+        "schema": READING_SCHEMA,
+        "id": reading_id,
+        "project_id": project["project_id"],
+        "title": title_text,
+        "created_at": utc_iso(moment),
+        "kind": kind,
+        "source": source,
+        "source_digest": digest,
+        "scripts": [],
+        "takes": [],
+    }
+    reading = Reading(root=root, path=reading_dir, manifest=manifest)
+    if source_text is not None:
+        reading.source_path.write_text(source_text, encoding="utf-8")
+    reading.write_manifest(update_index=update_index)
+    return reading
+
+
+def create_take(
+    reading: Reading,
+    *,
+    script_id: str | None,
+    keep: str,
+    settings: dict[str, Any],
+    synthesizer: dict[str, Any],
+    audio_meta: dict[str, Any] | None,
+    source: str,
+    title_text: str,
+    cast: dict[str, dict[str, str]] | None = None,
+    lexicon: Mapping[str, str] | None = None,
+    created_at: datetime | None = None,
+    extra_fields: Mapping[str, Any] | None = None,
+    update_index: bool = True,
+    update_latest: bool = True,
+) -> Take:
+    """Create a new take under ``reading`` and write its initial manifest."""
+    if keep not in {"everything", "text"}:
+        raise ValueError(f"persisted take keep must be 'everything' or 'text', not {keep!r}")
+    moment = datetime.now(UTC) if created_at is None else created_at
+    take_id = ids.new_id("take", at=created_at)
+    take_dir = reading.take_dir(take_id)
+    take_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    lex_words = {str(k): str(v) for k, v in sorted((lexicon or {}).items())}
+    manifest: dict[str, Any] = {
+        "schema": TAKE_SCHEMA,
+        "id": take_id,
+        "reading_id": reading.id,
+        "script_id": script_id,
+        "keep": keep,
+        "source": source,
+        "title": title_text,
+        "created_at": utc_iso(moment),
+        "pid": os.getpid(),
+        "phase": "created",
+        "settings": settings,
+        "synthesizer": synthesizer,
+        "audio": audio_meta,
+        "notices": [],
+        "speech_fallbacks": [],
+        "usage": {},
+        "cast": deepcopy(cast) if cast else {},
+        "lexicon": {
+            "words": lex_words,
+            "digest": lexicon_digest(lex_words),
+        },
+        "artifacts": {},
+    }
+    if extra_fields:
+        manifest.update(extra_fields)
+
+    reading.manifest.setdefault("takes", [])
+    if take_id not in reading.manifest["takes"]:
+        reading.manifest["takes"].append(take_id)
+    reading.write_manifest(update_index=update_index)
+
+    take = Take(root=reading.root, reading=reading, path=take_dir, manifest=manifest)
+    take.write_manifest(update_index=update_index)
+    if update_latest:
+        take.link_latest()
+    return take
+
+
+# ---------------------------------------------------------------------------
+# Expendable SQLite index (library.sqlite3)
+# ---------------------------------------------------------------------------
+
+
+def _index_path(root: Path) -> Path:
+    return root / INDEX_FILE
+
+
+@contextlib.contextmanager
+def _root_lock(root: Path):
+    lock_path = root / LOCK_FILE
+    root.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o666)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _connect_sqlite(db_path: Path, *, wal: bool = True) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    if wal:
+        conn.execute("PRAGMA journal_mode = WAL")
+    return conn
+
+
+def _is_index_valid(conn: sqlite3.Connection) -> bool:
+    try:
+        rows = conn.execute("SELECT schema_version FROM meta").fetchall()
+        if len(rows) != 1 or int(rows[0][0]) != INDEX_SCHEMA_VERSION:
+            return False
+        conn.execute(
+            "SELECT id, title, kind, created_at, source_digest, latest_take_id FROM readings LIMIT 1"
+        ).fetchall()
+        conn.execute(
+            "SELECT id, reading_id, script_id, created_at, phase, keep, route, audio_seconds, bytes "
+            "FROM takes LIMIT 1"
+        ).fetchall()
+        return True
+    except (sqlite3.Error, TypeError, ValueError):
+        return False
+
+
+def _scan_manifests(root: Path) -> tuple[list[Reading], list[Take]]:
+    readings_dir = root / "readings"
+    readings_out: list[Reading] = []
+    takes_out: list[Take] = []
+    if not readings_dir.is_dir():
+        return readings_out, takes_out
+    for rpath in sorted(readings_dir.iterdir()):
+        if not rpath.is_dir() or not (rpath / "reading.json").is_file():
+            continue
+        try:
+            reading = Reading.open_path(rpath, root=root)
+        except (OSError, ValueError, LibraryError):
+            continue
+        readings_out.append(reading)
+        takes_dir = rpath / "takes"
+        if takes_dir.is_dir():
+            for tpath in sorted(takes_dir.iterdir()):
+                if not tpath.is_dir() or not (tpath / "take.json").is_file():
+                    continue
+                try:
+                    take = Take.open_path(tpath, root=root)
+                except (OSError, ValueError, LibraryError):
+                    continue
+                takes_out.append(take)
+    return readings_out, takes_out
+
+
+def _reading_row(reading: Reading, takes_for_reading: list[Take]) -> tuple[Any, ...]:
+    latest_take_id: str | None = None
+    if takes_for_reading:
+        ordered = sorted(takes_for_reading, key=lambda t: (t.created_at, t.id))
+        latest_take_id = ordered[-1].id
+    elif reading.manifest.get("takes"):
+        raw_takes = reading.manifest["takes"]
+        if isinstance(raw_takes, list) and raw_takes:
+            latest_take_id = str(raw_takes[-1])
+    return (
+        reading.id,
+        reading.title,
+        reading.kind,
+        reading.created_at,
+        reading.source_digest,
+        latest_take_id,
+    )
+
+
+def _take_row(take: Take) -> tuple[Any, ...]:
+    audio_secs = take.manifest.get("audio_seconds")
+    secs_val = float(audio_secs) if isinstance(audio_secs, (int, float)) else None
+    return (
+        take.id,
+        take.reading_id,
+        take.script_id,
+        take.created_at,
+        str(take.manifest.get("phase", "unknown")),
+        take.keep,
+        take.route,
+        secs_val,
+        _dir_bytes(take.path),
+    )
+
+
+def reindex(root: Path, *, environ: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Rebuild ``library.sqlite3`` from reading and take manifests on disk."""
+    project = ensure_initialized(root, environ=environ)
+    db_path = _index_path(root)
+    readings_found, takes_found = _scan_manifests(root)
+    takes_by_reading: dict[str, list[Take]] = {}
+    for take in takes_found:
+        takes_by_reading.setdefault(take.reading_id, []).append(take)
+
+    with _root_lock(root):
+        tmp_db = root / f".{INDEX_FILE}.{os.getpid()}.{secrets.token_hex(3)}.tmp"
+        try:
+            conn = _connect_sqlite(tmp_db, wal=False)
+            try:
+                conn.executescript(_INDEX_SCHEMA)
+                with conn:
+                    conn.execute(
+                        "INSERT INTO meta (schema_version) VALUES (?)",
+                        (INDEX_SCHEMA_VERSION,),
+                    )
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO readings "
+                        "(id, title, kind, created_at, source_digest, latest_take_id) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        [_reading_row(r, takes_by_reading.get(r.id, [])) for r in readings_found],
+                    )
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO takes "
+                        "(id, reading_id, script_id, created_at, phase, keep, route, audio_seconds, bytes) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        [_take_row(t) for t in takes_found],
+                    )
+            finally:
+                conn.close()
+            for suffix in ("-wal", "-shm"):
+                Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+            os.replace(tmp_db, db_path)
+            conn_wal = _connect_sqlite(db_path, wal=True)
+            conn_wal.close()
+        finally:
+            tmp_db.unlink(missing_ok=True)
+
+    return {
+        "root": str(root),
+        "project_id": project["project_id"],
+        "readings": len(readings_found),
+        "takes": len(takes_found),
+    }
+
+
+def open_index(root: Path) -> sqlite3.Connection:
+    """Open ``library.sqlite3`` in WAL mode, rebuilding silently if missing, stale, or corrupt."""
+    db_path = _index_path(root)
+    if not db_path.is_file():
+        reindex(root)
+        return _connect_sqlite(db_path, wal=True)
+    try:
+        conn = _connect_sqlite(db_path, wal=True)
+        if _is_index_valid(conn):
+            return conn
+        conn.close()
+    except sqlite3.Error:
+        pass
+    reindex(root)
+    return _connect_sqlite(db_path, wal=True)
+
+
+def upsert_reading(root: Path, reading: Reading) -> None:
+    """Upsert one reading row in ``library.sqlite3``."""
+    conn = open_index(root)
+    try:
+        row = _reading_row(reading, [])
+        existing = conn.execute(
+            "SELECT latest_take_id FROM readings WHERE id = ?",
+            (reading.id,),
+        ).fetchone()
+        latest_id = row[5] or (existing[0] if existing is not None else None)
+        with conn:
+            conn.execute(
+                "INSERT INTO readings (id, title, kind, created_at, source_digest, latest_take_id) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "title = excluded.title, "
+                "kind = excluded.kind, "
+                "created_at = excluded.created_at, "
+                "source_digest = excluded.source_digest, "
+                "latest_take_id = COALESCE(excluded.latest_take_id, readings.latest_take_id)",
+                (row[0], row[1], row[2], row[3], row[4], latest_id),
+            )
+    finally:
+        conn.close()
+
+
+def upsert_take(root: Path, take: Take) -> None:
+    """Upsert one take row and refresh its reading's ``latest_take_id``."""
+    conn = open_index(root)
+    try:
+        trow = _take_row(take)
+        rrow = _reading_row(take.reading, [take])
+        with conn:
+            conn.execute(
+                "INSERT INTO takes "
+                "(id, reading_id, script_id, created_at, phase, keep, route, audio_seconds, bytes) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "script_id = excluded.script_id, "
+                "phase = excluded.phase, "
+                "keep = excluded.keep, "
+                "route = excluded.route, "
+                "audio_seconds = excluded.audio_seconds, "
+                "bytes = excluded.bytes",
+                trow,
+            )
+            newest = conn.execute(
+                "SELECT id FROM takes WHERE reading_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+                (take.reading_id,),
+            ).fetchone()
+            latest_id = str(newest[0]) if newest is not None else take.id
+            conn.execute(
+                "INSERT INTO readings (id, title, kind, created_at, source_digest, latest_take_id) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "title = excluded.title, "
+                "kind = excluded.kind, "
+                "source_digest = excluded.source_digest, "
+                "latest_take_id = excluded.latest_take_id",
+                (rrow[0], rrow[1], rrow[2], rrow[3], rrow[4], latest_id),
+            )
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Queries, listing, replay lookup, and info
+# ---------------------------------------------------------------------------
+
+
+def _live_state_for_take(root: Path, reading_id: str, take_id: str | None, phase: str | None) -> str:
+    if not phase:
+        return "empty"
+    if phase in LIVE_PHASES and take_id:
+        take_manifest = root / "readings" / reading_id / "takes" / take_id / "take.json"
+        try:
+            doc = json.loads(take_manifest.read_text(encoding="utf-8"))
+            if not process_alive(doc.get("pid")):
+                return "abandoned"
+        except (OSError, ValueError):
+            return "abandoned"
+    return phase
+
+
+def list_readings(root: Path, *, limit: int | None = None) -> list[dict[str, Any]]:
+    """List readings in ``root``, newest first, with take counts and latest take status."""
+    if not os.path.lexists(root / MARKER):
+        return []
+    read_project_manifest(root)
+    conn = open_index(root)
+    try:
+        sql = """
+            SELECT
+                r.id,
+                r.title,
+                r.kind,
+                r.created_at,
+                r.latest_take_id,
+                (SELECT COUNT(*) FROM takes t WHERE t.reading_id = r.id) AS take_count,
+                lt.phase AS latest_phase,
+                lt.audio_seconds AS latest_audio_seconds,
+                lt.route AS latest_route
+            FROM readings r
+            LEFT JOIN takes lt ON lt.id = r.latest_take_id
+            ORDER BY r.created_at DESC, r.id DESC
+        """
+        params: tuple[Any, ...] = ()
+        if limit is not None:
+            if limit < 0:
+                raise ValueError(f"limit must be non-negative, not {limit}")
+            sql += " LIMIT ?"
+            params = (limit,)
+        rows = conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        reading_id = str(row["id"])
+        latest_take_id = str(row["latest_take_id"]) if row["latest_take_id"] else None
+        state = _live_state_for_take(root, reading_id, latest_take_id, row["latest_phase"])
+        results.append(
+            {
+                "id": reading_id,
+                "title": str(row["title"]),
+                "kind": str(row["kind"]),
+                "created_at": str(row["created_at"]),
+                "take_count": int(row["take_count"]),
+                "latest_take_id": latest_take_id,
+                "state": state,
+                "audio_seconds": row["latest_audio_seconds"],
+                "route": str(row["latest_route"] or ""),
+                "path": str(root / "readings" / reading_id),
+            }
+        )
+    return results
+
+
+def library_info(resolved: ResolvedRoot) -> dict[str, Any]:
+    """Return root, project id, reading and take counts, and bytes on disk."""
+    root = resolved.path
+    if not os.path.lexists(root / MARKER):
+        return {
+            "root": str(root),
+            "source": resolved.source,
+            "initialized": False,
+            "project_id": None,
+            "readings": 0,
+            "takes": 0,
+            "bytes": 0,
+        }
+    project = read_project_manifest(root)
+    conn = open_index(root)
+    try:
+        reading_count = int(conn.execute("SELECT COUNT(*) FROM readings").fetchone()[0])
+        take_count = int(conn.execute("SELECT COUNT(*) FROM takes").fetchone()[0])
+    finally:
+        conn.close()
+    total_bytes = _dir_bytes(root / "readings")
+    return {
+        "root": str(root),
+        "source": resolved.source,
+        "initialized": True,
+        "project_id": project["project_id"],
+        "created_at": project["created_at"],
+        "readings": reading_count,
+        "takes": take_count,
+        "bytes": total_bytes,
+    }
+
+
+def latest_take(root: Path) -> Take | None:
+    """Return the take targeted by ``<root>/latest``, or ``None`` if absent."""
+    latest = root / "latest"
+    if not latest.exists():
+        return None
+    target = latest.resolve()
+    if (target / "take.json").is_file():
+        return Take.open_path(target, root=root)
+    return None
+
+
+def _newest_audio_take(reading: Reading) -> Take:
+    takes_dir = reading.takes_dir
+    found: list[Take] = []
+    if takes_dir.is_dir():
+        for tpath in sorted(takes_dir.iterdir()):
+            if not tpath.is_dir() or not (tpath / "take.json").is_file():
+                continue
+            try:
+                found.append(Take.open_path(tpath, root=reading.root))
+            except (OSError, ValueError, LibraryError):
+                continue
+    found.sort(key=lambda t: (t.created_at, t.id), reverse=True)
+    for take in found:
+        if take.audio is not None:
+            return take
+    raise FileNotFoundError(f"reading {reading.id} kept no audio")
+
+
+def _id_matches_ref(entity_id: str, ref: str) -> bool:
+    if entity_id == ref or entity_id.startswith(ref):
+        return True
+    if "_" in entity_id:
+        _, suffix = entity_id.rsplit("_", 1)
+        if suffix.startswith(ref):
+            return True
+        if len(suffix) == 26 and suffix[10:].startswith(ref):
+            return True
+    return False
+
+
+def find_take_for_replay(root: Path, reference: str = "latest") -> Take:
+    """Resolve ``latest``, a reading or take TypeID, a unique random prefix, or a path."""
+    if not reference or not reference.strip():
+        raise ValueError("replay reference must not be empty")
+    if reference == "latest":
+        found = latest_take(root)
+        if found is None:
+            raise FileNotFoundError("no take has been kept yet")
+        return found
+
+    candidate = Path(reference).expanduser()
+    if (candidate / "take.json").is_file():
+        return Take.open_path(candidate.resolve())
+    if (candidate / "reading.json").is_file():
+        reading = Reading.open_path(candidate.resolve())
+        return _newest_audio_take(reading)
+
+    if not os.path.lexists(root / MARKER):
+        raise FileNotFoundError(f"no reading or take matches {reference!r}")
+
+    conn = open_index(root)
+    try:
+        reading_ids = [
+            str(row[0]) for row in conn.execute("SELECT id FROM readings ORDER BY created_at DESC, id DESC")
+        ]
+        take_rows = [
+            (str(row[0]), str(row[1]))
+            for row in conn.execute("SELECT id, reading_id FROM takes ORDER BY created_at DESC, id DESC")
+        ]
+    finally:
+        conn.close()
+
+    # Exact matches always win before prefix matching.
+    for take_id, reading_id in take_rows:
+        if take_id == reference:
+            return Take.open_path(root / "readings" / reading_id / "takes" / take_id, root=root)
+    for reading_id in reading_ids:
+        if reading_id == reference:
+            return _newest_audio_take(Reading.open(root, reading_id))
+
+    matches: list[tuple[str, str, str | None]] = []
+    for take_id, reading_id in take_rows:
+        if _id_matches_ref(take_id, reference):
+            matches.append(("take", take_id, reading_id))
+    for reading_id in reading_ids:
+        if _id_matches_ref(reading_id, reference):
+            matches.append(("reading", reading_id, None))
+
+    if not matches:
+        raise FileNotFoundError(f"no reading or take matches {reference!r}")
+    if len(matches) > 1:
+        names = ", ".join(item[1] for item in matches[:4])
+        raise ValueError(f"{reference!r} matches {len(matches)} items: {names}")
+
+    kind, entity_id, reading_id = matches[0]
+    if kind == "take":
+        assert reading_id is not None
+        return Take.open_path(root / "readings" / reading_id / "takes" / entity_id, root=root)
+    return _newest_audio_take(Reading.open(root, entity_id))
+
+
+def list_region_readings(root: Path) -> list[Reading]:
+    """Return every reading with ``kind == 'region'`` in ``root``, newest first."""
+    if not os.path.lexists(root / MARKER):
+        return []
+    conn = open_index(root)
+    try:
+        rows = conn.execute(
+            "SELECT id FROM readings WHERE kind = 'region' ORDER BY created_at DESC, id DESC"
+        ).fetchall()
+    finally:
+        conn.close()
+    found: list[Reading] = []
+    for row in rows:
+        try:
+            found.append(Reading.open(root, str(row[0])))
+        except (OSError, ValueError, LibraryError):
+            continue
+    return found

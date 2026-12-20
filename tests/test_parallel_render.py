@@ -292,8 +292,7 @@ def test_out_of_order_completion_writes_strictly_in_order_and_matches_sequential
     cfg_seq["speech"]["style"] = "warm, steady"
     cfg_seq["speech"]["play"] = True
     cfg_seq["speech"]["max_in_flight"] = 1
-    cfg_seq["artifacts"]["retain"] = True
-    cfg_seq["artifacts"]["audio_format"] = "wav"
+    cfg_seq["library"]["keep"] = "everything"
 
     res_seq = pipeline.speak(
         text,
@@ -326,8 +325,7 @@ def test_out_of_order_completion_writes_strictly_in_order_and_matches_sequential
     cfg_par["speech"]["style"] = "warm, steady"
     cfg_par["speech"]["play"] = True
     cfg_par["speech"]["max_in_flight"] = 3
-    cfg_par["artifacts"]["retain"] = True
-    cfg_par["artifacts"]["audio_format"] = "wav"
+    cfg_par["library"]["keep"] = "everything"
 
     res_par = pipeline.speak(
         text,

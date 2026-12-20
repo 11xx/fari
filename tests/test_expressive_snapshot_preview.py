@@ -11,23 +11,36 @@ from typing import Any
 
 import pytest
 
-from fari import adapters, catalog, cli, config, credentials, playback, policy, script, synth
+from fari import adapters, catalog, cli, config, credentials, ids, library, playback, policy, script, synth
 
 
-def _make_fixture_run(data_home: Path, run_id: str, brief: script.DocumentBrief | None) -> Path:
-    run_dir = data_home / "fari" / "runs" / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "manifest.json").write_text(
-        json.dumps({"schema": "fari/run-2", "id": run_id, "phase": "complete"}),
-        encoding="utf-8",
+def _make_fixture_run(data_home: Path, run_id: str, brief: script.DocumentBrief | None) -> str:
+    env = {"XDG_DATA_HOME": str(data_home)}
+    lib_root = library.default_root(env)
+    reading = library.create_reading(
+        lib_root,
+        kind="speak",
+        source="text",
+        title_text="Fixture reading",
+        source_text="Fixture reading",
+        environ=env,
     )
+    script_id = ids.new_id("script")
+    sdir = reading.add_script(script_id, parent=None)
     if brief is not None:
-        script.write_brief(run_dir / "brief.json", brief)
-    latest = data_home / "fari" / "latest"
-    if latest.exists() or latest.is_symlink():
-        latest.unlink()
-    latest.symlink_to(run_dir)
-    return run_dir
+        script.write_brief(sdir / "brief.json", brief)
+    take = library.create_take(
+        reading,
+        script_id=script_id,
+        keep="everything",
+        settings={},
+        synthesizer={"route": "gemini:gemini-3.8-flash-lite-tts"},
+        audio_meta={"format": "opus", "bitrate": 24},
+        source="text",
+        title_text="Fixture reading",
+    )
+    take.phase("complete")
+    return take.id
 
 
 def test_snapshot_cast_contract_matches_decision_9(tmp_path):
@@ -69,7 +82,7 @@ def test_snapshot_cast_contract_matches_decision_9(tmp_path):
         ],
         lexicon={"Oakhaven": "OAK-hay-ven"},
     )
-    _make_fixture_run(data_home, "20261220T010000Z-abc123", brief)
+    expected_run_id = _make_fixture_run(data_home, "20261220T010000Z-abc123", brief)
 
     loaded, _ = config.load(cfg_path, env)
     snap = playback.build_ui_snapshot(
@@ -118,7 +131,7 @@ def test_snapshot_cast_contract_matches_decision_9(tmp_path):
     # last_reading: narrator sorted first, pinned_families populated.
     lr = cast["last_reading"]
     assert lr is not None
-    assert lr["run_id"] == "20261220T010000Z-abc123"
+    assert lr["run_id"] == expected_run_id
     assert [s["name"] for s in lr["speakers"]] == ["narrator", "Mara", "Torin"]
     assert lr["speakers"][0] == {
         "name": "narrator",

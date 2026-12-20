@@ -1658,6 +1658,7 @@ class PinGuard:
         now_fn: Callable[[], datetime] | None = None,
         extra_secrets: Iterable[str] = (),
         environ: Mapping[str, str] | None = None,
+        keep_logs: bool = True,
     ) -> None:
         self.entry_id = entry_id
         self.model = model
@@ -1672,6 +1673,7 @@ class PinGuard:
         self._now_fn = (lambda: datetime.now(UTC)) if now_fn is None else now_fn
         self._extra_secrets = tuple(extra_secrets)
         self._environ = environ
+        self._keep_logs = bool(keep_logs)
         self._lock = threading.Lock()
         self._ended = not pin.active
         self._daily_checked = False
@@ -1768,18 +1770,19 @@ class PinGuard:
         notice = f"Promotion for {self.pin.tag} ended; using the fastest available"
         with self._lock:
             self.end_notice = notice
-        try:
-            telemetry.record_prep_pin_ended(
-                prep_entry=self.entry_id,
-                pin_tag=self.pin.tag,
-                reason=reason,
-                surface=self.surface,
-                route=self.route,
-                run_id=self.run_id,
-                extra_secrets=self._extra_secrets,
-            )
-        except OSError:
-            pass
+        if self._keep_logs:
+            try:
+                telemetry.record_prep_pin_ended(
+                    prep_entry=self.entry_id,
+                    pin_tag=self.pin.tag,
+                    reason=reason,
+                    surface=self.surface,
+                    route=self.route,
+                    run_id=self.run_id,
+                    extra_secrets=self._extra_secrets,
+                )
+            except OSError:
+                pass
         if self.on_notice is not None:
             self.on_notice(notice)
         else:

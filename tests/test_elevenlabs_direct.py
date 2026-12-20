@@ -349,7 +349,7 @@ def test_elevenlabs_adapter_streams_pcm_with_mock_server_and_neighbour_context(t
         cfg["speech"]["route"] = "elevenlabs:eleven-v4-turbo"
         cfg["speech"]["play"] = False
         cfg["speech"]["local_fallback"] = False
-        cfg["artifacts"]["retain"] = False
+        cfg["library"]["keep"] = "nothing"
         cfg["routing"]["zdr"] = False
         cfg["routing"]["training"] = "allow"
         cfg["keys"] = {
@@ -523,7 +523,7 @@ def test_elevenlabs_quota_exhaustion_falls_through_s4_chain(tmp_path, monkeypatc
         cfg["speech"]["fallback_route"] = "fixture:silence"
         cfg["speech"]["local_fallback"] = False
         cfg["speech"]["play"] = False
-        cfg["artifacts"]["retain"] = False
+        cfg["library"]["keep"] = "nothing"
         cfg["routing"]["zdr"] = False
         cfg["routing"]["training"] = "allow"
         cfg["keys"] = {"api.elevenlabs.io": {"tier": "free", "capabilities": ["tts"]}}

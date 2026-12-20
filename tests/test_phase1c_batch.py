@@ -20,7 +20,7 @@ from fari.batch import BatchPollResult, BatchSegmentResult, GeminiBatchAdapter
 TEST_DATE = date(2026, 12, 18)
 
 
-def _paid_gemini_cfg(monkeypatch, *, batch_retention: str = "allow", retain: bool = True, max_cost: float = 0.5) -> dict[str, Any]:
+def _paid_gemini_cfg(monkeypatch, *, batch_retention: str = "allow", keep: str = "everything", max_cost: float = 0.5) -> dict[str, Any]:
     monkeypatch.setenv("GEMINI_API_KEY", "batch-paid-key")
     cfg = api.default_config()
     cfg["speech"]["route"] = "gemini:gemini-3.8-flash-lite-tts"
@@ -29,8 +29,7 @@ def _paid_gemini_cfg(monkeypatch, *, batch_retention: str = "allow", retain: boo
     cfg["routing"]["zdr"] = False
     cfg["routing"]["batch_retention"] = batch_retention
     cfg["routing"]["max_cost_usd"] = max_cost
-    cfg["artifacts"]["retain"] = retain
-    cfg["artifacts"]["audio_format"] = "wav"
+    cfg["library"]["keep"] = keep
     cfg["keys"] = {
         "gemini": {
             "tier": "paid",
@@ -64,9 +63,9 @@ class FakeBatchAdapter:
 def test_batch_refuses_ephemeral_and_missing_batch_consent_and_free_tier(monkeypatch):
     fake = FakeBatchAdapter()
 
-    # 1. --ephemeral refused
-    cfg_eph = _paid_gemini_cfg(monkeypatch, retain=False)
-    with pytest.raises(policy.PolicyError, match="--ephemeral"):
+    # 1. keep != everything refused
+    cfg_eph = _paid_gemini_cfg(monkeypatch, keep="nothing")
+    with pytest.raises(policy.PolicyError, match="library.keep"):
         batch.submit_job("Hello batch.", cfg_eph, today=TEST_DATE, adapter_factory=lambda *a: fake)
     assert fake.submitted == []
 
@@ -153,7 +152,7 @@ def test_batch_full_lifecycle_partial_fail_resume_verify_and_settlement(monkeypa
     assert all(s.state == "verified" for s in done.segments)
     assert hook_calls == [job.job_id]
     run_dir = Path(done.run_path)
-    assert (run_dir / "audio.wav").exists()
+    assert (run_dir / "audio.opus").exists() or (run_dir / "audio.wav").exists()
     assert (run_dir / "timeline.jsonl").exists()
     assert (run_dir / "speech.txt").exists()
     assert done.settled_usd == pytest.approx(0.0024, abs=1e-6)

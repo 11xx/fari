@@ -5,7 +5,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from fari import artifacts, config, pipeline, prep, synth
+from fari import config, library, pipeline, prep, synth
 
 
 class FakeSynthesizer:
@@ -50,9 +50,10 @@ def test_a_run_retains_source_speech_and_audio(setup):
     configured, _ = setup
     result = pipeline.speak("One line.\n\nTwo lines.\n", configured)
     assert result.run_path is not None
-    manifest = json.loads((result.run_path / "manifest.json").read_text())
+    take = library.Take.open_path(result.run_path)
+    manifest = json.loads((result.run_path / "take.json").read_text())
     assert manifest["phase"] == "complete"
-    assert (result.run_path / "source.txt").read_text() == "One line.\n\nTwo lines.\n"
+    assert take.reading.source_path.read_text() == "One line.\n\nTwo lines.\n"
     assert (result.run_path / "speech.txt").read_text() == result.speech
     assert (result.run_path / manifest["artifacts"]["audio"]).exists()
 
@@ -62,7 +63,7 @@ def test_a_default_run_keeps_its_audio_as_opus(setup):
     """Retained audio is compact unless asked otherwise; WAV is 16 times larger."""
     configured, _ = setup
     result = pipeline.speak("One line.", configured)
-    manifest = json.loads((result.run_path / "manifest.json").read_text())
+    manifest = json.loads((result.run_path / "take.json").read_text())
     assert manifest["artifacts"]["audio"] == "audio.opus"
     assert (result.run_path / "audio.opus").read_bytes()[:4] == b"OggS"
     assert not (result.run_path / "audio.wav").exists()
@@ -76,7 +77,7 @@ def test_without_ffmpeg_the_audio_is_kept_as_wav_and_said_so(setup, monkeypatch)
         pipeline.audio.shutil, "which", lambda name: None if name == "ffmpeg" else found(name)
     )
     result = pipeline.speak("One line.", configured)
-    manifest = json.loads((result.run_path / "manifest.json").read_text())
+    manifest = json.loads((result.run_path / "take.json").read_text())
     assert manifest["artifacts"]["audio"] == "audio.wav"
     assert (result.run_path / "audio.wav").exists()
     assert result.notices == ["ffmpeg was not found, so the audio was kept as WAV"]
@@ -114,10 +115,10 @@ def test_timings_record_when_audio_actually_started(setup):
 
 def test_retention_can_be_switched_off(setup):
     configured, _ = setup
-    configured["artifacts"]["retain"] = False
+    configured["library"]["keep"] = "nothing"
     result = pipeline.speak("Some words.", configured)
     assert result.run_path is None
-    assert not (artifacts.data_root() / "runs").exists()
+    assert not library.default_root().exists()
 
 
 def test_a_fallback_is_recorded_against_the_chunk_that_caused_it(setup, monkeypatch):
@@ -138,7 +139,7 @@ def test_a_fallback_is_recorded_against_the_chunk_that_caused_it(setup, monkeypa
     monkeypatch.setitem(prep.CORRECTORS, "groq", refuse)
     result = pipeline.speak("Some words.", configured)
     assert result.fallbacks == ["rate limited"]
-    manifest = json.loads((result.run_path / "manifest.json").read_text())
+    manifest = json.loads((result.run_path / "take.json").read_text())
     assert manifest["preparation"][0]["applied_backend"] == "deterministic"
 
 
@@ -156,7 +157,7 @@ def test_harness_preparation_is_recorded_with_chunk_timings(setup, monkeypatch, 
         ),
     )
     result = pipeline.speak("Some words.", configured)
-    manifest = json.loads((result.run_path / "manifest.json").read_text())
+    manifest = json.loads((result.run_path / "take.json").read_text())
     assert manifest["preparation"][0]["requested_backend"] == backend
     assert manifest["preparation"][0]["applied_backend"] == backend
     assert manifest["timings"]["first_prepared_seconds"] is not None
@@ -198,16 +199,16 @@ def test_a_failure_marks_the_run_failed(setup, monkeypatch):
     monkeypatch.setattr(fake, "frames", explode)
     with pytest.raises(RuntimeError, match="synthesis died"):
         pipeline.speak("Some words.", configured)
-    latest = artifacts.data_root() / "latest"
-    manifest = json.loads((latest.resolve() / "manifest.json").read_text())
+    latest = library.default_root() / "latest"
+    manifest = json.loads((latest.resolve() / "take.json").read_text())
     assert manifest["phase"] == "failed"
 
 
 def test_a_run_records_what_produced_its_audio(setup):
     configured, _ = setup
     result = pipeline.speak("The harbour was still.", configured)
-    manifest = json.loads((result.run_path / "manifest.json").read_text())
-    assert manifest["schema"] == "fari/run-2"
+    manifest = json.loads((result.run_path / "take.json").read_text())
+    assert manifest["schema"] == "fari.take/1"
     assert manifest["title"] == "The harbour was still."
     assert manifest["synthesizer"]["engine"] == "kokoro-onnx"
     assert manifest["synthesizer"]["voice"] == "af_heart"
@@ -232,7 +233,7 @@ def test_an_interrupted_run_says_so_and_keeps_what_it_spoke(setup, monkeypatch):
     monkeypatch.setattr(fake, "frames", interrupt_second)
     with pytest.raises(KeyboardInterrupt):
         pipeline.speak("First paragraph here.\n\nSecond paragraph here.", configured)
-    run = artifacts.find("latest")
+    run = library.find_take_for_replay(library.default_root(), "latest")
     assert run.manifest["phase"] == "interrupted"
     # Each chunk's text is kept as it goes to synthesis, the interrupted one too.
     assert (run.path / "speech.txt").read_text() == (
@@ -274,7 +275,7 @@ def test_closing_the_player_stops_synthesis_and_the_run_says_so(setup, monkeypat
     assert result.stopped
     assert len(fake.spoken) == 1
     assert not players[0].waited
-    manifest = json.loads((result.run_path / "manifest.json").read_text())
+    manifest = json.loads((result.run_path / "take.json").read_text())
     assert manifest["phase"] == "stopped"
 
 
@@ -286,8 +287,8 @@ def test_a_caller_can_own_the_run_directory(setup, tmp_path):
     assert (destination / "source.txt").read_text() == "Some words."
     assert (destination / "speech.txt").read_text() == result.speech
     assert [path.name for path in destination.glob("audio.*")]
-    # The embedding program keeps the record, so fari writes no run of its own.
-    assert not (artifacts.data_root() / "runs").exists()
+    # The embedding program keeps the record, so fari writes no library entry of its own.
+    assert not library.default_root().exists()
 
 
 def test_the_report_carries_what_a_caller_needs_to_record(setup, tmp_path):
@@ -385,7 +386,7 @@ def test_prep_entry_selection_precedence_and_fallback_telemetry(setup, tmp_path,
     res1 = pipeline.speak("Hello entry.", cfg1)
     assert seen == [("groq", "qwen/qwen3.8-27b", "medium")]
     assert "GROQ:Hello entry." in res1.speech
-    manifest1 = json.loads((res1.run_path / "manifest.json").read_text())
+    manifest1 = json.loads((res1.run_path / "take.json").read_text())
     assert manifest1["prep_entry"] == "groq:qwen/qwen3.8-27b#medium"
     assert manifest1["prep_fallback_used"] is False
     assert manifest1["preparation"][0]["prep_entry"] == "groq:qwen/qwen3.8-27b#medium"
@@ -425,7 +426,7 @@ def test_prep_entry_selection_precedence_and_fallback_telemetry(setup, tmp_path,
     ]
     assert "OR:Hello fallback." in res4.speech
     assert res4.fallbacks == []
-    manifest4 = json.loads((res4.run_path / "manifest.json").read_text())
+    manifest4 = json.loads((res4.run_path / "take.json").read_text())
     assert manifest4["prep_entry"] == "openrouter:deepseek/deepseek-v4.1-flash-1214"
     assert manifest4["prep_fallback_used"] is True
     assert manifest4["preparation"][0]["applied_backend"] == "openrouter"
@@ -450,7 +451,7 @@ def test_prep_entry_selection_precedence_and_fallback_telemetry(setup, tmp_path,
     res5 = pipeline.speak("Hello unavailable primary.", cfg5)
     assert seen == [("openrouter", "deepseek/deepseek-v4.1-flash-1214", "lowest")]
     assert "OR:Hello unavailable primary." in res5.speech
-    manifest5 = json.loads((res5.run_path / "manifest.json").read_text())
+    manifest5 = json.loads((res5.run_path / "take.json").read_text())
     assert manifest5["prep_entry"] == "openrouter:deepseek/deepseek-v4.1-flash-1214"
     assert manifest5["prep_fallback_used"] is True
 
@@ -464,7 +465,7 @@ def test_prep_entry_selection_precedence_and_fallback_telemetry(setup, tmp_path,
     res6 = pipeline.speak("Hello deterministic.", cfg4)
     assert res6.speech.strip() == "Hello deterministic."
     assert len(res6.fallbacks) == 1
-    manifest6 = json.loads((res6.run_path / "manifest.json").read_text())
+    manifest6 = json.loads((res6.run_path / "take.json").read_text())
     assert manifest6["preparation"][0]["applied_backend"] == "deterministic"
     assert manifest6["prep_fallback_used"] is False
 
@@ -518,6 +519,6 @@ def test_unknown_prep_entry_emits_run_notice_and_falls_back_to_deterministic(set
     )
     notice_events = [e for e in events if e.get("event") == "notice"]
     assert any("groq:openai/gpt-oss-20b" in str(e.get("message", "")) for e in notice_events)
-    manifest = json.loads((result.run_path / "manifest.json").read_text())
+    manifest = json.loads((result.run_path / "take.json").read_text())
     assert manifest["preparation"][0]["applied_backend"] == "deterministic"
 

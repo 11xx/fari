@@ -159,7 +159,7 @@ def test_cli_output_unchanged_without_status_channel(tmp_path):
     assert proc.stderr == ""
     run_path = Path(proc.stdout.strip())
     assert run_path.is_dir()
-    assert (run_path / "manifest.json").is_file()
+    assert (run_path / "take.json").is_file()
 
 
 def test_preflight_policy_refusal_emits_status_and_telemetry(tmp_path):
@@ -249,7 +249,7 @@ def test_status_channel_emits_prepping_event(monkeypatch):
     cfg = api.default_config()
     cfg["speech"]["route"] = "fixture:silence"
     cfg["speech"]["play"] = False
-    cfg["artifacts"]["retain"] = False
+    cfg["library"]["keep"] = "nothing"
     cfg["prep"]["enabled"] = True
     cfg["prep"]["backend"] = "groq"
     cfg["routing"]["zdr"] = False
@@ -649,7 +649,7 @@ def test_standalone_fari_ui_player_receives_spoken_text_and_title(runtime, tmp_p
     cfg, _ = configlib.load(tmp_path / "config.toml")
     configlib.merge(cfg, "prep", {"enabled": False, "backend": "none"})
     configlib.merge(cfg, "speech", {"route": "fixture:tone", "player": "fari-ui", "window": False, "linger": 30})
-    configlib.merge(cfg, "artifacts", {"retain": False})
+    configlib.merge(cfg, "library", {"keep": "nothing"})
     sample_text = "Standalone player receives spoken text and title over status pipe."
     errors: list[BaseException] = []
 
