@@ -126,6 +126,14 @@ class OpenAISpeechAdapter:
     def close(self) -> None:
         self._client.close()
 
+    def preconnect(
+        self,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> bool:
+        return self._client.preconnect(cancel=cancel, timeout=timeout)
+
     def identity(self) -> dict[str, Any]:
         model_str = f"{self.spec.model}@{self.spec.model_revision}" if self.spec.model_revision else self.spec.model
         return {

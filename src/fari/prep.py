@@ -11,6 +11,8 @@ cleaned deterministic baseline and records an error notice.
 from __future__ import annotations
 
 import concurrent.futures
+import contextvars
+import http.client
 import inspect
 import json
 import math
@@ -23,18 +25,19 @@ import subprocess
 import sys
 import tempfile
 import threading
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import credentials, dialects, script, telemetry, validate
 from .text import clean, unwrap
+
+if TYPE_CHECKING:
+    from .adapters.http_transport import CancelToken, PersistentHttpPool, PersistentHttpsClient
 
 INSTRUCTION = (
     "Prepare the text supplied for text-to-speech. Repair unambiguous "
@@ -1396,19 +1399,14 @@ def parse_openrouter_endpoints(
 
 
 def _get_json(url: str, headers: Mapping[str, str], timeout: float) -> dict[str, Any]:
-    request = urllib.request.Request(
+    parsed = _http_request_json(
+        "GET",
         url,
-        headers={"User-Agent": USER_AGENT, **headers},
-        method="GET",
+        headers=headers,
+        timeout=timeout,
+        error_prefix="OpenRouter request failed",
     )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            parsed = json.load(response)
-            return parsed if isinstance(parsed, dict) else {"data": parsed}
-    except urllib.error.HTTPError as error:
-        raw_detail = error.read().decode("utf-8", errors="replace")
-        detail = " ".join(raw_detail.split())[:200]
-        raise ValueError(f"OpenRouter request failed ({error.code}): {detail}") from error
+    return parsed if isinstance(parsed, dict) else {"data": parsed}
 
 
 def fetch_openrouter_endpoints(
@@ -2313,24 +2311,120 @@ def _resolve_http_key(backend: str, api_key: str | None) -> str:
     return credential(spec.auth_host)
 
 
-def _post(url: str, body: dict, headers: dict[str, str], timeout: float) -> dict:
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": USER_AGENT,
-            **headers,
-        },
-        method="POST",
-    )
+_HTTP_POOL_LOCK = threading.Lock()
+_HTTP_POOL: PersistentHttpPool | None = None
+_ACTIVE_CANCEL: contextvars.ContextVar[CancelToken | None] = contextvars.ContextVar(
+    "fari_prep_cancel", default=None
+)
+
+
+def _get_http_pool() -> PersistentHttpPool:
+    global _HTTP_POOL
+    if _HTTP_POOL is None:
+        with _HTTP_POOL_LOCK:
+            if _HTTP_POOL is None:
+                from .adapters.http_transport import PersistentHttpPool
+
+                _HTTP_POOL = PersistentHttpPool()
+    return _HTTP_POOL
+
+
+def http_origin_url(backend: str) -> str | None:
+    """Return the endpoint URL for an HTTP prep backend, or None for non-HTTP backends."""
+    canonical = resolve_backend(backend)
+    if not canonical or canonical == "none":
+        return None
+    spec = BACKEND_SPECS.get(canonical)
+    if spec is None or spec.kind != "http":
+        return None
+    if canonical == "openrouter":
+        return OPENROUTER_ENDPOINT
+    if canonical == "groq":
+        return GROQ_ENDPOINT
+    if canonical == "openai":
+        return OPENAI_ENDPOINT
+    if canonical == "gemini":
+        return GEMINI_HOST if "://" in GEMINI_HOST else f"https://{GEMINI_HOST}"
+    return f"https://{spec.auth_host}" if spec.auth_host else None
+
+
+def http_client_for(backend: str) -> PersistentHttpsClient | None:
+    """Return the pooled keep-alive client for an HTTP prep backend, or None."""
+    url = http_origin_url(backend)
+    if not url:
+        return None
+    return _get_http_pool().client_for(url)
+
+
+def preconnect(
+    backend: str,
+    *,
+    cancel: CancelToken | None = None,
+    timeout: float | None = None,
+) -> bool:
+    """Pre-open one keep-alive connection for an HTTP prep backend."""
+    url = http_origin_url(backend)
+    if not url:
+        return False
+    return _get_http_pool().preconnect(url, cancel=cancel, timeout=timeout)
+
+
+def close_http_pool() -> None:
+    """Close all pooled HTTP prep connections."""
+    pool = _HTTP_POOL
+    if pool is not None:
+        pool.close()
+
+
+def _request_path(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    path = parsed.path or "/"
+    if parsed.query:
+        return f"{path}?{parsed.query}"
+    return path
+
+
+def _http_request_json(
+    method: str,
+    url: str,
+    *,
+    headers: Mapping[str, str],
+    timeout: float,
+    body: bytes | None = None,
+    error_prefix: str = "request failed",
+) -> Any:
+    client = _get_http_pool().client_for(url)
+    cancel = _ACTIVE_CANCEL.get()
+    req_headers = {"User-Agent": USER_AGENT, **headers}
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.load(response)
-    except urllib.error.HTTPError as error:
-        raw_detail = error.read().decode("utf-8", errors="replace")
-        detail = " ".join(raw_detail.split())[:200]
-        raise ValueError(f"request failed ({error.code}): {detail}") from error
+        with client.request_stream(
+            method,
+            _request_path(url),
+            headers=req_headers,
+            body=body,
+            cancel=cancel,
+            max_retries=0,
+            timeout=timeout,
+            raise_for_status=False,
+        ) as (head, response):
+            raw = response.read()
+            if head.status >= 400:
+                detail = " ".join(raw.decode("utf-8", errors="replace").split())[:200]
+                raise ValueError(f"{error_prefix} ({head.status}): {detail}")
+            return json.loads(raw.decode("utf-8"))
+    except http.client.HTTPException as error:
+        raise OSError(str(error)) from error
+
+
+def _post(url: str, body: dict, headers: dict[str, str], timeout: float) -> dict:
+    return _http_request_json(
+        "POST",
+        url,
+        headers={"Content-Type": "application/json", **headers},
+        timeout=timeout,
+        body=json.dumps(body).encode("utf-8"),
+        error_prefix="request failed",
+    )
 
 
 def _extract_json_text(content: str, label: str) -> str | PrepOutput:
@@ -2450,8 +2544,9 @@ def gemini(
     instruction: str | None = None,
 ) -> str | PrepOutput:
     key = _resolve_http_key("gemini", api_key)
+    base = GEMINI_HOST.rstrip("/") if "://" in GEMINI_HOST else f"https://{GEMINI_HOST}"
     payload = _post(
-        f"https://{GEMINI_HOST}/v1beta/models/{model}:generateContent?key={key}",
+        f"{base}/v1beta/models/{model}:generateContent?key={key}",
         build_gemini_body(text, model, effort=effort, instruction=instruction),
         {},
         timeout,
@@ -2845,6 +2940,7 @@ def prepare(
     opening_excerpt: str | None = None,
     brief_context: script.DocumentBrief | None = None,
     is_first: bool = True,
+    cancel: CancelToken | None = None,
 ) -> Preparation:
     """Prepare one chunk, trying an optional fallback entry once before deterministic text."""
     canonical = resolve_backend(backend)
@@ -2860,116 +2956,128 @@ def prepare(
     primary_id = entry_id or make_entry_id(canonical, resolved_model, eff)
     primary_guard = _as_pin_guard(pin, primary_id, resolved_model) if canonical == "openrouter" else None
     is_expressive = expression in {"speakers", "directed"}
-
-    primary_error: str
-    primary_session_ref: str | None = None
-    if primary_unavailable:
-        primary_error = primary_unavailable
-    else:
-        try:
-            return _correct(
-                baseline,
-                canonical,
-                model,
-                timeout,
-                effort=eff,
-                entry_id=primary_id,
-                api_key=keys.get(canonical),
-                declared_tier=tiers.get(canonical, "unknown"),
-                budget_hook=budget_hook,
-                pin_guard=primary_guard,
-                expression=expression,
-                dialect=dialect,
-                opening_excerpt=opening_excerpt,
-                brief_context=brief_context,
-                is_first=is_first,
-            )
-        except RETRIABLE as error:
-            primary_error = str(error)
-            raw_ref = getattr(error, "session_ref", None)
-            primary_session_ref = raw_ref if isinstance(raw_ref, str) else None
-
-    if fallback is not None:
-        fb_backend = resolve_backend(fallback.backend)
-        fb_model = fallback.model
-        fb_effort = validate_effort(fallback.effort)
-        fb_resolved_model = fb_model or DEFAULT_MODELS.get(fb_backend, "")
-        fb_id = (
-            getattr(fallback, "entry_id", "")
-            or getattr(fallback, "id", "")
-            or (make_entry_id(fb_backend, fb_resolved_model, fb_effort) if fb_backend in BACKEND_SPECS else "")
-        )
-        is_distinct = (fb_id != primary_id) and (
-            (fb_backend, fb_resolved_model, fb_effort) != (canonical, resolved_model, eff)
-        )
-        if fb_backend in CORRECTORS and is_distinct:
-            fb_raw_pin = fallback_pin if fallback_pin is not None else getattr(fallback, "pin", None)
-            fb_guard = (
-                _as_pin_guard(fb_raw_pin, fb_id, fb_resolved_model)
-                if fb_backend == "openrouter"
-                else None
-            )
+    cancel_token_var = _ACTIVE_CANCEL.set(cancel) if cancel is not None else None
+    try:
+        primary_error: str
+        primary_session_ref: str | None = None
+        if primary_unavailable:
+            primary_error = primary_unavailable
+        else:
             try:
-                fb_result = _correct(
+                return _correct(
                     baseline,
-                    fb_backend,
-                    fb_model,
+                    canonical,
+                    model,
                     timeout,
-                    effort=fb_effort,
-                    entry_id=fb_id,
-                    api_key=keys.get(fb_backend),
-                    declared_tier=tiers.get(fb_backend, "unknown"),
+                    effort=eff,
+                    entry_id=primary_id,
+                    api_key=keys.get(canonical),
+                    declared_tier=tiers.get(canonical, "unknown"),
                     budget_hook=budget_hook,
-                    pin_guard=fb_guard,
+                    pin_guard=primary_guard,
                     expression=expression,
                     dialect=dialect,
                     opening_excerpt=opening_excerpt,
                     brief_context=brief_context,
                     is_first=is_first,
                 )
-                return Preparation(
-                    text=fb_result.text,
-                    requested_backend=canonical,
-                    applied_backend=fb_result.applied_backend,
-                    accepted=True,
-                    error=None,
-                    model=fb_result.model,
-                    usage_units=fb_result.usage_units,
-                    session_ref=fb_result.session_ref,
-                    title=fb_result.title,
-                    prep_entry=fb_id,
-                    prep_fallback_used=True,
-                    segments=fb_result.segments,
-                    brief=fb_result.brief,
-                    validation_notice=fb_result.validation_notice,
-                )
-            except RETRIABLE as fb_error:
-                fb_ref = getattr(fb_error, "session_ref", None)
-                return Preparation(
-                    text=baseline,
-                    requested_backend=canonical,
-                    applied_backend="deterministic",
-                    accepted=False,
-                    error=f"{primary_error}; fallback {fb_id or fb_backend}: {fb_error}",
-                    model=resolved_model,
-                    session_ref=fb_ref if isinstance(fb_ref, str) else primary_session_ref,
-                    prep_entry="",
-                    prep_fallback_used=False,
-                    segments=_plain_fallback_segments(baseline) if is_expressive else (),
-                )
+            except RETRIABLE as error:
+                if isinstance(error, InterruptedError) and cancel is not None and cancel.is_cancelled:
+                    raise
+                primary_error = str(error)
+                raw_ref = getattr(error, "session_ref", None)
+                primary_session_ref = raw_ref if isinstance(raw_ref, str) else None
 
-    return Preparation(
-        text=baseline,
-        requested_backend=canonical,
-        applied_backend="deterministic",
-        accepted=False,
-        error=primary_error,
-        model=resolved_model,
-        session_ref=primary_session_ref,
-        prep_entry="",
-        prep_fallback_used=False,
-        segments=_plain_fallback_segments(baseline) if is_expressive else (),
-    )
+        if fallback is not None:
+            fb_backend = resolve_backend(fallback.backend)
+            fb_model = fallback.model
+            fb_effort = validate_effort(fallback.effort)
+            fb_resolved_model = fb_model or DEFAULT_MODELS.get(fb_backend, "")
+            fb_id = (
+                getattr(fallback, "entry_id", "")
+                or getattr(fallback, "id", "")
+                or (make_entry_id(fb_backend, fb_resolved_model, fb_effort) if fb_backend in BACKEND_SPECS else "")
+            )
+            is_distinct = (fb_id != primary_id) and (
+                (fb_backend, fb_resolved_model, fb_effort) != (canonical, resolved_model, eff)
+            )
+            if fb_backend in CORRECTORS and is_distinct:
+                fb_raw_pin = fallback_pin if fallback_pin is not None else getattr(fallback, "pin", None)
+                fb_guard = (
+                    _as_pin_guard(fb_raw_pin, fb_id, fb_resolved_model)
+                    if fb_backend == "openrouter"
+                    else None
+                )
+                try:
+                    fb_result = _correct(
+                        baseline,
+                        fb_backend,
+                        fb_model,
+                        timeout,
+                        effort=fb_effort,
+                        entry_id=fb_id,
+                        api_key=keys.get(fb_backend),
+                        declared_tier=tiers.get(fb_backend, "unknown"),
+                        budget_hook=budget_hook,
+                        pin_guard=fb_guard,
+                        expression=expression,
+                        dialect=dialect,
+                        opening_excerpt=opening_excerpt,
+                        brief_context=brief_context,
+                        is_first=is_first,
+                    )
+                    return Preparation(
+                        text=fb_result.text,
+                        requested_backend=canonical,
+                        applied_backend=fb_result.applied_backend,
+                        accepted=True,
+                        error=None,
+                        model=fb_result.model,
+                        usage_units=fb_result.usage_units,
+                        session_ref=fb_result.session_ref,
+                        title=fb_result.title,
+                        prep_entry=fb_id,
+                        prep_fallback_used=True,
+                        segments=fb_result.segments,
+                        brief=fb_result.brief,
+                        validation_notice=fb_result.validation_notice,
+                    )
+                except RETRIABLE as fb_error:
+                    if (
+                        isinstance(fb_error, InterruptedError)
+                        and cancel is not None
+                        and cancel.is_cancelled
+                    ):
+                        raise
+                    fb_ref = getattr(fb_error, "session_ref", None)
+                    return Preparation(
+                        text=baseline,
+                        requested_backend=canonical,
+                        applied_backend="deterministic",
+                        accepted=False,
+                        error=f"{primary_error}; fallback {fb_id or fb_backend}: {fb_error}",
+                        model=resolved_model,
+                        session_ref=fb_ref if isinstance(fb_ref, str) else primary_session_ref,
+                        prep_entry="",
+                        prep_fallback_used=False,
+                        segments=_plain_fallback_segments(baseline) if is_expressive else (),
+                    )
+
+        return Preparation(
+            text=baseline,
+            requested_backend=canonical,
+            applied_backend="deterministic",
+            accepted=False,
+            error=primary_error,
+            model=resolved_model,
+            session_ref=primary_session_ref,
+            prep_entry="",
+            prep_fallback_used=False,
+            segments=_plain_fallback_segments(baseline) if is_expressive else (),
+        )
+    finally:
+        if cancel_token_var is not None:
+            _ACTIVE_CANCEL.reset(cancel_token_var)
 
 
 def prepare_stream(
@@ -3018,13 +3126,19 @@ def prepare_stream(
     expression = str(stream_options.get("expression", "clean") or "clean").strip().lower()
     is_expressive = expression in {"speakers", "directed"}
     opening_excerpt = stream_options.pop("opening_excerpt", None)
+    caller_cancel = stream_options.pop("cancel", None)
     stream_options.pop("brief_context", None)
     stream_options.pop("is_first", None)
+
+    from .adapters.contract import CancelToken as _CancelToken
 
     window = max(1, concurrency if max_in_flight is None else min(concurrency, max_in_flight))
     pool = concurrent.futures.ThreadPoolExecutor(window, "fari-prep")
     slots = threading.Semaphore(window)
     stop = threading.Event()
+    stream_cancel = _CancelToken()
+    if isinstance(caller_cancel, _CancelToken):
+        caller_cancel.register_closer(stream_cancel.cancel)
     ready: queue.Queue[tuple[str, object]] = queue.Queue()
     brief_ready = threading.Event()
     brief_lock = threading.Lock()
@@ -3035,16 +3149,17 @@ def prepare_stream(
             chunk_idx = 0
             while True:
                 slots.acquire()
-                if stop.is_set():
+                if stop.is_set() or stream_cancel.is_cancelled:
                     break
                 try:
                     chunk = next(source)
                 except StopIteration:
                     ready.put(("done", None))
                     return
-                if stop.is_set():
+                if stop.is_set() or stream_cancel.is_cancelled:
                     return
                 call_opts = dict(stream_options)
+                call_opts["cancel"] = stream_cancel
                 if is_expressive:
                     if chunk_idx == 0:
                         call_opts["is_first"] = True
@@ -3052,7 +3167,7 @@ def prepare_stream(
                         call_opts["brief_context"] = None
                     else:
                         brief_ready.wait()
-                        if stop.is_set():
+                        if stop.is_set() or stream_cancel.is_cancelled:
                             return
                         call_opts["is_first"] = False
                         call_opts["opening_excerpt"] = None
@@ -3062,7 +3177,7 @@ def prepare_stream(
                 ready.put(("future", future))
                 if is_expressive and chunk_idx == 0:
                     brief_ready.wait()
-                    if stop.is_set():
+                    if stop.is_set() or stream_cancel.is_cancelled:
                         return
                 chunk_idx += 1
         except BaseException as exc:  # noqa: BLE001
@@ -3112,6 +3227,9 @@ def prepare_stream(
         # A listener who stops the speech wants nothing more prepared, so
         # chunks not yet sent to a model are dropped rather than waited for.
         stop.set()
+        stream_cancel.cancel()
+        if isinstance(caller_cancel, _CancelToken):
+            caller_cancel.unregister_closer(stream_cancel.cancel)
         brief_ready.set()
         slots.release()
         pool.shutdown(wait=False, cancel_futures=True)

@@ -49,6 +49,7 @@ from .adapters.contract import Adapter, CancelToken, SynthesisRequest
 from .adapters.http_transport import (
     HttpRequestError,
     MissingPermissionError,
+    PersistentHttpsClient,
     QuotaExhaustedError,
     RateLimitError,
     format_http_error,
@@ -144,6 +145,7 @@ def _prepared(
     expression: str = "clean",
     dialect: dialects.DialectProfile | None = None,
     opening_excerpt: str | None = None,
+    cancel: CancelToken | None = None,
 ):
     prep_config = configuration["prep"]
     primary, fallback, primary_unavail = (
@@ -158,6 +160,8 @@ def _prepared(
             extra_opts["dialect"] = dialect
         if opening_excerpt:
             extra_opts["opening_excerpt"] = opening_excerpt
+    if cancel is not None:
+        extra_opts["cancel"] = cancel
     return prep.prepare_stream(
         chunks,
         primary.backend or "none",
@@ -1012,42 +1016,129 @@ def speak(
             surface=resolved_surface,
         )
 
-    # Start before chunking and file setup. Only routes backed by a resident
-    # local daemon incur pre-warming; cloud and fixture routes never touch it.
+    caller_cancel = cancel or CancelToken()
+    preconnect_cancel = CancelToken()
+    caller_cancel.register_closer(preconnect_cancel.cancel)
+    preconnect_tasks = _build_preconnect_tasks(
+        active_state,
+        prep_targets,
+        prep_timeout=float(resolved_cfg["prep"]["timeout"]),
+        cancel=preconnect_cancel,
+    )
+
+    # Start before chunking and file setup. Local daemon routes pre-warm the
+    # resident synthesizer; cloud routes and HTTP prep backends pre-open their
+    # host connections concurrently so the first requests reuse them.
     pcm_fd_handed_off = True
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="fari-prewarm") as pool:
-        warming = None
-        if active_state.adapter.use_daemon and daemon["enabled"] and float(daemon["idle_timeout"]) > 0:
-            warming = pool.submit(active_state.adapter.ping)
-        return _speak(
-            stream_source,
-            opening,
-            resolved_cfg,
-            source,
-            play,
-            destination,
-            retain_source,
-            active_state,
-            prep_policies,
-            preflight_notices,
-            preflight_switches,
-            fallback_candidates,
-            primary_route,
-            loaded_catalog,
-            use_explicit_catalog,
-            priv_policy,
-            now_date,
-            max_cost_usd,
-            warming,
-            timings,
-            cancel or CancelToken(),
-            clip,
-            status=status,
-            surface=resolved_surface,
-            prep_backend=requested_prep,
-            prep_targets=prep_targets,
-            pcm_fd=pcm_fd,
-        )
+    preconnect_pool: ThreadPoolExecutor | None = None
+    try:
+        if preconnect_tasks:
+            preconnect_pool = ThreadPoolExecutor(
+                max_workers=len(preconnect_tasks),
+                thread_name_prefix="fari-preconnect",
+            )
+            for task in preconnect_tasks:
+                preconnect_pool.submit(task)
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="fari-prewarm") as pool:
+            warming = None
+            if active_state.adapter.use_daemon and daemon["enabled"] and float(daemon["idle_timeout"]) > 0:
+                warming = pool.submit(active_state.adapter.ping)
+            return _speak(
+                stream_source,
+                opening,
+                resolved_cfg,
+                source,
+                play,
+                destination,
+                retain_source,
+                active_state,
+                prep_policies,
+                preflight_notices,
+                preflight_switches,
+                fallback_candidates,
+                primary_route,
+                loaded_catalog,
+                use_explicit_catalog,
+                priv_policy,
+                now_date,
+                max_cost_usd,
+                warming,
+                timings,
+                caller_cancel,
+                clip,
+                status=status,
+                surface=resolved_surface,
+                prep_backend=requested_prep,
+                prep_targets=prep_targets,
+                pcm_fd=pcm_fd,
+                preconnect_cancel=preconnect_cancel,
+            )
+    finally:
+        preconnect_cancel.cancel()
+        caller_cancel.unregister_closer(preconnect_cancel.cancel)
+        if preconnect_pool is not None:
+            preconnect_pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _effective_prep_backend_for_preconnect(
+    prep_targets: tuple[prep.PrepTarget, prep.PrepTarget | None, str],
+) -> str:
+    primary, fallback, primary_unavail = prep_targets
+    if primary_unavail:
+        return fallback.backend if fallback is not None else ""
+    return primary.backend or ""
+
+
+def _build_preconnect_tasks(
+    active_state: _RouteState,
+    prep_targets: tuple[prep.PrepTarget, prep.PrepTarget | None, str],
+    *,
+    prep_timeout: float,
+    cancel: CancelToken,
+) -> list[Any]:
+    """Return zero, one, or two silent pre-open callables for this reading.
+
+    Skips pre-open for local and fixture speech routes, for prep ``none`` or CLI
+    prep backends, and when the reading is already cancelled. When prep and
+    speech target the same origin, shares the pool and opens at most one
+    connection before the first real request.
+    """
+    if cancel.is_cancelled:
+        return []
+
+    def _safe_call(fn: Any, *, timeout: float) -> bool:
+        if cancel.is_cancelled:
+            return False
+        try:
+            return bool(fn(cancel=cancel, timeout=timeout))
+        except Exception:
+            return False
+
+    tasks: list[Any] = []
+    effective_prep = _effective_prep_backend_for_preconnect(prep_targets)
+    prep_client = prep.http_client_for(effective_prep)
+    if prep_client is not None:
+        tasks.append(lambda c=prep_client: _safe_call(c.preconnect, timeout=prep_timeout))
+
+    is_remote_speech = (
+        not active_state.spec.is_local
+        and active_state.route != adapters.LOCAL_ROUTE
+        and active_state.route not in adapters.FIXTURE_ROUTES
+    )
+    if is_remote_speech:
+        speech_client = getattr(active_state.adapter, "_client", None)
+        if (
+            prep_client is not None
+            and isinstance(speech_client, PersistentHttpsClient)
+            and speech_client.origin == prep_client.origin
+        ):
+            speech_client.share_pool_from(prep_client)
+        else:
+            preconnect_fn = getattr(active_state.adapter, "preconnect", None)
+            if callable(preconnect_fn):
+                tasks.append(lambda fn=preconnect_fn: _safe_call(fn, timeout=60.0))
+
+    return tasks
 
 
 @dataclass
@@ -1149,6 +1240,7 @@ def _speak(
     prep_backend: str = "none",
     prep_targets: tuple[prep.PrepTarget, prep.PrepTarget | None, str] | None = None,
     pcm_fd: int | None = None,
+    preconnect_cancel: CancelToken | None = None,
 ) -> Result:
     prep_config = configuration["prep"]
     speech_config = configuration["speech"]
@@ -1378,6 +1470,9 @@ def _speak(
         caller_cancel.register_closer(run_cancel.cancel)
         with ExitStack() as stack:
             stack.callback(caller_cancel.unregister_closer, run_cancel.cancel)
+            if preconnect_cancel is not None:
+                run_cancel.register_closer(preconnect_cancel.cancel)
+                stack.callback(run_cancel.unregister_closer, preconnect_cancel.cancel)
             stack.callback(timeline_writer.close)
             run.phase("speaking")
             speech_file = None
@@ -1472,6 +1567,7 @@ def _speak(
                 expression=expression if expressive_mode else "clean",
                 dialect=active_dialect if expressive_mode else None,
                 opening_excerpt=opening_excerpt,
+                cancel=run_cancel,
             )
             stack.callback(prepared_stream.close)
             if speech_file is not None:
@@ -2066,6 +2162,11 @@ def _speak(
                     except StopIteration:
                         prepared_exhausted = True
                         return False
+                    except InterruptedError:
+                        if run_cancel.is_cancelled:
+                            prepared_exhausted = True
+                            return False
+                        raise
                     pulled_chunk_index += 1
                     if timings.first_prepared is None:
                         timings.first_prepared = timings.mark()
