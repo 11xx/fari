@@ -1,9 +1,4 @@
-"""Deterministic validation for expressive preparation output.
-
-Inline-tag escaping (for literal ``<...>``, ``[...]``, and ``|...|`` in source
-text) is not applied here because Kokoro and plain dialects never emit inline
-tags; S7b adds dialect-specific escaping when inline-tag adapters land.
-"""
+"""Deterministic validation for expressive preparation output."""
 
 from __future__ import annotations
 
@@ -45,6 +40,37 @@ _ORDINARY_NARRATION = frozenset(
         "flat",
         "unmarked",
     }
+)
+
+# Meta-instructions about persona, voice identity/stability, or accent cause voice
+# drift on Gemini 3.8 and confuse other expressive engines, so delivery lint blanks them.
+_META_INSTRUCTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\baccent(?:ed|s)?\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:american|british|scottish|irish|australian|french|german|spanish|italian|"
+        r"russian|indian|cockney|posh|southern|midwestern|yorkshire|welsh|canadian)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:maintain|keep|consistent|same|preserve|steady|change|switch|alter|"
+        r"different|use|adopt)\b.*\bvoice\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bvoice\s+(?:consistency|stability|identity|actor|acting|type|profile|clone|style|pitch)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:persona|narrator|character|actor|actress|baritone|tenor|bass|soprano|alto|"
+        r"male|female|masculine|feminine|man|woman|boy|girl|child|kid|elderly)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:like|as)\s+an?\s+\w+", re.IGNORECASE),
+)
+
+_ELEVENLABS_SFX_PATTERN = re.compile(
+    r"\b(?:sound\s+effect|sfx|thunder|explosion|gunshot|applause|music|door\s+slam|footsteps|siren)\b",
+    re.IGNORECASE,
 )
 
 
@@ -111,8 +137,13 @@ def check_content_accounting(
     return diff <= budget, diff, budget
 
 
-def lint_delivery(delivery: str, *, expression: str = "directed") -> str:
-    """Enforce short plain delivery directions; blank anything invalid or ordinary."""
+def lint_delivery(
+    delivery: str,
+    *,
+    expression: str = "directed",
+    dialect: dialects.DialectProfile | str | None = None,
+) -> str:
+    """Enforce short plain delivery directions; blank anything invalid, meta, or ordinary."""
     if expression != "directed" or not delivery:
         return ""
     if any(ch in _FORBIDDEN_DELIVERY_CHARS for ch in delivery):
@@ -123,6 +154,16 @@ def lint_delivery(delivery: str, *, expression: str = "directed") -> str:
     joined = " ".join(words)
     norm = joined.lower().strip(".,;:!? ")
     if not norm or norm in _ORDINARY_NARRATION:
+        return ""
+    for pattern in _META_INSTRUCTION_PATTERNS:
+        if pattern.search(joined):
+            return ""
+    dialect_id = (
+        dialect.id
+        if isinstance(dialect, dialects.DialectProfile)
+        else (str(dialect).strip().lower() if dialect else "")
+    )
+    if dialect_id == "elevenlabs" and _ELEVENLABS_SFX_PATTERN.search(joined):
         return ""
     return joined
 
@@ -187,7 +228,7 @@ def validate_segments(
         validated.append(
             PreparedSegment(
                 speaker=seg.speaker,
-                delivery=lint_delivery(seg.delivery, expression=expression),
+                delivery=lint_delivery(seg.delivery, expression=expression, dialect=dialect),
                 kind=script.effective_kind(seg.kind),
                 text=cleaned_text,
                 cues=filter_cues(seg.cues, len(cleaned_text), allowed_cues=allowed),

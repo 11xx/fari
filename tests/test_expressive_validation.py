@@ -76,6 +76,75 @@ def test_delivery_linting_rules():
     assert validate.lint_delivery("plain narration.") == ""
     # Speakers mode -> always blanked.
     assert validate.lint_delivery("tense, hushed", expression="speakers") == ""
+    # Persona, voice-stability, and accent meta-instructions -> blanked.
+    assert validate.lint_delivery("British accent, calm", dialect="gemini") == ""
+    assert validate.lint_delivery("French accent", dialect="gemini") == ""
+    assert validate.lint_delivery("deep male voice", dialect="gemini") == ""
+    assert validate.lint_delivery("maintain consistent voice", dialect="gemini") == ""
+    assert validate.lint_delivery("keep same voice", dialect="openai") == ""
+    assert validate.lint_delivery("elderly man, raspy", dialect="gemini") == ""
+    assert validate.lint_delivery("female narrator, warm", dialect="gemini") == ""
+    assert validate.lint_delivery("speak like a pirate", dialect="gemini") == ""
+    assert validate.lint_delivery("baritone, dramatic", dialect="gemini") == ""
+    # ElevenLabs sound-effect words -> blanked.
+    assert validate.lint_delivery("thunder and gunshot", dialect="elevenlabs") == ""
+    # Valid singing/mood/pace directions pass across dialects.
+    assert validate.lint_delivery("singing softly", dialect="gemini") == "singing softly"
+    assert validate.lint_delivery("gradually calming", dialect="gemini") == "gradually calming"
+    assert validate.lint_delivery("whispers, uneasy", dialect="elevenlabs") == "whispers, uneasy"
+
+
+def test_escaping_and_lexicon_guide():
+    # Literal brackets, angle generics, and pipes are neutralized before tag insertion.
+    escaped = dialects.escape_inline_tags(
+        'See Smith [1] and "teh [sic]". Use Vec<String>, <sigh>, |mm-hmm|, a | b, and x < y > z.'
+    )
+    for ch in "<>[]|":
+        assert ch not in escaped
+    assert "(1)" in escaped
+    assert "(sic)" in escaped
+    assert "Vec(String)" in escaped
+    assert "(sigh)" in escaped
+    assert "(mm-hmm)" in escaped
+    assert "less than" in escaped
+    assert "greater than" in escaped
+
+    # Verified tags are inserted after escaping source text, preserving literal Segment.text.
+    seg = script.Segment(
+        id="seg-0001",
+        render_key="k",
+        text='The note [sic] uses Vec<T>. Wait. Did you hear |mm-hmm|?',
+        speaker="Mara",
+        style="whispers, uneasy",
+        cues=(script.PointCue(at=33, cue="pause"), script.PointCue(at=56, cue="gasp")),
+    )
+    gm_rendered = dialects.render_segment_text(seg, dialects.load_dialect("gemini"), include_delivery=False)
+    assert "(sic)" in gm_rendered
+    assert "Vec(T)" in gm_rendered
+    assert "(mm-hmm)" in gm_rendered
+    assert "<short pause>" in gm_rendered
+    assert "<gasp>" in gm_rendered
+    assert "[sic]" not in gm_rendered
+    assert "|mm-hmm|" not in gm_rendered
+
+    el_rendered = dialects.render_segment_text(seg, dialects.load_dialect("elevenlabs"))
+    assert el_rendered.startswith("[whispers, uneasy] ")
+    assert "(sic)" in el_rendered
+    assert "Vec(T)" in el_rendered
+    assert "(mm-hmm)" in el_rendered
+    assert "[pauses]" in el_rendered
+    assert "[gasps]" in el_rendered
+
+    oa_rendered = dialects.render_segment_text(seg, dialects.load_dialect("openai"))
+    assert oa_rendered == seg.text
+
+    # Lexicon guide includes only words present in the text (whole-word, case-insensitive).
+    lex = {"Pneuma": "NOO-muh", "Xyris": "ZYE-riss", "Psyche": "SYE-kee"}
+    assert (
+        dialects.lexicon_guide_for_text("Pneuma's voice shook as Xyris stepped forward.", lex)
+        == "Pronounce Pneuma as NOO-muh; Pronounce Xyris as ZYE-riss"
+    )
+    assert dialects.lexicon_guide_for_text("The pneumatic door hissed.", lex) == ""
 
 
 def test_cue_whitelist_drops_disallowed_cues_per_dialect(monkeypatch):

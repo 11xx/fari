@@ -1,0 +1,22 @@
+id = "elevenlabs"
+label = "ElevenLabs"
+max_speakers = 10
+honors_delivery = true
+delivery_channel = "inline_bracket"
+reads_inline_tags = true
+cues = ["pause", "long_pause", "sigh", "gasp", "laugh", "chuckle", "cough", "breath"]
+guidance = "Delivery and momentary events render as square-bracket audio tags ([whispers], [sighs], [laughs]) added by the adapter; keep delivery short and voice-focused, never sound effects. Dialogue requests carry several speakers within 2,000 characters."
+examples = [
+  '{"speaker": "narrator", "delivery": "", "kind": "prose", "text": "The harbour was still.", "cues": []}',
+  '{"speaker": "Mara", "delivery": "whispers, uneasy", "kind": "dialogue", "text": "Listen. Did you hear that?", "cues": [{"at": 7, "cue": "sigh"}]}',
+]
+
+[cue_syntax]
+pause = "[pauses]"
+long_pause = "[pauses]"
+sigh = "[sighs]"
+gasp = "[gasps]"
+laugh = "[laughs]"
+chuckle = "[chuckles]"
+cough = "[coughs]"
+breath = "[exhales]"

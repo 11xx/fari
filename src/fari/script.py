@@ -22,7 +22,7 @@ KEY_VERSION = "fari/render-key-1"
 
 DEFAULT_KIND = "prose"
 KNOWN_KINDS = frozenset({"prose", "dialogue", "heading", "verse", "footnote", "code"})
-KNOWN_CUES = frozenset({"pause", "sigh", "laugh", "gasp"})
+KNOWN_CUES = frozenset({"pause", "long_pause", "sigh", "gasp", "laugh", "chuckle", "cough", "breath"})
 
 
 @dataclass(frozen=True)
@@ -443,6 +443,7 @@ class TimelineEntry:
     kind: str = DEFAULT_KIND
     source_span: tuple[int, int] | None = None
     route: str = ""
+    extent: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -459,6 +460,8 @@ class TimelineEntry:
         }
         if self.route:
             record["route"] = self.route
+        if self.extent:
+            record["extent"] = self.extent
         if self.source_span is not None:
             record["source_span"] = [self.source_span[0], self.source_span[1]]
         return record

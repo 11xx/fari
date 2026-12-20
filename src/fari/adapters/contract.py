@@ -73,6 +73,8 @@ class SynthesisRequest:
     style: str = ""
     previous_text: str = ""
     next_text: str = ""
+    speaker_voices: tuple[tuple[str, str], ...] = ()
+    lexicon: tuple[tuple[str, str], ...] = ()
 
     @property
     def text(self) -> str:

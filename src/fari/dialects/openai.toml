@@ -1,0 +1,12 @@
+id = "openai"
+label = "OpenAI"
+max_speakers = 1
+honors_delivery = true
+delivery_channel = "instructions"
+reads_inline_tags = false
+cues = []
+guidance = "Delivery goes in the request-level instructions field (one delivery per request, empty for ordinary narration; never describe voice identity or accent). No inline cues."
+examples = [
+  '{"speaker": "narrator", "delivery": "", "kind": "prose", "text": "The harbour was still.", "cues": []}',
+  '{"speaker": "Mara", "delivery": "quiet, tense, measured", "kind": "dialogue", "text": "Listen. Did you hear that?", "cues": []}',
+]

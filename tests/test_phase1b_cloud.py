@@ -375,7 +375,8 @@ def test_gemini_payload_single_speaker_keeps_style_out_of_transcript():
     payload = adapter.build_payload(req)
     parts = payload["contents"][0]["parts"]
     assert parts == [
-        {"text": "First line.\n\nSecond line.", "speechMetadata": {"style": "warm narrator; calm"}}
+        {"text": "First line.", "speechMetadata": {"style": "warm narrator; calm"}},
+        {"text": "Second line.", "speechMetadata": {"style": "warm narrator"}},
     ]
     speech = payload["generationConfig"]["speechConfig"]
     assert speech == {"voiceConfig": {"voice": "Charon"}}

@@ -1,0 +1,22 @@
+id = "gemini"
+label = "Gemini"
+max_speakers = 2
+honors_delivery = true
+delivery_channel = "speech_metadata"
+reads_inline_tags = true
+cues = ["pause", "long_pause", "sigh", "gasp", "laugh", "chuckle", "cough", "breath"]
+guidance = "Delivery goes in per-turn speechMetadata.style (empty for ordinary narration; never describe voice, age, gender, or accent). Inline events use verified angle-bracket tags added by the adapter; keep them rare. At most two speakers per request."
+examples = [
+  '{"speaker": "Pneuma", "delivery": "", "kind": "prose", "text": "The stone corridor was silent.", "cues": []}',
+  '{"speaker": "Xyris", "delivery": "uneasy, speaking slowly", "kind": "dialogue", "text": "Wait. Did you hear that?", "cues": [{"at": 5, "cue": "pause"}, {"at": 24, "cue": "gasp"}]}',
+]
+
+[cue_syntax]
+pause = "<short pause>"
+long_pause = "<long pause>"
+sigh = "<sigh>"
+gasp = "<gasp>"
+laugh = "<laugh>"
+chuckle = "<chuckle>"
+cough = "<cough>"
+breath = "<breath>"

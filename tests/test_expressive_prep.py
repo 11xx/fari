@@ -12,6 +12,10 @@ from fari import dialects, prep, script
 def test_dialect_profiles_load_from_toml():
     kokoro = dialects.load_dialect("kokoro")
     plain = dialects.load_dialect("plain")
+    gemini = dialects.load_dialect("gemini")
+    openai = dialects.load_dialect("openai")
+    elevenlabs = dialects.load_dialect("elevenlabs")
+
     assert kokoro.id == "kokoro"
     assert kokoro.cues == ("pause",)
     assert kokoro.honors_delivery is False
@@ -22,8 +26,74 @@ def test_dialect_profiles_load_from_toml():
     assert plain.honors_delivery is False
     assert len(plain.examples) == 2
 
+    assert gemini.id == "gemini"
+    assert gemini.max_speakers == 2
+    assert gemini.honors_delivery is True
+    assert gemini.delivery_channel == "speech_metadata"
+    assert gemini.reads_inline_tags is True
+    assert gemini.tag_for_cue("pause") == "<short pause>"
+    assert gemini.tag_for_cue("sigh") == "<sigh>"
+    assert gemini.tag_for_cue("gasp") == "<gasp>"
+    assert gemini.tag_for_cue("laugh") == "<laugh>"
+    assert len(gemini.examples) == 2
+
+    assert openai.id == "openai"
+    assert openai.max_speakers == 1
+    assert openai.honors_delivery is True
+    assert openai.delivery_channel == "instructions"
+    assert openai.reads_inline_tags is False
+    assert openai.cues == ()
+    assert len(openai.examples) == 2
+
+    assert elevenlabs.id == "elevenlabs"
+    assert elevenlabs.max_speakers == 10
+    assert elevenlabs.honors_delivery is True
+    assert elevenlabs.delivery_channel == "inline_bracket"
+    assert elevenlabs.reads_inline_tags is True
+    assert elevenlabs.tag_for_cue("sigh") == "[sighs]"
+    assert elevenlabs.tag_for_cue("laugh") == "[laughs]"
+    assert elevenlabs.tag_for_cue("pause") == "[pauses]"
+    assert len(elevenlabs.examples) == 2
+
+    # Prompt blocks stay compact (~150-250 tokens).
+    for prof in (kokoro, plain, gemini, openai, elevenlabs):
+        block = prof.prompt_block("directed")
+        assert len(block) < 1200
+        assert "\u2014" not in block and "\u00b7" not in block
+
+    # Route resolution respects catalog capabilities, including OpenRouter fronts.
     assert dialects.dialect_for_route("local:kokoro").id == "kokoro"
-    assert dialects.dialect_for_route("gemini:gemini-3.8-flash-lite-tts").id == "plain"
+    assert dialects.dialect_for_route("fixture:silence").id == "plain"
+
+    gm_direct = dialects.dialect_for_route("gemini:gemini-3.8-flash-tts")
+    assert gm_direct.id == "gemini"
+    assert gm_direct.max_speakers == 2
+    assert gm_direct.delivery_channel == "speech_metadata"
+    assert gm_direct.honors_delivery is True
+
+    gm_or = dialects.dialect_for_route("openrouter:gemini-3.8-flash-tts")
+    assert gm_or.id == "gemini"
+    assert gm_or.max_speakers == 1
+    assert gm_or.delivery_channel == "instructions"
+    assert gm_or.honors_delivery is True
+    assert gm_or.reads_inline_tags is True
+
+    el_direct = dialects.dialect_for_route("elevenlabs:eleven-v4")
+    assert el_direct.id == "elevenlabs"
+    assert el_direct.max_speakers == 10
+    assert el_direct.delivery_channel == "inline_bracket"
+
+    el_or = dialects.dialect_for_route("openrouter:eleven-v4")
+    assert el_or.id == "elevenlabs"
+    assert el_or.max_speakers == 1
+    assert el_or.delivery_channel == "inline_bracket"
+    assert el_or.reads_inline_tags is True
+
+    oa_direct = dialects.dialect_for_route("openai:gpt-4o-mini-tts")
+    assert oa_direct.id == "openai"
+    assert oa_direct.max_speakers == 1
+    assert oa_direct.delivery_channel == "instructions"
+    assert oa_direct.cues == ()
 
 
 def test_clean_mode_preserves_request_bodies_byte_for_byte():

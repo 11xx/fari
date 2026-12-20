@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from .. import casting, credentials
+from .. import casting, credentials, dialects
 from ..catalog import RouteSpec
 from ..credentials import ResolvedCredential
 from ..protocol import SAMPLE_WIDTH
@@ -169,9 +169,21 @@ class ElevenLabsAdapter:
         speaker: str,
         default_voice: str,
         assigned: dict[str, str],
+        speaker_voices: Mapping[str, str] | None = None,
     ) -> str:
         if speaker in assigned:
             return assigned[speaker]
+        if speaker_voices:
+            direct = speaker_voices.get(speaker)
+            if not direct:
+                low = speaker.strip().lower()
+                for sp_name, sp_voice in speaker_voices.items():
+                    if sp_name.strip().lower() == low:
+                        direct = sp_voice
+                        break
+            if direct:
+                assigned[speaker] = direct
+                return direct
         pinned = casting.cast_pin_for(self.cast, speaker, "elevenlabs")
         if pinned:
             assigned[speaker] = pinned
@@ -196,11 +208,15 @@ class ElevenLabsAdapter:
     def build_request(self, request: SynthesisRequest) -> tuple[str, dict[str, Any]]:
         """Build ``(path_with_query, json_body)`` for speech or dialogue synthesis.
 
+        Escapes literal ``<...>``, ``[...]``, and ``|...|`` in source text
+        before inserting ElevenLabs square-bracket delivery and cue tags.
         Requests with two or more distinct speakers use ``/text-to-dialogue/stream``
         with ``inputs: [{text, voice_id}]`` and 100-character-capped ``previous_text``
         and ``future_text`` fields. Single-speaker requests use
-        ``/text-to-speech/{voice_id}/stream`` with ``previous_text`` and ``next_text``.
+        ``/text-to-speech/{voice_id}/stream`` with 100-character-capped
+        ``previous_text`` and ``next_text``. Request ids are never chained.
         """
+        dialect = dialects.dialect_for_route(self.route, self.spec)
         non_empty = [seg for seg in request.segments if seg.text and seg.text.strip()]
         speakers: list[str] = []
         for seg in non_empty:
@@ -208,6 +224,7 @@ class ElevenLabsAdapter:
             if sp and sp not in speakers:
                 speakers.append(sp)
 
+        speaker_voices = {sp: v for sp, v in request.speaker_voices if sp and v}
         query = self._query_string()
         default_voice = (request.voice or self.voice).strip() or self.spec.default_voice or "Sarah"
 
@@ -221,9 +238,10 @@ class ElevenLabsAdapter:
             inputs: list[dict[str, str]] = []
             for seg in non_empty:
                 sp = (seg.speaker or "narrator").strip()
-                voice_name = self._voice_for_speaker(sp, default_voice, assigned)
+                voice_name = self._voice_for_speaker(sp, default_voice, assigned, speaker_voices)
                 voice_id = self.spec.resolve_voice_id(voice_name)
-                inputs.append({"text": seg.text, "voice_id": voice_id})
+                rendered = dialects.render_segment_text(seg, dialect)
+                inputs.append({"text": rendered, "voice_id": voice_id})
             payload: dict[str, Any] = {
                 "inputs": inputs,
                 "model_id": self.spec.model,
@@ -240,20 +258,24 @@ class ElevenLabsAdapter:
 
         voice_name = default_voice
         if len(speakers) == 1 and not request.voice:
-            pinned = casting.cast_pin_for(self.cast, speakers[0], "elevenlabs")
-            if pinned:
-                voice_name = pinned
+            assigned_one: dict[str, str] = {}
+            voice_name = self._voice_for_speaker(speakers[0], default_voice, assigned_one, speaker_voices)
         voice_id = self.spec.resolve_voice_id(voice_name)
+        rendered_text = "\n\n".join(dialects.render_segment_text(seg, dialect) for seg in non_empty)
         payload = {
-            "text": request.text,
+            "text": rendered_text,
             "model_id": self.spec.model,
         }
         if self.voice_settings:
             payload["voice_settings"] = dict(self.voice_settings)
         if request.previous_text.strip():
-            payload["previous_text"] = request.previous_text.strip()
+            payload["previous_text"] = _trim_tail(
+                request.previous_text, DIALOGUE_CONTEXT_MAX_CHARS
+            )
         if request.next_text.strip():
-            payload["next_text"] = request.next_text.strip()
+            payload["next_text"] = _trim_head(
+                request.next_text, DIALOGUE_CONTEXT_MAX_CHARS
+            )
         return f"/text-to-speech/{quote(voice_id, safe='')}/stream?{query}", payload
 
     def _record_and_emit_missing_permission(self, err: MissingPermissionError) -> None:

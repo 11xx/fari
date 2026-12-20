@@ -283,7 +283,9 @@ def test_elevenlabs_request_builders_speech_vs_dialogue_and_context():
     long_prev = "P" * 160
     long_next = "N" * 160
     seg_a = script.Segment(id="seg-0001", render_key="ka", text="Did you hear that?", speaker="alice")
-    seg_b = script.Segment(id="seg-0002", render_key="kb", text="[whispers] Yes, listen.", speaker="bob")
+    seg_b = script.Segment(
+        id="seg-0002", render_key="kb", text="Yes, listen.", speaker="bob", style="whispers"
+    )
     req_dlg = SynthesisRequest(
         segments=(seg_a, seg_b),
         voice="Sarah",

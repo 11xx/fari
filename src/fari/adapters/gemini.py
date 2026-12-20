@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from .. import casting
+from .. import casting, dialects
 from ..catalog import RouteSpec
 from ..credentials import ResolvedCredential
 from ..protocol import SAMPLE_WIDTH
@@ -110,41 +110,85 @@ class GeminiTTSAdapter:
         """Build a Gemini 3.8 TTS request.
 
         Gemini 3.8 reads every ``text`` part as a verbatim transcript, so
-        speaker names, style and cues travel only in ``speechMetadata``.
+        literal brackets and pipes are escaped before inserting verified
+        angle-bracket tags, while speaker names, sustained delivery styles,
+        and matching lexicon pronunciation guides travel in ``speechMetadata``.
         Two distinct speakers on a route declaring ``multi_speaker_2`` yield
-        one part per segment tagged with its speaker; anything else is one
-        single-voice part.
+        one part per segment under ``multiSpeakerVoiceConfig``; single-speaker
+        runs use ``voiceConfig`` and emit per-turn parts whenever delivery
+        changes across segments.
         """
+        dialect = dialects.dialect_for_route(self.route, self.spec)
+        non_empty = [seg for seg in request.segments if seg.text]
         speakers: list[str] = []
-        for seg in request.segments:
+        for seg in non_empty:
             if seg.speaker and seg.speaker not in speakers:
                 speakers.append(seg.speaker)
+
+        speaker_voices = {sp: v for sp, v in request.speaker_voices if sp and v}
+        speaker_voices_lower = {sp.lower(): v for sp, v in speaker_voices.items()}
+
+        def _voice_for(sp: str) -> str:
+            return (
+                speaker_voices.get(sp)
+                or speaker_voices_lower.get(sp.lower())
+                or casting.cast_pin_for(self.cast, sp, "gemini")
+                or request.voice
+                or self.voice
+            )
 
         base_style = (request.style or self.style).strip()
         if len(speakers) == 2 and "multi_speaker_2" in self.spec.capabilities:
             parts: list[dict[str, Any]] = []
-            for seg in request.segments:
-                if not seg.text:
-                    continue
+            for seg in non_empty:
+                rendered_text = dialects.render_segment_text(seg, dialect, include_delivery=False)
                 metadata: dict[str, str] = {"speaker": seg.speaker}
-                style = _compose_style(base_style, [seg.style])
+                lex_guide = dialects.lexicon_guide_for_text(seg.text, request.lexicon)
+                style = _compose_style(base_style, [seg.style, lex_guide])
                 if style:
                     metadata["style"] = style
-                parts.append({"text": seg.text, "speechMetadata": metadata})
-            speaker_configs = []
-            for sp in speakers:
-                sp_voice = casting.cast_pin_for(self.cast, sp, "gemini") or request.voice or self.voice
-                speaker_configs.append({"speaker": sp, "voiceConfig": {"voice": sp_voice}})
+                parts.append({"text": rendered_text, "speechMetadata": metadata})
+            speaker_configs = [
+                {"speaker": sp, "voiceConfig": {"voice": _voice_for(sp)}}
+                for sp in speakers
+            ]
             speech_config: dict[str, Any] = {
                 "multiSpeakerVoiceConfig": {"speakerVoiceConfigs": speaker_configs}
             }
         else:
-            part: dict[str, Any] = {"text": request.text}
-            style = _compose_style(base_style, [seg.style for seg in request.segments])
-            if style:
-                part["speechMetadata"] = {"style": style}
-            parts = [part]
-            speech_config = {"voiceConfig": {"voice": request.voice or self.voice}}
+            distinct_styles = {seg.style.strip() for seg in non_empty}
+            if len(speakers) <= 1 and len(non_empty) > 1 and len(distinct_styles) > 1:
+                parts = []
+                for seg in non_empty:
+                    rendered_text = dialects.render_segment_text(seg, dialect, include_delivery=False)
+                    part: dict[str, Any] = {"text": rendered_text}
+                    lex_guide = dialects.lexicon_guide_for_text(seg.text, request.lexicon)
+                    style = _compose_style(base_style, [seg.style, lex_guide])
+                    if style:
+                        part["speechMetadata"] = {"style": style}
+                    parts.append(part)
+            else:
+                rendered_text = "\n\n".join(
+                    dialects.render_segment_text(seg, dialect, include_delivery=False)
+                    for seg in non_empty
+                )
+                part = {"text": rendered_text}
+                lex_guide = dialects.lexicon_guide_for_text(request.text, request.lexicon)
+                style = _compose_style(base_style, [*(seg.style for seg in non_empty), lex_guide])
+                if style:
+                    part["speechMetadata"] = {"style": style}
+                parts = [part]
+            single_voice = (
+                request.voice
+                or (
+                    speaker_voices.get(speakers[0])
+                    or speaker_voices_lower.get(speakers[0].lower())
+                    if len(speakers) == 1
+                    else ""
+                )
+                or self.voice
+            )
+            speech_config = {"voiceConfig": {"voice": single_voice}}
 
         return {
             "contents": [{"role": "user", "parts": parts}],
