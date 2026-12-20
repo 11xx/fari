@@ -625,6 +625,7 @@ def test_snapshot_settings_object_reports_values_origins_and_config_values(tmp_p
         "prep.fallback_entry",
         "speech.fallback_route",
         "speech.local_fallback",
+        "speech.sound_effects",
         "routing.zdr",
         "routing.training",
         "routing.max_cost_usd",
@@ -634,6 +635,7 @@ def test_snapshot_settings_object_reports_values_origins_and_config_values(tmp_p
     # Settings override over config.toml
     assert settings["prep.enabled"] == {"value": True, "origin": "settings", "config_value": False}
     assert settings["speech.local_fallback"] == {"value": False, "origin": "settings", "config_value": True}
+    assert settings["speech.sound_effects"] == {"value": False, "origin": "default", "config_value": False}
     assert settings["routing.max_cost_usd"] == {"value": 0.05, "origin": "settings", "config_value": 0.25}
 
     # Direct config.toml values

@@ -4538,6 +4538,215 @@ static void test_settings_privacy_keys_parsing_and_layout(void) {
     }
 }
 
+static void test_offscreen_speech_sound_effects_row_and_ipc(void) {
+    /* 1. Layout and hit testing: row appears only when some key lists sfx in capabilities. */
+    const char *snap_no_sfx =
+        "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
+        "\"settings\":{\"speech.sound_effects\":{\"value\":false,\"origin\":\"default\",\"config_value\":false}},"
+        "\"keys\":[{\"host\":\"openrouter.ai\",\"provider\":\"openrouter\",\"tier\":\"paid\",\"capabilities\":[]}],"
+        "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]}\n";
+    const char *snap_with_sfx =
+        "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
+        "\"settings\":{\"speech.sound_effects\":{\"value\":true,\"origin\":\"settings\",\"config_value\":false}},"
+        "\"keys\":[{\"host\":\"api.elevenlabs.io\",\"provider\":\"elevenlabs\",\"tier\":\"free\","
+        "\"capabilities\":[\"tts\",\"sfx\"]}],"
+        "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]}\n";
+
+    fari_route_catalog cat_no = {0};
+    fari_route_catalog cat_yes = {0};
+    assert(fari_catalog_parse_json(snap_no_sfx, &cat_no));
+    assert(fari_catalog_parse_json(snap_with_sfx, &cat_yes));
+    assert(!cat_no.settings.speech_sound_effects.value);
+    assert(cat_yes.settings.speech_sound_effects.value);
+    assert(fari_setting_bool_can_reset(&cat_yes.settings.speech_sound_effects));
+    assert(fari_setting_key_from_name("speech.sound_effects") == FARI_SETKEY_SPEECH_SOUND_EFFECTS);
+    assert(strcmp(fari_setting_key_name(FARI_SETKEY_SPEECH_SOUND_EFFECTS), "speech.sound_effects") == 0);
+
+    for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+        fari_settings_header_layout H =
+            fari_layout_settings_header(sk, 1.0f, 460.0f, 420.0f, FARI_SETTINGS_TAB_SPEECH, false, false);
+        fari_settings_speech_layout Sno = fari_layout_settings_speech(sk, 1.0f, H.body, &cat_no);
+        assert(!Sno.has_sfx_key && Sno.sfx_row.w == 0.0f);
+
+        fari_settings_speech_layout Syes = fari_layout_settings_speech(sk, 1.0f, H.body, &cat_yes);
+        assert(Syes.has_sfx_key && Syes.sfx_row.w > 100.0f && Syes.sfx_row.h > 30.0f);
+        assert(Syes.sfx_reset.w > 0.0f);
+
+        fari_hit_ctx hc = {
+            .mode = FARI_MODE_SETTINGS,
+            .skin = sk,
+            .scale = 1.0f,
+            .width = 460.0f,
+            .height = 420.0f,
+            .settings_tab = FARI_SETTINGS_TAB_SPEECH,
+            .catalog = &cat_yes,
+        };
+        fari_hit_result h_reset =
+            fari_hit_test(&hc, Syes.sfx_reset.x + Syes.sfx_reset.w * 0.5f, Syes.sfx_reset.y + Syes.sfx_reset.h * 0.5f);
+        assert(h_reset.kind == FARI_HIT_SETTINGS_RESET && h_reset.item_index == (int32_t)FARI_SETKEY_SPEECH_SOUND_EFFECTS);
+        fari_hit_result h_row = fari_hit_test(&hc, Syes.sfx_row.x + 20.0f, Syes.sfx_row.y + Syes.sfx_row.h * 0.5f);
+        assert(h_row.kind == FARI_HIT_SETTINGS_SOUND_EFFECTS);
+    }
+
+    /* 2. Offscreen IPC test with CLI stub: renders row and spawns fari settings set speech.sound_effects true. */
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char dir[] = "/tmp/fari-sfx-ipc-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+
+    char cache_home[128];
+    char cache_fari[144];
+    char cat_sfx[180];
+    char cat_plain[180];
+    char shim_path[180];
+    char log_path[180];
+    char sock_path[180];
+    char png_plain[180];
+    char png_off[180];
+    char png_on[180];
+
+    snprintf(cache_home, sizeof cache_home, "%s/cache", dir);
+    snprintf(cache_fari, sizeof cache_fari, "%s/cache/fari", dir);
+    assert(mkdir(cache_home, 0755) == 0);
+    assert(mkdir(cache_fari, 0755) == 0);
+    snprintf(cat_sfx, sizeof cat_sfx, "%s/ui-catalog.json", cache_fari);
+    snprintf(cat_plain, sizeof cat_plain, "%s/plain.json", dir);
+    snprintf(shim_path, sizeof shim_path, "%s/fari-shim.sh", dir);
+    snprintf(log_path, sizeof log_path, "%s/argv.log", dir);
+    snprintf(sock_path, sizeof sock_path, "%s/sfx.sock", dir);
+    snprintf(png_plain, sizeof png_plain, "%s/plain.png", dir);
+    snprintf(png_off, sizeof png_off, "%s/sfx-off.png", dir);
+    snprintf(png_on, sizeof png_on, "%s/sfx-on.png", dir);
+
+    const char *snap_off =
+        "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
+        "\"settings\":{\"speech.sound_effects\":{\"value\":false,\"origin\":\"default\",\"config_value\":false}},"
+        "\"keys\":[{\"host\":\"api.elevenlabs.io\",\"provider\":\"elevenlabs\",\"tier\":\"free\","
+        "\"capabilities\":[\"tts\",\"sfx\"],\"allowance\":{\"remaining\":10000,\"character_limit\":10000}}],"
+        "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]}\n";
+    FILE *f1 = fopen(cat_sfx, "w");
+    assert(f1 != NULL);
+    fputs(snap_off, f1);
+    fclose(f1);
+
+    FILE *f2 = fopen(cat_plain, "w");
+    assert(f2 != NULL);
+    fputs(snap_no_sfx, f2);
+    fclose(f2);
+
+    FILE *sh = fopen(shim_path, "w");
+    assert(sh != NULL);
+    fprintf(sh,
+            "#!/bin/sh\n"
+            "printf '%%s\\n' \"$*\" >> '%s'\n"
+            "if [ \"$1\" = \"open\" ] && [ \"$2\" = \"--snapshot\" ]; then\n"
+            "  cat '%s'\n"
+            "fi\n",
+            log_path, cat_sfx);
+    fclose(sh);
+    assert(chmod(shim_path, 0755) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        unsetenv("WAYLAND_DISPLAY");
+        setenv("XDG_CACHE_HOME", cache_home, 1);
+        setenv("XDG_RUNTIME_DIR", dir, 1);
+        setenv("FARI_BIN", shim_path, 1);
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--offscreen", "800x640", "--mode", "open", "--control-socket", sock_path, (char *)NULL);
+        _exit(127);
+    }
+
+    char resp[4096] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+
+    assert(send_ipc(sock_path, "{\"verb\":\"settings\",\"arg\":\"speech\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"settings_tab\": \"speech\"") != NULL);
+
+    char req[512];
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", png_off);
+    assert(send_ipc(sock_path, req, resp, sizeof resp));
+
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_set\",\"arg\":\"speech.sound_effects\",\"value\":\"true\"}\n", resp,
+                    sizeof resp));
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", png_on);
+    assert(send_ipc(sock_path, req, resp, sizeof resp));
+
+    bool saw_write = false;
+    for (int i = 0; i < 100; ++i) {
+        FILE *lf = fopen(log_path, "r");
+        if (lf != NULL) {
+            char buf[2048] = "";
+            size_t got = fread(buf, 1U, sizeof buf - 1U, lf);
+            fclose(lf);
+            buf[got] = '\0';
+            if (strstr(buf, "settings set speech.sound_effects true\n") != NULL) {
+                saw_write = true;
+                break;
+            }
+        }
+        sleep_ms(20);
+    }
+    assert(saw_write);
+
+    /* Load catalog without an sfx key and dump again; image must differ because the Sound effects row disappears. */
+    snprintf(req, sizeof req, "{\"verb\":\"settings\",\"arg\":\"speech\",\"catalog_json\":\"%s\"}\n", cat_plain);
+    assert(send_ipc(sock_path, req, resp, sizeof resp));
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", png_plain);
+    assert(send_ipc(sock_path, req, resp, sizeof resp));
+
+    assert(send_ipc(sock_path, "{\"verb\":\"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    ush_image img_off = {0};
+    ush_image img_on = {0};
+    ush_image img_plain = {0};
+    assert(ush_image_decode_file(png_off, NULL, &img_off) == USH_OK);
+    assert(ush_image_decode_file(png_on, NULL, &img_on) == USH_OK);
+    assert(ush_image_decode_file(png_plain, NULL, &img_plain) == USH_OK);
+    assert(img_off.width == 800U && img_off.height == 640U);
+    size_t px_bytes = (size_t)img_off.width * (size_t)img_off.height * 4U;
+    assert(memcmp(img_off.rgba, img_on.rgba, px_bytes) != 0);
+    assert(memcmp(img_off.rgba, img_plain.rgba, px_bytes) != 0);
+    ush_image_deinit(&img_off);
+    ush_image_deinit(&img_on);
+    ush_image_deinit(&img_plain);
+
+    unlink(png_plain);
+    unlink(png_off);
+    unlink(png_on);
+    unlink(log_path);
+    unlink(shim_path);
+    unlink(cat_plain);
+    unlink(cat_sfx);
+    unlink(sock_path);
+    rmdir(cache_fari);
+    rmdir(cache_home);
+    rmdir(dir);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
@@ -4572,6 +4781,7 @@ int main(void) {
     test_settings_snapshot_prep_entries_providers_and_cost_step();
     test_settings_view_layouts_and_hit_testing();
     test_settings_privacy_keys_parsing_and_layout();
+    test_offscreen_speech_sound_effects_row_and_ipc();
     test_offscreen_settings_ipc_writes_resets_and_provider_pins();
     puts("test_gui: OK");
     return 0;

@@ -1760,6 +1760,13 @@ static void settings_do_set(player_app *app, const char *key, const char *value)
         app->catalog.settings.speech_local_fallback.value = parse_bool_str(value);
         app->catalog.settings.speech_local_fallback.origin = FARI_ORIGIN_SETTINGS;
         app->catalog.settings.speech_local_fallback.present = true;
+    } else if (strcmp(key, "speech.sound_effects") == 0) {
+        if (fari_setting_origin_readonly(app->catalog.settings.speech_sound_effects.origin)) {
+            return;
+        }
+        app->catalog.settings.speech_sound_effects.value = parse_bool_str(value);
+        app->catalog.settings.speech_sound_effects.origin = FARI_ORIGIN_SETTINGS;
+        app->catalog.settings.speech_sound_effects.present = true;
     } else if (strcmp(key, "routing.zdr") == 0) {
         if (fari_setting_origin_readonly(app->catalog.settings.routing_zdr.origin)) {
             return;
@@ -1838,6 +1845,9 @@ static void settings_do_unset(player_app *app, const char *key) {
     } else if (strcmp(key, "speech.local_fallback") == 0) {
         app->catalog.settings.speech_local_fallback.value = app->catalog.settings.speech_local_fallback.config_value;
         app->catalog.settings.speech_local_fallback.origin = FARI_ORIGIN_DEFAULT;
+    } else if (strcmp(key, "speech.sound_effects") == 0) {
+        app->catalog.settings.speech_sound_effects.value = app->catalog.settings.speech_sound_effects.config_value;
+        app->catalog.settings.speech_sound_effects.origin = FARI_ORIGIN_DEFAULT;
     } else if (strcmp(key, "routing.zdr") == 0) {
         app->catalog.settings.routing_zdr.value = app->catalog.settings.routing_zdr.config_value;
         app->catalog.settings.routing_zdr.origin = FARI_ORIGIN_DEFAULT;
@@ -5227,6 +5237,12 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 settings_do_set(app, "speech.local_fallback", next ? "true" : "false");
             }
             break;
+        case FARI_HIT_SETTINGS_SOUND_EFFECTS:
+            if (!fari_setting_origin_readonly(app->catalog.settings.speech_sound_effects.origin)) {
+                bool next = !app->catalog.settings.speech_sound_effects.value;
+                settings_do_set(app, "speech.sound_effects", next ? "true" : "false");
+            }
+            break;
         case FARI_HIT_SETTINGS_ZDR:
             if (!fari_setting_origin_readonly(app->catalog.settings.routing_zdr.origin)) {
                 bool next = !app->catalog.settings.routing_zdr.value;
@@ -7845,10 +7861,11 @@ static void draw_settings_select_row(const player_app *app, draw_ctx *d, fari_re
     *out_text_x = tx;
 }
 
-static void draw_settings_switch_row(const player_app *app, draw_ctx *d, fari_rect r, const char *label,
-                                     const char *hint, bool hint_below, bool on, bool disabled, bool hovered,
-                                     bool in_panel, fari_setting_origin origin, bool can_reset, fari_rect reset_rect,
-                                     fari_setting_key_id key_id, uint16_t clip) {
+static void draw_settings_switch_row_tagged(const player_app *app, draw_ctx *d, fari_rect r, const char *label,
+                                            const char *hint, bool hint_below, bool on, bool disabled, bool hovered,
+                                            bool in_panel, fari_setting_origin origin, bool can_reset,
+                                            fari_rect reset_rect, fari_setting_key_id key_id, const char *tag_text,
+                                            settings_tag_tone tag_tone, uint16_t clip) {
     const fari_palette *p = &app->pal;
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     float s = app->ui_scale;
@@ -7868,6 +7885,7 @@ static void draw_settings_switch_row(const player_app *app, draw_ctx *d, fari_re
     float pad_x = sheet ? 12.0f * s : 4.0f * s;
     float right = r.x + r.w - pad_x;
     float label_x = r.x + pad_x;
+    float tag_cy = cy;
 
     if ((fari_switch_style)m.toggle == FARI_SWITCH_IOS) {
         float sw_x = right - 46.0f * s;
@@ -7877,9 +7895,13 @@ static void draw_settings_switch_row(const player_app *app, draw_ctx *d, fari_re
     } else {
         float sw_w = ((fari_switch_style)m.toggle == FARI_SWITCH_BOX) ? 10.0f * s : 24.0f * s;
         float sw_cy = hint_below ? (r.y + 13.0f * s) : cy;
+        tag_cy = sw_cy;
         draw_switch(app, d, label_x, sw_cy, on, disabled, clip);
         label_x += sw_w + 10.0f * s;
         right = draw_settings_origin(app, d, right, sw_cy, origin, can_reset, reset_rect, key_id, clip);
+    }
+    if (tag_text != NULL && tag_text[0] != '\0') {
+        right = draw_settings_tag_right(app, d, right, tag_cy, tag_text, tag_tone, clip);
     }
 
     uint32_t fg = disabled ? p->text3 : p->text;
@@ -7904,6 +7926,14 @@ static void draw_settings_switch_row(const player_app *app, draw_ctx *d, fari_re
         push_text_font(app, d, (fari_rect){label_x, r.y, fmaxf(20.0f, right - label_x), r.h}, label,
                        app->skin->type.chip_name, fg, clip, 0, true);
     }
+}
+
+static void draw_settings_switch_row(const player_app *app, draw_ctx *d, fari_rect r, const char *label,
+                                     const char *hint, bool hint_below, bool on, bool disabled, bool hovered,
+                                     bool in_panel, fari_setting_origin origin, bool can_reset, fari_rect reset_rect,
+                                     fari_setting_key_id key_id, uint16_t clip) {
+    draw_settings_switch_row_tagged(app, d, r, label, hint, hint_below, on, disabled, hovered, in_panel, origin,
+                                    can_reset, reset_rect, key_id, NULL, TAG_TONE_DEFAULT, clip);
 }
 
 static void draw_settings_segmented(const player_app *app, draw_ctx *d, const fari_rect segs[3],
@@ -8449,8 +8479,39 @@ static void draw_settings_speech(const player_app *app, draw_ctx *d, fari_rect b
         fari_setting_bool_can_reset(&app->catalog.settings.speech_local_fallback), S.kokoro_reset,
         FARI_SETKEY_SPEECH_LOCAL_FALLBACK, 0U);
 
+    /* Sound effects switch row (shown only when a snapshot key carries the sfx capability). */
+    if (S.has_sfx_key) {
+        const fari_key_record *sfx_key = fari_catalog_find_key_with_capability(&app->catalog, "sfx");
+        const char *sfx_tag = NULL;
+        settings_tag_tone sfx_tone = TAG_TONE_DEFAULT;
+        if (sfx_key != NULL && sfx_key->tier[0] != '\0') {
+            if (strcasecmp(sfx_key->tier, "free") == 0) {
+                sfx_tag = "free key";
+                sfx_tone = TAG_TONE_FREE;
+            } else if (strcasecmp(sfx_key->tier, "paid") == 0) {
+                sfx_tag = "paid key";
+                sfx_tone = TAG_TONE_PAID;
+            } else if (strcasecmp(sfx_key->tier, "zdr_enterprise") == 0) {
+                sfx_tag = "enterprise";
+                sfx_tone = TAG_TONE_PAID;
+            } else {
+                sfx_tag = sfx_key->tier;
+            }
+        }
+        bool sfx_ro = fari_setting_origin_readonly(app->catalog.settings.speech_sound_effects.origin);
+        draw_settings_switch_row_tagged(
+            app, d, S.sfx_row, m.lowercase ? "sound effects" : "Sound effects",
+            "ElevenLabs, only where the story calls for one", true,
+            app->catalog.settings.speech_sound_effects.value, sfx_ro,
+            app->hover_hit.kind == FARI_HIT_SETTINGS_SOUND_EFFECTS, false,
+            app->catalog.settings.speech_sound_effects.origin,
+            fari_setting_bool_can_reset(&app->catalog.settings.speech_sound_effects), S.sfx_reset,
+            FARI_SETKEY_SPEECH_SOUND_EFFECTS, sfx_tag, sfx_tone, 0U);
+    }
+
     if (app->settings_err_msg[0] != '\0' && strncmp(app->settings_err_key, "speech.", 7U) == 0) {
-        fari_rect eb = {body.x, S.kokoro_row.y + S.kokoro_row.h + 8.0f * s, body.w, 18.0f * s};
+        fari_rect base_row = S.has_sfx_key ? S.sfx_row : S.kokoro_row;
+        fari_rect eb = {body.x, base_row.y + base_row.h + 8.0f * s, body.w, 18.0f * s};
         push_text_font(app, d, eb, app->settings_err_msg, app->skin->type.group_note, p->error, 0U, 0, true);
     }
 

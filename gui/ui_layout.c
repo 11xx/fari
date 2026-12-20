@@ -128,6 +128,8 @@ const char *fari_setting_key_name(fari_setting_key_id key) {
         return "speech.fallback_route";
     case FARI_SETKEY_SPEECH_LOCAL_FALLBACK:
         return "speech.local_fallback";
+    case FARI_SETKEY_SPEECH_SOUND_EFFECTS:
+        return "speech.sound_effects";
     case FARI_SETKEY_ROUTING_ZDR:
         return "routing.zdr";
     case FARI_SETKEY_ROUTING_TRAINING:
@@ -1236,6 +1238,18 @@ fari_settings_speech_layout fari_layout_settings_speech(const fari_skin *skin, f
         L.kokoro_reset = (fari_rect){rx, L.kokoro_row.y + (L.kokoro_row.h - rsz) * 0.5f, rsz, rsz};
     }
 
+    const fari_key_record *sfx_key = fari_catalog_find_key_with_capability(cat, "sfx");
+    L.has_sfx_key = (sfx_key != NULL);
+    if (L.has_sfx_key) {
+        y = L.kokoro_row.y + L.kokoro_row.h + 14.0f * s;
+        L.sfx_row = (fari_rect){body.x, y, body.w, sheet ? 52.0f * s : 48.0f * s};
+        if (cat != NULL && fari_setting_bool_can_reset(&cat->settings.speech_sound_effects)) {
+            float rsz = 20.0f * s;
+            float rx = settings_switch_reset_x(skin, m, L.sfx_row, rsz, s);
+            L.sfx_reset = (fari_rect){rx, L.sfx_row.y + (L.sfx_row.h - rsz) * 0.5f, rsz, rsz};
+        }
+    }
+
     if (cat != NULL) {
         for (size_t i = 0U; i < cat->count && L.cloud_count < (size_t)FARI_MAX_CATALOG_ITEMS; ++i) {
             const fari_route_item *it = &cat->items[i];
@@ -1754,6 +1768,14 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
             }
             if (fari_rect_contains(S.kokoro_row, px, py)) {
                 return hit(FARI_HIT_SETTINGS_LOCAL_FALLBACK, -1);
+            }
+            if (S.has_sfx_key) {
+                if (fari_rect_contains(S.sfx_reset, px, py)) {
+                    return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_SPEECH_SOUND_EFFECTS);
+                }
+                if (fari_rect_contains(S.sfx_row, px, py)) {
+                    return hit(FARI_HIT_SETTINGS_SOUND_EFFECTS, -1);
+                }
             }
             return hit(FARI_HIT_DRAG, -1);
         }
@@ -2834,6 +2856,9 @@ void fari_settings_init_defaults(fari_settings_snapshot *out) {
     out->speech_local_fallback.value = true;
     out->speech_local_fallback.config_value = true;
     out->speech_local_fallback.origin = FARI_ORIGIN_DEFAULT;
+    out->speech_sound_effects.value = false;
+    out->speech_sound_effects.config_value = false;
+    out->speech_sound_effects.origin = FARI_ORIGIN_DEFAULT;
     out->routing_zdr.value = true;
     out->routing_zdr.config_value = true;
     out->routing_zdr.origin = FARI_ORIGIN_DEFAULT;
@@ -3256,6 +3281,7 @@ static void parse_settings_snapshot(const char *root, const char *root_end, fari
     parse_setting_str_entry(sval, send, "prep.fallback_entry", &out->prep_fallback_entry);
     parse_setting_str_entry(sval, send, "speech.fallback_route", &out->speech_fallback_route);
     parse_setting_bool_entry(sval, send, "speech.local_fallback", &out->speech_local_fallback);
+    parse_setting_bool_entry(sval, send, "speech.sound_effects", &out->speech_sound_effects);
     parse_setting_bool_entry(sval, send, "routing.zdr", &out->routing_zdr);
     parse_setting_bool_entry(sval, send, "routing.training", &out->routing_training);
     parse_setting_double_entry(sval, send, "routing.max_cost_usd", &out->routing_max_cost_usd);

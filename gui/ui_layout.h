@@ -57,10 +57,11 @@ typedef enum fari_setting_key_id {
     FARI_SETKEY_PREP_FALLBACK = 2,
     FARI_SETKEY_SPEECH_FALLBACK_ROUTE = 3,
     FARI_SETKEY_SPEECH_LOCAL_FALLBACK = 4,
-    FARI_SETKEY_ROUTING_ZDR = 5,
-    FARI_SETKEY_ROUTING_TRAINING = 6,
-    FARI_SETKEY_ROUTING_MAX_COST = 7,
-    FARI_SETKEY_COUNT = 8,
+    FARI_SETKEY_SPEECH_SOUND_EFFECTS = 5,
+    FARI_SETKEY_ROUTING_ZDR = 6,
+    FARI_SETKEY_ROUTING_TRAINING = 7,
+    FARI_SETKEY_ROUTING_MAX_COST = 8,
+    FARI_SETKEY_COUNT = 9,
 } fari_setting_key_id;
 
 typedef enum fari_job_state {
@@ -180,6 +181,7 @@ typedef enum fari_hit_kind {
     FARI_HIT_SETTINGS_FALLBACK_ITEM,
     FARI_HIT_SETTINGS_FALLBACK_PANEL,
     FARI_HIT_SETTINGS_LOCAL_FALLBACK,
+    FARI_HIT_SETTINGS_SOUND_EFFECTS,
     FARI_HIT_SETTINGS_ZDR,
     FARI_HIT_SETTINGS_TRAINING,
     FARI_HIT_SETTINGS_COST_DEC,
@@ -422,6 +424,9 @@ typedef struct fari_settings_speech_layout {
     float picker_content_h;
     fari_rect kokoro_row;
     fari_rect kokoro_reset;
+    bool has_sfx_key;
+    fari_rect sfx_row;
+    fari_rect sfx_reset;
 } fari_settings_speech_layout;
 
 typedef struct fari_settings_privacy_layout {
@@ -551,6 +556,7 @@ typedef struct fari_settings_snapshot {
     fari_setting_str prep_fallback_entry;
     fari_setting_str speech_fallback_route;
     fari_setting_bool speech_local_fallback;
+    fari_setting_bool speech_sound_effects;
     fari_setting_bool routing_zdr;
     fari_setting_bool routing_training; /* true = "allow", false = "forbid" */
     fari_setting_double routing_max_cost_usd;
