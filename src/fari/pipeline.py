@@ -15,7 +15,7 @@ import ssl
 import threading
 import time
 from collections import deque
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
@@ -1198,6 +1198,12 @@ class _WindowSlot:
     error: BaseException | None = None
     retry_at: float | None = None
     rate_limit_attempts: int = 0
+    frame_lock: threading.Lock = field(default_factory=threading.Lock)
+    pending_frames: deque[bytes] = field(default_factory=deque)
+    stream_started: bool = False
+    start_sample: int = 0
+    emitted_src_bytes: int = 0
+    resampler: playback_mod.PcmResampler | None = None
 
     @property
     def first_seq_index(self) -> int:
@@ -1216,6 +1222,8 @@ def _fetch_cloud_chunk(
     adapter: Adapter,
     request: SynthesisRequest,
     cancel: CancelToken,
+    *,
+    on_frame: Callable[[bytes], None] | None = None,
 ) -> tuple[list[bytes], float | None]:
     """Fetch one cloud chunk's PCM frames for the bounded render window."""
     if cancel.is_cancelled:
@@ -1227,6 +1235,8 @@ def _fetch_cloud_chunk(
                 raise InterruptedError("cancelled during synthesis")
             if frame:
                 frames.append(frame)
+                if on_frame is not None:
+                    on_frame(frame)
     return frames, getattr(adapter, "last_cost_usd", None)
 
 
@@ -1979,70 +1989,68 @@ def _speak(
                 )
                 return len(dialects.render_segment_text(probe, route_dialect))
 
+            def _write_out_frame(out_frame: bytes, route_state: _RouteState) -> bool:
+                nonlocal frames_written, clip_hit, first_audio_emitted, playing_emitted
+                if not out_frame:
+                    return False
+                if max_audio_bytes is not None:
+                    remaining_bytes = max_audio_bytes - frames_written
+                    if remaining_bytes <= 0:
+                        clip_hit = True
+                        run_cancel.cancel()
+                        return True
+                    if len(out_frame) >= remaining_bytes:
+                        out_frame = out_frame[
+                            : remaining_bytes - (remaining_bytes % SAMPLE_WIDTH)
+                        ]
+                        clip_hit = True
+                if out_frame:
+                    if timings.first_audio is None:
+                        timings.first_audio = timings.mark()
+                        if status is not None and not first_audio_emitted:
+                            first_audio_emitted = True
+                            status.emit(
+                                "first_audio",
+                                route=route_state.route,
+                                first_audio_seconds=round(timings.first_audio, 3),
+                            )
+                    frames_written += len(out_frame)
+                    route_state.audio_bytes_rendered += len(out_frame)
+                    if player is not None:
+                        player.write(out_frame)
+                        if status is not None and not playing_emitted and not player.stopped:
+                            playing_emitted = True
+                            status.emit(
+                                "playing",
+                                route=route_state.route,
+                                sample_rate=sample_rate,
+                            )
+                    if sink is not None:
+                        sink.write(out_frame)
+                if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
+                    run_cancel.cancel()
+                    return True
+                return False
+
             def _emit_frames(
                 stream_frames: Iterable[bytes],
                 *,
                 src_rate: int,
                 route_state: _RouteState,
             ) -> None:
-                nonlocal frames_written, clip_hit, first_audio_emitted, playing_emitted
                 resampler = (
                     playback_mod.PcmResampler(src_rate, sample_rate)
                     if src_rate != sample_rate
                     else None
                 )
-
-                def _write_out(out_frame: bytes) -> bool:
-                    nonlocal frames_written, clip_hit, first_audio_emitted, playing_emitted
-                    if not out_frame:
-                        return False
-                    if max_audio_bytes is not None:
-                        remaining_bytes = max_audio_bytes - frames_written
-                        if remaining_bytes <= 0:
-                            clip_hit = True
-                            run_cancel.cancel()
-                            return True
-                        if len(out_frame) >= remaining_bytes:
-                            out_frame = out_frame[
-                                : remaining_bytes - (remaining_bytes % SAMPLE_WIDTH)
-                            ]
-                            clip_hit = True
-                    if out_frame:
-                        if timings.first_audio is None:
-                            timings.first_audio = timings.mark()
-                            if status is not None and not first_audio_emitted:
-                                first_audio_emitted = True
-                                status.emit(
-                                    "first_audio",
-                                    route=route_state.route,
-                                    first_audio_seconds=round(timings.first_audio, 3),
-                                )
-                        frames_written += len(out_frame)
-                        route_state.audio_bytes_rendered += len(out_frame)
-                        if player is not None:
-                            player.write(out_frame)
-                            if status is not None and not playing_emitted and not player.stopped:
-                                playing_emitted = True
-                                status.emit(
-                                    "playing",
-                                    route=route_state.route,
-                                    sample_rate=sample_rate,
-                                )
-                        if sink is not None:
-                            sink.write(out_frame)
-                    if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
-                        run_cancel.cancel()
-                        return True
-                    return False
-
                 for raw_frame in stream_frames:
                     out = resampler.process(raw_frame) if resampler is not None else raw_frame
-                    if _write_out(out):
+                    if _write_out_frame(out, route_state):
                         return
                     if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
                         return
                 if resampler is not None:
-                    _write_out(resampler.flush())
+                    _write_out_frame(resampler.flush(), route_state)
 
             def _estimated_segment_ranges(
                 batch_segments: Sequence[script.Segment],
@@ -2426,9 +2434,14 @@ def _speak(
                 buffered_s = sum(
                     s.actual_audio_s for s in ready_slots.values() if s.error is None
                 )
-                in_flight_est_s = sum(s.estimated_audio_s for s in in_flight_slots.values()) + sum(
-                    s.estimated_audio_s for s in retry_slots.values()
-                )
+                in_flight_est_s = sum(
+                    max(
+                        0.0,
+                        s.estimated_audio_s
+                        - (s.emitted_src_bytes / (s.state.adapter.sample_rate * SAMPLE_WIDTH)),
+                    )
+                    for s in in_flight_slots.values()
+                ) + sum(s.estimated_audio_s for s in retry_slots.values())
                 ahead = (synthesized + buffered_s + in_flight_est_s) - playhead
                 if ahead + next_est_s <= horizon_seconds:
                     return True
@@ -2453,12 +2466,61 @@ def _speak(
                 known_total = max(len(parts_list), len(pending_segments) + len(in_flight_slots) + 1)
                 cap = min(effective_limit, known_total) if parts_list else effective_limit
                 slot.dispatched_limit = max(1, cap)
-                fut = render_pool.submit(_fetch_cloud_chunk, slot.state.adapter, slot.request, window_cancel)
+                with slot.frame_lock:
+                    slot.pending_frames.clear()
+
+                def _on_frame(frame: bytes, s: _WindowSlot = slot) -> None:
+                    with s.frame_lock:
+                        s.pending_frames.append(frame)
+                    done_event.set()
+
+                fut = render_pool.submit(
+                    _fetch_cloud_chunk,
+                    slot.state.adapter,
+                    slot.request,
+                    window_cancel,
+                    on_frame=_on_frame,
+                )
                 slot.future = fut
                 in_flight_slots[slot.first_seq_index] = slot
                 if len(in_flight_slots) > peak_in_flight:
                     peak_in_flight = len(in_flight_slots)
                 fut.add_done_callback(lambda _f: done_event.set())
+
+            def _drain_slot_frames(slot: _WindowSlot) -> bool:
+                """Emit queued PCM frames from the head-of-line slot incrementally."""
+                with slot.frame_lock:
+                    if not slot.pending_frames:
+                        return False
+                    batch_frames = list(slot.pending_frames)
+                    slot.pending_frames.clear()
+                if not slot.stream_started:
+                    est_samples = (
+                        int(round(slot.estimated_audio_s * sample_rate))
+                        if len(slot.segments) > 1
+                        else 0
+                    )
+                    slot.start_sample = _record_batch_start(
+                        slot.items,
+                        slot.segments,
+                        estimated_total_samples=est_samples,
+                    )
+                    src_rate = slot.state.adapter.sample_rate
+                    if src_rate != sample_rate:
+                        slot.resampler = playback_mod.PcmResampler(src_rate, sample_rate)
+                    slot.stream_started = True
+                for raw_frame in batch_frames:
+                    slot.emitted_src_bytes += len(raw_frame)
+                    out = (
+                        slot.resampler.process(raw_frame)
+                        if slot.resampler is not None
+                        else raw_frame
+                    )
+                    if _write_out_frame(out, slot.state):
+                        return True
+                    if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
+                        return True
+                return False
 
             def _fill_window() -> None:
                 nonlocal cost_blocked
@@ -2534,7 +2596,8 @@ def _speak(
                     except RateLimitError as err:
                         _drain_adapter_notices(slot.state.adapter)
                         if (
-                            slot.dispatched_limit > 1
+                            not slot.stream_started
+                            and slot.dispatched_limit > 1
                             and not run_cancel.is_cancelled
                             and not window_cancel.is_cancelled
                         ):
@@ -2593,7 +2656,7 @@ def _speak(
                             slot = ready_slots.pop(next_emit_index)
                             if slot.error is not None:
                                 avail_reason = _availability_failure_reason(slot.error)
-                                if avail_reason is not None:
+                                if not slot.stream_started and avail_reason is not None:
                                     _discard_window(requeue=True)
                                     _requeue_items(slot.items)
                                     if _switch_to_fallback(
@@ -2608,17 +2671,28 @@ def _speak(
                                 raise slot.error
 
                             assert slot.frames is not None
-                            slot_samples = sum(len(f) for f in slot.frames) // SAMPLE_WIDTH
-                            start_sample = _record_batch_start(
-                                slot.items,
-                                slot.segments,
-                                estimated_total_samples=slot_samples,
-                            )
-                            _emit_frames(
-                                slot.frames,
-                                src_rate=slot.state.adapter.sample_rate,
-                                route_state=slot.state,
-                            )
+                            if slot.stream_started:
+                                _drain_slot_frames(slot)
+                                if (
+                                    slot.resampler is not None
+                                    and not clip_hit
+                                    and not run_cancel.is_cancelled
+                                    and not (player is not None and player.stopped)
+                                ):
+                                    _write_out_frame(slot.resampler.flush(), slot.state)
+                                start_sample = slot.start_sample
+                            else:
+                                slot_samples = sum(len(f) for f in slot.frames) // SAMPLE_WIDTH
+                                start_sample = _record_batch_start(
+                                    slot.items,
+                                    slot.segments,
+                                    estimated_total_samples=slot_samples,
+                                )
+                                _emit_frames(
+                                    slot.frames,
+                                    src_rate=slot.state.adapter.sample_rate,
+                                    route_state=slot.state,
+                                )
                             _finalize_batch(
                                 slot.segments,
                                 slot.state,
@@ -2637,6 +2711,35 @@ def _speak(
                         if switched_route:
                             continue
                         if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
+                            break
+
+                        head_slot = in_flight_slots.get(next_emit_index)
+                        if head_slot is not None and _drain_slot_frames(head_slot):
+                            if head_slot.stream_started:
+                                if not head_slot.cost_settled:
+                                    actual_s = (
+                                        (frames_written // SAMPLE_WIDTH) - head_slot.start_sample
+                                    ) / sample_rate
+                                    settled = (
+                                        head_slot.state.spec.actual_usd(
+                                            chars=head_slot.total_chars,
+                                            audio_seconds=actual_s,
+                                        )
+                                        if head_slot.state.adapter.cost_basis() == "metered"
+                                        else 0.0
+                                    )
+                                    head_slot.state.cost_guard.settle_synth_chunk(
+                                        head_slot.reserved_usd, settled
+                                    )
+                                    head_slot.cost_settled = True
+                                _finalize_batch(
+                                    head_slot.segments,
+                                    head_slot.state,
+                                    head_slot.start_sample,
+                                    chunk_cost=None,
+                                    cost_already_settled=True,
+                                )
+                            run_cancel.cancel()
                             break
 
                         if cost_blocked is not None and next_emit_index == cost_blocked[0][0].seq_index:
@@ -2681,6 +2784,12 @@ def _speak(
                             for s in in_flight_slots.values()
                         ):
                             continue
+                        head_slot = in_flight_slots.get(next_emit_index)
+                        if head_slot is not None:
+                            with head_slot.frame_lock:
+                                has_head_frames = bool(head_slot.pending_frames)
+                            if has_head_frames:
+                                continue
                         if run_cancel.is_cancelled or (player is not None and player.stopped):
                             run_cancel.cancel()
                             break

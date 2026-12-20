@@ -1,8 +1,9 @@
-"""Direct Gemini Developer API TTS adapter (v1beta generateContent)."""
+"""Direct Gemini Developer API TTS adapter (v1beta streamGenerateContent)."""
 
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import threading
 from collections.abc import Callable, Iterator
@@ -14,7 +15,13 @@ from ..catalog import RouteSpec
 from ..credentials import ResolvedCredential
 from ..protocol import SAMPLE_WIDTH
 from .contract import CancelToken, SynthesisRequest
-from .http_transport import HttpRequestError, PersistentHttpsClient, QuotaExhaustedError, RateLimitError
+from .http_transport import (
+    HttpRequestError,
+    PersistentHttpsClient,
+    QuotaExhaustedError,
+    RateLimitError,
+    classify_error,
+)
 
 
 class GeminiTTSAdapter:
@@ -221,13 +228,17 @@ class GeminiTTSAdapter:
         headers = {
             "x-goog-api-key": self.credential.secret,
             "Content-Type": "application/json",
-            "Accept": "application/json",
+            "Accept": "text/event-stream",
         }
-        path = f"/models/{self.spec.model}:generateContent"
+        path = f"/models/{self.spec.model}:streamGenerateContent?alt=sse"
         self.last_usage = {}
         self.last_cost_usd = None
 
         def _stream() -> Iterator[bytes]:
+            in_tokens = 0
+            out_tokens = 0
+            total_bytes = 0
+            carry = b""
             self._client.on_retry = self.on_retry
             try:
                 with self._client.request_stream(
@@ -237,41 +248,94 @@ class GeminiTTSAdapter:
                     body=body,
                     cancel=cancel,
                     max_retries=1,
-                ) as (_, resp):
-                    raw = resp.read()
+                ) as (head, resp):
+                    resp_headers = head.headers if head is not None else {}
+                    content_type = (
+                        resp_headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                    )
+                    if content_type == "text/event-stream":
+                        events: Iterator[dict[str, Any]] = _iter_sse_json(resp, cancel)
+                    else:
+                        raw = resp.read()
+                        parsed = json.loads(raw.decode("utf-8"))
+                        if isinstance(parsed, list):
+                            events = iter(item for item in parsed if isinstance(item, dict))
+                        elif isinstance(parsed, dict):
+                            events = iter((parsed,))
+                        else:
+                            events = iter(())
+
+                    for event in events:
+                        if cancel is not None and cancel.is_cancelled:
+                            break
+                        if isinstance(event.get("error"), dict):
+                            err_obj = event["error"]
+                            status = int(err_obj.get("code") or 500)
+                            err = classify_error(
+                                status,
+                                json.dumps(event).encode("utf-8"),
+                                resp_headers,
+                            )
+                            if hasattr(err, "route") and not getattr(err, "route", None):
+                                setattr(err, "route", self.route)
+                            raise err
+
+                        usage_meta = event.get("usageMetadata")
+                        if isinstance(usage_meta, dict):
+                            if usage_meta.get("promptTokenCount") is not None:
+                                in_tokens = int(usage_meta["promptTokenCount"] or 0)
+                            if usage_meta.get("candidatesTokenCount") is not None:
+                                out_tokens = int(usage_meta["candidatesTokenCount"] or 0)
+
+                        candidates = event.get("candidates")
+                        if not isinstance(candidates, list):
+                            continue
+                        for candidate in candidates:
+                            if cancel is not None and cancel.is_cancelled:
+                                break
+                            content = (
+                                candidate.get("content", {})
+                                if isinstance(candidate, dict)
+                                else {}
+                            )
+                            parts = content.get("parts") if isinstance(content, dict) else None
+                            if not isinstance(parts, list):
+                                continue
+                            for part in parts:
+                                if cancel is not None and cancel.is_cancelled:
+                                    break
+                                if not isinstance(part, dict):
+                                    continue
+                                inline = part.get("inlineData") or part.get("inline_data")
+                                if not isinstance(inline, dict):
+                                    continue
+                                encoded = inline.get("data")
+                                if not isinstance(encoded, str) or not encoded:
+                                    continue
+                                mime_type = str(
+                                    inline.get("mimeType") or inline.get("mime_type") or ""
+                                )
+                                pcm = inline_pcm(base64.b64decode(encoded), mime_type)
+                                if not pcm:
+                                    continue
+                                data = carry + pcm
+                                rem = len(data) % SAMPLE_WIDTH
+                                if rem:
+                                    carry = data[-rem:]
+                                    data = data[:-rem]
+                                else:
+                                    carry = b""
+                                if data:
+                                    for offset in range(0, len(data), 4096):
+                                        if cancel is not None and cancel.is_cancelled:
+                                            break
+                                        frame = data[offset : offset + 4096]
+                                        total_bytes += len(frame)
+                                        yield frame
             except (HttpRequestError, RateLimitError, QuotaExhaustedError) as err:
                 if not err.route:
                     err.route = self.route
                 raise
-
-            parsed = json.loads(raw.decode("utf-8"))
-            usage_meta = parsed.get("usageMetadata", {}) if isinstance(parsed, dict) else {}
-            in_tokens = int(usage_meta.get("promptTokenCount") or 0)
-            out_tokens = int(usage_meta.get("candidatesTokenCount") or 0)
-
-            total_bytes = 0
-            candidates = parsed.get("candidates", []) if isinstance(parsed, dict) else []
-            for candidate in candidates:
-                content = candidate.get("content", {}) if isinstance(candidate, dict) else {}
-                for part in content.get("parts", []):
-                    if not isinstance(part, dict):
-                        continue
-                    inline = part.get("inlineData") or part.get("inline_data")
-                    if not isinstance(inline, dict):
-                        continue
-                    encoded = inline.get("data")
-                    if not isinstance(encoded, str) or not encoded:
-                        continue
-                    pcm = inline_pcm(base64.b64decode(encoded), str(inline.get("mimeType") or ""))
-                    rem = len(pcm) % SAMPLE_WIDTH
-                    if rem:
-                        pcm = pcm[:-rem]
-                    if pcm:
-                        total_bytes += len(pcm)
-                        for offset in range(0, len(pcm), 4096):
-                            if cancel is not None and cancel.is_cancelled:
-                                break
-                            yield pcm[offset : offset + 4096]
 
             audio_seconds = total_bytes / (self.sample_rate * SAMPLE_WIDTH)
             self.last_usage = {
@@ -290,7 +354,54 @@ class GeminiTTSAdapter:
                     output_tokens=out_tokens,
                 )
 
-        yield _stream()
+        gen = _stream()
+        try:
+            yield gen
+        finally:
+            gen.close()
+
+
+def _iter_sse_json(
+    resp: Any,
+    cancel: CancelToken | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Yield decoded JSON payloads incrementally from a ``text/event-stream`` response."""
+    data_lines: list[str] = []
+    while True:
+        if cancel is not None and cancel.is_cancelled:
+            break
+        try:
+            raw_line = resp.readline()
+        except (OSError, http.client.HTTPException, ValueError, AttributeError):
+            if cancel is not None and cancel.is_cancelled:
+                raise InterruptedError("HTTP stream cancelled") from None
+            raise
+        if not raw_line:
+            if data_lines and (cancel is None or not cancel.is_cancelled):
+                payload_text = "\n".join(data_lines).strip()
+                data_lines.clear()
+                if payload_text and payload_text != "[DONE]":
+                    parsed = json.loads(payload_text)
+                    if isinstance(parsed, dict):
+                        yield parsed
+            break
+        line = raw_line.decode("utf-8").rstrip("\r\n")
+        if not line:
+            if data_lines:
+                payload_text = "\n".join(data_lines).strip()
+                data_lines.clear()
+                if payload_text and payload_text != "[DONE]":
+                    parsed = json.loads(payload_text)
+                    if isinstance(parsed, dict):
+                        yield parsed
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("data:"):
+            value = line[5:]
+            if value.startswith(" "):
+                value = value[1:]
+            data_lines.append(value)
 
 
 def _compose_style(base: str, styles: Any) -> str:
@@ -303,10 +414,11 @@ def _compose_style(base: str, styles: Any) -> str:
 def inline_pcm(data: bytes, mime_type: str = "") -> bytes:
     """Return raw 16-bit PCM from a Gemini ``inlineData`` payload.
 
-    Unary Gemini 3.8 responses carry a complete WAV file (``audio/wav``);
-    raw ``audio/L16`` payloads pass through unchanged. A WAV payload must be
-    16-bit mono, and only its ``data`` chunk is returned so no header bytes
-    reach playback.
+    Streaming Gemini 3.8 responses return headerless ``audio/l16`` PCM by
+    default, while unary or WAV-formatted parts carry a RIFF WAV container
+    (``audio/wav``). Raw ``audio/l16`` payloads pass through unchanged; any
+    WAV payload must be 16-bit mono, and only its ``data`` chunk is returned
+    so no header bytes reach playback.
     """
     if not (mime_type.lower().startswith(("audio/wav", "audio/x-wav", "audio/wave")) or data[:4] == b"RIFF"):
         return data
@@ -319,6 +431,8 @@ def inline_pcm(data: bytes, mime_type: str = "") -> bytes:
         body_start = offset + 8
         if chunk_id == b"fmt ":
             fmt = data[body_start : body_start + size]
+            if len(fmt) < 16:
+                raise ValueError("Gemini returned a malformed WAV payload")
             channels = int.from_bytes(fmt[2:4], "little")
             bits = int.from_bytes(fmt[14:16], "little")
             if channels != 1 or bits != SAMPLE_WIDTH * 8:
