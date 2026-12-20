@@ -141,7 +141,7 @@ def test_snapshot_cast_contract_matches_decision_9(tmp_path):
 
     # Summary matches exact format.
     assert cast["summary"]["gemini"] == "Narrator Kore, 2 pinned, others chosen per reading"
-    assert cast["summary"]["kokoro"] == "Narrator af_heart, 1 pinned, others chosen per reading"
+    assert cast["summary"]["kokoro"] == "Narrator Heart, 1 pinned, others chosen per reading"
     assert cast["summary"]["elevenlabs"] == "Narrator Sarah, others chosen per reading"
 
     # Expression hints: honest about S7a mood reading, no jargon, no em dashes or middle dots.

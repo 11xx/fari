@@ -740,35 +740,22 @@ def _build_expression_hints(
     active_label = casting.family_label(active_family)
     fb_labels = [casting.family_label(f) for f in fallback_families if f != active_family]
     clean_hint = "One voice reads everything straight through, with only light text cleanup."
-
-    if not fb_labels:
-        speakers_hint = f"Each speaker gets a distinct voice on {active_label}, read plainly."
-        if active_is_local and active_family == "kokoro":
-            directed_hint = (
-                "Each speaker gets a voice with brief pauses where marked, "
-                "while Kokoro reads the mood plainly."
-            )
-        else:
-            directed_hint = (
-                f"Each speaker gets a voice, while {active_label} currently reads the mood plainly."
-            )
+    all_names = [active_label, *fb_labels]
+    if len(all_names) == 1:
+        all_phrase = all_names[0]
+    elif len(all_names) == 2:
+        all_phrase = f"{all_names[0]} and {all_names[1]}"
     else:
-        if len(fb_labels) == 1:
-            fb_phrase = fb_labels[0]
-            verb = "keeps"
-            all_phrase = f"{active_label} and {fb_labels[0]}"
-        else:
-            fb_phrase = ", ".join(fb_labels[:-1]) + f", and {fb_labels[-1]}"
-            verb = "keep"
-            all_names = [active_label, *fb_labels]
-            all_phrase = ", ".join(all_names[:-1]) + f", and {all_names[-1]}"
-        speakers_hint = (
-            f"Each speaker gets a distinct voice on {active_label}, "
-            f"and {fb_phrase} {verb} separate voices on fallback."
-        )
+        all_phrase = ", ".join(all_names[:-1]) + f", and {all_names[-1]}"
+    speakers_hint = "Each speaker gets their own voice, read plainly."
+    if active_family == "kokoro" and active_is_local and not fb_labels:
         directed_hint = (
-            f"Each speaker gets a voice, while {all_phrase} currently read the mood plainly."
+            "Each speaker gets their own voice, with pauses where the scene needs them. "
+            "Kokoro reads the mood plainly."
         )
+    else:
+        verb = "reads" if len(all_names) == 1 else "read"
+        directed_hint = f"Each speaker gets their own voice. {all_phrase} {verb} the mood plainly."
     return {
         "clean": clean_hint,
         "speakers": speakers_hint,
@@ -901,11 +888,12 @@ def _build_snapshot_cast(
             narrator_voice = catalog.resolve_route_voice(narr_spec, speech_cfg)
         except ValueError:
             narrator_voice = narr_spec.default_voice or (narr_spec.voices[0] if narr_spec.voices else "")
+        narrator_label = casting.describe_voice(fam, narrator_voice).label if narrator_voice else ""
         pinned_count = sum(1 for vmap in pins.values() if fam in vmap)
         if pinned_count > 0:
-            summary_out[fam] = f"Narrator {narrator_voice}, {pinned_count} pinned, others chosen per reading"
+            summary_out[fam] = f"Narrator {narrator_label}, {pinned_count} pinned, others chosen per reading"
         else:
-            summary_out[fam] = f"Narrator {narrator_voice}, others chosen per reading"
+            summary_out[fam] = f"Narrator {narrator_label}, others chosen per reading"
 
     last_reading: dict[str, Any] | None = None
     latest_dir = _resolve_latest_run_dir(environ)
