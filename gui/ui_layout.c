@@ -952,12 +952,15 @@ fari_settings_header_layout fari_layout_settings_header(const fari_skin *skin, f
     if (settings_uses_sheet_header(skin)) {
         float d = m.header_h;
         if (in_drill) {
-            L.btn_back = (fari_rect){m.pad_x, m.pad_top, d, d};
-            L.btn_close = (fari_rect){width - m.pad_x - d, m.pad_top, d, d};
+            float drill_h = fmaxf(d, 40.0f * s + fmaxf(0.0f, (skin->type.title.size - 16.0f) * s));
+            float btn_y = m.pad_top + (drill_h - d) * 0.5f;
+            L.header.h = drill_h;
+            L.btn_back = (fari_rect){m.pad_x, btn_y, d, d};
+            L.btn_close = (fari_rect){width - m.pad_x - d, btn_y, d, d};
             float tx = m.pad_x + d + gap;
             float tw = fmaxf(20.0f, inner_w - 2.0f * (d + gap));
-            L.title = (fari_rect){tx, m.pad_top - 1.0f * s, tw, d * 0.58f};
-            L.subtitle = (fari_rect){tx, m.pad_top + d * 0.54f, tw, d * 0.46f};
+            L.title = (fari_rect){tx, m.pad_top - 1.0f * s, tw, drill_h * 0.58f};
+            L.subtitle = (fari_rect){tx, m.pad_top + drill_h * 0.54f, tw, drill_h * 0.46f};
         } else {
             /* Sheet top level: close circle on the left, centred capsule tab switch. */
             L.btn_close = (fari_rect){m.pad_x, m.pad_top, d, d};
@@ -1022,7 +1025,7 @@ fari_settings_header_layout fari_layout_settings_header(const fari_skin *skin, f
         }
     }
 
-    float body_top = m.pad_top + m.header_h + m.header_gap;
+    float body_top = m.pad_top + L.header.h + m.header_gap;
     L.body = (fari_rect){m.pad_x, body_top, inner_w, fmaxf(40.0f, height - m.pad_bottom - body_top)};
     return L;
 }

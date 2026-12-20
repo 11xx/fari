@@ -3965,6 +3965,20 @@ static void test_settings_view_layouts_and_hit_testing(void) {
         assert(fari_hit_test(&ctx, V.cost_inc.x + 6.0f, V.cost_inc.y + 6.0f).kind == FARI_HIT_SETTINGS_COST_INC);
         assert(fari_hit_test(&ctx, V.cost_reset.x + 4.0f, V.cost_reset.y + 4.0f).kind == FARI_HIT_SETTINGS_RESET);
     }
+
+    /* Glass drill-in header title and subtitle match Liquid's vertical spacing. */
+    const fari_skin *glass = fari_skin_get(FARI_SKIN_GLASS);
+    const fari_skin *liquid = fari_skin_get(FARI_SKIN_LIQUID);
+    fari_settings_header_layout hg =
+        fari_layout_settings_header(glass, 1.0f, 460.0f, 420.0f, FARI_SETTINGS_TAB_PREP, false, true);
+    fari_settings_header_layout hl =
+        fari_layout_settings_header(liquid, 1.0f, 460.0f, 420.0f, FARI_SETTINGS_TAB_PREP, false, true);
+    assert(hg.body.y >= hg.subtitle.y + hg.subtitle.h);
+    float glass_gap = (hg.subtitle.y + hg.subtitle.h * 0.5f) - (hg.title.y + hg.title.h * 0.5f) -
+                      0.5f * (glass->type.title.size + glass->type.row_sub.size);
+    float liquid_gap = (hl.subtitle.y + hl.subtitle.h * 0.5f) - (hl.title.y + hl.title.h * 0.5f) -
+                       0.5f * (liquid->type.title.size + liquid->type.row_sub.size);
+    assert(glass_gap >= 5.0f && fabsf(glass_gap - liquid_gap) <= 0.5f);
 }
 
 static void test_offscreen_settings_ipc_writes_resets_and_provider_pins(void) {
