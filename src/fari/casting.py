@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path
+import re
 from typing import Any
 
-from . import catalog
+from . import catalog, engine, script, synth
 
 # Canonical family ids (one per distinct voice roster) and display labels.
 FAMILY_LABELS: dict[str, str] = {
@@ -258,3 +262,312 @@ def cast_pin_for(
         return ""
     val = voices.get(family)
     return str(val).strip() if val is not None else ""
+
+
+_FEMALE_HINT_WORDS = frozenset(
+    {
+        "female",
+        "woman",
+        "girl",
+        "feminine",
+        "she",
+        "her",
+        "lady",
+        "mother",
+        "sister",
+        "daughter",
+        "soprano",
+        "alto",
+    }
+)
+_MALE_HINT_WORDS = frozenset(
+    {
+        "male",
+        "man",
+        "boy",
+        "masculine",
+        "he",
+        "him",
+        "gentleman",
+        "father",
+        "brother",
+        "son",
+        "baritone",
+        "bass",
+        "tenor",
+    }
+)
+_NEUTRAL_HINT_WORDS = frozenset({"neutral", "androgynous", "nonbinary"})
+
+_HINT_SYNONYMS: dict[str, frozenset[str]] = {
+    "light": frozenset({"light", "bright", "breezy", "soft", "gentle", "youthful", "clear"}),
+    "warm": frozenset({"warm", "smooth", "friendly", "gentle", "soft", "easy-going"}),
+    "deep": frozenset({"deep", "gravelly", "firm", "mature", "authoritative", "hoarse"}),
+    "rough": frozenset({"gravelly", "hoarse", "deep", "firm"}),
+    "raspy": frozenset({"gravelly", "hoarse", "breathy"}),
+    "calm": frozenset({"calm", "even", "smooth", "gentle", "easy-going", "measured", "steady"}),
+    "energetic": frozenset({"upbeat", "lively", "excitable", "dynamic", "bright"}),
+    "lively": frozenset({"lively", "upbeat", "excitable", "dynamic", "bright"}),
+    "young": frozenset({"youthful", "bright", "upbeat", "breezy"}),
+    "youthful": frozenset({"youthful", "bright", "upbeat", "breezy"}),
+    "old": frozenset({"mature", "knowledgeable", "authoritative", "deep"}),
+    "older": frozenset({"mature", "knowledgeable", "authoritative", "deep"}),
+    "elderly": frozenset({"mature", "knowledgeable", "authoritative", "deep"}),
+    "gentle": frozenset({"gentle", "soft", "warm", "calm"}),
+    "soft": frozenset({"soft", "gentle", "breathy", "calm"}),
+    "firm": frozenset({"firm", "confident", "authoritative", "clear"}),
+}
+
+_HINT_WORD_RE = re.compile(r"[a-z]+(?:-[a-z]+)?")
+
+
+def voice_hint_score(info: VoiceInfo, voice_hint: str) -> int:
+    """Score how well ``info`` matches a short free-text ``voice_hint`` phrase."""
+    if not voice_hint or not voice_hint.strip():
+        return 0
+    tokens = set(_HINT_WORD_RE.findall(voice_hint.lower()))
+    if not tokens:
+        return 0
+    score = 0
+    wants_female = bool(tokens & _FEMALE_HINT_WORDS)
+    wants_male = bool(tokens & _MALE_HINT_WORDS)
+    wants_neutral = bool(tokens & _NEUTRAL_HINT_WORDS)
+    if wants_female and not wants_male:
+        if info.gender == "female":
+            score += 10
+        elif info.gender == "male":
+            score -= 5
+    elif wants_male and not wants_female:
+        if info.gender == "male":
+            score += 10
+        elif info.gender == "female":
+            score -= 5
+    elif wants_neutral and info.gender == "neutral":
+        score += 6
+
+    desc_words = set(_HINT_WORD_RE.findall(info.description.lower()))
+    expanded: set[str] = set(tokens)
+    for tok in tokens:
+        expanded.update(_HINT_SYNONYMS.get(tok, ()))
+    # Exclude gender words already scored above so style matches break ties cleanly.
+    style_overlap = (expanded - _FEMALE_HINT_WORDS - _MALE_HINT_WORDS - _NEUTRAL_HINT_WORDS) & desc_words
+    score += 3 * len(style_overlap)
+    return score
+
+
+def kokoro_model_roots(
+    *,
+    model_root: Path | None = None,
+    daemon_python: str = "",
+) -> list[Path]:
+    """Return candidate Kokoro asset directories in lookup order."""
+    if model_root is not None:
+        return [Path(model_root)]
+    roots: list[Path] = []
+    explicit_py = (os.environ.get("FARI_SYNTH_PYTHON") or daemon_python or "").strip()
+    if explicit_py:
+        roots.append(engine.model_root(Path(explicit_py).expanduser().parent.parent))
+    roots.append(engine.model_root(synth.environment()))
+    roots.append(engine.model_root())
+    deduped: list[Path] = []
+    seen: set[Path] = set()
+    for root in roots:
+        if root not in seen:
+            seen.add(root)
+            deduped.append(root)
+    return deduped
+
+
+def installed_kokoro_voices(
+    catalog_voices: Sequence[str],
+    *,
+    model_root: Path | None = None,
+    daemon_python: str = "",
+) -> list[str]:
+    """Return Kokoro catalog voices whose ``voices/<id>.bin`` asset exists on disk."""
+    for root in kokoro_model_roots(model_root=model_root, daemon_python=daemon_python):
+        voices_dir = root / "voices"
+        if voices_dir.is_dir():
+            return [v for v in catalog_voices if (voices_dir / f"{v}.bin").is_file()]
+    return []
+
+
+def available_roster(
+    spec: catalog.RouteSpec,
+    *,
+    kokoro_model_root: Path | None = None,
+    daemon_python: str = "",
+) -> list[str]:
+    """Return voices usable for automatic casting on ``spec``."""
+    if spec.route == "local:kokoro":
+        return installed_kokoro_voices(
+            spec.voices,
+            model_root=kokoro_model_root,
+            daemon_python=daemon_python,
+        )
+    if spec.voices:
+        return list(spec.voices)
+    if spec.default_voice:
+        return [spec.default_voice]
+    return []
+
+
+class RunCaster:
+    """Deterministic, collision-free speaker-to-voice assignment for one run and family."""
+
+    def __init__(
+        self,
+        *,
+        family: str,
+        narrator_voice: str,
+        narrator_lang: str = "a",
+        roster: Sequence[str] = (),
+        pins: Mapping[str, Any] | None = None,
+        spec: catalog.RouteSpec | None = None,
+    ) -> None:
+        self.family = family
+        self._spec = spec
+        self._pins = pins or {}
+        self.narrator_voice = self._canonical(narrator_voice) or narrator_voice
+        self.narrator_lang = (
+            kokoro_lang_for_voice(self.narrator_voice, narrator_lang)
+            if family == "kokoro"
+            else narrator_lang
+        )
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for v in roster:
+            cv = self._canonical(v) or v
+            if cv and cv not in seen:
+                seen.add(cv)
+                deduped.append(cv)
+        if not deduped and self.narrator_voice:
+            deduped = [self.narrator_voice]
+        self.roster: tuple[str, ...] = tuple(deduped)
+        self._info: dict[str, VoiceInfo] = {
+            v: describe_voice(family, v) for v in self.roster
+        }
+        self._assigned: dict[str, str] = {}
+        self._used: set[str] = {self.narrator_voice} if self.narrator_voice else set()
+
+    def _canonical(self, voice: str) -> str:
+        cleaned = voice.strip()
+        if not cleaned:
+            return ""
+        if self._spec is not None and self._spec.voices:
+            matched = catalog._canonical_voice_name(self._spec, cleaned)
+            if matched is not None:
+                return matched
+        return cleaned
+
+    def _match_in_roster(self, voice: str) -> str | None:
+        cleaned = self._canonical(voice)
+        if not cleaned:
+            return None
+        if cleaned in self.roster:
+            return cleaned
+        lowered = cleaned.lower()
+        for cand in self.roster:
+            if cand.lower() == lowered:
+                return cand
+        return None
+
+    def _probe(self, speaker_key: str, pool: Sequence[str]) -> str | None:
+        if not pool:
+            return None
+        seed = int.from_bytes(hashlib.sha256(speaker_key.encode("utf-8")).digest()[:8], "big")
+        start = seed % len(pool)
+        n = len(pool)
+        for step in range(n):
+            cand = pool[(start + step) % n]
+            if cand not in self._used:
+                return cand
+        return None
+
+    def _pick_from_tier(self, speaker_key: str, tier: Sequence[str], voice_hint: str) -> str | None:
+        unused = [v for v in tier if v not in self._used]
+        if not unused:
+            return None
+        if voice_hint.strip():
+            scores = {v: voice_hint_score(self._info[v], voice_hint) for v in tier}
+            best = max(scores[v] for v in unused)
+            subpool = [v for v in tier if scores[v] == best]
+            picked = self._probe(speaker_key, subpool)
+            if picked is not None:
+                return picked
+        return self._probe(speaker_key, tier)
+
+    def assign(
+        self,
+        speaker: str,
+        *,
+        voice_hint: str = "",
+        is_narrator: bool = False,
+        brief: script.DocumentBrief | None = None,
+    ) -> str:
+        """Assign or return the run-stable voice for ``speaker`` and record it in ``brief``."""
+        cleaned_name = " ".join(speaker.split()) or "narrator"
+        key = cleaned_name.lower()
+        narrator_flag = is_narrator or key == "narrator"
+        if key in self._assigned:
+            voice = self._assigned[key]
+            if brief is not None:
+                brief.set_voice(
+                    cleaned_name,
+                    self.family,
+                    voice,
+                    voice_hint=voice_hint,
+                    is_narrator=narrator_flag,
+                )
+            return voice
+
+        if narrator_flag:
+            chosen = self.narrator_voice
+        else:
+            raw_pin = cast_pin_for(self._pins, cleaned_name, self.family)
+            pinned = self._match_in_roster(raw_pin) if raw_pin else None
+            if pinned is not None:
+                chosen = pinned
+            else:
+                chosen = self._auto_pick(key, voice_hint)
+
+        self._assigned[key] = chosen
+        if chosen:
+            self._used.add(chosen)
+        if brief is not None:
+            brief.set_voice(
+                cleaned_name,
+                self.family,
+                chosen,
+                voice_hint=voice_hint,
+                is_narrator=narrator_flag,
+            )
+        return chosen
+
+    def _auto_pick(self, speaker_key: str, voice_hint: str) -> str:
+        tiers: list[list[str]] = []
+        if self.family == "kokoro":
+            same_lang = [v for v in self.roster if self._info[v].lang == self.narrator_lang]
+            if same_lang:
+                tiers.append(same_lang)
+            if self.narrator_lang in {"a", "b"}:
+                other_en = "b" if self.narrator_lang == "a" else "a"
+                alt_en = [v for v in self.roster if self._info[v].lang == other_en]
+                if alt_en:
+                    tiers.append(alt_en)
+            tiers.append(list(self.roster))
+        else:
+            tiers.append(list(self.roster))
+
+        for tier in tiers:
+            picked = self._pick_from_tier(speaker_key, tier, voice_hint)
+            if picked is not None:
+                return picked
+
+        # Roster exhausted: deterministically pick a non-narrator voice when possible.
+        fallback_pool = [v for v in self.roster if v != self.narrator_voice] or list(self.roster)
+        if not fallback_pool:
+            return self.narrator_voice
+        seed = int.from_bytes(hashlib.sha256(speaker_key.encode("utf-8")).digest()[:8], "big")
+        return fallback_pool[seed % len(fallback_pool)]
+
