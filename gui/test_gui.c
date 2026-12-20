@@ -443,6 +443,25 @@ static void test_hit_testing_and_cursor_routing(void) {
     assert(fari_player_wheel_steps(FARI_MODE_NOWPLAYING, false, true, -15.0, -1) == -1);
     assert(fari_player_wheel_steps(FARI_MODE_NOWPLAYING, false, false, 15.0, 1) == -1);
 
+    /* Hi-res wheel accumulator: discrete+value pair yields exactly 1 step; sub-detent deltas accumulate to 15.0. */
+    double wacc = 0.0;
+    assert(fari_player_wheel_accum_steps(&wacc, FARI_MODE_NOWPLAYING, false, true, 1.875, 0) == 0);
+    for (int wi = 0; wi < 6; ++wi) {
+        assert(fari_player_wheel_accum_steps(&wacc, FARI_MODE_NOWPLAYING, false, true, 1.875, 0) == 0);
+    }
+    assert(fari_player_wheel_accum_steps(&wacc, FARI_MODE_NOWPLAYING, false, true, 1.875, 0) == 1);
+    assert(fabs(wacc) < 1e-9);
+    assert(fari_player_wheel_accum_steps(&wacc, FARI_MODE_NOWPLAYING, false, true, 30.0, 0) == 2);
+    /* Direction reversal discards stale opposite-sign remainder immediately. */
+    assert(fari_player_wheel_accum_steps(&wacc, FARI_MODE_NOWPLAYING, false, true, 7.5, 0) == 0);
+    assert(fari_player_wheel_accum_steps(&wacc, FARI_MODE_NOWPLAYING, false, true, -15.0, 0) == -1);
+    assert(fabs(wacc) < 1e-9);
+    /* Discrete event carrying both axis_value and axis_discrete never double-counts and clears remainder. */
+    assert(fari_player_wheel_accum_steps(&wacc, FARI_MODE_NOWPLAYING, false, true, 7.5, 0) == 0);
+    assert(fari_player_wheel_accum_steps(&wacc, FARI_MODE_NOWPLAYING, false, true, 15.0, 1) == 1);
+    assert(fabs(wacc) < 1e-9);
+    assert(fari_player_wheel_accum_steps(&wacc, FARI_MODE_NOWPLAYING, true, true, 15.0, 1) == -1);
+
     /* Compose auto-grow: clamps to [2, 7] lines + chrome and respects manual resize floor. */
     uint32_t h_empty = fari_compose_auto_height(studio, 1.0f, 0.0f, 20.0f, 0U, 1080U);
     uint32_t h_2lines = fari_compose_auto_height(studio, 1.0f, 40.0f, 20.0f, 0U, 1080U);
@@ -2044,6 +2063,99 @@ static void test_highlight_envelope_alignment(void) {
     assert(out[0].end_s < out[1].end_s && out[1].end_s < out[2].end_s);
 }
 
+static void test_sentence_stepper_and_scroll_snapping(void) {
+    /* Multi-chunk layout with sentences longer than 2s and an empty middle chunk. */
+    const fari_sentence_timing c0[2] = {
+        {.off = 0U, .len = 20U, .start_s = 0.0, .end_s = 5.0},
+        {.off = 21U, .len = 22U, .start_s = 5.0, .end_s = 11.0},
+    };
+    const fari_sentence_timing c2[2] = {
+        {.off = 44U, .len = 18U, .start_s = 11.0, .end_s = 16.0},
+        {.off = 63U, .len = 25U, .start_s = 16.0, .end_s = 22.0},
+    };
+    const fari_sentence_chunk_view chunks[3] = {
+        {.sentences = c0, .count = 2U, .start_s = 0.0},
+        {.sentences = NULL, .count = 0U, .start_s = 11.0},
+        {.sentences = c2, .count = 2U, .start_s = 11.0},
+    };
+
+    /* No-sentence fallback returns found = false. */
+    fari_highlight_step_result r =
+        fari_step_sentence_target(NULL, 0U, false, 0U, 0U, 1.0, 1, false, FARI_WHEEL_BACK_SNAP_S, 22.0);
+    assert(!r.found);
+    r = fari_step_sentence_target(&chunks[1], 1U, false, 0U, 0U, 1.0, 1, false, FARI_WHEEL_BACK_SNAP_S, 22.0);
+    assert(!r.found);
+
+    /* One wheel step moves one whole 5s/6s sentence and crosses empty chunk boundaries cleanly. */
+    r = fari_step_sentence_target(chunks, 3U, false, 0U, 0U, 0.2, 1, false, FARI_WHEEL_BACK_SNAP_S, 22.0);
+    assert(r.found && r.chunk_idx == 0U && r.sentence_idx == 1U && fabs(r.target_s - 5.0) < 1e-6);
+    r = fari_step_sentence_target(chunks, 3U, true, r.chunk_idx, r.sentence_idx, r.target_s, 1, true,
+                                  FARI_WHEEL_BACK_SNAP_S, 22.0);
+    assert(r.found && r.chunk_idx == 2U && r.sentence_idx == 0U && fabs(r.target_s - 11.0) < 1e-6);
+    r = fari_step_sentence_target(chunks, 3U, true, r.chunk_idx, r.sentence_idx, r.target_s, -1, false,
+                                  FARI_WHEEL_BACK_SNAP_S, 22.0);
+    assert(r.found && r.chunk_idx == 0U && r.sentence_idx == 1U && fabs(r.target_s - 5.0) < 1e-6);
+
+    /* Backward from noticeably inside a sentence (> 0.35s) snaps to that sentence's start on first notch only. */
+    r = fari_step_sentence_target(chunks, 3U, false, 0U, 0U, 6.2, -1, false, FARI_WHEEL_BACK_SNAP_S, 22.0);
+    assert(r.found && r.chunk_idx == 0U && r.sentence_idx == 1U && fabs(r.target_s - 5.0) < 1e-6);
+    /* Second backward notch from anchored sentence start steps straight to previous sentence. */
+    r = fari_step_sentence_target(chunks, 3U, true, r.chunk_idx, r.sentence_idx, r.target_s, -1, true,
+                                  FARI_WHEEL_BACK_SNAP_S, 22.0);
+    assert(r.found && r.chunk_idx == 0U && r.sentence_idx == 0U && fabs(r.target_s - 0.0) < 1e-6);
+
+    /* Backward from near sentence start (<= 0.35s) steps straight to previous sentence. */
+    r = fari_step_sentence_target(chunks, 3U, false, 0U, 0U, 5.2, -1, false, FARI_WHEEL_BACK_SNAP_S, 22.0);
+    assert(r.found && r.chunk_idx == 0U && r.sentence_idx == 0U && fabs(r.target_s - 0.0) < 1e-6);
+    /* Rapid burst backward from mid-sentence is never trapped on the current sentence. */
+    r = fari_step_sentence_target(chunks, 3U, false, 0U, 0U, 13.5, -1, true, FARI_WHEEL_BACK_SNAP_S, 22.0);
+    assert(r.found && r.chunk_idx == 0U && r.sentence_idx == 1U && fabs(r.target_s - 5.0) < 1e-6);
+    /* Multi-step backward notch from mid-sentence snaps once then steps back two more sentences. */
+    r = fari_step_sentence_target(chunks, 3U, false, 0U, 0U, 18.0, -3, false, FARI_WHEEL_BACK_SNAP_S, 22.0);
+    assert(r.found && r.chunk_idx == 0U && r.sentence_idx == 1U && fabs(r.target_s - 5.0) < 1e-6);
+
+    /* Clamps to last seekable sentence when trailing chunks are not yet buffered. */
+    r = fari_step_sentence_target(chunks, 3U, false, 0U, 0U, 5.0, 5, false, FARI_WHEEL_BACK_SNAP_S, 14.0);
+    assert(r.found && r.chunk_idx == 2U && r.sentence_idx == 0U && fabs(r.target_s - 11.0) < 1e-6);
+    r = fari_step_sentence_target(chunks, 3U, false, 0U, 0U, 0.0, -3, false, FARI_WHEEL_BACK_SNAP_S, 22.0);
+    assert(r.found && r.chunk_idx == 0U && r.sentence_idx == 0U && fabs(r.target_s - 0.0) < 1e-6);
+
+    /* Device-pixel snapping locks inter-line pitch and highlight mark offsets across fractional scroll frames. */
+    const float scales[4] = {1.0f, 1.25f, 1.5f, 2.0f};
+    const float raw_lh = 15.0f * 1.12f * 1.55f;
+    for (size_t si = 0U; si < 4U; ++si) {
+        float sy = scales[si];
+        int want_pitch = -1;
+        int want_mark_off = -1;
+        int want_mark_h = -1;
+        for (int f = 0; f < 40; ++f) {
+            float scroll = (float)f * 0.73f;
+            fari_spoken_scroll_metrics sm = fari_spoken_scroll_metrics_for(84.3f, 16.0f, raw_lh * sy, scroll, sy);
+            int prev_y = -1;
+            for (size_t li = 0U; li < 6U; ++li) {
+                float y = fari_spoken_line_y(&sm, li, 16.0f, sy);
+                int py = (int)lroundf((y + 16.0f) * sy);
+                int my0 = (int)lroundf((y + sm.mark_off_y + 16.0f) * sy);
+                int my1 = (int)lroundf((y + sm.mark_off_y + sm.mark_h + 16.0f) * sy);
+                if (prev_y >= 0) {
+                    int pitch = py - prev_y;
+                    if (want_pitch < 0) {
+                        want_pitch = pitch;
+                    }
+                    assert(pitch == want_pitch);
+                }
+                if (want_mark_off < 0) {
+                    want_mark_off = my0 - py;
+                    want_mark_h = my1 - my0;
+                }
+                assert(my0 - py == want_mark_off);
+                assert(my1 - my0 == want_mark_h);
+                prev_y = py;
+            }
+        }
+    }
+}
+
 static uint64_t fnv1a_64_bytes(const uint8_t *buf, size_t n) {
     uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0U; i < n; ++i) {
@@ -2619,6 +2731,223 @@ static void test_live_fast_scroll_seek_burst_highlight(void) {
 
     assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
     int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    g_test_child_pid = 0;
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    unlink(sock_path);
+    rmdir(dir);
+    g_test_cleanup_sock[0] = '\0';
+    g_test_cleanup_dir[0] = '\0';
+}
+
+static void test_live_sentence_step_burst_and_fallback(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char dir[] = "/tmp/fari-ui-sentstep-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char sock_path[192];
+    snprintf(sock_path, sizeof sock_path, "%s/step.sock", dir);
+    snprintf(g_test_cleanup_dir, sizeof g_test_cleanup_dir, "%s", dir);
+    snprintf(g_test_cleanup_sock, sizeof g_test_cleanup_sock, "%s", sock_path);
+
+    int pipefd[2];
+    int statusfd[2];
+    assert(pipe(pipefd) == 0);
+    assert(pipe(statusfd) == 0);
+    char sfd_str[16];
+    snprintf(sfd_str, sizeof sfd_str, "%d", statusfd[0]);
+    pid_t parent_pid = getpid();
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent_pid) {
+            _exit(1);
+        }
+        dup2(pipefd[0], STDIN_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        close(statusfd[1]);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--mode", "playback", "--no-window", "--audio-device", "null", "--linger", "20",
+              "--control-socket", sock_path, "--route", "fixture:tone", "--status-fd", sfd_str, (char *)NULL);
+        _exit(127);
+    }
+    g_test_child_pid = (sig_atomic_t)pid;
+    close(pipefd[0]);
+    close(statusfd[0]);
+
+    const char *text = "Sentence one starts here. Sentence two comes next. Sentence three sits middle. "
+                       "Sentence four moves along. Sentence five ends cleanly.";
+    char st_line[1024];
+    snprintf(st_line, sizeof st_line,
+             "{\"event\":\"text\",\"index\":1,\"start_sample\":0,\"sample_rate\":24000,"
+             "\"text\":\"%s\",\"title\":\"Step Test\"}\n",
+             text);
+    assert(write(statusfd[1], st_line, strlen(st_line)) == (ssize_t)strlen(st_line));
+    close(statusfd[1]);
+
+    const uint32_t rate = 24000U;
+    uint8_t hdr[20] = {0};
+    memcpy(hdr, FARI_PCM_MAGIC, 8U);
+    write_u32_le(hdr + 8, rate);
+    write_u16_le(hdr + 12, 1U);
+    write_u16_le(hdr + 14, 2U);
+    write_u32_le(hdr + 16, 0U);
+    assert(write(pipefd[1], hdr, sizeof hdr) == (ssize_t)sizeof hdr);
+
+    const size_t total_samples = (size_t)rate * 20U;
+    int16_t *samples = calloc(total_samples, sizeof *samples);
+    assert(samples != NULL);
+    for (size_t s = 0U; s < 5U; ++s) {
+        size_t base = s * (size_t)rate * 4U;
+        size_t voiced = (size_t)rate * 36U / 10U;
+        for (size_t i = 0U; i < voiced; ++i) {
+            samples[base + i] = ((i / 20U) % 2U == 0U) ? 14000 : -14000;
+        }
+    }
+    uint8_t flen[4];
+    uint32_t pcm_bytes = (uint32_t)(total_samples * 2U);
+    write_u32_le(flen, pcm_bytes);
+    assert(write(pipefd[1], flen, 4U) == 4);
+    size_t sent = 0U;
+    while (sent < pcm_bytes) {
+        ssize_t w = write(pipefd[1], (const uint8_t *)samples + sent, pcm_bytes - sent);
+        assert(w > 0);
+        sent += (size_t)w;
+    }
+    free(samples);
+    write_u32_le(flen, 0U);
+    assert(write(pipefd[1], flen, 4U) == 4);
+    close(pipefd[1]);
+
+    char want_chars[64];
+    snprintf(want_chars, sizeof want_chars, "\"spoken_chars\": %zu", strlen(text));
+    char resp[4096] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"buffered_seconds\": 20.") != NULL && strstr(resp, want_chars) != NULL) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+
+    fari_sentence_timing sents[8];
+    assert(fari_split_sentences(text, strlen(text), sents, 8U) == 5U);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"pause\"}\n", resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\": \"seek\", \"arg\": \"0.2\"}\n", resp, sizeof resp));
+    double tp = 0.0, lit_s = -1.0, lit_e = -1.0;
+    assert(wait_seek_settled(sock_path, 0.0, 0.8, true, &tp, &lit_s, &lit_e));
+
+    /* Single +1 steps past sentence 0 (3.8s wide) to sentence 1; pin prevents ao-null latency snapback. */
+    assert(send_ipc(sock_path, "{\"verb\": \"seek_step\", \"arg\": \"+1\"}\n", resp, sizeof resp));
+    assert(wait_seek_settled(sock_path, 3.3, 4.1, true, &tp, &lit_s, &lit_e));
+    assert((size_t)llround(lit_s) == sents[1].off);
+    assert((size_t)llround(lit_e) == sents[1].off + sents[1].len);
+
+    /* Settled second +1 advances to sentence 2 instead of re-selecting sentence 1. */
+    assert(send_ipc(sock_path, "{\"verb\": \"seek_step\", \"arg\": \"+1\"}\n", resp, sizeof resp));
+    assert(wait_seek_settled(sock_path, 7.3, 8.1, true, &tp, &lit_s, &lit_e));
+    assert((size_t)llround(lit_s) == sents[2].off);
+    assert((size_t)llround(lit_e) == sents[2].off + sents[2].len);
+
+    /* Fast burst (+1, +1, -1) lands cleanly on sentence 3. */
+    assert(send_ipc(sock_path, "{\"verb\": \"seek_step\", \"arg\": \"+1\"}\n", resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\": \"seek_step\", \"arg\": \"+1\"}\n", resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\": \"seek_step\", \"arg\": \"-1\"}\n", resp, sizeof resp));
+    assert(wait_seek_settled(sock_path, 11.3, 12.1, true, &tp, &lit_s, &lit_e));
+    assert((size_t)llround(lit_s) == sents[3].off);
+    assert((size_t)llround(lit_e) == sents[3].off + sents[3].len);
+
+    /* Backward from mid-sentence (9.2s in sentence 2) snaps to sentence 2 start first, then sentence 1. */
+    assert(send_ipc(sock_path, "{\"verb\": \"seek\", \"arg\": \"9.2\"}\n", resp, sizeof resp));
+    assert(wait_seek_settled(sock_path, 8.7, 9.5, true, &tp, &lit_s, &lit_e));
+    assert((size_t)llround(lit_s) == sents[2].off);
+    assert(send_ipc(sock_path, "{\"verb\": \"seek_step\", \"arg\": \"-1\"}\n", resp, sizeof resp));
+    assert(wait_seek_settled(sock_path, 7.3, 8.1, true, &tp, &lit_s, &lit_e));
+    assert((size_t)llround(lit_s) == sents[2].off);
+    assert(send_ipc(sock_path, "{\"verb\": \"seek_step\", \"arg\": \"-1\"}\n", resp, sizeof resp));
+    assert(wait_seek_settled(sock_path, 3.3, 4.1, true, &tp, &lit_s, &lit_e));
+    assert((size_t)llround(lit_s) == sents[1].off);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    g_test_child_pid = 0;
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    unlink(sock_path);
+
+    /* Audio without text falls back to fixed 2.0s steps. */
+    assert(pipe(pipefd) == 0);
+    pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent_pid) {
+            _exit(1);
+        }
+        dup2(pipefd[0], STDIN_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--mode", "playback", "--no-window", "--audio-device", "null", "--linger", "20",
+              "--control-socket", sock_path, "--route", "fixture:tone", (char *)NULL);
+        _exit(127);
+    }
+    g_test_child_pid = (sig_atomic_t)pid;
+    close(pipefd[0]);
+    assert(write(pipefd[1], hdr, sizeof hdr) == (ssize_t)sizeof hdr);
+    int16_t *zero_samples = calloc(rate * 10U, sizeof *zero_samples);
+    assert(zero_samples != NULL);
+    pcm_bytes = (uint32_t)(rate * 10U * 2U);
+    write_u32_le(flen, pcm_bytes);
+    assert(write(pipefd[1], flen, 4U) == 4);
+    sent = 0U;
+    while (sent < pcm_bytes) {
+        ssize_t w = write(pipefd[1], (const uint8_t *)zero_samples + sent, pcm_bytes - sent);
+        assert(w > 0);
+        sent += (size_t)w;
+    }
+    free(zero_samples);
+    write_u32_le(flen, 0U);
+    assert(write(pipefd[1], flen, 4U) == 4);
+    close(pipefd[1]);
+    ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"buffered_seconds\": 10.") != NULL) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+    assert(send_ipc(sock_path, "{\"verb\": \"pause\"}\n", resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\": \"seek\", \"arg\": \"0.2\"}\n", resp, sizeof resp));
+    assert(wait_seek_settled(sock_path, 0.0, 0.6, true, &tp, &lit_s, &lit_e));
+    assert(send_ipc(sock_path, "{\"verb\": \"seek_step\", \"arg\": \"+1\"}\n", resp, sizeof resp));
+    assert(wait_seek_settled(sock_path, 1.7, 2.5, true, &tp, &lit_s, &lit_e));
+    assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
     assert(waitpid(pid, &wstatus, 0) == pid);
     g_test_child_pid = 0;
     assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
@@ -6324,12 +6653,14 @@ int main(void) {
     test_prep_picker_catalog_rows_and_hits();
     test_truncation_sweep_all_skins();
     test_highlight_envelope_alignment();
+    test_sentence_stepper_and_scroll_snapping();
     test_light_band_fixed_seam_and_independent_halves();
     test_cross_monitor_drag_transfer();
     test_mode_state_catalog_and_persistence();
     test_status_parser_and_job_layout_hits();
     test_live_libmpv_fari_ui_ipc_roundtrip();
     test_live_fast_scroll_seek_burst_highlight();
+    test_live_sentence_step_burst_and_fallback();
     test_live_compose_mode_lazy_mpv_and_ipc_morph();
     test_live_supervised_job_failure_and_back_restore();
     test_catalog_cache_load_without_python();

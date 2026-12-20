@@ -354,6 +354,7 @@ typedef struct spoken_chunk {
     double start;
     double aligned_end;
     bool aligned_final;
+    bool timings_stored; /* True when durable stored sentence timings replace live envelope alignment. */
     size_t aligned_bins;
     size_t sentence_count;
     fari_sentence_timing *sentences;
@@ -489,6 +490,16 @@ typedef struct player_app {
     bool seek_pending;
     double seek_target;
     double seek_sent_mono;
+    bool seek_step_active;
+    bool seek_step_settled_valid;
+    size_t seek_step_chunk;
+    size_t seek_step_sentence;
+    double seek_step_target;
+    double seek_step_settled_pos;
+    double wheel_accum;
+    int wheel_last_zone;
+    fari_ui_mode wheel_last_mode;
+    uint32_t wheel_last_ms;
     double time_pos;
     double time_pos_anchor;
     double time_pos_anchor_mono;
@@ -4144,6 +4155,16 @@ static void refresh_mpv_state(player_app *app) {
                 app->time_pos_anchor = pos;
                 app->time_pos_anchor_mono = now;
             }
+            if (app->seek_step_active) {
+                /* Keep a brief sentence pin when mpv settles slightly early due to ao buffering or rounding. */
+                if (app->time_pos < app->seek_step_target && app->seek_step_target - app->time_pos <= 0.35) {
+                    app->seek_step_settled_valid = true;
+                    app->seek_step_settled_pos = app->time_pos;
+                } else {
+                    app->seek_step_active = false;
+                    app->seek_step_settled_valid = false;
+                }
+            }
         } else if (got_eof && !away_from_eof) {
             app->eof_reached = eof != 0;
         }
@@ -4161,6 +4182,11 @@ static void refresh_mpv_state(player_app *app) {
                 app->time_pos_anchor_mono = now;
             }
             app->time_pos = pos;
+        }
+        if (app->seek_step_active && app->seek_step_settled_valid &&
+            (app->time_pos >= app->seek_step_target || app->time_pos < app->seek_step_settled_pos - 0.05)) {
+            app->seek_step_active = false;
+            app->seek_step_settled_valid = false;
         }
     }
     if (!app->seek_pending && (app->paused || app->eof_reached || app->mpv_seeking)) {
@@ -4228,6 +4254,8 @@ static void apply_seek_abs(player_app *app, double target_secs) {
     } else if (target_secs > buffered) {
         target_secs = buffered;
     }
+    app->seek_step_active = false;
+    app->seek_step_settled_valid = false;
     if (app->offscreen.enabled && app->mpv == NULL) {
         app->time_pos = target_secs;
         app->seek_pending = false;
@@ -4262,6 +4290,86 @@ static void apply_seek_rel(player_app *app, double delta_secs) {
     }
     double base = app->seek_pending ? app->seek_target : effective_playhead(app);
     apply_seek_abs(app, base + delta_secs);
+}
+
+static size_t spoken_chunk_at(const spoken_text *sp, double t);
+static void spoken_ensure_chunk_sentences(player_app *app, size_t cur);
+
+static bool seek_step_anchor_valid(const player_app *app) {
+    if (!app->seek_step_active || app->seek_step_chunk >= app->spoken.count) {
+        return false;
+    }
+    const spoken_chunk *ch = &app->spoken.chunks[app->seek_step_chunk];
+    if (ch->sentences == NULL || app->seek_step_sentence >= ch->sentence_count) {
+        return false;
+    }
+    return fabs(ch->sentences[app->seek_step_sentence].start_s - app->seek_step_target) <= 0.05;
+}
+
+static void apply_seek_sentence_step(player_app *app, int steps) {
+    if (!app->has_audio || steps == 0) {
+        return;
+    }
+    spoken_text *sp = &app->spoken;
+    if (sp->count == 0U) {
+        apply_seek_rel(app, (double)steps * 2.0);
+        return;
+    }
+    double buffered = pcm_stream_buffered_seconds(&app->stream);
+    double base = app->seek_pending ? app->seek_target : effective_playhead(app);
+    bool has_anchor = seek_step_anchor_valid(app);
+    size_t start_c = has_anchor ? app->seek_step_chunk : spoken_chunk_at(sp, base);
+    if (start_c == SIZE_MAX) {
+        apply_seek_rel(app, (double)steps * 2.0);
+        return;
+    }
+
+    spoken_ensure_chunk_sentences(app, start_c);
+    has_anchor = seek_step_anchor_valid(app);
+
+    /* Ensure neighboring chunks in the scroll direction are aligned so steps cross boundaries cleanly. */
+    size_t need = (steps > 0) ? (size_t)steps : (size_t)(-steps);
+    size_t seen = sp->chunks[start_c].sentence_count;
+    if (steps > 0) {
+        size_t ci = start_c + 1U;
+        while (ci < sp->count && seen <= need && (buffered <= 0.0 || sp->chunks[ci].start < buffered - 0.01)) {
+            spoken_ensure_chunk_sentences(app, ci);
+            seen += sp->chunks[ci].sentence_count;
+            ci += 1U;
+        }
+    } else {
+        size_t ci = start_c;
+        while (ci > 0U && seen <= need) {
+            ci -= 1U;
+            spoken_ensure_chunk_sentences(app, ci);
+            seen += sp->chunks[ci].sentence_count;
+        }
+    }
+
+    fari_sentence_chunk_view views[SPOKEN_MAX_CHUNKS];
+    for (size_t i = 0U; i < sp->count; ++i) {
+        views[i] = (fari_sentence_chunk_view){
+            .sentences = sp->chunks[i].sentences,
+            .count = sp->chunks[i].sentence_count,
+            .start_s = sp->chunks[i].start,
+        };
+    }
+    bool burst_active = app->seek_pending || has_anchor;
+    fari_highlight_step_result res = fari_step_sentence_target(
+        views, sp->count, has_anchor, app->seek_step_chunk, app->seek_step_sentence, base, steps, burst_active,
+        FARI_WHEEL_BACK_SNAP_S, buffered);
+    if (!res.found) {
+        apply_seek_rel(app, (double)steps * 2.0);
+        return;
+    }
+    apply_seek_abs(app, res.target_s);
+    if (app->seek_pending) {
+        app->seek_step_active = true;
+        app->seek_step_settled_valid = false;
+        app->seek_step_chunk = res.chunk_idx;
+        app->seek_step_sentence = res.sentence_idx;
+        app->seek_step_target = app->seek_target;
+    }
 }
 
 static void apply_portal_appearance(player_app *app, const ush_portal_appearance *pa) {
@@ -5578,6 +5686,11 @@ static void handle_ipc_client(player_app *app, int fd) {
         } else {
             apply_seek_abs(app, val);
         }
+    } else if (strcmp(verb, "seek_step") == 0 && has_arg) {
+        long steps = strtol(arg, NULL, 10);
+        if (steps != 0L) {
+            apply_seek_sentence_step(app, (int)steps);
+        }
     } else if (strcmp(verb, "replay") == 0) {
         apply_replay(app);
     } else if (strcmp(verb, "stop_playback") == 0) {
@@ -6535,12 +6648,22 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 fari_nowplaying_layout np = fari_layout_nowplaying(app->skin, app->ui_scale, w, h);
                 over_body = fari_rect_contains(np.body, px, py);
             }
-            int steps = fari_player_wheel_steps(app->mode, over_speed, over_body, ev->axis_value, ev->axis_discrete);
+            int wheel_zone = over_speed ? 1 : (over_body ? 2 : 0);
+            if (wheel_zone != app->wheel_last_zone || app->mode != app->wheel_last_mode ||
+                (ev->time_ms > 0U && app->wheel_last_ms > 0U && ev->time_ms > app->wheel_last_ms &&
+                 ev->time_ms - app->wheel_last_ms > 500U)) {
+                app->wheel_accum = 0.0;
+            }
+            app->wheel_last_zone = wheel_zone;
+            app->wheel_last_mode = app->mode;
+            app->wheel_last_ms = ev->time_ms;
+            int steps = fari_player_wheel_accum_steps(&app->wheel_accum, app->mode, over_speed, over_body,
+                                                      ev->axis_value, ev->axis_discrete);
             if (steps != 0) {
                 if (over_speed) {
                     apply_speed(app, fari_speed_step(app->speed, steps), true);
                 } else if (app->has_audio) {
-                    apply_seek_rel(app, (double)steps * 2.0);
+                    apply_seek_sentence_step(app, steps);
                 }
             }
         }
@@ -7891,8 +8014,8 @@ static float measure_text_logical_w(const player_app *app, const draw_ctx *d, co
 }
 
 /* align_h: 0 = left, 1 = center, 2 = right. Returns drawn logical width. */
-static float push_text_font(const player_app *app, draw_ctx *d, fari_rect box, const char *str, fari_font font,
-                            uint32_t colour, uint16_t clip, int align_h, bool center_y) {
+static float push_text_font_ex(const player_app *app, draw_ctx *d, fari_rect box, const char *str, fari_font font,
+                               uint32_t colour, uint16_t clip, int align_h, bool center_y, bool pen_on_edge) {
     if (d->count >= (uint32_t)MAX_DRAW_CMDS || str == NULL || str[0] == '\0' || (colour >> 24U) == 0U) {
         return 0.0f;
     }
@@ -7941,12 +8064,17 @@ static float push_text_font(const player_app *app, draw_ctx *d, fari_rect box, c
         .w = fmaxf(sb.w, ext.width + 2.0f),
         .h = th,
         .colour = colour,
-        .p = {px_size, (float)font.weight, 0.0f, 0.0f},
+        .p = {px_size, (float)font.weight, pen_on_edge ? 1.0f : 0.0f, 0.0f},
         .ref = fam,
         .length = (uint32_t)draw_len,
         .text = owned,
     };
     return (d->scale_x > 0.0f) ? (ext.width / d->scale_x) : 0.0f;
+}
+
+static float push_text_font(const player_app *app, draw_ctx *d, fari_rect box, const char *str, fari_font font,
+                            uint32_t colour, uint16_t clip, int align_h, bool center_y) {
+    return push_text_font_ex(app, d, box, str, font, colour, clip, align_h, center_y, false);
 }
 
 /* --- Crisp geometric icons (resolution-independent, zero font-glyph dependency) --- */
@@ -9059,7 +9187,7 @@ static void format_timecode(double secs, char *out, size_t cap) {
     snprintf(out, cap, "%d:%02d", total / 60, total % 60);
 }
 
-static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r);
+static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r, double playhead);
 static void draw_close_glyph(const player_app *app, draw_ctx *d, fari_rect r);
 
 static void draw_playback_loading(player_app *app, draw_ctx *d, float w, float h) {
@@ -9069,7 +9197,7 @@ static void draw_playback_loading(player_app *app, draw_ctx *d, float w, float h
     fari_job_layout L = fari_layout_job_status(app->skin, s, w, h, false);
     double elapsed_s = (double)(mono_ms() - app->job.started_ms) / 1000.0;
 
-    draw_player_widget(app, d, L.status_bar);
+    draw_player_widget(app, d, L.status_bar, 0.0);
 
     char line1[96];
     char line2[128];
@@ -9196,7 +9324,7 @@ static fari_widget_kind widget_kind_for(const player_app *app) {
 
 /* Renders the skin's widget at the rect's device-pixel size and draws it as an image. Uploads alternate
  * between two slots so the changed command damages the widget rect on every animated frame. */
-static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r) {
+static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r, double playhead) {
     umber_cpu *cpu = app_cpu_rasterizer(app);
     if (cpu == NULL || d->count >= (uint32_t)MAX_DRAW_CMDS) {
         return;
@@ -9219,11 +9347,11 @@ static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r) {
     float level = 0.0f;
     float bands[FARI_SIGNAL_BANDS] = {0.0f, 0.0f, 0.0f};
     bool active = app->has_audio && !app->paused && !app->eof_reached;
-    if (active && !pcm_stream_level_at(&app->stream, effective_playhead(app), &level, bands)) {
+    if (active && !pcm_stream_level_at(&app->stream, playhead, &level, bands)) {
         level = 0.0f;
         memset(bands, 0, sizeof bands);
     }
-    double t = app->offscreen.enabled ? (effective_playhead(app) + 0.5) : ((double)now / 1e9);
+    double t = app->offscreen.enabled ? (playhead + 0.5) : ((double)now / 1e9);
     if (app->offscreen.enabled && app->offscreen.settle_animations && first_tick && active) {
         for (int step = 0; step < 18; ++step) {
             fari_signal_step(&ws->sig, level, bands, true, t + (double)step * (1.0 / 60.0), 1.0f / 60.0f);
@@ -9268,13 +9396,9 @@ static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r) {
     };
 }
 
-static double player_progress(player_app *app, double *out_playhead, double *out_buffered) {
+static double player_progress(player_app *app, double playhead, double *out_buffered) {
     double buffered = app->has_audio ? pcm_stream_buffered_seconds(&app->stream) : 0.0;
-    double playhead = effective_playhead(app);
     double progress = (buffered > 0.0) ? (playhead / buffered) : 0.0;
-    if (out_playhead != NULL) {
-        *out_playhead = playhead;
-    }
     if (out_buffered != NULL) {
         *out_buffered = buffered;
     }
@@ -9436,7 +9560,7 @@ static void draw_seek_row(const player_app *app, draw_ctx *d, fari_rect bar, far
     draw_seek_bar(app, d, bar, progress);
 }
 
-static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
+static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h, double playhead) {
     if (app->job.state == FARI_JOB_LOADING) {
         draw_playback_loading(app, d, w, h);
         return;
@@ -9448,11 +9572,10 @@ static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
     const fari_palette *p = &app->pal;
     float s = app->ui_scale;
     fari_playback_layout L = fari_layout_playback(app->skin, s, w, h);
-    double playhead = 0.0;
     double buffered = 0.0;
-    double progress = player_progress(app, &playhead, &buffered);
+    double progress = player_progress(app, playhead, &buffered);
 
-    draw_player_widget(app, d, L.widget);
+    draw_player_widget(app, d, L.widget, playhead);
 
     /* The title opens the expanded player; a chevron appears beside it under the pointer. */
     char title[160];
@@ -9532,9 +9655,10 @@ static void spoken_wrap(player_app *app, const draw_ctx *d, float width, fari_fo
     }
 }
 
-/* Draws [A, B) of the spoken text at X on baseline box Y; returns the logical advance. */
-static float draw_spoken_segment(const player_app *app, draw_ctx *d, float x, float y, float right, float lh, size_t a,
-                                 size_t b, fari_font font, uint32_t col, uint32_t mark, uint16_t clip) {
+/* Draws [A, B) of the spoken text at X on snapped line top Y; returns the logical advance. */
+static float draw_spoken_segment(const player_app *app, draw_ctx *d, float x, float y, float right,
+                                 const fari_spoken_scroll_metrics *sm, size_t a, size_t b, bool pen_on_edge,
+                                 fari_font font, uint32_t col, uint32_t mark, uint16_t clip) {
     if (b <= a || x >= right) {
         return 0.0f;
     }
@@ -9542,9 +9666,10 @@ static float draw_spoken_segment(const player_app *app, draw_ctx *d, float x, fl
     copy_bounded(seg, sizeof seg, app->spoken.buf + a, b - a);
     float sw = measure_text_logical_w(app, d, seg, font);
     if ((mark >> 24U) > 0U) {
-        push_fill(d, (fari_rect){x - 2.0f, y + lh * 0.1f, sw + 4.0f, lh * 0.82f}, 3.0f, mark, clip);
+        push_fill(d, (fari_rect){x - 2.0f, y + sm->mark_off_y, sw + 4.0f, sm->mark_h}, 3.0f, mark, clip);
     }
-    push_text_font(app, d, (fari_rect){x, y, fmaxf(4.0f, right - x), lh}, seg, font, col, clip, 0, true);
+    push_text_font_ex(app, d, (fari_rect){x, y, fmaxf(4.0f, right - x), sm->line_h}, seg, font, col, clip, 0, true,
+                      pen_on_edge);
     return sw;
 }
 
@@ -9567,19 +9692,16 @@ static double spoken_empirical_chars_per_sec(const spoken_text *sp, size_t up_to
     return 15.0;
 }
 
-/* The sentence being heard: a pure function of the audible position and audio envelope.
- * Completed passages cache gap-aligned boundaries; streaming passages use an estimated span
- * until their full audio arrives so incoming frames never shift earlier highlights backward. */
-static void spoken_lit_range(player_app *app, size_t *out_a, size_t *out_b) {
+/* Aligns sentence spans for chunk CUR using stored timings when present, otherwise envelope alignment. */
+static void spoken_ensure_chunk_sentences(player_app *app, size_t cur) {
     spoken_text *sp = &app->spoken;
-    double playhead = effective_playhead(app);
-    size_t cur = spoken_chunk_at(sp, playhead);
-    if (cur == SIZE_MAX) {
-        *out_a = 0U;
-        *out_b = 0U;
+    if (cur >= sp->count) {
         return;
     }
     spoken_chunk *ch = &sp->chunks[cur];
+    if (ch->timings_stored && ch->sentences != NULL && ch->sentence_count > 0U) {
+        return;
+    }
     bool has_next = (cur + 1U < sp->count);
     double buffered = app->has_audio ? pcm_stream_buffered_seconds(&app->stream) : 0.0;
     double end = has_next ? sp->chunks[cur + 1U].start : buffered;
@@ -9593,44 +9715,69 @@ static void spoken_lit_range(player_app *app, size_t *out_a, size_t *out_b) {
         ch->aligned_final = false;
     }
 
-    if (!ch->aligned_final) {
-        double bin_s = 0.02;
-        (void)pcm_stream_copy_peaks_range(&app->stream, 0U, NULL, 0U, &bin_s);
-        size_t start_bin = (ch->start > 0.0 && bin_s > 0.0) ? (size_t)floor(ch->start / bin_s) : 0U;
-        size_t total_peaks = app->has_audio ? pcm_stream_peak_count(&app->stream) : 0U;
-        size_t end_bin = (end > ch->start && bin_s > 0.0) ? (size_t)ceil(end / bin_s) : start_bin;
-        bool peaks_cover_end = (end_bin <= total_peaks);
-        size_t clamped_end_bin = peaks_cover_end ? end_bin : total_peaks;
-        size_t avail_bins = (clamped_end_bin > start_bin) ? (clamped_end_bin - start_bin) : 0U;
-        double span = end - ch->start;
-        bool partial_tail = !complete && !has_next;
-        double est_span = (double)ch->len / spoken_empirical_chars_per_sec(sp, cur);
-        bool use_estimated_span = partial_tail && (est_span > span + 0.5);
-        double align_span = use_estimated_span ? est_span : span;
+    if (ch->aligned_final) {
+        return;
+    }
+    double bin_s = 0.02;
+    (void)pcm_stream_copy_peaks_range(&app->stream, 0U, NULL, 0U, &bin_s);
+    size_t start_bin = (ch->start > 0.0 && bin_s > 0.0) ? (size_t)floor(ch->start / bin_s) : 0U;
+    size_t total_peaks = app->has_audio ? pcm_stream_peak_count(&app->stream) : 0U;
+    size_t end_bin = (end > ch->start && bin_s > 0.0) ? (size_t)ceil(end / bin_s) : start_bin;
+    bool peaks_cover_end = (end_bin <= total_peaks);
+    size_t clamped_end_bin = peaks_cover_end ? end_bin : total_peaks;
+    size_t avail_bins = (clamped_end_bin > start_bin) ? (clamped_end_bin - start_bin) : 0U;
+    double span = end - ch->start;
+    bool partial_tail = !complete && !has_next;
+    double est_span = (double)ch->len / spoken_empirical_chars_per_sec(sp, cur);
+    bool use_estimated_span = partial_tail && (est_span > span + 0.5);
+    double align_span = use_estimated_span ? est_span : span;
 
-        if (ch->sentences == NULL || complete || fabs(align_span - (ch->aligned_end - ch->start)) > 0.2 ||
-            (!use_estimated_span && avail_bins >= ch->aligned_bins + 5U)) {
-            float *peaks = (!use_estimated_span && avail_bins > 0U) ? malloc(avail_bins * sizeof *peaks) : NULL;
-            size_t got = (peaks != NULL) ? pcm_stream_copy_peaks_range(&app->stream, start_bin, peaks, avail_bins, &bin_s)
-                                         : 0U;
-            fari_sentence_timing tmp[FARI_MAX_SENTENCES_PER_CHUNK];
-            size_t n = fari_align_passage_sentences(sp->buf + ch->off, ch->len, ch->start, align_span, peaks, got,
-                                                    bin_s, tmp, (size_t)FARI_MAX_SENTENCES_PER_CHUNK, NULL);
-            free(peaks);
-            if (n > 0U) {
-                fari_sentence_timing *copy = realloc(ch->sentences, n * sizeof *copy);
-                if (copy != NULL) {
-                    memcpy(copy, tmp, n * sizeof *copy);
-                    ch->sentences = copy;
-                    ch->sentence_count = n;
-                    ch->aligned_bins = got;
-                    ch->aligned_end = ch->start + align_span;
-                    ch->aligned_final = complete && peaks_cover_end && (span <= 0.0 || got > 0U);
-                }
+    if (ch->sentences == NULL || complete || fabs(align_span - (ch->aligned_end - ch->start)) > 0.2 ||
+        (!use_estimated_span && avail_bins >= ch->aligned_bins + 5U)) {
+        float *peaks = (!use_estimated_span && avail_bins > 0U) ? malloc(avail_bins * sizeof *peaks) : NULL;
+        size_t got = (peaks != NULL) ? pcm_stream_copy_peaks_range(&app->stream, start_bin, peaks, avail_bins, &bin_s)
+                                     : 0U;
+        fari_sentence_timing tmp[FARI_MAX_SENTENCES_PER_CHUNK];
+        size_t n = fari_align_passage_sentences(sp->buf + ch->off, ch->len, ch->start, align_span, peaks, got, bin_s,
+                                                tmp, (size_t)FARI_MAX_SENTENCES_PER_CHUNK, NULL);
+        free(peaks);
+        if (n > 0U) {
+            fari_sentence_timing *copy = realloc(ch->sentences, n * sizeof *copy);
+            if (copy != NULL) {
+                memcpy(copy, tmp, n * sizeof *copy);
+                ch->sentences = copy;
+                ch->sentence_count = n;
+                ch->aligned_bins = got;
+                ch->aligned_end = ch->start + align_span;
+                ch->aligned_final = complete && peaks_cover_end && (span <= 0.0 || got > 0U);
             }
         }
     }
+}
 
+/* The sentence being heard: a pure function of the audible position and audio envelope.
+ * Completed passages cache gap-aligned boundaries; streaming passages use an estimated span
+ * until their full audio arrives so incoming frames never shift earlier highlights backward. */
+static void spoken_lit_range_at(player_app *app, double playhead, size_t *out_a, size_t *out_b) {
+    spoken_text *sp = &app->spoken;
+    if (seek_step_anchor_valid(app)) {
+        spoken_ensure_chunk_sentences(app, app->seek_step_chunk);
+        if (seek_step_anchor_valid(app)) {
+            const spoken_chunk *pch = &sp->chunks[app->seek_step_chunk];
+            const fari_sentence_timing *ps = &pch->sentences[app->seek_step_sentence];
+            *out_a = pch->off + ps->off;
+            *out_b = *out_a + ps->len;
+            return;
+        }
+    }
+    size_t cur = spoken_chunk_at(sp, playhead);
+    if (cur == SIZE_MAX) {
+        *out_a = 0U;
+        *out_b = 0U;
+        return;
+    }
+    spoken_ensure_chunk_sentences(app, cur);
+    spoken_chunk *ch = &sp->chunks[cur];
     if (ch->sentences != NULL && ch->sentence_count > 0U) {
         size_t sidx = fari_sentence_index_at(ch->sentences, ch->sentence_count, playhead);
         *out_a = ch->off + ch->sentences[sidx].off;
@@ -9641,13 +9788,20 @@ static void spoken_lit_range(player_app *app, size_t *out_a, size_t *out_b) {
     *out_b = ch->off + ch->len;
 }
 
-static void draw_spoken_body(player_app *app, draw_ctx *d, fari_rect body) {
+static void spoken_lit_range(player_app *app, size_t *out_a, size_t *out_b) {
+    spoken_lit_range_at(app, effective_playhead(app), out_a, out_b);
+}
+
+static void draw_spoken_body(player_app *app, draw_ctx *d, fari_rect body, double playhead) {
     const fari_palette *p = &app->pal;
     float s = app->ui_scale;
     spoken_text *sp = &app->spoken;
     fari_font font = app->skin->type.pill_reading;
     font.size *= 1.12f;
-    float lh = font.size * s * 1.55f;
+    float raw_lh = font.size * s * 1.55f;
+    float sy = (d->scale_y > 0.0f) ? d->scale_y : 1.0f;
+    fari_spoken_scroll_metrics sm = fari_spoken_scroll_metrics_for(body.y, d->oy, raw_lh, sp->scroll, sy);
+    float lh = sm.line_h;
     uint16_t clip = push_clip(d, body);
     if (sp->len == 0U) {
         const char *wait = (app->job.state == FARI_JOB_LOADING) ? app->job.stage : "Waiting for the text\xE2\x80\xA6";
@@ -9660,7 +9814,7 @@ static void draw_spoken_body(player_app *app, draw_ctx *d, fari_rect body) {
     }
     size_t cs = 0U;
     size_t ce = 0U;
-    spoken_lit_range(app, &cs, &ce);
+    spoken_lit_range_at(app, playhead, &cs, &ce);
 
     /* Keep the passage being heard about a third of the way down, easing as it moves. */
     size_t cur_line = 0U;
@@ -9674,23 +9828,26 @@ static void draw_spoken_body(player_app *app, draw_ctx *d, fari_rect body) {
     float max_scroll = fmaxf(0.0f, content_h - body.h);
     target = fminf(fmaxf(target, 0.0f), max_scroll);
     float delta = target - sp->scroll;
+    float snap_eps = fmaxf(0.25f, 0.5f / sy);
     if (app->offscreen.enabled && app->offscreen.settle_animations) {
         sp->scroll = target;
         sp->scroll_animating = false;
     } else {
-        sp->scroll = (fabsf(delta) < 0.5f) ? target : sp->scroll + delta * 0.2f;
+        sp->scroll = (fabsf(delta) < snap_eps) ? target : sp->scroll + delta * 0.2f;
         sp->scroll_animating = (sp->scroll != target);
         if (sp->scroll_animating) {
             app->needs_redraw = true;
         }
     }
+    /* Snap drawn line Y and highlight mark to device pixels so rows move rigidly without +/-1 px shimmer. */
+    sm = fari_spoken_scroll_metrics_for(body.y, d->oy, raw_lh, sp->scroll, sy);
 
     bool reader = (fari_player_style)app->skin->metrics.player == FARI_PLAYER_READER;
     uint32_t lit = reader ? p->mark_text : p->text;
     uint32_t mark = reader ? p->mark : 0U;
     float right = body.x + body.w;
     for (size_t li = 0U; li < sp->line_count; ++li) {
-        float y = body.y + (float)li * lh - sp->scroll;
+        float y = fari_spoken_line_y(&sm, li, d->oy, sy);
         if (y + lh < body.y || y > body.y + body.h) {
             continue;
         }
@@ -9703,21 +9860,20 @@ static void draw_spoken_body(player_app *app, draw_ctx *d, fari_rect body) {
         size_t b = (cs > ls) ? ((cs < le) ? cs : le) : ls;
         size_t c = (ce > b) ? ((ce < le) ? ce : le) : b;
         float x = body.x;
-        x += draw_spoken_segment(app, d, x, y, right, lh, a, b, font, p->text3, 0U, clip);
-        x += draw_spoken_segment(app, d, x, y, right, lh, b, c, font, lit, mark, clip);
-        (void)draw_spoken_segment(app, d, x, y, right, lh, c, le, font, p->text3, 0U, clip);
+        x += draw_spoken_segment(app, d, x, y, right, &sm, a, b, false, font, p->text3, 0U, clip);
+        x += draw_spoken_segment(app, d, x, y, right, &sm, b, c, b > ls, font, lit, mark, clip);
+        (void)draw_spoken_segment(app, d, x, y, right, &sm, c, le, c > ls, font, p->text3, 0U, clip);
     }
 }
 
-static void draw_nowplaying_ui(player_app *app, draw_ctx *d, float w, float h) {
+static void draw_nowplaying_ui(player_app *app, draw_ctx *d, float w, float h, double playhead) {
     const fari_palette *p = &app->pal;
     float s = app->ui_scale;
     fari_nowplaying_layout L = fari_layout_nowplaying(app->skin, s, w, h);
-    double playhead = 0.0;
     double buffered = 0.0;
-    double progress = player_progress(app, &playhead, &buffered);
+    double progress = player_progress(app, playhead, &buffered);
 
-    draw_player_widget(app, d, L.widget);
+    draw_player_widget(app, d, L.widget, playhead);
 
     char title[160];
     player_title(app, title, sizeof title);
@@ -9751,7 +9907,7 @@ static void draw_nowplaying_ui(player_app *app, draw_ctx *d, float w, float h) {
     draw_play_button(app, d, L.btn_play_pause);
     draw_close_glyph(app, d, L.btn_close);
 
-    draw_spoken_body(app, d, L.body);
+    draw_spoken_body(app, d, L.body, playhead);
 
     draw_seek_row(app, d, L.progress, L.time_label, progress, playhead, buffered);
     draw_speed_split(app, d, L.btn_speed, L.btn_speed_dec, L.btn_speed_mid, L.btn_speed_inc);
@@ -13041,7 +13197,7 @@ static bool playback_visual_changed(player_app *app) {
     return false;
 }
 
-static void build_view_commands(player_app *app, draw_ctx *d, float w, float h) {
+static void build_view_commands(player_app *app, draw_ctx *d, float w, float h, double playhead) {
     bool is_pill = (app->mode == FARI_MODE_PLAYBACK);
     float rad = effective_card_radius(app, h, is_pill);
 
@@ -13057,9 +13213,9 @@ static void build_view_commands(player_app *app, draw_ctx *d, float w, float h) 
     if (app->mode == FARI_MODE_COMPOSE) {
         draw_compose_ui(app, d, w, h);
     } else if (app->mode == FARI_MODE_PLAYBACK) {
-        draw_playback_ui(app, d, w, h);
+        draw_playback_ui(app, d, w, h, playhead);
     } else if (app->mode == FARI_MODE_NOWPLAYING) {
-        draw_nowplaying_ui(app, d, w, h);
+        draw_nowplaying_ui(app, d, w, h, playhead);
     } else if (app->mode == FARI_MODE_SETTINGS) {
         draw_settings_ui(app, d, w, h);
     }
@@ -13159,7 +13315,8 @@ static void draw_overlay_frame(player_app *app) {
         .oy = draw_oy,
         .g = app_measure_core(app),
     };
-    build_view_commands(app, &d, w, h);
+    double frame_playhead = effective_playhead(app);
+    build_view_commands(app, &d, w, h, frame_playhead);
 
     umber_frame frame = {
         .commands = d.cmds,
@@ -13179,7 +13336,8 @@ static void draw_overlay_frame(player_app *app) {
         (void)ush_layer_cpu_target_resize(app->cpu_target, scale);
     }
     bool want_frame_cb =
-        overlay_is_animating(app) || app->active_action == ACTION_SCRUB_WAVEFORM ||
+        overlay_is_animating(app) || (app->mode == FARI_MODE_NOWPLAYING && app->seek_pending) ||
+        app->active_action == ACTION_SCRUB_WAVEFORM ||
         app->active_action == ACTION_SLIDER_OPACITY || app->active_action == ACTION_SLIDER_SCALE ||
         app->active_action == ACTION_SLIDER_RADIUS || app->active_action == ACTION_RESIZE_RIGHT ||
         app->active_action == ACTION_RESIZE_BOTTOM || app->active_action == ACTION_RESIZE_CORNER;
@@ -13236,7 +13394,7 @@ static void draw_overlay_frame(player_app *app) {
     }
     ush_layer_surface_clear_dirty(app->surface);
     app->needs_redraw = !presented;
-    app->last_drawn_time_pos = effective_playhead(app);
+    app->last_drawn_time_pos = frame_playhead;
     app->last_drawn_paused = app->paused;
     app->last_drawn_eof = playback_at_end(app);
     app->last_drawn_peaks = app->has_audio ? pcm_stream_peak_count(&app->stream) : 0U;
@@ -13588,7 +13746,8 @@ static bool offscreen_render_and_save(player_app *app, const char *path, bool se
     d->ox = (float)app->geom.margin_left;
     d->oy = (float)app->geom.margin_top;
     app->offscreen.settle_animations = settle;
-    build_view_commands(app, d, (float)app->geom.width, (float)app->geom.height);
+    double frame_playhead = effective_playhead(app);
+    build_view_commands(app, d, (float)app->geom.width, (float)app->geom.height, frame_playhead);
     app->offscreen.settle_animations = false;
 
     umber_frame frame = {
@@ -13623,7 +13782,7 @@ static bool offscreen_render_and_save(player_app *app, const char *path, bool se
     app->last_frame_ms = (double)(mono_ns() - draw_start_ns) / 1e6;
     app->offscreen.frames_drawn += 1U;
     app->needs_redraw = false;
-    app->last_drawn_time_pos = effective_playhead(app);
+    app->last_drawn_time_pos = frame_playhead;
     app->last_drawn_paused = app->paused;
     app->last_drawn_eof = playback_at_end(app);
     app->last_drawn_peaks = app->has_audio ? pcm_stream_peak_count(&app->stream) : 0U;

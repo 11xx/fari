@@ -1008,9 +1008,17 @@ void fari_recent_format_meta(const fari_recent_reading *item, int64_t now_epoch,
 int32_t fari_recent_focus_move(int32_t current_focus, size_t shown_count, int dir);
 /* Pointer travel past the click-vs-drag threshold (4 logical px). */
 bool fari_drag_exceeds_threshold(double x0, double y0, double x1, double y1);
+/* Wheel detent size (15 degrees per click in Wayland/libinput) when axis_discrete == 0. */
+#define FARI_WHEEL_DETENT_VALUE 15.0
+/* Backward wheel notch snaps to current sentence start when further than this past start. */
+#define FARI_WHEEL_BACK_SNAP_S 0.35
+
 /* Wheel step delta (+ forward/faster, - backward/slower) from Wayland axis sign (+ = down). */
 int fari_player_wheel_steps(fari_ui_mode mode, bool over_speed, bool over_body, double axis_value,
                             int32_t axis_discrete);
+/* Accumulates sub-detent continuous axis deltas when axis_discrete == 0 so hi-res wheels emit whole steps. */
+int fari_player_wheel_accum_steps(double *accum, fari_ui_mode mode, bool over_speed, bool over_body, double axis_value,
+                                  int32_t axis_discrete);
 
 fari_hit_result fari_hit_test(const fari_hit_ctx *ctx, float px, float py);
 fari_cursor_hint fari_cursor_for_hit(fari_hit_kind kind, bool dragging);
@@ -1030,11 +1038,43 @@ typedef struct fari_sentence_timing {
     double end_s;
 } fari_sentence_timing;
 
+typedef struct fari_sentence_chunk_view {
+    const fari_sentence_timing *sentences;
+    size_t count;
+    double start_s;
+} fari_sentence_chunk_view;
+
+typedef struct fari_highlight_step_result {
+    bool found;
+    double target_s;
+    size_t chunk_idx;
+    size_t sentence_idx;
+} fari_highlight_step_result;
+
+typedef struct fari_spoken_scroll_metrics {
+    float line_h;
+    float scroll_draw;
+    float base_y_px;
+    float lh_px;
+    float scroll_px;
+    float mark_off_y;
+    float mark_h;
+} fari_spoken_scroll_metrics;
+
 size_t fari_split_sentences(const char *passage, size_t len, fari_sentence_timing *out, size_t max_out);
 size_t fari_align_passage_sentences(const char *passage, size_t len, double start_seconds, double span_seconds,
                                     const float *peaks, size_t peak_count, double bin_seconds,
                                     fari_sentence_timing *out, size_t max_out, bool *out_used_gaps);
 size_t fari_sentence_index_at(const fari_sentence_timing *sentences, size_t count, double playhead_seconds);
+/* Steps across aligned (or stored) sentence spans by whole wheel notches, crossing chunk boundaries. */
+fari_highlight_step_result fari_step_sentence_target(const fari_sentence_chunk_view *chunks, size_t chunk_count,
+                                                     bool has_anchor, size_t anchor_chunk, size_t anchor_sentence,
+                                                     double base_seconds, int steps, bool burst_active,
+                                                     double backward_snap_s, double max_seconds);
+/* Device-pixel-snapped metrics for scrolling spoken lines so line pitch and highlight marks stay rigid. */
+fari_spoken_scroll_metrics fari_spoken_scroll_metrics_for(float body_y, float oy, float raw_lh, float scroll,
+                                                          float scale_y);
+float fari_spoken_line_y(const fari_spoken_scroll_metrics *metrics, size_t line_idx, float oy, float scale_y);
 
 /* Cross-monitor drag transfer using outputs' logical desktop layout */
 typedef struct fari_output_rect {

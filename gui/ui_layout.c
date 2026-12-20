@@ -2158,6 +2158,33 @@ int fari_player_wheel_steps(fari_ui_mode mode, bool over_speed, bool over_body, 
     return steps;
 }
 
+int fari_player_wheel_accum_steps(double *accum, fari_ui_mode mode, bool over_speed, bool over_body, double axis_value,
+                                  int32_t axis_discrete) {
+    int steps = 0;
+    if (axis_discrete != 0) {
+        if (accum != NULL) {
+            *accum = 0.0;
+        }
+        steps = -axis_discrete;
+    } else if (accum != NULL && isfinite(axis_value) && axis_value != 0.0) {
+        if (*accum != 0.0 && ((*accum > 0.0) != (axis_value > 0.0))) {
+            *accum = 0.0;
+        }
+        *accum += axis_value;
+        int whole = (int)(*accum / FARI_WHEEL_DETENT_VALUE);
+        *accum -= (double)whole * FARI_WHEEL_DETENT_VALUE;
+        steps = -whole;
+    } else if (axis_value < 0.0) {
+        steps = 1;
+    } else if (axis_value > 0.0) {
+        steps = -1;
+    }
+    if (mode == FARI_MODE_NOWPLAYING && !over_speed && over_body) {
+        steps = -steps;
+    }
+    return steps;
+}
+
 static fari_hit_result hit_nowplaying(const fari_hit_ctx *c, float px, float py) {
     fari_nowplaying_layout L = fari_layout_nowplaying(c->skin, c->scale, c->width, c->height);
     if (fari_rect_contains(L.btn_close, px, py)) {
@@ -3013,6 +3040,136 @@ size_t fari_sentence_index_at(const fari_sentence_timing *sentences, size_t coun
         }
     }
     return count - 1U;
+}
+
+static bool sentence_is_seekable(const fari_sentence_timing *s, double max_seconds) {
+    return max_seconds <= 0.0 || s->start_s <= 0.0 || s->start_s < max_seconds - 0.01;
+}
+
+fari_highlight_step_result fari_step_sentence_target(const fari_sentence_chunk_view *chunks, size_t chunk_count,
+                                                     bool has_anchor, size_t anchor_chunk, size_t anchor_sentence,
+                                                     double base_seconds, int steps, bool burst_active,
+                                                     double backward_snap_s, double max_seconds) {
+    fari_highlight_step_result none = {0};
+    if (chunks == NULL || chunk_count == 0U || steps == 0) {
+        return none;
+    }
+    size_t cur_c = SIZE_MAX;
+    size_t cur_s = 0U;
+    bool from_anchor = false;
+    if (has_anchor && anchor_chunk < chunk_count && chunks[anchor_chunk].sentences != NULL &&
+        anchor_sentence < chunks[anchor_chunk].count) {
+        cur_c = anchor_chunk;
+        cur_s = anchor_sentence;
+        from_anchor = true;
+    } else {
+        for (size_t i = 0U; i < chunk_count; ++i) {
+            if (chunks[i].sentences == NULL || chunks[i].count == 0U) {
+                continue;
+            }
+            if (cur_c == SIZE_MAX || chunks[i].start_s <= base_seconds + 0.05) {
+                cur_c = i;
+            } else {
+                break;
+            }
+        }
+        if (cur_c == SIZE_MAX) {
+            return none;
+        }
+        cur_s = fari_sentence_index_at(chunks[cur_c].sentences, chunks[cur_c].count, base_seconds);
+    }
+
+    int remaining = steps;
+    if (!from_anchor && remaining < 0 && !burst_active) {
+        double in_sent = base_seconds - chunks[cur_c].sentences[cur_s].start_s;
+        if (in_sent > backward_snap_s) {
+            /* First backward notch from noticeably inside a sentence jumps to its start. */
+            remaining += 1;
+        }
+    }
+
+    while (remaining > 0) {
+        size_t nc = cur_c;
+        size_t ns = cur_s + 1U;
+        if (ns >= chunks[nc].count) {
+            ns = 0U;
+            nc += 1U;
+            while (nc < chunk_count && (chunks[nc].sentences == NULL || chunks[nc].count == 0U)) {
+                nc += 1U;
+            }
+        }
+        if (nc >= chunk_count || !sentence_is_seekable(&chunks[nc].sentences[ns], max_seconds)) {
+            break;
+        }
+        cur_c = nc;
+        cur_s = ns;
+        remaining -= 1;
+    }
+
+    while (remaining < 0) {
+        size_t pc = cur_c;
+        size_t ps = cur_s;
+        if (ps > 0U) {
+            ps -= 1U;
+        } else {
+            bool found_prev = false;
+            while (pc > 0U) {
+                pc -= 1U;
+                if (chunks[pc].sentences != NULL && chunks[pc].count > 0U) {
+                    ps = chunks[pc].count - 1U;
+                    found_prev = true;
+                    break;
+                }
+            }
+            if (!found_prev) {
+                break;
+            }
+        }
+        cur_c = pc;
+        cur_s = ps;
+        remaining += 1;
+    }
+
+    double target = chunks[cur_c].sentences[cur_s].start_s;
+    if (target < 0.0) {
+        target = 0.0;
+    }
+    if (max_seconds > 0.0 && target > max_seconds) {
+        target = max_seconds;
+    }
+    return (fari_highlight_step_result){
+        .found = true,
+        .target_s = target,
+        .chunk_idx = cur_c,
+        .sentence_idx = cur_s,
+    };
+}
+
+fari_spoken_scroll_metrics fari_spoken_scroll_metrics_for(float body_y, float oy, float raw_lh, float scroll,
+                                                          float scale_y) {
+    float sy = (isfinite(scale_y) && scale_y > 0.0f) ? scale_y : 1.0f;
+    float lh_px = fmaxf(1.0f, roundf(raw_lh * sy));
+    float scroll_px = roundf(scroll * sy);
+    float base_y_px = roundf((body_y + oy) * sy);
+    float mark_off_px = roundf(lh_px * 0.1f);
+    float mark_h_px = fmaxf(1.0f, roundf(lh_px * 0.82f));
+    return (fari_spoken_scroll_metrics){
+        .line_h = lh_px / sy,
+        .scroll_draw = scroll_px / sy,
+        .base_y_px = base_y_px,
+        .lh_px = lh_px,
+        .scroll_px = scroll_px,
+        .mark_off_y = mark_off_px / sy,
+        .mark_h = mark_h_px / sy,
+    };
+}
+
+float fari_spoken_line_y(const fari_spoken_scroll_metrics *metrics, size_t line_idx, float oy, float scale_y) {
+    if (metrics == NULL) {
+        return 0.0f;
+    }
+    float sy = (isfinite(scale_y) && scale_y > 0.0f) ? scale_y : 1.0f;
+    return (metrics->base_y_px + (float)line_idx * metrics->lh_px - metrics->scroll_px) / sy - oy;
 }
 
 static bool point_in_output(const fari_output_rect *o, double gx, double gy, double inset) {
