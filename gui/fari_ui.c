@@ -8066,6 +8066,620 @@ static void draw_settings_appearance(const player_app *app, draw_ctx *d, float w
                      app->hover_hit.kind == FARI_HIT_BTN_RESET_DEFAULTS, false, 0U);
 }
 
+/* Wraps TEXT across up to 2 lines within R, breaking on spaces so notes read cleanly without ellipsis. */
+static void draw_wrapped_hint(const player_app *app, draw_ctx *d, fari_rect r, const char *text, fari_font font,
+                              uint32_t col, uint16_t clip) {
+    if (text == NULL || text[0] == '\0' || r.w <= 8.0f || r.h <= 4.0f) {
+        return;
+    }
+    float full_w = measure_text_logical_w(app, d, text, font);
+    float lh = font.size * app->ui_scale * 1.32f;
+    if (full_w <= r.w || r.h < lh * 1.6f) {
+        push_text_font(app, d, r, text, font, col, clip, 0, r.h < lh * 1.6f);
+        return;
+    }
+    size_t len = strlen(text);
+    size_t best_split = 0U;
+    char line1[256];
+    for (size_t i = 0U; i < len && i + 1U < sizeof line1; ++i) {
+        if (text[i] == ' ') {
+            memcpy(line1, text, i);
+            line1[i] = '\0';
+            if (measure_text_logical_w(app, d, line1, font) <= r.w) {
+                best_split = i;
+            } else {
+                break;
+            }
+        }
+    }
+    if (best_split == 0U) {
+        push_text_font(app, d, r, text, font, col, clip, 0, false);
+        return;
+    }
+    memcpy(line1, text, best_split);
+    line1[best_split] = '\0';
+    const char *line2 = text + best_split + 1U;
+    push_text_font(app, d, (fari_rect){r.x, r.y, r.w, lh}, line1, font, col, clip, 0, false);
+    push_text_font(app, d, (fari_rect){r.x, r.y + lh, r.w, fmaxf(lh, r.h - lh)}, line2, font, col, clip, 0, false);
+}
+
+static void draw_settings_select_row(const player_app *app, draw_ctx *d, fari_rect row, bool is_sel, bool is_hov,
+                                     uint16_t clip, float *out_text_x) {
+    const fari_palette *p = &app->pal;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    float s = app->ui_scale;
+    fari_select_style sst = (fari_select_style)m.select;
+
+    if (sst == FARI_SELECT_CHECK) {
+        if (is_sel) {
+            push_fill(d, row, m.row_radius, p->sel_top, clip);
+        } else if (is_hov) {
+            push_fill(d, row, m.row_radius, p->hover, clip);
+        }
+        if (is_sel) {
+            draw_icon_check(d, row.x + 15.0f * s, row.y + row.h * 0.5f, s * 0.85f, p->accent, clip);
+        }
+        *out_text_x = row.x + 28.0f * s;
+        return;
+    }
+    if (is_sel) {
+        if ((p->sel_glow >> 24U) > 0U) {
+            push_shadow(d, row, m.row_radius, 8.0f * s, 2.0f * s, p->sel_glow, clip);
+        }
+        push_gradient(d, row, m.row_radius, p->sel_top, p->sel_bottom, 90.0f, clip);
+        if ((p->sel_border >> 24U) > 0U) {
+            push_border(d, row, m.row_radius, 1.0f, p->sel_border, clip);
+        }
+    } else if (is_hov) {
+        push_fill(d, row, m.row_radius, p->hover, clip);
+    }
+
+    float tx = row.x + m.row_pad_x + m.row_lead;
+    if (sst == FARI_SELECT_POINTER) {
+        float ptr_w = 14.0f * s;
+        if (is_sel) {
+            push_text_font(app, d, (fari_rect){tx, row.y, ptr_w, row.h}, ">", app->skin->type.row_name, p->sel_mark,
+                           clip, 0, true);
+        }
+        tx += ptr_w;
+    } else if (sst == FARI_SELECT_TINT && is_sel) {
+        draw_icon_check(d, tx + 5.0f * s, row.y + row.h * 0.5f, s * 0.78f, p->sel_mark, clip);
+        tx += 15.0f * s;
+    }
+    *out_text_x = tx;
+}
+
+static void draw_settings_switch_row(const player_app *app, draw_ctx *d, fari_rect r, const char *label,
+                                     const char *hint, bool hint_below, bool on, bool disabled, bool hovered,
+                                     bool in_panel, fari_setting_origin origin, bool can_reset, fari_rect reset_rect,
+                                     fari_setting_key_id key_id, uint16_t clip) {
+    const fari_palette *p = &app->pal;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    float s = app->ui_scale;
+    bool sheet = (m.header == FARI_HEADER_SHEET || app->skin->metrics.player == FARI_PLAYER_GLASS);
+
+    if (sheet && !in_panel) {
+        uint32_t bg = ((p->field_fill >> 24U) > 0U) ? p->field_fill : p->chip_fill;
+        if (hovered && !disabled) {
+            bg = brighten_hover(bg, app->theme.dark_theme);
+        }
+        push_fill(d, r, m.row_radius, bg, clip);
+    } else if (hovered && !disabled) {
+        push_fill(d, r, m.row_radius, p->hover, clip);
+    }
+
+    float cy = r.y + r.h * 0.5f;
+    float pad_x = sheet ? 12.0f * s : 4.0f * s;
+    float right = r.x + r.w - pad_x;
+    float label_x = r.x + pad_x;
+
+    if ((fari_switch_style)m.toggle == FARI_SWITCH_IOS) {
+        float sw_x = right - 46.0f * s;
+        draw_switch(app, d, sw_x, cy, on, disabled, clip);
+        right = sw_x - 8.0f * s;
+        right = draw_settings_origin(app, d, right, cy, origin, can_reset, reset_rect, key_id, clip);
+    } else {
+        float sw_w = ((fari_switch_style)m.toggle == FARI_SWITCH_BOX) ? 10.0f * s : 24.0f * s;
+        float sw_cy = hint_below ? (r.y + 13.0f * s) : cy;
+        draw_switch(app, d, label_x, sw_cy, on, disabled, clip);
+        label_x += sw_w + 10.0f * s;
+        right = draw_settings_origin(app, d, right, sw_cy, origin, can_reset, reset_rect, key_id, clip);
+    }
+
+    uint32_t fg = disabled ? p->text3 : p->text;
+    if (hint != NULL && hint[0] != '\0' && hint_below) {
+        float title_h = 18.0f * s;
+        float ty = r.y + 4.0f * s;
+        push_text_font(app, d, (fari_rect){label_x, ty, fmaxf(20.0f, right - label_x), title_h}, label,
+                       app->skin->type.chip_name, fg, clip, 0, true);
+        fari_rect hbox = {label_x, ty + title_h + 1.0f * s, fmaxf(20.0f, right - label_x),
+                          fmaxf(12.0f, r.y + r.h - (ty + title_h + 1.0f * s))};
+        draw_wrapped_hint(app, d, hbox, hint, app->skin->type.group_note, p->text3, clip);
+    } else {
+        float hint_w = 0.0f;
+        if (hint != NULL && hint[0] != '\0' && !sheet) {
+            hint_w = measure_text_logical_w(app, d, hint, app->skin->type.group_note) + 8.0f * s;
+            if (right - hint_w > label_x + 110.0f * s) {
+                push_text_font(app, d, (fari_rect){right - hint_w, r.y, hint_w, r.h}, hint,
+                               app->skin->type.group_note, p->text3, clip, 2, true);
+                right -= hint_w + 4.0f * s;
+            }
+        }
+        push_text_font(app, d, (fari_rect){label_x, r.y, fmaxf(20.0f, right - label_x), r.h}, label,
+                       app->skin->type.chip_name, fg, clip, 0, true);
+    }
+}
+
+static void draw_settings_segmented(const player_app *app, draw_ctx *d, const fari_rect segs[3],
+                                    const char *const labels[3], int selected_idx, bool locked_after_first,
+                                    fari_hit_kind hover_kind, uint16_t clip) {
+    const fari_palette *p = &app->pal;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    float s = app->ui_scale;
+    bool sheet = (m.header == FARI_HEADER_SHEET || app->skin->metrics.player == FARI_PLAYER_GLASS);
+
+    if (sheet) {
+        fari_rect track = {segs[0].x - 2.0f * s, segs[0].y - 2.0f * s,
+                           (segs[2].x + segs[2].w - segs[0].x) + 4.0f * s, segs[0].h + 4.0f * s};
+        push_fill(d, track, 9.0f * s, p->sw_track, clip);
+        for (int i = 0; i < 3; ++i) {
+            bool on = (i == selected_idx);
+            bool dis = (locked_after_first && i > 0);
+            bool hov = (!dis && app->hover_hit.kind == hover_kind && app->hover_hit.item_index == i);
+            if (on) {
+                push_shadow(d, segs[i], 7.0f * s, 3.0f * s, 1.0f * s, pack_ui_rgba(0U, 0U, 0U, 0x20U), clip);
+                push_fill(d, segs[i], 7.0f * s, p->btn_fill, clip);
+            } else if (hov) {
+                push_fill(d, segs[i], 7.0f * s, p->hover, clip);
+            }
+            uint32_t fg = on ? p->text : (dis ? blend_alpha(p->text3, 125U) : p->text2);
+            push_text_font(app, d, segs[i], labels[i], app->skin->type.button, fg, clip, 1, true);
+        }
+        return;
+    }
+
+    float rad = fminf(m.btn_radius, 7.0f * s);
+    for (int i = 0; i < 3; ++i) {
+        bool on = (i == selected_idx);
+        bool dis = (locked_after_first && i > 0);
+        bool hov = (!dis && app->hover_hit.kind == hover_kind && app->hover_hit.item_index == i);
+        uint32_t fill = on ? p->accent : (hov ? brighten_hover(p->btn_fill, app->theme.dark_theme) : p->btn_fill);
+        uint32_t brd = on ? p->accent : p->btn_border;
+        uint32_t fg = on ? p->on_accent : p->btn_text;
+        if (dis) {
+            fill = blend_alpha(fill, 110U);
+            brd = blend_alpha(brd, 110U);
+            fg = blend_alpha(p->text3, 130U);
+        }
+        push_fill(d, segs[i], rad, fill, clip);
+        push_border(d, segs[i], rad, 1.0f, brd, clip);
+        push_text_font(app, d, segs[i], labels[i], app->skin->type.button, fg, clip, 1, true);
+    }
+}
+
+static void draw_settings_prep(const player_app *app, draw_ctx *d, fari_rect body) {
+    const fari_palette *p = &app->pal;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    float s = app->ui_scale;
+    bool sheet = (m.header == FARI_HEADER_SHEET || app->skin->metrics.player == FARI_PLAYER_GLASS);
+    fari_settings_prep_layout P =
+        fari_layout_settings_prep(app->skin, s, body, &app->catalog, app->settings_show_hidden);
+
+    /* Top switch row: Prep before speaking */
+    bool prep_ro = fari_setting_origin_readonly(app->catalog.settings.prep_enabled.origin);
+    bool prep_on = app->catalog.settings.prep_enabled.present ? app->catalog.settings.prep_enabled.value
+                                                              : app->prep_enabled;
+    draw_settings_switch_row(
+        app, d, P.sw_row, m.lowercase ? "prep before speaking" : "Prep before speaking",
+        m.lowercase ? "always at the lowest effort" : "Always at the lowest effort", false, prep_on, prep_ro,
+        app->hover_hit.kind == FARI_HIT_SETTINGS_PREP_ENABLED, false, app->catalog.settings.prep_enabled.origin,
+        fari_setting_bool_can_reset(&app->catalog.settings.prep_enabled), P.sw_reset, FARI_SETKEY_PREP_ENABLED, 0U);
+
+    /* Group header: Model + note + prep.entry origin/reset */
+    float gright = draw_settings_origin(
+        app, d, P.group_hdr.x + P.group_hdr.w, P.group_hdr.y + P.group_hdr.h * 0.5f,
+        app->catalog.settings.prep_entry.origin, fari_setting_str_can_reset(&app->catalog.settings.prep_entry),
+        P.entry_reset, FARI_SETKEY_PREP_ENTRY, 0U);
+    const char *m_title = m.lowercase ? "model" : "Model";
+    float mw = push_text_font(app, d, P.group_hdr, m_title, app->skin->type.group, p->group, 0U, 0, true);
+    if (P.group_hdr.x + mw + 16.0f * s < gright) {
+        const char *m_note = m.lowercase ? "fallback runs if the model fails, then plain cleanup"
+                                         : "Fallback runs if the model fails, then plain cleanup";
+        push_text_font(app, d,
+                       (fari_rect){P.group_hdr.x + mw + 8.0f * s, P.group_hdr.y,
+                                   fmaxf(20.0f, gright - (P.group_hdr.x + mw + 8.0f * s)), P.group_hdr.h},
+                       m_note, app->skin->type.group_note, p->group_note, 0U, 0, true);
+    }
+
+    /* Scrollable entry list */
+    if (sheet) {
+        uint32_t bg = ((p->field_fill >> 24U) > 0U) ? p->field_fill : p->chip_fill;
+        push_fill(d, P.list, m.row_radius, bg, 0U);
+    }
+    uint16_t list_clip = push_clip(d, P.list);
+    const char *active_eid = (app->catalog.settings.prep_entry.value[0] != '\0')
+                                 ? app->catalog.settings.prep_entry.value
+                                 : app->catalog.prep_entry;
+    const char *fallback_eid = (app->catalog.settings.prep_fallback_entry.present)
+                                   ? app->catalog.settings.prep_fallback_entry.value
+                                   : app->catalog.prep_fallback_entry;
+    bool needs_scroll = P.content_h > P.list.h + 1.0f;
+    float right_inset = needs_scroll ? 8.0f * s : 0.0f;
+    bool entry_ro = fari_setting_origin_readonly(app->catalog.settings.prep_entry.origin);
+
+    for (size_t vi = 0U; vi < P.visible_count; ++vi) {
+        int32_t ei = P.visible_indices[vi];
+        const fari_prep_entry *e = &app->catalog.prep_entries[ei];
+        float ry = P.list.y + (float)vi * P.row_h - app->settings_scroll;
+        if (ry + P.row_h < P.list.y || ry > P.list.y + P.list.h) {
+            continue;
+        }
+        if (sheet && vi > 0U) {
+            push_fill(d, (fari_rect){P.list.x + 12.0f * s, ry, fmaxf(10.0f, P.list.w - 24.0f * s), 1.0f}, 0.0f,
+                      p->divider, list_clip);
+        }
+        fari_rect row = {P.list.x, ry + 1.0f, fmaxf(20.0f, P.list.w - right_inset), fmaxf(14.0f, P.row_h - 2.0f)};
+        bool is_sel = (active_eid[0] != '\0' && strcmp(e->id, active_eid) == 0);
+        bool is_hov = (!entry_ro && (app->hover_hit.kind == FARI_HIT_SETTINGS_ENTRY_SELECT ||
+                                     app->hover_hit.kind == FARI_HIT_SETTINGS_ENTRY_DETAIL ||
+                                     app->hover_hit.kind == FARI_HIT_SETTINGS_ENTRY_UNHIDE) &&
+                       app->hover_hit.item_index == ei);
+        float tx = row.x + m.row_pad_x;
+        draw_settings_select_row(app, d, row, is_sel, is_hov, list_clip, &tx);
+
+        float rcy = row.y + row.h * 0.5f;
+        float right = row.x + row.w - 4.0f * s;
+        /* Trailing chevron to open model detail */
+        fari_rect chev_box = {right - P.chevron_w, row.y, P.chevron_w, row.h};
+        bool chev_hov = (app->hover_hit.kind == FARI_HIT_SETTINGS_ENTRY_DETAIL && app->hover_hit.item_index == ei);
+        draw_icon_chevron_right(d, chev_box, s * 0.85f, chev_hov ? p->accent : p->text3, list_clip);
+        right = chev_box.x - 4.0f * s;
+
+        /* Unhide action when showing hidden curated rows */
+        if (e->hidden) {
+            fari_rect ub = {right - P.unhide_w, row.y, P.unhide_w, row.h};
+            bool uhov = (app->hover_hit.kind == FARI_HIT_SETTINGS_ENTRY_UNHIDE && app->hover_hit.item_index == ei);
+            push_text_font(app, d, ub, m.lowercase ? "unhide" : "Unhide", app->skin->type.tag,
+                           uhov ? p->text : p->accent, list_clip, 1, true);
+            right = ub.x - 4.0f * s;
+        }
+
+        /* Trailing status/promo/fallback/custom tags */
+        if (e->pin.active && strcmp(e->pin.state, "promo_ended") == 0) {
+            right = draw_settings_tag_right(app, d, right, rcy, "promo ended", TAG_TONE_WARN, list_clip);
+        } else if (e->pin.active && e->pin.discount > 0.0) {
+            char pbuf[24];
+            int pct = (int)lround(e->pin.discount <= 1.0 ? e->pin.discount * 100.0 : e->pin.discount);
+            snprintf(pbuf, sizeof pbuf, "promo %d%%", pct);
+            right = draw_settings_tag_right(app, d, right, rcy, pbuf, TAG_TONE_PAID, list_clip);
+        }
+        if (fallback_eid[0] != '\0' && strcmp(e->id, fallback_eid) == 0) {
+            right = draw_settings_tag_right(app, d, right, rcy, "fallback", TAG_TONE_DEFAULT, list_clip);
+        }
+        if (strcmp(e->origin, "custom") == 0) {
+            right = draw_settings_tag_right(app, d, right, rcy, "custom", TAG_TONE_DEFAULT, list_clip);
+        } else if (!e->pin.active && e->badge[0] != '\0' && (fallback_eid[0] == '\0' || strcmp(e->id, fallback_eid) != 0)) {
+            settings_tag_tone bt =
+                (strcasecmp(e->badge, "free") == 0) ? TAG_TONE_FREE : TAG_TONE_DEFAULT;
+            right = draw_settings_tag_right(app, d, right, rcy, e->badge, bt, list_clip);
+        }
+
+        bool dim = e->hidden || !e->available;
+        uint32_t ncol = dim ? p->text3 : p->row_name;
+        uint32_t scol = dim ? blend_alpha(p->text3, 180U) : p->row_sub;
+        float avail_w = fmaxf(20.0f, right - tx);
+        float name_y = row.y + 4.0f * s;
+        float name_h = 18.0f * s;
+        float drawn_nw = push_text_font(app, d, (fari_rect){tx, name_y, avail_w, name_h}, e->label,
+                                        app->skin->type.row_name, ncol, list_clip, 0, true);
+        if ((fari_select_style)m.select == FARI_SELECT_TALLY && is_sel) {
+            float dx = tx + drawn_nw + 7.0f * s;
+            if (dx + 7.0f * s < right) {
+                fari_rect dot = {dx, name_y + (name_h - 6.0f * s) * 0.5f, 6.0f * s, 6.0f * s};
+                push_shadow(d, dot, -1.0f, 5.0f * s, 0.0f, p->sel_mark, list_clip);
+                push_fill(d, dot, -1.0f, p->sel_mark, list_clip);
+            }
+        }
+        char sub[160] = "";
+        const char *prov = (e->provider[0] != '\0') ? e->provider : e->backend;
+        if (e->pin.active && strcmp(e->pin.state, "promo_ended") == 0) {
+            snprintf(sub, sizeof sub, "%s, pin promotion ended", prov);
+        } else if (e->pin.active) {
+            snprintf(sub, sizeof sub, "%s, pinned to %s", prov, e->pin.tag);
+        } else if (strcmp(e->origin, "custom") == 0) {
+            snprintf(sub, sizeof sub, "%s, added by you", prov);
+        } else if (!e->available && e->reason[0] != '\0') {
+            snprintf(sub, sizeof sub, "%s, %s", prov, e->reason);
+        } else {
+            snprintf(sub, sizeof sub, "%s", prov);
+        }
+        float sub_y = row.y + row.h * 0.5f;
+        push_text_font(app, d, (fari_rect){tx, sub_y, avail_w, fmaxf(12.0f, row.y + row.h - sub_y - 3.0f * s)}, sub,
+                       app->skin->type.row_sub, scol, list_clip, 0, true);
+    }
+
+    if (needs_scroll) {
+        float track_h = P.list.h - 4.0f * s;
+        float thumb_h = fmaxf(20.0f * s, track_h * (P.list.h / P.content_h));
+        float max_s = fmaxf(1.0f, P.content_h - P.list.h);
+        float thumb_y = P.list.y + 2.0f * s + (app->settings_scroll / max_s) * (track_h - thumb_h);
+        push_fill(d, (fari_rect){P.list.x + P.list.w - 4.0f * s, thumb_y, 3.0f * s, thumb_h}, -1.0f,
+                  blend_alpha(p->text2, 110U), list_clip);
+    }
+
+    /* Footer: Add a model button, Show N hidden link, keyboard hint, or inline error */
+    draw_skin_button(app, d, P.btn_add, m.btn_radius, m.lowercase ? "add a model" : "Add a model", NULL,
+                     app->skin->type.button, false, app->hover_hit.kind == FARI_HIT_SETTINGS_ADD_MODEL, false, 0U);
+    if (P.btn_hidden.w > 0.0f) {
+        char hbuf[32];
+        if (app->settings_show_hidden) {
+            snprintf(hbuf, sizeof hbuf, "%s", m.lowercase ? "hide hidden" : "Hide hidden");
+        } else {
+            snprintf(hbuf, sizeof hbuf, m.lowercase ? "show %zu hidden" : "Show %zu hidden", P.hidden_count);
+        }
+        bool hhov = (app->hover_hit.kind == FARI_HIT_SETTINGS_SHOW_HIDDEN);
+        push_text_font(app, d, P.btn_hidden, hbuf, app->skin->type.button, hhov ? p->text : p->accent, 0U, 0, true);
+    }
+    if (app->settings_err_msg[0] != '\0' &&
+        (strncmp(app->settings_err_key, "prep", 4U) == 0)) {
+        fari_rect eb = {P.btn_add.x + P.btn_add.w + 8.0f * s, P.btn_add.y,
+                        fmaxf(20.0f, body.x + body.w - (P.btn_add.x + P.btn_add.w + 8.0f * s)), P.btn_add.h};
+        push_text_font(app, d, eb, app->settings_err_msg, app->skin->type.group_note, p->error, 0U, 2, true);
+    } else if (P.kbd_hint.w > 60.0f * s) {
+        const char *kh = m.lowercase ? "ctrl 1-4 tab  esc back" : "Ctrl 1 to 4 switch tabs";
+        push_text_font(app, d, P.kbd_hint, kh, app->skin->type.kbd, p->text3, 0U, 2, true);
+    }
+}
+
+static void draw_settings_entry_detail(const player_app *app, draw_ctx *d, fari_rect body) {
+    const fari_palette *p = &app->pal;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    float s = app->ui_scale;
+    bool sheet = (m.header == FARI_HEADER_SHEET || app->skin->metrics.player == FARI_PLAYER_GLASS);
+    int32_t ei = fari_prep_entry_find(&app->catalog, app->settings_entry_id);
+    if (ei < 0) {
+        push_text_font(app, d, body, "Entry not found", app->skin->type.row_sub, p->text3, 0U, 1, true);
+        return;
+    }
+    const fari_prep_entry *e = &app->catalog.prep_entries[ei];
+    fari_settings_entry_layout E =
+        fari_layout_settings_entry(app->skin, s, body, &app->catalog, ei, app->providers.count);
+
+    if (E.has_providers) {
+        push_text_font(app, d, E.prov_group,
+                       m.lowercase ? "provider on openrouter" : "Provider on OpenRouter",
+                       app->skin->type.group, p->group, 0U, 0, true);
+        if (sheet) {
+            uint32_t bg = ((p->field_fill >> 24U) > 0U) ? p->field_fill : p->chip_fill;
+            push_fill(d, E.prov_list, m.row_radius, bg, 0U);
+        }
+        uint16_t pclip = push_clip(d, E.prov_list);
+        if (app->providers.state == PROVIDERS_LOADING) {
+            push_text_font(app, d,
+                           (fari_rect){E.prov_list.x + 10.0f * s, E.prov_list.y + 8.0f * s,
+                                       fmaxf(20.0f, E.prov_list.w - 20.0f * s), 24.0f * s},
+                           "Loading OpenRouter providers...", app->skin->type.row_sub, p->text3, pclip, 0, true);
+        } else {
+            bool needs_scroll = E.prov_content_h > E.prov_list.h + 1.0f;
+            float right_inset = needs_scroll ? 8.0f * s : 0.0f;
+            size_t total_rows = app->providers.count + 1U;
+            for (size_t ri = 0U; ri < total_rows; ++ri) {
+                float ry = E.prov_list.y + (float)ri * E.prov_row_h - app->settings_prov_scroll;
+                if (ry + E.prov_row_h < E.prov_list.y || ry > E.prov_list.y + E.prov_list.h) {
+                    continue;
+                }
+                if (sheet && ri > 0U) {
+                    push_fill(d,
+                              (fari_rect){E.prov_list.x + 12.0f * s, ry, fmaxf(10.0f, E.prov_list.w - 24.0f * s), 1.0f},
+                              0.0f, p->divider, pclip);
+                }
+                bool is_fastest = (ri == app->providers.count);
+                int32_t hit_idx = is_fastest ? -1 : (int32_t)ri;
+                bool is_sel = is_fastest
+                                  ? !e->pin.active
+                                  : (e->pin.active && strcmp(e->pin.tag, app->providers.items[ri].tag) == 0);
+                bool is_hov =
+                    (app->hover_hit.kind == FARI_HIT_SETTINGS_PROVIDER && app->hover_hit.item_index == hit_idx);
+                fari_rect row = {E.prov_list.x, ry + 1.0f, fmaxf(20.0f, E.prov_list.w - right_inset),
+                                 fmaxf(14.0f, E.prov_row_h - 2.0f)};
+                float tx = row.x + m.row_pad_x;
+                draw_settings_select_row(app, d, row, is_sel, is_hov, pclip, &tx);
+
+                float rcy = row.y + row.h * 0.5f;
+                float right = row.x + row.w - m.row_pad_x;
+                const char *title = is_fastest ? (m.lowercase ? "fastest available" : "Fastest available")
+                                               : app->providers.items[ri].tag;
+                char sub[128] = "";
+                if (is_fastest) {
+                    snprintf(sub, sizeof sub, "%s",
+                             m.lowercase ? "openrouter picks, zero retention only"
+                                         : "OpenRouter picks, zero retention only");
+                } else {
+                    const fari_or_provider *ep = &app->providers.items[ri];
+                    if (ep->discount > 0.0) {
+                        char pbuf[24];
+                        int pct = (int)lround(ep->discount <= 1.0 ? ep->discount * 100.0 : ep->discount);
+                        snprintf(pbuf, sizeof pbuf, "promo %d%%", pct);
+                        right = draw_settings_tag_right(app, d, right, rcy, pbuf, TAG_TONE_PAID, pclip);
+                    } else if (ep->zdr) {
+                        right = draw_settings_tag_right(app, d, right, rcy, "zdr", TAG_TONE_DEFAULT, pclip);
+                    }
+                    if (ep->has_est_seconds && ep->has_tps) {
+                        snprintf(sub, sizeof sub, "about %.1f s a prep, %.0f tokens/s", ep->estimated_seconds,
+                                 ep->throughput_tps);
+                    } else if (ep->has_est_seconds) {
+                        snprintf(sub, sizeof sub, "about %.1f s a prep", ep->estimated_seconds);
+                    } else if (ep->has_tps) {
+                        snprintf(sub, sizeof sub, "%.0f tokens/s", ep->throughput_tps);
+                    } else {
+                        snprintf(sub, sizeof sub, "%s", ep->provider_name);
+                    }
+                }
+                float avail_w = fmaxf(20.0f, right - tx);
+                push_text_font(app, d, (fari_rect){tx, row.y + 3.0f * s, avail_w, 17.0f * s}, title,
+                               app->skin->type.row_name, p->row_name, pclip, 0, true);
+                push_text_font(app, d, (fari_rect){tx, row.y + row.h * 0.5f, avail_w, 15.0f * s}, sub,
+                               app->skin->type.row_sub, p->row_sub, pclip, 0, true);
+            }
+            if (needs_scroll) {
+                float track_h = E.prov_list.h - 4.0f * s;
+                float thumb_h = fmaxf(18.0f * s, track_h * (E.prov_list.h / E.prov_content_h));
+                float max_s = fmaxf(1.0f, E.prov_content_h - E.prov_list.h);
+                float thumb_y = E.prov_list.y + 2.0f * s + (app->settings_prov_scroll / max_s) * (track_h - thumb_h);
+                push_fill(d, (fari_rect){E.prov_list.x + E.prov_list.w - 4.0f * s, thumb_y, 3.0f * s, thumb_h}, -1.0f,
+                          blend_alpha(p->text2, 110U), pclip);
+            }
+        }
+        if (app->providers.state == PROVIDERS_ERROR && app->providers.err_buf[0] != '\0') {
+            draw_wrapped_hint(app, d, E.prov_note, app->providers.err_buf, app->skin->type.group_note, p->error, 0U);
+        } else {
+            draw_wrapped_hint(
+                app, d, E.prov_note,
+                "If the promotion ends, fari warns you and goes back to the fastest available.",
+                app->skin->type.group_note, p->text3, 0U);
+        }
+    }
+
+    /* Effort segmented control */
+    push_text_font(app, d, E.effort_group, m.lowercase ? "effort" : "Effort", app->skin->type.group, p->group, 0U, 0,
+                   true);
+    static const char *const eff_cap[3] = {"Lowest", "Low", "Medium"};
+    static const char *const eff_low[3] = {"lowest", "low", "medium"};
+    int eff_idx = 0;
+    if (strcmp(e->effort, "low") == 0) {
+        eff_idx = 1;
+    } else if (strcmp(e->effort, "medium") == 0 || strcmp(e->effort, "high") == 0) {
+        eff_idx = 2;
+    }
+    if (!E.is_custom) {
+        eff_idx = 0;
+    }
+    draw_settings_segmented(app, d, E.effort_segs, m.lowercase ? eff_low : eff_cap, eff_idx, !E.is_custom,
+                            FARI_HIT_SETTINGS_EFFORT, 0U);
+
+    /* Fallback switch + Hide switch (curated) or Remove button (custom) */
+    const char *cur_fb = (app->catalog.settings.prep_fallback_entry.present)
+                             ? app->catalog.settings.prep_fallback_entry.value
+                             : app->catalog.prep_fallback_entry;
+    bool is_fb = (strcmp(cur_fb, e->id) == 0);
+    bool fb_ro = fari_setting_origin_readonly(app->catalog.settings.prep_fallback_entry.origin);
+
+    if (sheet && !E.is_custom) {
+        fari_rect grp = {E.sw_fallback.x, E.sw_fallback.y, E.sw_fallback.w,
+                         (E.sw_hide.y + E.sw_hide.h) - E.sw_fallback.y};
+        uint32_t bg = ((p->field_fill >> 24U) > 0U) ? p->field_fill : p->chip_fill;
+        push_fill(d, grp, m.row_radius, bg, 0U);
+        push_fill(d, (fari_rect){grp.x + 12.0f * s, E.sw_hide.y - 1.0f, fmaxf(10.0f, grp.w - 24.0f * s), 1.0f}, 0.0f,
+                  p->divider, 0U);
+    }
+    draw_settings_switch_row(
+        app, d, E.sw_fallback, m.lowercase ? "use as fallback" : "Use as fallback", NULL, false, is_fb, fb_ro,
+        app->hover_hit.kind == FARI_HIT_SETTINGS_USE_FALLBACK, sheet && !E.is_custom,
+        app->catalog.settings.prep_fallback_entry.origin,
+        fari_setting_str_can_reset(&app->catalog.settings.prep_fallback_entry), E.sw_fallback_reset,
+        FARI_SETKEY_PREP_FALLBACK, 0U);
+
+    if (E.is_custom) {
+        bool rhov = (app->hover_hit.kind == FARI_HIT_SETTINGS_REMOVE_ENTRY);
+        draw_skin_button(app, d, E.btn_remove, m.btn_radius, m.lowercase ? "remove" : "Remove", NULL,
+                         app->skin->type.button, false, rhov, false, 0U);
+    } else {
+        draw_settings_switch_row(app, d, E.sw_hide, m.lowercase ? "hide from the list" : "Hide from the list", NULL,
+                                 false, e->hidden, false, app->hover_hit.kind == FARI_HIT_SETTINGS_HIDE_ENTRY, sheet,
+                                 FARI_ORIGIN_DEFAULT, false, (fari_rect){0}, FARI_SETKEY_NONE, 0U);
+    }
+
+    if (app->settings_err_msg[0] != '\0') {
+        fari_rect err_box = {body.x, body.y + body.h - 16.0f * s, body.w, 16.0f * s};
+        push_text_font(app, d, err_box, app->settings_err_msg, app->skin->type.group_note, p->error, 0U, 0, true);
+    }
+}
+
+static void draw_settings_add_model(player_app *app, draw_ctx *d, fari_rect body) {
+    const fari_palette *p = &app->pal;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    float s = app->ui_scale;
+    fari_settings_add_layout A =
+        fari_layout_settings_add(app->skin, s, body, &app->catalog, app->settings_add_backend);
+
+    push_text_font(app, d, A.backend_group, m.lowercase ? "backend" : "Backend", app->skin->type.group, p->group, 0U, 0,
+                   true);
+    float bgap = 6.0f * s;
+    float col_w = (A.backend_list.w - bgap) * 0.5f;
+    for (size_t i = 0U; i < A.avail_count && i < 6U; ++i) {
+        int32_t bi = A.avail_backends[i];
+        const fari_prep_item *be = &app->catalog.prep_items[bi];
+        size_t row = i / 2U;
+        size_t col = i % 2U;
+        fari_rect br = {A.backend_list.x + (float)col * (col_w + bgap),
+                        A.backend_list.y + (float)row * (A.backend_row_h + 4.0f * s), col_w, A.backend_row_h};
+        bool sel = (bi == app->settings_add_backend);
+        bool hov = (app->hover_hit.kind == FARI_HIT_SETTINGS_ADD_BACKEND && app->hover_hit.item_index == bi);
+        draw_skin_button(app, d, br, m.chip_radius, be->provider[0] != '\0' ? be->provider : be->backend, NULL,
+                         app->skin->type.chip_name, sel, hov, false, 0U);
+    }
+
+    push_text_font(app, d, A.model_group, m.lowercase ? "model" : "Model", app->skin->type.group, p->group, 0U, 0, true);
+    if (A.is_cli) {
+        push_fill(d, A.model_input, m.field_radius > 0.0f ? m.field_radius : 6.0f * s, p->field_fill, 0U);
+        bool focused = (app->add_model_editor != NULL && ush_text_area_is_focused(app->add_model_editor));
+        push_border(d, A.model_input, m.field_radius > 0.0f ? m.field_radius : 6.0f * s, 1.0f,
+                    focused ? p->accent : p->field_border, 0U);
+        uint16_t iclip = push_clip(d, A.model_input_inner);
+        ush_text_view tv = (app->add_model_editor != NULL) ? ush_text_area_text(app->add_model_editor)
+                                                           : (ush_text_view){0};
+        if (tv.len == 0U) {
+            push_text_font(app, d, A.model_input_inner,
+                           m.lowercase ? "type a model id..." : "Type a model id...", app->skin->type.search,
+                           p->placeholder, iclip, 0, true);
+        } else {
+            char tmp[128];
+            size_t n = (tv.len < sizeof tmp - 1U) ? tv.len : (sizeof tmp - 1U);
+            memcpy(tmp, tv.data, n);
+            tmp[n] = '\0';
+            float tw = push_text_font(app, d, A.model_input_inner, tmp, app->skin->type.search, p->field_text, iclip,
+                                      0, true);
+            if (focused) {
+                push_fill(d,
+                          (fari_rect){A.model_input_inner.x + tw + 1.5f * s, A.model_input_inner.y + 3.0f * s,
+                                      1.5f * s, fmaxf(10.0f, A.model_input_inner.h - 6.0f * s)},
+                          0.0f, p->caret, iclip);
+            }
+        }
+    }
+
+    if (A.model_list.h >= 20.0f * s && app->settings_add_backend >= 0 &&
+        (size_t)app->settings_add_backend < app->catalog.prep_count) {
+        const fari_prep_item *be = &app->catalog.prep_items[app->settings_add_backend];
+        uint16_t mclip = push_clip(d, A.model_list);
+        for (size_t i = 0U; i < be->model_count; ++i) {
+            float ry = A.model_list.y + (float)i * A.model_row_h - app->settings_scroll;
+            if (ry + A.model_row_h < A.model_list.y || ry > A.model_list.y + A.model_list.h) {
+                continue;
+            }
+            fari_rect row = {A.model_list.x, ry + 1.0f, A.model_list.w, fmaxf(14.0f, A.model_row_h - 2.0f)};
+            bool sel = ((int32_t)i == app->settings_add_suggestion);
+            bool hov = (app->hover_hit.kind == FARI_HIT_SETTINGS_ADD_SUGGESTION &&
+                        app->hover_hit.item_index == (int32_t)i);
+            float tx = row.x + m.row_pad_x;
+            draw_settings_select_row(app, d, row, sel, hov, mclip, &tx);
+            const char *mname = (be->models[i].name[0] != '\0') ? be->models[i].name : be->models[i].id;
+            push_text_font(app, d, (fari_rect){tx, row.y, fmaxf(20.0f, row.x + row.w - tx - 8.0f * s), row.h}, mname,
+                           app->skin->type.row_name, p->row_name, mclip, 0, true);
+        }
+    }
+
+    push_text_font(app, d, A.effort_group, m.lowercase ? "effort" : "Effort", app->skin->type.group, p->group, 0U, 0,
+                   true);
+    static const char *const eff_cap[3] = {"Lowest", "Low", "Medium"};
+    static const char *const eff_low[3] = {"lowest", "low", "medium"};
+    draw_settings_segmented(app, d, A.effort_segs, m.lowercase ? eff_low : eff_cap, app->settings_add_effort, false,
+                            FARI_HIT_SETTINGS_ADD_EFFORT, 0U);
+
+    draw_skin_button(app, d, A.btn_save, m.btn_radius, m.lowercase ? "add model" : "Add model", NULL,
+                     app->skin->type.button_pri, true, app->hover_hit.kind == FARI_HIT_SETTINGS_ADD_SUBMIT, false, 0U);
+}
+
 static void draw_settings_ui(player_app *app, draw_ctx *d, float w, float h) {
     bool in_drill = (app->settings_sub != FARI_SETTINGS_SUB_NONE);
     fari_settings_header_layout H = fari_layout_settings_header(app->skin, app->ui_scale, w, h, app->settings_tab,
@@ -8081,10 +8695,17 @@ static void draw_settings_ui(player_app *app, draw_ctx *d, float w, float h) {
         drill_sub = "Custom prep entry";
     }
     draw_settings_header(app, d, &H, drill_title, drill_sub);
-    (void)draw_settings_origin;
 
     if (app->settings_tab == FARI_SETTINGS_TAB_APPEARANCE) {
         draw_settings_appearance(app, d, w, h);
+    } else if (app->settings_tab == FARI_SETTINGS_TAB_PREP) {
+        if (app->settings_sub == FARI_SETTINGS_SUB_ENTRY) {
+            draw_settings_entry_detail(app, d, H.body);
+        } else if (app->settings_sub == FARI_SETTINGS_SUB_ADD) {
+            draw_settings_add_model(app, d, H.body);
+        } else {
+            draw_settings_prep(app, d, H.body);
+        }
     }
 }
 
