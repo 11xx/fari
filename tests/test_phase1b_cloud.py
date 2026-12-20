@@ -787,6 +787,7 @@ def test_lookahead_ceiling_and_fast_cancel_on_plausibility_error(monkeypatch):
     cfg = api.default_config()
     cfg["speech"]["route"] = "openrouter:kokoro-82m"
     cfg["speech"]["play"] = False
+    cfg["speech"]["max_in_flight"] = 1
     cfg["routing"]["max_cost_usd"] = 0.030  # Allows 2 chunks ($0.030), must block 3rd before sending
     text = "\n\n".join(f"Paragraph {i} text." for i in range(6))
 
@@ -1103,6 +1104,7 @@ def test_prefetched_paid_chunk_is_played_before_next_chunk_cost_limit_raises(mon
     cfg = api.default_config()
     cfg["speech"]["route"] = spec.route
     cfg["speech"]["play"] = False
+    cfg["speech"]["max_in_flight"] = 1
     cfg["routing"]["max_cost_usd"] = 0.081
     routes = {spec.route: spec}
 

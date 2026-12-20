@@ -174,6 +174,7 @@ class CostGuard:
         self.free_tier = bool(free_tier)
         self._lock = threading.Lock()
         self.actual_synth_usd = 0.0
+        self.reserved_synth_usd = 0.0
         self.actual_prep_usd = 0.0
         self.reserved_prep_usd = 0.0
         self.estimated_synth_usd = 0.0
@@ -231,7 +232,12 @@ class CostGuard:
             return
         chunk_est = self.route.estimate_usd(chunk_chars, today=self.today, batch=self.batch)
         with self._lock:
-            spent = self.actual_synth_usd + self.actual_prep_usd + self.reserved_prep_usd
+            spent = (
+                self.actual_synth_usd
+                + self.reserved_synth_usd
+                + self.actual_prep_usd
+                + self.reserved_prep_usd
+            )
             projected = spent + chunk_est
         if projected > self.max_cost_usd:
             raise CostLimitError(
@@ -244,13 +250,56 @@ class CostGuard:
                 f"${self.known_balance_usd:.4f}"
             )
 
+    def reserve_synth_chunk(self, chunk_chars: int) -> float:
+        """Reserve estimated synth spend before issuing a metered chunk request."""
+        if not self._synth_billed:
+            return 0.0
+        chunk_est = max(0.0, float(self.route.estimate_usd(chunk_chars, today=self.today, batch=self.batch)))
+        with self._lock:
+            spent = (
+                self.actual_synth_usd
+                + self.reserved_synth_usd
+                + self.actual_prep_usd
+                + self.reserved_prep_usd
+            )
+            projected = spent + chunk_est
+            if projected > self.max_cost_usd:
+                raise CostLimitError(
+                    f"cumulative spend ${spent:.4f} + next chunk estimate ${chunk_est:.4f} "
+                    f"(${projected:.4f}) exceeds ceiling ${self.max_cost_usd:.4f}"
+                )
+            if self.known_balance_usd is not None and projected > self.known_balance_usd:
+                raise PrepayExhaustedError(
+                    f"cumulative spend ${projected:.4f} exceeds known prepay balance "
+                    f"${self.known_balance_usd:.4f}"
+                )
+            self.reserved_synth_usd += chunk_est
+        return chunk_est
+
+    def settle_synth_chunk(self, reserved_usd: float, actual_usd: float) -> None:
+        """Release a synth reservation and record actual synth spend."""
+        with self._lock:
+            self.reserved_synth_usd = max(0.0, self.reserved_synth_usd - max(0.0, float(reserved_usd)))
+            if self._synth_billed:
+                self.actual_synth_usd += max(0.0, float(actual_usd))
+
+    def release_synth_chunk(self, reserved_usd: float) -> None:
+        """Release a synth reservation without recording spend."""
+        with self._lock:
+            self.reserved_synth_usd = max(0.0, self.reserved_synth_usd - max(0.0, float(reserved_usd)))
+
     def reserve_prep_chunk(self, chunk_est_usd: float) -> float:
         """Reserve estimated prep spend before sending a metered prep request."""
         est = max(0.0, float(chunk_est_usd))
         if est <= 0.0:
             return 0.0
         with self._lock:
-            spent = self.actual_synth_usd + self.actual_prep_usd + self.reserved_prep_usd
+            spent = (
+                self.actual_synth_usd
+                + self.reserved_synth_usd
+                + self.actual_prep_usd
+                + self.reserved_prep_usd
+            )
             projected = spent + est
             if projected > self.max_cost_usd:
                 raise CostLimitError(

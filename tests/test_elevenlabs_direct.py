@@ -358,12 +358,16 @@ def test_elevenlabs_adapter_streams_pcm_with_mock_server_and_neighbour_context(t
         result = pipeline.speak(text, cfg, today=date(2026, 12, 19), route_catalog=routes)
         assert result.audio_seconds == pytest.approx(2.0, abs=0.05)
         assert len(received) == 2
-        assert received[0]["api_key"] == "sk_mock_elevenlabs_key_12345"
-        assert received[0]["path"] == "/text-to-speech/EXAVITQu4vr4xnSDxMaL/stream?output_format=pcm_24000"
-        assert received[0]["body"].get("previous_text") is None
-        assert "Second short paragraph" in received[0]["body"].get("next_text", "")
-        assert "First short paragraph" in received[1]["body"].get("previous_text", "")
-        assert received[1]["body"].get("next_text") is None
+        by_chunk = sorted(
+            received,
+            key=lambda item: 0 if "First short paragraph" in item["body"].get("text", "") else 1,
+        )
+        assert by_chunk[0]["api_key"] == "sk_mock_elevenlabs_key_12345"
+        assert by_chunk[0]["path"] == "/text-to-speech/EXAVITQu4vr4xnSDxMaL/stream?output_format=pcm_24000"
+        assert by_chunk[0]["body"].get("previous_text") is None
+        assert "Second short paragraph" in by_chunk[0]["body"].get("next_text", "")
+        assert "First short paragraph" in by_chunk[1]["body"].get("previous_text", "")
+        assert by_chunk[1]["body"].get("next_text") is None
 
         receipts = usage.read_all()
         assert len(receipts) == 1

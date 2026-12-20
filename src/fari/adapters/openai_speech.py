@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -99,8 +100,27 @@ class OpenAISpeechAdapter:
         self._zdr_fetcher = zdr_fetcher
         self._zdr_verified = False
         self.on_retry: Callable[[BaseException], None] | None = None
-        self.last_usage: dict[str, Any] = {}
-        self.last_cost_usd: float | None = None
+        self._tls = threading.local()
+        self._last_usage: dict[str, Any] = {}
+        self._last_cost_usd: float | None = None
+
+    @property
+    def last_usage(self) -> dict[str, Any]:
+        return getattr(self._tls, "last_usage", self._last_usage)
+
+    @last_usage.setter
+    def last_usage(self, value: dict[str, Any]) -> None:
+        self._tls.last_usage = value
+        self._last_usage = value
+
+    @property
+    def last_cost_usd(self) -> float | None:
+        return getattr(self._tls, "last_cost_usd", self._last_cost_usd)
+
+    @last_cost_usd.setter
+    def last_cost_usd(self, value: float | None) -> None:
+        self._tls.last_cost_usd = value
+        self._last_cost_usd = value
 
     def close(self) -> None:
         self._client.close()
@@ -206,6 +226,7 @@ class OpenAISpeechAdapter:
         def _stream() -> Iterator[bytes]:
             total_bytes = 0
             carry = b""
+            stream_cost: float | None = None
             self._client.on_retry = self.on_retry
             try:
                 with self._client.request_stream(
@@ -219,7 +240,7 @@ class OpenAISpeechAdapter:
                     cost_hdr = head.headers.get("x-openrouter-cost") or head.headers.get("x-usage-cost")
                     if cost_hdr:
                         try:
-                            self.last_cost_usd = float(cost_hdr)
+                            stream_cost = float(cost_hdr)
                         except ValueError:
                             pass
                     while True:
@@ -249,7 +270,9 @@ class OpenAISpeechAdapter:
             }
             if self.credential.declared_tier == "free":
                 self.last_cost_usd = 0.0
-            elif self.last_cost_usd is None:
+            elif stream_cost is not None:
+                self.last_cost_usd = stream_cost
+            else:
                 self.last_cost_usd = self.spec.actual_usd(
                     chars=len(request.text),
                     audio_seconds=audio_seconds,

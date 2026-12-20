@@ -285,6 +285,7 @@ def test_chunk2_network_error_falls_back_sticky_records_telemetry_and_manifest_a
     cfg["speech"]["route"] = primary_spec.route
     cfg["speech"]["fallback_route"] = fallback_spec.route
     cfg["speech"]["play"] = False
+    cfg["speech"]["max_in_flight"] = 1
 
     status_events: list[dict[str, Any]] = []
     emitter = status_mod.StatusEmitter(sink=status_events.append)
@@ -653,6 +654,7 @@ def test_cost_ceiling_mid_reading_continues_on_kokoro_with_notice_and_stops_when
     cfg["speech"]["fallback_route"] = cloud_fb_spec.route
     cfg["speech"]["local_fallback"] = True
     cfg["speech"]["play"] = False
+    cfg["speech"]["max_in_flight"] = 1
     # Allows 2 chunks ($0.030), blocks chunk 3 mid-reading.
     cfg["routing"]["max_cost_usd"] = 0.030
 

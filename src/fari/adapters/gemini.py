@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -40,8 +41,27 @@ class GeminiTTSAdapter:
         self.cast = cast or {}
         self._client = client or PersistentHttpsClient(spec.base_url, timeout=timeout)
         self.on_retry: Callable[[BaseException], None] | None = None
-        self.last_usage: dict[str, Any] = {}
-        self.last_cost_usd: float | None = None
+        self._tls = threading.local()
+        self._last_usage: dict[str, Any] = {}
+        self._last_cost_usd: float | None = None
+
+    @property
+    def last_usage(self) -> dict[str, Any]:
+        return getattr(self._tls, "last_usage", self._last_usage)
+
+    @last_usage.setter
+    def last_usage(self, value: dict[str, Any]) -> None:
+        self._tls.last_usage = value
+        self._last_usage = value
+
+    @property
+    def last_cost_usd(self) -> float | None:
+        return getattr(self._tls, "last_cost_usd", self._last_cost_usd)
+
+    @last_cost_usd.setter
+    def last_cost_usd(self, value: float | None) -> None:
+        self._tls.last_cost_usd = value
+        self._last_cost_usd = value
 
     def close(self) -> None:
         self._client.close()
