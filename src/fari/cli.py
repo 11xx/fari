@@ -694,6 +694,13 @@ def export_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         bitrate=args.bitrate,
         default_opus_bitrate=default_bitrate,
         force=bool(args.force),
+        loudness=args.loudness,
+        true_peak=args.true_peak,
+        sample_rate=args.sample_rate,
+        bit_depth=args.bit_depth,
+        trim_silence=bool(args.trim_silence),
+        pad_ms=args.pad_ms,
+        fade_ms=args.fade_ms,
     )
     if args.json:
         cli_output.emit_success(payload)
@@ -2732,6 +2739,62 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         help=(
             "Opus bitrate in kbps when encoding Opus "
             f"[{settings['library']['opus_bitrate']}]"
+        ),
+    )
+    export_parser.add_argument(
+        "--loudness",
+        default=None,
+        metavar="PRESET|LUFS",
+        help=(
+            "programme-wide loudness target: streaming/video (-14), podcast (-16), "
+            "broadcast (-23), or LUFS in [-36, -5] (off by default)"
+        ),
+    )
+    export_parser.add_argument(
+        "--true-peak",
+        type=float,
+        default=None,
+        metavar="DBTP",
+        help=(
+            "true-peak ceiling in dBTP in [-6, 0] when --loudness is set "
+            f"[{export_mod.DEFAULT_TRUE_PEAK_DBTP:g}]"
+        ),
+    )
+    export_parser.add_argument(
+        "--sample-rate",
+        type=int,
+        default=None,
+        metavar="HZ",
+        help="output sample rate in Hz (for example 48000, 44100, 24000, or 16000)",
+    )
+    export_parser.add_argument(
+        "--bit-depth",
+        type=int,
+        default=None,
+        metavar="BITS",
+        help="output PCM bit depth for WAV or FLAC (16 or 24)",
+    )
+    export_parser.add_argument(
+        "--trim-silence",
+        action="store_true",
+        default=False,
+        help="trim leading and trailing silence using shared master bounds",
+    )
+    export_parser.add_argument(
+        "--pad-ms",
+        type=float,
+        default=0.0,
+        metavar="MS",
+        help="head and tail padding in ms retained when trimming silence [0]",
+    )
+    export_parser.add_argument(
+        "--fade-ms",
+        type=float,
+        default=None,
+        metavar="MS",
+        help=(
+            "raised-cosine micro-fade in ms at trimmed edges "
+            f"[{export_mod.DEFAULT_TRIM_FADE_MS:g} with --trim-silence, 0 otherwise]"
         ),
     )
     export_parser.add_argument(

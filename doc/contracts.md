@@ -213,7 +213,7 @@ conflict.
 
 ## Export Result
 
-`fari export [REF] [--format opus|wav|flac] [--out PATH] [--stems] [--bitrate KBPS] [--force] [--json]`
+`fari export [REF] [--format opus|wav|flac] [--out PATH] [--stems] [--bitrate KBPS] [--loudness PRESET|LUFS] [--true-peak DBTP] [--sample-rate HZ] [--bit-depth 16|24] [--trim-silence] [--pad-ms MS] [--fade-ms MS] [--force] [--json]`
 returns the following object inside the `fari.result/1` envelope `result`:
 
 - `take_id`: exported take TypeID.
@@ -224,13 +224,37 @@ returns the following object inside the `fari.result/1` envelope `result`:
 - `seconds`: rounded duration of the exported audio in seconds.
 - `bytes`: size of the exported audio file in bytes.
 - `notices`: list of human-readable notice strings (for example when falling back to saved Opus for WAV/FLAC, or when stem extents are estimated from packed batches).
+- `mastering`: additive mastering metadata object:
+  - `sample_rate`: output sample rate in Hz.
+  - `bit_depth`: output PCM bit depth (`16` or `24`) for WAV/FLAC, or `null` for Opus.
+  - `loudness_target_lufs`: target integrated loudness in LUFS, or `null` when loudness normalization is off.
+  - `true_peak_dbtp`: true-peak ceiling in dBTP, or `null` when loudness normalization is off.
+  - `measured_input_lufs`: pass-1 integrated loudness measured on the assembled (and trimmed) master mix, or `null` when unmeasured or non-finite.
+  - `measured_input_tp`: pass-1 true peak measured on the master mix in dBTP, or `null` when unmeasured or non-finite.
+  - `applied`: `true` when programme-wide loudness gain was applied to the master (and every stem), `false` otherwise.
+  - `reason`: `"silent"` when loudness normalization was requested but skipped because the master mix was silent or below the gating floor, otherwise `null`.
+  - `applied_gain_db`: uniform linear gain in dB applied across master and stems (`0.0` when not applied).
+  - `trim_silence`: boolean indicating whether leading/trailing silence trimming ran.
+  - `pad_ms`: head and tail padding in milliseconds retained around detected speech when trimming.
+  - `fade_ms`: raised-cosine micro-fade duration in milliseconds applied at trimmed boundaries (or explicit fade edges).
+  - `trimmed_head_samples`: head samples removed, expressed in the output `sample_rate`.
+  - `trimmed_tail_samples`: tail samples removed, expressed in the output `sample_rate`.
 - `stems` (present only when `--stems` is requested): the `fari.stems/1` manifest object described below plus `directory` (absolute path to `<out stem>.stems`).
+
+Named `--loudness` presets (case-insensitive) are `streaming` / `video`
+(`-14.0` LUFS), `podcast` (`-16.0` LUFS), and `broadcast` (`-23.0` LUFS), each
+defaulting to a `-1.0` dBTP true-peak ceiling. Loudness normalization is off by
+default. When enabled, pass 1 measures the full assembled master mix and applies
+the same uniform gain and true-peak limiter to the master and every stem so
+relative speaker dynamics stay intact.
 
 If neither complete cache entries nor a retained audio file exist (such as a
 `keep = "text"` take after cache eviction), export fails with `invalid_request`
-(exit 2). Missing `ffmpeg` when encoding FLAC/Opus or decoding Opus fails with
-`dependency` (exit 6). Refused overwrites (without `--force`) fail with
-`invalid_request` (exit 2).
+(exit 2). Invalid mastering values (out-of-range LUFS or true peak, invalid
+sample rate for Opus, or `--bit-depth` on Opus) fail with `invalid_request`
+(exit 2). Missing `ffmpeg` when encoding FLAC/Opus, decoding Opus, measuring
+loudness, or resampling fails with `dependency` (exit 6). Refused overwrites
+(without `--force`) fail with `invalid_request` (exit 2).
 
 ## Stems Manifest (`fari.stems/1`)
 
@@ -245,6 +269,22 @@ speaker under `<out stem>.stems/<speaker-slug>.<ext>` along with
   "sample_rate": 24000,
   "total_samples": 48000,
   "source": "lossless-cache",
+  "mastering": {
+    "sample_rate": 24000,
+    "bit_depth": 16,
+    "loudness_target_lufs": null,
+    "true_peak_dbtp": null,
+    "measured_input_lufs": null,
+    "measured_input_tp": null,
+    "applied": false,
+    "reason": null,
+    "applied_gain_db": 0.0,
+    "trim_silence": false,
+    "pad_ms": 0.0,
+    "fade_ms": 0.0,
+    "trimmed_head_samples": 0,
+    "trimmed_tail_samples": 0
+  },
   "speakers": [
     {
       "speaker": "narrator",
@@ -258,9 +298,10 @@ speaker under `<out stem>.stems/<speaker-slug>.<ext>` along with
 
 - `schema`: `"fari.stems/1"`.
 - `take_id`: exported take TypeID.
-- `sample_rate`: PCM sample rate in Hz.
+- `sample_rate`: output sample rate in Hz.
 - `total_samples`: exact sample count shared by the full export and every stem file.
 - `source`: `"lossless-cache"` or `"take-audio"`.
+- `mastering`: additive mastering metadata matching the export result's `mastering` object. When `--trim-silence` is used with `--stems`, every stem is trimmed using the shared master trim bounds so all stems remain sample-aligned.
 - `speakers`: ordered list of speaker entries, each carrying:
   - `speaker`: canonical speaker label (segments with no speaker map to `"narrator"`).
   - `file`: filename relative to `<out stem>.stems` (`<slug>.<ext>`, lowercase ASCII with `-`, deduplicated with `-2`, `-3`, ...).
