@@ -34,14 +34,16 @@ Covered by the v1 contract:
 - `fari.speak-request/1` and the speak result payload;
 - request digests and caller/operation-key replay semantics, including the concurrency guarantee;
 - the Python API `fari.api` (the names listed under Python API below);
-- the export result payload and the `fari.stems/1` manifest.
+- the export result payload and the `fari.stems/1` manifest;
+- `fari readings --caller NAME` and the `caller` and `tags` fields of `fari readings --json` entries.
 
 Not covered by the v1 contract:
 
 - result payloads of other `--json` commands that this document does not describe (they still use the `fari.result/1` envelope, while their payload fields carry no compatibility promise);
 - hidden or internal flags (for example `fari replay --status-fd`/`--pcm-fd` and `fari start --synth-only`);
 - the `fari-ui` binary and its socket;
-- on-disk library manifests;
+- on-disk library manifests and the SQLite index, including the manifest fields and index tables that Caller Tags and Operation-Key Replay names to explain the mechanism;
+- names in `fari.api.__all__` that the Python API section does not list (embedding conveniences such as `load_config` or `synth_socket_path`);
 - the `fari-script/1` editing text format.
 
 ## CLI Result Envelope (`fari.result/1`)

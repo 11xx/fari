@@ -996,21 +996,7 @@ def test_v1_contract_freeze_guard():
             "validate_speak_request",
         }
     )
-    frozen_embedding_api_names = frozenset(
-        {
-            "CancelToken",
-            "Result",
-            "Segment",
-            "default_config",
-            "load_config",
-            "prep_available",
-            "prep_backends",
-            "synth_interpreter",
-            "synth_socket_path",
-            "usage_summary",
-        }
-    )
-    frozen_api_names = frozen_contract_api_names | frozen_embedding_api_names
+    frozen_api_names = frozen_contract_api_names
     exported = set(api.__all__)
     assert frozen_api_names <= exported, f"missing v1 fari.api exports: {sorted(frozen_api_names - exported)}"
     for name in frozen_api_names:
