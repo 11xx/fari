@@ -84,7 +84,7 @@ def test_startup_overlaps_chunking_and_failure_is_paid_once(settings, monkeypatc
     assert len(attempts) == 1
     assert result.audio_seconds == 0.02
     assert len(result.notices) == 1
-    assert "fari daemon status" in result.notices[0]
+    assert "fari status" in result.notices[0]
     assert result.report()["notices"] == result.notices
 
 

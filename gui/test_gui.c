@@ -3377,7 +3377,7 @@ static void test_prep_choice_invokes_settings_cli_and_ignores_ui_state(void) {
     fprintf(sh,
             "#!/bin/sh\n"
             "printf '%%s\\n' \"$*\" >> '%s'\n"
-            "if [ \"$1\" = \"open\" ] && [ \"$2\" = \"--snapshot\" ]; then\n"
+            "if [ \"$1\" = \"settings\" ] && [ \"$2\" = \"snapshot\" ]; then\n"
             "  cat '%s'\n"
             "fi\n",
             log_path, cache_file);
@@ -3442,7 +3442,7 @@ static void test_prep_choice_invokes_settings_cli_and_ignores_ui_state(void) {
             size_t poll_got = fread(poll_buf, 1U, sizeof poll_buf - 1U, lf_poll);
             fclose(lf_poll);
             poll_buf[poll_got] = '\0';
-            if (strstr(poll_buf, "open --snapshot\n") != NULL) {
+            if (strstr(poll_buf, "settings snapshot\n") != NULL) {
                 saw_refresh = true;
                 break;
             }
@@ -3456,7 +3456,7 @@ static void test_prep_choice_invokes_settings_cli_and_ignores_ui_state(void) {
     assert(waitpid(pid, &wstatus, 0) == pid);
     assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
 
-    /* Assert the shim received fari settings set prep.entry before open --snapshot. */
+    /* Assert the shim received fari settings set prep.entry before settings snapshot. */
     FILE *lf = fopen(log_path, "r");
     assert(lf != NULL);
     char log_buf[4096] = "";
@@ -3465,7 +3465,7 @@ static void test_prep_choice_invokes_settings_cli_and_ignores_ui_state(void) {
     log_buf[got] = '\0';
     const char *p_ent = strstr(log_buf, "settings set prep.entry groq:qwen/qwen3.8-27b\n");
     const char *p_en = strstr(log_buf, "settings set prep.enabled true\n");
-    const char *p_sn = strstr(log_buf, "open --snapshot\n");
+    const char *p_sn = strstr(log_buf, "settings snapshot\n");
     assert(p_ent != NULL && p_en != NULL && p_sn != NULL);
     assert(p_ent < p_sn && p_en < p_sn);
     assert(strstr(log_buf, "settings set prep.backend ") == NULL);
@@ -4200,7 +4200,7 @@ static void test_offscreen_settings_ipc_writes_resets_and_provider_pins(void) {
     fprintf(sf,
             "#!/bin/sh\n"
             "printf '%%s\\n' \"$*\" >> '%s'\n"
-            "if [ \"$1\" = \"open\" ] && [ \"$2\" = \"--snapshot\" ]; then\n"
+            "if [ \"$1\" = \"settings\" ] && [ \"$2\" = \"snapshot\" ]; then\n"
             "  cat '%s'\n"
             "  exit 0\n"
             "fi\n"
@@ -4313,7 +4313,7 @@ static void test_offscreen_settings_ipc_writes_resets_and_provider_pins(void) {
             fclose(lf);
             lbuf[lg] = '\0';
             if (strstr(lbuf, "prep unpin openrouter:deepseek/deepseek-v4.1-flash-1214\n") != NULL &&
-                strstr(lbuf, "open --snapshot\n") != NULL) {
+                strstr(lbuf, "settings snapshot\n") != NULL) {
                 saw_all = true;
                 break;
             }
@@ -4429,7 +4429,7 @@ static void test_ipc_open_prep_override_survives_refresh_and_does_not_persist(vo
     fprintf(sh,
             "#!/bin/sh\n"
             "printf '%%s\\n' \"$*\" >> '%s'\n"
-            "if [ \"$1\" = \"open\" ] && [ \"$2\" = \"--snapshot\" ]; then\n"
+            "if [ \"$1\" = \"settings\" ] && [ \"$2\" = \"snapshot\" ]; then\n"
             "  cat '%s'\n"
             "fi\n",
             log_path, cache_file);
@@ -4482,7 +4482,7 @@ static void test_ipc_open_prep_override_survives_refresh_and_does_not_persist(vo
             size_t got = fread(buf, 1U, sizeof buf - 1U, lf);
             fclose(lf);
             buf[got] = '\0';
-            if (count_occurrences(buf, "open --snapshot\n") >= 1U) {
+            if (count_occurrences(buf, "settings snapshot\n") >= 1U) {
                 refreshed = true;
                 break;
             }
@@ -4508,7 +4508,7 @@ static void test_ipc_open_prep_override_survives_refresh_and_does_not_persist(vo
             size_t got = fread(buf, 1U, sizeof buf - 1U, lf);
             fclose(lf);
             buf[got] = '\0';
-            if (count_occurrences(buf, "open --snapshot\n") >= 2U) {
+            if (count_occurrences(buf, "settings snapshot\n") >= 2U) {
                 refreshed = true;
                 break;
             }
@@ -4535,7 +4535,7 @@ static void test_ipc_open_prep_override_survives_refresh_and_does_not_persist(vo
             size_t got = fread(buf, 1U, sizeof buf - 1U, lf);
             fclose(lf);
             buf[got] = '\0';
-            if (count_occurrences(buf, "open --snapshot\n") >= 3U) {
+            if (count_occurrences(buf, "settings snapshot\n") >= 3U) {
                 refreshed = true;
                 break;
             }
@@ -4799,7 +4799,7 @@ static void test_offscreen_speech_sound_effects_row_and_ipc(void) {
     fprintf(sh,
             "#!/bin/sh\n"
             "printf '%%s\\n' \"$*\" >> '%s'\n"
-            "if [ \"$1\" = \"open\" ] && [ \"$2\" = \"--snapshot\" ]; then\n"
+            "if [ \"$1\" = \"settings\" ] && [ \"$2\" = \"snapshot\" ]; then\n"
             "  cat '%s'\n"
             "fi\n",
             log_path, cat_sfx);
@@ -5047,7 +5047,7 @@ static void test_offscreen_speech_rendering_steppers_and_ipc(void) {
     fprintf(sh,
             "#!/bin/sh\n"
             "printf '%%s\\n' \"$*\" >> '%s'\n"
-            "if [ \"$1\" = \"open\" ] && [ \"$2\" = \"--snapshot\" ]; then\n"
+            "if [ \"$1\" = \"settings\" ] && [ \"$2\" = \"snapshot\" ]; then\n"
             "  cat '%s'\n"
             "fi\n",
             log_path, cat_path);
@@ -5442,7 +5442,7 @@ static void test_offscreen_cast_ipc_and_cli_argv(void) {
             "printf 'ARGV:' >> '%s'\n"
             "for a in \"$@\"; do printf '<%%s>' \"$a\" >> '%s'; done\n"
             "printf '\\n' >> '%s'\n"
-            "if [ \"$1\" = \"open\" ] && [ \"$2\" = \"--snapshot\" ]; then\n"
+            "if [ \"$1\" = \"settings\" ] && [ \"$2\" = \"snapshot\" ]; then\n"
             "  cat '%s'\n"
             "fi\n",
             log_path, log_path, log_path, cat_path);

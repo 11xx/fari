@@ -6,6 +6,16 @@ audible in under a second rather than after the document has finished
 processing.
 
 ```sh
+# Open the floating overlay in compose mode (or open its Settings card).
+fari
+fari settings
+
+# Start resident services hidden (for login autostart), inspect them, or stop them.
+fari start
+fari status
+fari status --json
+fari stop
+
 # Speak an argument, a file, or a pipe.
 fari speak "The harbour was still."
 fari speak -e "Nothing worth keeping."
@@ -23,10 +33,9 @@ fari speak --clip 30s -i chapter.txt
 # Hear the last run again, instantly.
 fari replay
 
-# Check the configuration, usage receipts, and the resident synthesizer.
+# Check the configuration and usage receipts.
 fari doctor
 fari usage
-fari daemon status
 ```
 
 ## Why it is fast
@@ -186,6 +195,28 @@ standard input.
 
 ## Commands
 
+`fari` is a single entry point for both the desktop overlay and the CLI:
+
+- `fari` opens the floating overlay in compose mode, waking the resident over
+  IPC when running or launching it otherwise. With no Wayland display
+  (`WAYLAND_DISPLAY` unset), it exits with status 2 and points to `fari speak`
+  and `fari --help`.
+- `fari start` starts the resident overlay hidden if it is not running and
+  warms the local synthesizer when `daemon.enabled` is true. It is idempotent
+  and suitable for login autostart.
+- `fari stop` stops both the resident overlay and the synthesizer. If the
+  overlay is playing or running a job, it refuses unless `--force` is passed.
+- `fari status` reports both the resident overlay and the synthesizer, in
+  human-readable form by default or as JSON with `--json`.
+- `fari settings` opens the overlay's Settings card; `fari settings show`,
+  `fari settings set`, `fari settings unset`, and `fari settings snapshot`
+  inspect and update `settings.toml` and the overlay catalog from the terminal.
+
+`fari-ui` is an internal helper binary installed by `make install-gui` into
+`${PREFIX:-~/.local}/libexec/fari/fari-ui` (resolved via `FARI_UI_BIN`, then
+the installed libexec path, then `PATH` as a fallback for development builds).
+`fari doctor` reports the resolved overlay path.
+
 `fari --help` is the reference. Every command and every option is listed there
 beside the value the layers below the command line currently resolve it to, so
 the listing describes the command as it is about to behave rather than as it was
@@ -207,9 +238,11 @@ Settings resolve in one order, each layer overriding the one before it:
 
 `config.toml` holds your standing preferences and is never modified by the
 overlay. GUI-edited overrides live in `settings.toml`, using the same sections
-and keys. Use `fari settings show [--json]` to inspect raw overrides,
+and keys. Run `fari settings` to open the overlay Settings card,
+`fari settings show [--json]` to inspect raw overrides,
 `fari settings set <section.key> <value>` to write one, `fari settings unset
 <section.key>` to reset a key back to `config.toml` (or the built-in default),
+`fari settings snapshot` to print the overlay catalog JSON,
 and `fari config explain [--json]` to see every effective value alongside its
 origin layer (`default`, `config`, `settings`, `env`, or `cli`) and the
 underlying config value.
@@ -371,7 +404,7 @@ effect without reinstalling, including after a source pull. `make reinstall`
 replaces an existing editable installation without requesting dependency upgrades.
 `make update` refreshes the editable tool environment with `uv tool install
 --editable --force --upgrade .`, retaining this checkout as its source. Run
-`fari doctor` and `fari daemon status` afterward to inspect the installed command.
+`fari doctor` and `fari status` afterward to inspect the installed command.
 Each of the three install routes builds the synthesis environment first.
 Uninstall removes both synthesis environments and retains configuration, runs,
 the setup archive and any legacy model cache.
@@ -413,9 +446,9 @@ the previous runtime against the checkout before switching back. The rollback
 covers the synthesis environment, including managed assets. It leaves the
 editable command, source tree and configuration in place.
 
-`fari doctor` and `fari daemon status` probe the selected interpreter and report
+`fari doctor` and `fari status` probe the selected interpreter and report
 Python and ONNX Runtime versions, available providers, device policy, telemetry
 policy and verification of the configured assets. Package provenance describes
 install-time verification. Legacy and external environments without an install
-receipt have unverified package provenance. Daemon status reports socket
-availability separately and exits nonzero when no daemon is listening.
+receipt have unverified package provenance. `fari status` reports resident
+overlay state and synthesizer socket availability together.

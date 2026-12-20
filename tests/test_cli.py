@@ -62,7 +62,7 @@ def test_no_unwrap_is_distinguishable_from_unset():
 
 
 def test_every_subcommand_tolerates_the_shared_override_pass():
-    for argv in (("doctor",), ("daemon", "status")):
+    for argv in ((), ("doctor",), ("status",), ("start",), ("stop",), ("settings",)):
         configured = copy.deepcopy(config.DEFAULTS)
         cli.apply_overrides(configured, parse(*argv))
         assert configured == config.DEFAULTS

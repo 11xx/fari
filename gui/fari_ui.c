@@ -788,9 +788,8 @@ static void maybe_warm_kokoro_daemon(player_app *app) {
         app->daemon_warmed = true;
         char bin_buf[256];
         snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
-        char arg1[] = "daemon";
-        char arg2[] = "start";
-        char *argv[] = {bin_buf, arg1, arg2, NULL};
+        char arg1[] = "start";
+        char *argv[] = {bin_buf, arg1, NULL};
         (void)spawn_detached(argv, -1);
     }
 }
@@ -1044,8 +1043,8 @@ static void start_catalog_refresh(player_app *app) {
         close(pfd[1]);
         char bin_buf[256];
         snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
-        char arg1[] = "open";
-        char arg2[] = "--snapshot";
+        char arg1[] = "settings";
+        char arg2[] = "snapshot";
         char *argv[] = {bin_buf, arg1, arg2, NULL};
         execvp(argv[0], argv);
         _exit(127);

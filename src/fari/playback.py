@@ -30,7 +30,7 @@ PCM_FRAME_STRUCT = struct.Struct("<I")
 
 SESSION_SCHEMA = "fari/session-1"
 CONTROL_VERBS = frozenset({"pause", "resume", "toggle", "seek", "speed", "replay", "stop", "status"})
-UI_MODE_VERBS = frozenset({"open", "customize"})
+UI_MODE_VERBS = frozenset({"open", "settings"})
 UI_SETTINGS_KEYS: tuple[str, ...] = (
     "prep.enabled",
     "prep.entry",
@@ -239,11 +239,38 @@ def encode_pcm_eof() -> bytes:
     return PCM_FRAME_STRUCT.pack(0)
 
 
+def _libexec_ui_candidates() -> list[Path]:
+    """Candidate internal libexec paths for ``fari-ui``, ordered by prefix specificity."""
+    candidates: list[Path] = []
+    argv0 = (sys.argv[0] or "").strip() if sys.argv else ""
+    if argv0:
+        exe_path = Path(argv0)
+        if not exe_path.is_absolute():
+            found = shutil.which(argv0)
+            exe_path = Path(found) if found else exe_path.resolve()
+        if exe_path.parent.name == "bin":
+            candidates.append(exe_path.parent.parent / "libexec" / "fari" / "fari-ui")
+    if sys.prefix:
+        candidates.append(Path(sys.prefix) / "libexec" / "fari" / "fari-ui")
+    candidates.append(Path.home() / ".local" / "libexec" / "fari" / "fari-ui")
+
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for candidate in candidates:
+        if candidate not in seen:
+            seen.add(candidate)
+            unique.append(candidate)
+    return unique
+
+
 def fari_ui_binary() -> str | None:
-    """Resolve the ``fari-ui`` executable via ``FARI_UI_BIN`` or ``PATH``."""
+    """Resolve ``fari-ui`` via ``FARI_UI_BIN``, internal libexec, then ``PATH``."""
     override = os.environ.get("FARI_UI_BIN", "").strip()
     if override:
-        return override if os.access(override, os.X_OK) else None
+        return override if (os.path.isfile(override) and os.access(override, os.X_OK)) else None
+    for candidate in _libexec_ui_candidates():
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
     return shutil.which("fari-ui")
 
 
@@ -256,7 +283,9 @@ def resolve_player_kind(configured: str, *, window: bool) -> tuple[str, list[str
         return "mpv", None
     if raw == "fari-ui":
         if not fari_ui_binary():
-            raise FileNotFoundError("fari-ui not found on PATH; build it with `make gui` or set speech.player=auto")
+            raise FileNotFoundError(
+                "fari-ui not found; install it with `make install-gui`, set FARI_UI_BIN, or set speech.player=auto"
+            )
         return "fari-ui", None
     if raw == "mpv":
         return "mpv", None
@@ -1208,6 +1237,171 @@ def refresh_ui_snapshot(
         return None
 
 
+def probe_resident_ui(timeout: float = 1.0) -> dict[str, Any] | None:
+    """Query the resident ``fari-ui`` control socket with ``status``; return None if unreachable."""
+    sock = ui_socket_path()
+    if not sock.exists():
+        return None
+    try:
+        resp = _ipc_exchange(sock, {"verb": "status"}, timeout=timeout)
+    except OSError:
+        return None
+    if resp.get("ok") is True:
+        return resp
+    return None
+
+
+def resident_status(timeout: float = 1.0) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Return the normalized resident status dict and raw IPC response."""
+    sock = ui_socket_path()
+    raw = probe_resident_ui(timeout=timeout)
+    if raw is None:
+        return (
+            {
+                "running": False,
+                "socket": str(sock),
+                "mode": None,
+                "job_state": None,
+            },
+            None,
+        )
+    mode = str(raw.get("mode", "")).strip() or None
+    job_state = str(raw.get("job_state", "")).strip() or None
+    return (
+        {
+            "running": True,
+            "socket": str(sock),
+            "mode": mode,
+            "job_state": job_state,
+        },
+        raw,
+    )
+
+
+def resident_is_busy(raw_status: dict[str, Any] | None) -> bool:
+    """Return True if the resident overlay is currently playing audio or running a job."""
+    if not isinstance(raw_status, dict):
+        return False
+    if raw_status.get("job_running") is True:
+        return True
+    job_state = str(raw_status.get("job_state") or "").strip().lower()
+    if job_state == "loading":
+        return True
+    if job_state == "playing":
+        return raw_status.get("eof_reached") is not True
+    if (
+        raw_status.get("has_audio") is True
+        and raw_status.get("paused") is False
+        and raw_status.get("eof_reached") is not True
+    ):
+        return True
+    return False
+
+
+def start_resident_ui(configured: dict[str, Any], *, ready_timeout: float = 3.0) -> dict[str, Any]:
+    """Start the resident ``fari-ui`` overlay hidden if it is not already running."""
+    sock_path = ui_socket_path()
+    if probe_resident_ui(timeout=0.5) is not None:
+        return {
+            "ok": True,
+            "action": "already_running",
+            "socket": str(sock_path),
+        }
+
+    snap_path: Path | None = None
+    try:
+        snap_path = write_ui_snapshot(configured)
+    except OSError:
+        snap_path = None
+
+    exe = fari_ui_binary()
+    if not exe:
+        raise FileNotFoundError(
+            "fari-ui executable not found; install it with `make install-gui` or set FARI_UI_BIN"
+        )
+
+    cmd = [
+        exe,
+        "--mode",
+        "resident",
+        "--hidden",
+        "--control-socket",
+        str(sock_path),
+        "--overlay",
+    ]
+    if snap_path is not None:
+        cmd.extend(["--catalog-json", str(snap_path)])
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+    deadline = time.monotonic() + max(0.1, ready_timeout)
+    delay = 0.01
+    while time.monotonic() < deadline:
+        if probe_resident_ui(timeout=0.3) is not None:
+            return {
+                "ok": True,
+                "action": "started",
+                "pid": proc.pid,
+                "socket": str(sock_path),
+                "command": cmd,
+            }
+        rc = proc.poll()
+        if rc is not None:
+            if rc == 0 and probe_resident_ui(timeout=0.5) is not None:
+                return {
+                    "ok": True,
+                    "action": "already_running",
+                    "socket": str(sock_path),
+                }
+            raise RuntimeError(f"resident overlay exited with status {rc}")
+        time.sleep(delay)
+        delay = min(0.05, delay * 1.5)
+
+    if probe_resident_ui(timeout=0.3) is not None:
+        return {
+            "ok": True,
+            "action": "started",
+            "pid": proc.pid,
+            "socket": str(sock_path),
+            "command": cmd,
+        }
+    raise RuntimeError(f"resident overlay did not open control socket {sock_path}")
+
+
+def stop_resident_ui(*, timeout: float = 2.0) -> dict[str, Any]:
+    """Send ``stop`` to the resident overlay if running and wait briefly for it to close."""
+    sock_path = ui_socket_path()
+    if probe_resident_ui(timeout=0.5) is None:
+        return {
+            "ok": True,
+            "stopped": False,
+            "socket": str(sock_path),
+        }
+    try:
+        _ipc_exchange(sock_path, {"verb": "stop"}, timeout=1.0)
+    except OSError:
+        pass
+    deadline = time.monotonic() + max(0.1, timeout)
+    while time.monotonic() < deadline:
+        if probe_resident_ui(timeout=0.15) is None:
+            break
+        time.sleep(0.02)
+    sess = read_session()
+    if sess is not None and str(sess.get("control_socket", "")).strip() == str(sock_path):
+        clear_session()
+    return {
+        "ok": True,
+        "stopped": True,
+        "socket": str(sock_path),
+    }
+
+
 def send_ui_verb(
     verb: str,
     *,
@@ -1216,7 +1410,7 @@ def send_ui_verb(
     prep_backend: str = "",
     timeout: float = 1.0,
 ) -> dict[str, Any] | None:
-    """Send a mode-morph verb (``open`` or ``customize``) to an active or resident ``fari-ui``."""
+    """Send a mode-morph verb (``open`` or ``settings``) to an active or resident ``fari-ui``."""
     if verb not in UI_MODE_VERBS:
         raise ValueError(f"unknown UI mode verb: {verb!r}")
     req: dict[str, Any] = {"verb": verb}
@@ -1255,12 +1449,9 @@ def launch_ui(
     mode: str,
     configured: dict[str, Any],
     *,
-    route: str = "",
-    setup: str = "",
-    prep_backend: str = "",
     wait: bool = False,
 ) -> dict[str, Any]:
-    """Open or morph the unified ``fari-ui`` floating overlay into ``open`` or ``customize`` mode."""
+    """Open or morph the unified ``fari-ui`` floating overlay into ``open`` or ``settings`` mode."""
     if mode not in UI_MODE_VERBS:
         raise ValueError(f"unknown UI mode: {mode!r}")
 
@@ -1271,13 +1462,15 @@ def launch_ui(
     except OSError:
         snap_path = None
 
-    ipc_resp = send_ui_verb(mode, route=route, setup=setup, prep_backend=prep_backend)
+    ipc_resp = send_ui_verb(mode)
     if ipc_resp is not None:
         return {"ok": True, "action": "ipc", "mode": mode, "response": ipc_resp}
 
     exe = fari_ui_binary()
     if not exe:
-        raise FileNotFoundError("fari-ui not found on PATH; build it with `make gui`")
+        raise FileNotFoundError(
+            "fari-ui executable not found; install it with `make install-gui` or set FARI_UI_BIN"
+        )
 
     sock_path = ui_socket_path()
     linger = parse_linger(configured.get("speech", {}).get("linger", "600"))
@@ -1293,12 +1486,6 @@ def launch_ui(
     ]
     if snap_path is not None:
         cmd.extend(["--catalog-json", str(snap_path)])
-    if route:
-        cmd.extend(["--route", route])
-    if setup:
-        cmd.extend(["--setup", setup])
-    if prep_backend:
-        cmd.extend(["--prep", prep_backend])
 
     proc = subprocess.Popen(
         cmd,
@@ -1312,8 +1499,8 @@ def launch_ui(
             "pid": proc.pid,
             "player_kind": "fari-ui",
             "mode": mode,
-            "route": route or str(configured.get("speech", {}).get("route", "local:kokoro")),
-            "setup": setup or str(configured.get("routing", {}).get("setup", "")),
+            "route": str(configured.get("speech", {}).get("route", "local:kokoro")),
+            "setup": str(configured.get("routing", {}).get("setup", "")),
             "run_path": None,
             "sample_rate": SAMPLE_RATE,
             "control_socket": str(sock_path),

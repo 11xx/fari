@@ -548,6 +548,10 @@ stub_fari = os.path.join(work_dir, "stub-fari.sh")
 with open(stub_fari, "w", encoding="utf-8") as sfh:
     sfh.write(
         "#!/bin/sh\n"
+        'if [ "$1" = "settings" ] && [ "$2" = "snapshot" ]; then\n'
+        f'  cat "{cat_json}"\n'
+        "  exit 0\n"
+        "fi\n"
         'if [ "$1" = "prep" ] && [ "$2" = "providers" ]; then\n'
         """  printf '[{"tag":"modal/fast","provider_name":"Modal","zdr":true,"prompt_usd_per_mtok":0.14,"completion_usd_per_mtok":0.28,"discount":0.5,"estimated_seconds":0.5,"throughput_tps":220.0,"estimated_cost_usd":0.00024},{"tag":"deepinfra","provider_name":"DeepInfra","zdr":true,"prompt_usd_per_mtok":0.20,"completion_usd_per_mtok":0.40,"discount":0.0,"estimated_seconds":0.8,"throughput_tps":140.0,"estimated_cost_usd":0.00034}]\\n'\n"""
         "  exit 0\n"

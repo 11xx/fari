@@ -248,16 +248,17 @@ def test_doctor_and_status_report_private_synthesis(archive, tmp_path, monkeypat
     setup.install("repair", archive, sys.executable)
     monkeypatch.delenv("FARI_SYNTH_PYTHON", raising=False)
     capsys.readouterr()
-    args = cli.argparse.Namespace(config_path=tmp_path / "config.toml", action="status")
+    args = cli.argparse.Namespace(config_path=tmp_path / "config.toml", json=True)
     settings, _ = config.load(args.config_path, {})
     settings["speech"]["play"] = False
     settings["prep"].update(enabled=False, backend="")
-    assert cli.daemon(args, settings) == 1
+    assert cli.status_cmd(args, settings) == 0
     status = json.loads(capsys.readouterr().out)
-    assert status["listening"] is False
-    assert status["runtime"]["onnxruntime"] == "1.0"
-    assert status["runtime"]["ORT_DISABLE_TELEMETRY"] == "1"
-    assert status["runtime"]["device"] == "cpu"
+    assert status["synth"]["listening"] is False
+    assert status["synth"]["runtime"]["onnxruntime"] == "1.0"
+    assert status["synth"]["runtime"]["ORT_DISABLE_TELEMETRY"] == "1"
+    assert status["synth"]["runtime"]["device"] == "cpu"
+    assert status["resident"]["running"] is False
     assert cli.doctor(args, settings) == 0
     assert "configured assets verified" in capsys.readouterr().out
     (synth.environment() / "kokoro/voices/af_heart.bin").write_bytes(b"damaged")

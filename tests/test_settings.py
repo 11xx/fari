@@ -667,8 +667,8 @@ def test_snapshot_settings_object_reports_values_origins_and_config_values(tmp_p
     assert settings["routing.zdr"] == {"value": False, "origin": "env", "config_value": True}
     assert settings["routing.training"] == {"value": "allow", "origin": "cli", "config_value": "forbid"}
 
-    # CLI `fari open --snapshot` includes the same settings block
-    res = _run_fari(["open", "--snapshot"], env=env)
+    # CLI `fari settings snapshot` includes the same settings block
+    res = _run_fari(["settings", "snapshot"], env=env)
     assert res.returncode == 0, res.stderr
     cli_snap = json.loads(res.stdout)
     assert cli_snap["settings"]["speech.fallback_route"]["origin"] == "config"

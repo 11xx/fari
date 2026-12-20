@@ -46,8 +46,8 @@ synth-repair: ## Rebuild offline from verified local archives
 synth-rollback: ## Validate and restore the previous synthesis runtime
 	$(SETUP) rollback
 
-uninstall: ## Stop the synthesis daemon, remove the command and its environment
-	-$(TOOL) daemon stop
+uninstall: ## Stop resident services, remove the command and its environment
+	-$(TOOL) stop --force
 	$(UV) tool uninstall $(TOOL)
 	rm -rf -- "$(SYNTH_ENV)" "$(SYNTH_ENV).previous"
 
@@ -57,8 +57,8 @@ test: ## Run the test suite
 doctor: ## Check the interpreter, the player, and the preparation backends
 	@$(TOOL) doctor
 
-status: ## Report the resident synthesis daemon
-	@$(TOOL) daemon status || true  # no daemon listening is an ordinary answer
+status: ## Report the resident overlay and synthesis daemon
+	@$(TOOL) status
 
 gui: ## Build optional C11 desktop UI binary (fari-ui)
 	$(MAKE) -C gui all
@@ -66,7 +66,7 @@ gui: ## Build optional C11 desktop UI binary (fari-ui)
 test-gui: ## Build and verify optional C11 desktop UI binary
 	$(MAKE) -C gui test
 
-install-gui: ## Install optional C11 desktop UI binary into ~/.local/bin
+install-gui: ## Install optional C11 desktop UI binary into ~/.local/libexec/fari
 	$(MAKE) -C gui install
 
 clean-gui: ## Remove optional desktop UI build artifacts

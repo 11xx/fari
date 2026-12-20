@@ -1,4 +1,4 @@
-"""Tests for verb-first CLI (`fari open`, `fari customize`), region `--prep`, and IPC mode routing."""
+"""Tests for single-command CLI (`fari`, `fari settings`), region `--prep`, and IPC mode routing."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def _start_mock_fari_ui_ipc(sock_path: Path):
                 req = json.loads(raw)
                 received.append(req)
                 verb = req.get("verb", "")
-                mode = "compose" if verb == "open" else ("customize" if verb == "customize" else "playback")
+                mode = "compose" if verb == "open" else ("settings" if verb == "settings" else "playback")
                 conn.sendall((json.dumps({"ok": True, "mode": mode, "echo": req}) + "\n").encode("utf-8"))
 
     t = threading.Thread(target=loop, daemon=True)
@@ -44,26 +44,24 @@ def _start_mock_fari_ui_ipc(sock_path: Path):
     return received, stop_ev, srv, t
 
 
-def test_verb_first_cli_open_and_customize_no_customize_flag(tmp_path):
+def test_bare_fari_and_settings_cli_reject_removed_subcommands(tmp_path):
     cfg = api.default_config()
     p = cli.build_parser(tmp_path / "config.toml", cfg)
 
-    a_open = p.parse_args(["open", "--route", "openrouter:kokoro-82m", "--prep", "agy"])
-    assert a_open.handler is cli.open_cmd
-    assert a_open.open_route == "openrouter:kokoro-82m"
-    assert a_open.open_prep == "antigravity"
+    a_bare = p.parse_args([])
+    assert a_bare.handler is cli.show_cmd
+    assert a_bare.command is None
 
-    a_cust = p.parse_args(["customize"])
-    assert a_cust.handler is cli.customize_cmd
+    a_settings = p.parse_args(["settings"])
+    assert a_settings.handler is cli.settings_cmd
+    assert a_settings.settings_action is None
 
-    # Customize is strictly a top-level verb, never a --customize flag.
-    with pytest.raises(SystemExit):
-        p.parse_args(["--customize"])
-    with pytest.raises(SystemExit):
-        p.parse_args(["open", "--customize"])
+    for removed in (["open"], ["open", "--route", "local:kokoro"], ["customize"], ["daemon", "status"]):
+        with pytest.raises(SystemExit):
+            p.parse_args(removed)
 
 
-def test_open_snapshot_emits_real_setups_routes_badges_and_prices(tmp_path, capsys):
+def test_settings_snapshot_emits_real_setups_routes_badges_and_prices(tmp_path, capsys):
     cfg = api.default_config()
     cfg.setdefault("setups", {})["story"] = {
         "route": "openrouter:kokoro-82m",
@@ -71,7 +69,7 @@ def test_open_snapshot_emits_real_setups_routes_badges_and_prices(tmp_path, caps
         "prep_backend": "gemini",
     }
     p = cli.build_parser(tmp_path / "config.toml", cfg)
-    args = p.parse_args(["open", "--snapshot"])
+    args = p.parse_args(["settings", "snapshot"])
     assert args.handler(args, cfg) == 0
 
     snap = json.loads(capsys.readouterr().out)
@@ -137,16 +135,16 @@ def test_open_and_customize_route_over_ipc_to_active_fari_ui_instead_of_stacking
             lambda *a, **k: pytest.fail("must morph active fari-ui via IPC instead of spawning a second overlay"),
         )
         cfg = api.default_config()
-        res_open = playback.launch_ui("open", cfg, route="openrouter:kokoro-82m", prep_backend="none")
+        res_open = playback.launch_ui("open", cfg)
         assert res_open["action"] == "ipc"
         assert res_open["response"]["mode"] == "compose"
 
-        res_cust = playback.launch_ui("customize", cfg)
-        assert res_cust["action"] == "ipc"
-        assert res_cust["response"]["mode"] == "customize"
+        res_settings = playback.launch_ui("settings", cfg)
+        assert res_settings["action"] == "ipc"
+        assert res_settings["response"]["mode"] == "settings"
 
-        assert received[0] == {"verb": "open", "route": "openrouter:kokoro-82m", "prep": "none"}
-        assert received[1] == {"verb": "customize"}
+        assert received[0] == {"verb": "open"}
+        assert received[1] == {"verb": "settings"}
     finally:
         stop_ev.set()
         srv.close()
@@ -154,7 +152,7 @@ def test_open_and_customize_route_over_ipc_to_active_fari_ui_instead_of_stacking
         playback.clear_session()
 
 
-def test_open_and_customize_spawn_fari_ui_with_catalog_snapshot_when_no_active_session(runtime, monkeypatch):
+def test_open_and_settings_spawn_fari_ui_with_catalog_snapshot_when_no_active_session(runtime, monkeypatch):
     playback.clear_session()
     spawned: list[list[str]] = []
 
@@ -164,25 +162,23 @@ def test_open_and_customize_spawn_fari_ui_with_catalog_snapshot_when_no_active_s
         def wait(self):
             return 0
 
-    monkeypatch.setattr(playback, "fari_ui_binary", lambda: "/usr/local/bin/fari-ui")
+    monkeypatch.setattr(playback, "fari_ui_binary", lambda: "/usr/local/libexec/fari/fari-ui")
     monkeypatch.setattr(playback.subprocess, "Popen", lambda cmd, **kw: spawned.append(cmd) or DummyProc())
 
     cfg = api.default_config()
-    res = playback.launch_ui("open", cfg, setup="fast", prep_backend="gemini")
+    res = playback.launch_ui("open", cfg)
     assert res["action"] == "spawn"
     assert "--mode" in spawned[0] and spawned[0][spawned[0].index("--mode") + 1] == "open"
-    assert "--setup" in spawned[0] and spawned[0][spawned[0].index("--setup") + 1] == "fast"
-    assert "--prep" in spawned[0] and spawned[0][spawned[0].index("--prep") + 1] == "gemini"
     assert "--catalog-json" in spawned[0]
     snap_path = Path(spawned[0][spawned[0].index("--catalog-json") + 1])
     assert snap_path.is_file()
     assert json.loads(snap_path.read_text(encoding="utf-8"))["schema"] == "fari/ui-catalog-1"
 
-    # Clear session and test customize spawn
+    # Clear session and test settings spawn
     playback.clear_session()
-    res2 = playback.launch_ui("customize", cfg)
+    res2 = playback.launch_ui("settings", cfg)
     assert res2["action"] == "spawn"
-    assert spawned[1][spawned[1].index("--mode") + 1] == "customize"
+    assert spawned[1][spawned[1].index("--mode") + 1] == "settings"
     playback.clear_session()
 
 
@@ -242,8 +238,8 @@ def test_catalog_cache_written_to_xdg_cache_without_cli_override_leak(tmp_path, 
     cache_home = tmp_path / "cache"
     monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
 
-    # fari open --snapshot writes the cache file under $XDG_CACHE_HOME/fari/ui-catalog.json.
-    monkeypatch.setattr(cli.sys, "argv", ["fari", "--config", str(cfg_path), "open", "--snapshot"])
+    # fari settings snapshot writes the cache file under $XDG_CACHE_HOME/fari/ui-catalog.json.
+    monkeypatch.setattr(cli.sys, "argv", ["fari", "--config", str(cfg_path), "settings", "snapshot"])
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 0

@@ -942,7 +942,7 @@ const char *fari_notice_active_text(const fari_run_notice *notice, uint64_t now_
 const char *fari_notice_active_short_text(const fari_run_notice *notice, uint64_t now_ms);
 const char *fari_notice_latest_text(const fari_run_notice *notice);
 
-/* Catalog snapshot parsing (supports fari open --snapshot JSON and fari models --json) */
+/* Catalog snapshot parsing (supports fari settings snapshot JSON and fari models --json) */
 void fari_catalog_fill_display(fari_route_item *item);
 void fari_catalog_init_fallback(fari_route_catalog *cat);
 bool fari_catalog_parse_json(const char *json, fari_route_catalog *out);

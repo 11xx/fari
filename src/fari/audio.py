@@ -135,7 +135,9 @@ def fari_ui_command(
 ) -> list[str]:
     exe = playback_mod.fari_ui_binary()
     if not exe:
-        raise FileNotFoundError("fari-ui executable not found on PATH")
+        raise FileNotFoundError(
+            "fari-ui executable not found; install it with `make install-gui` or set FARI_UI_BIN"
+        )
     cmd = [
         exe,
         "--mode",

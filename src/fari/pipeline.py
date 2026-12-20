@@ -3029,7 +3029,7 @@ def _speak(
     if local_daemon_warmed and active.adapter.source == "oneshot":
         notices.append(
             "the synthesis daemon was unavailable. Using a fresh process can delay speech. "
-            "Check `fari daemon status` for the log location."
+            "Check `fari status` for the log location."
         )
     speech = "\n\n".join(part for part in spoken if part) + "\n"
     stopped = outcome == "stopped"

@@ -43,8 +43,8 @@ shots: all
 	FARI_UI_BIN=./build/fari-ui ./tools/shots.sh
 
 install: all
-	mkdir -p $(PREFIX)/bin $(PREFIX)/share/fari/fonts
-	install -m 0755 build/fari-ui $(PREFIX)/bin/fari-ui
+	mkdir -p $(PREFIX)/libexec/fari $(PREFIX)/share/fari/fonts
+	install -m 0755 build/fari-ui $(PREFIX)/libexec/fari/fari-ui
 	install -m 0644 fonts/*.ttf fonts/*-OFL.txt $(PREFIX)/share/fari/fonts/
 
 clean:

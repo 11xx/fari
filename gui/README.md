@@ -10,7 +10,7 @@ appearance, playback, and now-playing views using `umber_cpu` (via
 ```sh
 make -C gui          # build gui/build/fari-ui
 make -C gui test     # run unit, ASan, and headless checks
-make -C gui install  # install binary and vendored fonts to PREFIX
+make -C gui install  # install binary to PREFIX/libexec/fari and fonts to PREFIX/share/fari/fonts
 ```
 
 ## Offscreen rendering for visual checks

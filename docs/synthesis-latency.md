@@ -19,11 +19,11 @@ minutes of inactivity, use the following setting.
 idle_timeout = 300.0
 ```
 
-Use `fari daemon status` to find the socket and log. A listening socket accepts
+Use `fari status` to find the socket and log. A listening socket accepts
 requests while the model is loading. The log reports readiness or load errors.
-Use `fari daemon stop` to release the resident model and let the next client
-start it with the desired settings. Use `fari daemon start` ahead of a reading
-to overlap loading with other work.
+Use `fari stop` to release the resident model and let the next client
+start it with the desired settings. Use `fari start` ahead of a reading
+to start the resident overlay hidden and warm the synthesizer.
 
 For separate processes per chunk, use `fari speak --no-daemon`,
 `FARI_DAEMON_ENABLED=0`, `daemon.enabled = false` or a zero idle timeout.

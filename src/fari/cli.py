@@ -264,38 +264,166 @@ def replay(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
     return 0
 
 
-def daemon(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
-    path = synth.socket_path()
-    if args.action == "status":
-        interpreter = synth.interpreter(str(configured["daemon"]["python"]))
-        connection = synth.connect(path)
-        listening = connection is not None
-        if connection is not None:
-            connection.close()
+def _has_wayland_display() -> bool:
+    return bool(os.environ.get("WAYLAND_DISPLAY", "").strip())
+
+
+def show_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
+    """Show the floating overlay in Compose mode (waking the resident when running)."""
+    if not _has_wayland_display():
+        print(
+            "fari: no Wayland display (WAYLAND_DISPLAY is unset); "
+            "use `fari speak` to read text or `fari --help` for commands.",
+            file=sys.stderr,
+        )
+        return 2
+    playback_mod.launch_ui("open", configured)
+    return 0
+
+
+def start_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Start the resident overlay hidden and warm the synthesizer when enabled."""
+    resident_res = playback_mod.start_resident_ui(configured)
+
+    synth_path = synth.socket_path()
+    daemon_cfg = configured["daemon"]
+    synth_enabled = bool(daemon_cfg.get("enabled", True)) and float(daemon_cfg.get("idle_timeout", 0)) > 0
+    synth_res: dict[str, Any]
+    if synth_enabled:
+        conn = synth.connect(synth_path)
+        was_listening = conn is not None
+        if conn is not None:
+            conn.close()
+        synthesizer = synth.build(configured["speech"], daemon_cfg)
+        if not synthesizer.ping():
+            print("fari: the synthesis daemon did not start", file=sys.stderr)
+            return 1
+        synth_res = {
+            "enabled": True,
+            "action": "already_running" if was_listening else "started",
+            "socket": str(synth_path),
+        }
+    else:
+        synth_res = {
+            "enabled": False,
+            "action": "disabled",
+            "socket": str(synth_path),
+        }
+
+    if args.json:
         print(
             json.dumps(
                 {
-                    "socket": str(path),
-                    "listening": listening,
-                    "interpreter": str(interpreter) if interpreter else None,
-                    "runtime": runtime.inspect(interpreter, configured["speech"]),
-                    "log": str(synth.runtime_root() / "synthd.log"),
+                    "ok": True,
+                    "resident": {
+                        "action": resident_res["action"],
+                        "socket": resident_res["socket"],
+                    },
+                    "synth": synth_res,
                 },
                 indent=2,
             )
         )
-        return 0 if listening else 1
-    if args.action == "start":
-        synthesizer = synth.build(configured["speech"], configured["daemon"])
-        if synthesizer.ping():
-            print(f"listening on {path}")
-            return 0
-        print("fari: the synthesis daemon did not start", file=sys.stderr)
+        return 0
+
+    r_label = "already running" if resident_res["action"] == "already_running" else "started"
+    print(f"resident: {r_label} ({resident_res['socket']})")
+    if not synth_res["enabled"]:
+        print("synth: disabled")
+    else:
+        s_label = "already running" if synth_res["action"] == "already_running" else "started"
+        print(f"synth: {s_label} ({synth_res['socket']})")
+    return 0
+
+
+def stop_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Stop the resident overlay and the synthesizer, refusing during active playback or jobs unless --force."""
+    resident_info, resident_raw = playback_mod.resident_status()
+    if resident_info["running"] and not args.force and playback_mod.resident_is_busy(resident_raw):
+        job_state = str(resident_info.get("job_state") or "").strip().lower()
+        if job_state == "loading":
+            reason = "resident overlay is preparing or synthesizing a reading"
+        elif job_state == "playing":
+            reason = "resident overlay is currently playing"
+        else:
+            reason = "resident overlay has an active job"
+        print(
+            f"fari: refusing to stop: {reason}; pass --force to stop anyway",
+            file=sys.stderr,
+        )
         return 1
-    if not synth.stop():
-        print("no synthesis daemon is listening")
-        return 1
-    print("stopped the synthesis daemon")
+
+    res_stop = playback_mod.stop_resident_ui()
+    synth_stopped = synth.stop()
+    synth_path = synth.socket_path()
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "resident": {
+                        "stopped": bool(res_stop["stopped"]),
+                        "socket": res_stop["socket"],
+                    },
+                    "synth": {
+                        "stopped": bool(synth_stopped),
+                        "socket": str(synth_path),
+                    },
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    print(f"resident: {'stopped' if res_stop['stopped'] else 'not running'}")
+    print(f"synth: {'stopped' if synth_stopped else 'not running'}")
+    return 0
+
+
+def status_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Report both the resident overlay and the synthesizer."""
+    synth_path = synth.socket_path()
+    interpreter = synth.interpreter(str(configured["daemon"]["python"]))
+    connection = synth.connect(synth_path)
+    listening = connection is not None
+    if connection is not None:
+        connection.close()
+    synth_info = {
+        "socket": str(synth_path),
+        "listening": listening,
+        "interpreter": str(interpreter) if interpreter else None,
+        "runtime": runtime.inspect(interpreter, configured["speech"]),
+        "log": str(synth.runtime_root() / "synthd.log"),
+    }
+    resident_info, _ = playback_mod.resident_status()
+    payload = {
+        "resident": resident_info,
+        "synth": synth_info,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if resident_info["running"]:
+        mode = resident_info["mode"] or "unknown"
+        job_state = resident_info["job_state"] or "idle"
+        print(f"resident: running (mode={mode}, job={job_state})")
+    else:
+        print("resident: not running")
+    print(f"  socket: {resident_info['socket']}")
+
+    print(f"synth: {'listening' if synth_info['listening'] else 'not listening'}")
+    print(f"  socket: {synth_info['socket']}")
+    print(f"  interpreter: {synth_info['interpreter'] or 'not found'}")
+    print(f"  log: {synth_info['log']}")
+    rt = synth_info["runtime"]
+    if isinstance(rt, dict):
+        verification = rt.get("verification")
+        if verification:
+            print(f"  runtime: {verification}")
+        if "error" in rt:
+            print(f"  error: {rt['error']}")
     return 0
 
 
@@ -748,8 +876,25 @@ def _collect_cli_overrides(
 
 
 def settings_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
-    """Inspect or edit persistent GUI/user overrides in settings.toml."""
-    action = args.settings_action
+    """Open the overlay Settings card, print the catalog snapshot, or edit settings.toml."""
+    action = getattr(args, "settings_action", None)
+    if action is None:
+        if not _has_wayland_display():
+            print(
+                "fari: no Wayland display (WAYLAND_DISPLAY is unset); "
+                "use `fari settings show`, `fari settings set`, or `fari --help`.",
+                file=sys.stderr,
+            )
+            return 2
+        result = playback_mod.launch_ui("settings", configured)
+        if getattr(args, "json", False):
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    if action == "snapshot":
+        snap = playback_mod.build_ui_snapshot(configured, config_path=args.config_path)
+        playback_mod.refresh_ui_snapshot(configured, config_path=args.config_path)
+        print(json.dumps(snap, indent=2, ensure_ascii=False))
+        return 0
     if action == "set":
         canonical_key, coerced, _ = config.set_setting(
             args.key,
@@ -768,7 +913,7 @@ def settings_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         return 0
     if action == "show":
         raw, target = config.show_settings()
-        if args.json:
+        if getattr(args, "json", False):
             print(json.dumps(raw, indent=2, ensure_ascii=False))
             return 0
         if target.exists():
@@ -947,33 +1092,6 @@ def config_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         else:
             detail = origin
         print(f"{dotted:<28} {val:<18} ({detail})")
-    return 0
-
-
-def open_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
-    """Open the unified floating helper in Compose / Launcher mode, or morph an active session."""
-    if getattr(args, "snapshot", False):
-        snap = playback_mod.build_ui_snapshot(configured, config_path=args.config_path)
-        playback_mod.refresh_ui_snapshot(configured, config_path=args.config_path)
-        print(json.dumps(snap, indent=2, ensure_ascii=False))
-        return 0
-    result = playback_mod.launch_ui(
-        "open",
-        configured,
-        route=getattr(args, "open_route", None) or "",
-        setup=getattr(args, "open_setup", None) or "",
-        prep_backend=getattr(args, "open_prep", None) or "",
-    )
-    if args.json:
-        print(json.dumps(result, indent=2, ensure_ascii=False))
-    return 0
-
-
-def customize_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
-    """Open the unified floating helper directly in Appearance Customizer mode."""
-    result = playback_mod.launch_ui("customize", configured)
-    if args.json:
-        print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -1167,11 +1285,13 @@ def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         ("catalog privacy claims fresh", not stale_privacy, False),
         ("configured key-tier fingerprints match", not key_warnings, False),
     ]
+    ui_bin = playback_mod.fari_ui_binary()
     print(f"config: {args.config_path}")
     print(f"route: {configured['speech'].get('route', 'local:kokoro')}")
     print(f"prep: {'enabled' if prep_enabled else 'disabled'} ({backend})")
     print(f"zdr: {configured.get('routing', {}).get('zdr', True)}")
     print(f"interpreter: {interpreter or 'not found'}")
+    print(f"overlay: {ui_bin or 'not found'}")
     print(f"socket: {synth.socket_path()}")
     for name, value in report.items():
         print(f"{name}: {value}")
@@ -1656,7 +1776,10 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     settings = config.DEFAULTS if configured is None else configured
     root = Parser(
         prog="fari",
-        description="Prepare arbitrary text and speak it with low latency.",
+        description=(
+            "Prepare arbitrary text and speak it with low latency.\n\n"
+            "Run `fari` with no subcommand to open the floating overlay in compose mode."
+        ),
         epilog=_epilog(config_path),
         formatter_class=Help,
     )
@@ -1674,7 +1797,50 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         default=False,
         help="show full Python tracebacks on errors",
     )
-    subcommands = root.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    root.set_defaults(handler=show_cmd, **_speech_defaults())
+    subcommands = root.add_subparsers(dest="command", required=False, metavar="COMMAND")
+
+    start_parser = subcommands.add_parser(
+        "start",
+        help="start the resident overlay hidden and warm the synthesizer",
+        description=(
+            "Start the resident overlay hidden if it is not running, and warm the "
+            "local synthesizer when daemon.enabled is true. Idempotent and suitable "
+            "for login autostart."
+        ),
+        formatter_class=Help,
+    )
+    start_parser.add_argument("--json", action="store_true", help="emit startup status as JSON")
+    start_parser.set_defaults(handler=start_cmd, **_speech_defaults())
+
+    stop_parser = subcommands.add_parser(
+        "stop",
+        help="stop the resident overlay and the synthesizer",
+        description=(
+            "Stop both the resident overlay and the local synthesizer. "
+            "Refuses when the resident is playing or running a job unless --force is given."
+        ),
+        formatter_class=Help,
+    )
+    stop_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="stop even if the resident overlay is playing or running a job",
+    )
+    stop_parser.add_argument("--json", action="store_true", help="emit stop status as JSON")
+    stop_parser.set_defaults(handler=stop_cmd, **_speech_defaults())
+
+    status_parser = subcommands.add_parser(
+        "status",
+        help="report the resident overlay and the synthesizer",
+        description=(
+            "Report whether the resident overlay and the local synthesizer are running, "
+            "with sockets, active overlay mode, job state, and runtime verification."
+        ),
+        formatter_class=Help,
+    )
+    status_parser.add_argument("--json", action="store_true", help="emit status as JSON")
+    status_parser.set_defaults(handler=status_cmd, **_speech_defaults())
 
     say = subcommands.add_parser(
         "speak",
@@ -1695,45 +1861,6 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     say.add_argument("--surface", choices=("cli", "overlay", "region"), default=None, help=argparse.SUPPRESS)
     add_speech_options(say, settings)
     say.set_defaults(handler=speak)
-
-    open_parser = subcommands.add_parser(
-        "open",
-        help="open the floating Compose / Launcher overlay (or focus an active one)",
-        description=(
-            "Launch the unified floating helper in Compose mode, or send the open verb "
-            "over IPC to morph an already-running fari-ui overlay."
-        ),
-        formatter_class=Help,
-    )
-    open_parser.add_argument("--route", dest="open_route", metavar="ROUTE", help="initial route selection")
-    open_parser.add_argument("--setup", dest="open_setup", metavar="NAME", help="initial named setup selection")
-    open_parser.add_argument(
-        "--prep",
-        dest="open_prep",
-        type=prep.resolve_backend,
-        choices=prep.BACKENDS,
-        metavar="BACKEND",
-        help="initial preparation backend selection (or none)",
-    )
-    open_parser.add_argument(
-        "--snapshot",
-        action="store_true",
-        help="print the JSON route/setup catalog snapshot for fari-ui and exit",
-    )
-    open_parser.add_argument("--json", action="store_true", help="emit launch or IPC response as JSON")
-    open_parser.set_defaults(handler=open_cmd, **_speech_defaults())
-
-    customize_parser = subcommands.add_parser(
-        "customize",
-        help="open the floating Appearance Customizer overlay",
-        description=(
-            "Launch fari-ui directly in Appearance Customizer mode, or send the customize "
-            "verb over IPC to morph an already-running fari-ui overlay."
-        ),
-        formatter_class=Help,
-    )
-    customize_parser.add_argument("--json", action="store_true", help="emit launch or IPC response as JSON")
-    customize_parser.set_defaults(handler=customize_cmd, **_speech_defaults())
 
     listing = subcommands.add_parser(
         "runs",
@@ -1775,21 +1902,6 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     )
     again.set_defaults(handler=replay, **_speech_defaults())
     add_playback_options(again, settings)
-
-    service = subcommands.add_parser(
-        "daemon",
-        help="inspect or control the synthesis daemon",
-        description=(
-            "Inspect or control the resident synthesizer, which holds the loaded "
-            "model so an utterance does not pay for loading it."
-        ),
-    )
-    service.add_argument(
-        "action",
-        choices=("status", "start", "stop"),
-        help="status reports the socket and interpreter, and exits non-zero when none is listening",
-    )
-    service.set_defaults(handler=daemon, **_speech_defaults())
 
     receipts = subcommands.add_parser(
         "usage",
@@ -2039,14 +2151,22 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
 
     settings_parser = subcommands.add_parser(
         "settings",
-        help="inspect or update persistent overrides in settings.toml",
+        help="open the overlay Settings card, or inspect and edit settings.toml",
         description=(
-            "Read or update $XDG_STATE_HOME/fari/settings.toml (or $FARI_SETTINGS), "
-            "layered over config.toml without modifying config.toml."
+            "Run `fari settings` with no subcommand to open the overlay Settings card. "
+            "Use `set`, `unset`, `show`, or `snapshot` to inspect or update "
+            "$XDG_STATE_HOME/fari/settings.toml (or $FARI_SETTINGS) from the terminal."
         ),
         formatter_class=Help,
     )
-    settings_sub = settings_parser.add_subparsers(dest="settings_action", required=True)
+    settings_parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="emit launch or IPC response as JSON",
+    )
+    settings_parser.set_defaults(handler=settings_cmd, **_speech_defaults())
+    settings_sub = settings_parser.add_subparsers(dest="settings_action", required=False)
 
     s_set = settings_sub.add_parser("set", help="set one <section.key> override", formatter_class=Help)
     s_set.add_argument("key", metavar="SECTION.KEY", help="setting name (e.g. prep.backend)")
@@ -2062,8 +2182,15 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     s_unset.set_defaults(handler=settings_cmd, **_speech_defaults())
 
     s_show = settings_sub.add_parser("show", help="show raw settings.toml content", formatter_class=Help)
-    s_show.add_argument("--json", action="store_true", help="emit raw settings as JSON")
+    s_show.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit raw settings as JSON")
     s_show.set_defaults(handler=settings_cmd, **_speech_defaults())
+
+    s_snapshot = settings_sub.add_parser(
+        "snapshot",
+        help="print the JSON route and settings catalog snapshot for the overlay",
+        formatter_class=Help,
+    )
+    s_snapshot.set_defaults(handler=settings_cmd, **_speech_defaults())
 
     config_parser = subcommands.add_parser(
         "config",
@@ -2200,7 +2327,15 @@ def main() -> None:
         configured, config_path = config.load(known.config)
         arguments = build_parser(config_path, configured).parse_args()
         debug = debug or bool(getattr(arguments, "debug", False))
-        if getattr(arguments, "command", None) not in {"control", "settings", "config"}:
+        if getattr(arguments, "command", None) not in {
+            None,
+            "control",
+            "settings",
+            "config",
+            "start",
+            "stop",
+            "status",
+        }:
             playback_mod.refresh_ui_snapshot(configured)
         status_fd = getattr(arguments, "status_fd", None)
         if status_fd is not None:
