@@ -126,7 +126,7 @@ class GeminiTTSAdapter:
                 if not seg.text:
                     continue
                 metadata: dict[str, str] = {"speaker": seg.speaker}
-                style = _compose_style(base_style, seg.cues)
+                style = _compose_style(base_style, [seg.style])
                 if style:
                     metadata["style"] = style
                 parts.append({"text": seg.text, "speechMetadata": metadata})
@@ -139,7 +139,7 @@ class GeminiTTSAdapter:
             }
         else:
             part: dict[str, Any] = {"text": request.text}
-            style = _compose_style(base_style, [cue for seg in request.segments for cue in seg.cues])
+            style = _compose_style(base_style, [seg.style for seg in request.segments])
             if style:
                 part["speechMetadata"] = {"style": style}
             parts = [part]
@@ -240,11 +240,11 @@ class GeminiTTSAdapter:
         yield _stream()
 
 
-def _compose_style(base: str, cues: Any) -> str:
-    """Join a delivery style and segment cue tokens into one style string."""
+def _compose_style(base: str, styles: Any) -> str:
+    """Join a route style and segment delivery directions into one style string."""
     pieces = [base] if base else []
-    pieces.extend(dict.fromkeys(str(cue).strip() for cue in cues if str(cue).strip()))
-    return "; ".join(pieces)
+    pieces.extend(dict.fromkeys(str(item).strip() for item in styles if str(item).strip()))
+    return "; ".join(dict.fromkeys(pieces))
 
 
 def inline_pcm(data: bytes, mime_type: str = "") -> bytes:

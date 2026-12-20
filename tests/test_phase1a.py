@@ -85,9 +85,14 @@ def test_render_key_varies_on_all_synthesis_inputs_and_open_kind():
         ("lang", "a"),
         ("render_params", {"gen_speed": 1.1}),
         ("style", "whispered"),
-        ("cues", ("sigh",)),
+        ("cues", (script.PointCue(at=5, cue="sigh"),)),
     ]:
         assert script.render_key(**{**base, field: alt}) != k0
+    assert script.render_key(
+        **{**base, "cues": (script.PointCue(at=8, cue="pause"), script.PointCue(at=2, cue="sigh"))}
+    ) == script.render_key(
+        **{**base, "cues": ({"at": 2, "cue": "sigh"}, {"at": 8, "cue": "pause"})}
+    )
     assert script.effective_kind("dialogue") == "dialogue"
     assert script.effective_kind("custom-stage-note") == "prose"
 

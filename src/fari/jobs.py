@@ -11,6 +11,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from . import script
+
 JOB_SCHEMA = "fari/job-1"
 SEGMENT_STATES = frozenset(
     {"pending", "submitted", "complete", "failed", "expired", "cancelled", "verified"}
@@ -46,7 +48,7 @@ class JobSegment:
     speaker: str = "narrator"
     lang: str = "a"
     style: str = ""
-    cues: tuple[str, ...] = ()
+    cues: tuple[script.PointCue, ...] = ()
     kind: str = "prose"
     source_span: tuple[int, int] | None = None
     state: str = "pending"
@@ -65,7 +67,7 @@ class JobSegment:
             "speaker": self.speaker,
             "lang": self.lang,
             "style": self.style,
-            "cues": list(self.cues),
+            "cues": [c.to_dict() for c in script.normalize_cues(self.cues)],
             "kind": self.kind,
             "source_span": list(self.source_span) if self.source_span is not None else None,
             "state": self.state,
@@ -95,7 +97,7 @@ class JobSegment:
             speaker=str(data.get("speaker", "narrator")),
             lang=str(data.get("lang", "a")),
             style=str(data.get("style", "")),
-            cues=tuple(str(c) for c in data.get("cues", ())),
+            cues=script.normalize_cues(data.get("cues", ())),
             kind=str(data.get("kind", "prose")),
             source_span=span,
             state=state,

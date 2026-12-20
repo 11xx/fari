@@ -10,16 +10,64 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-SCRIPT_SCHEMA = "fari/script-1"
+SCRIPT_SCHEMA = "fari/script-2"
+BRIEF_SCHEMA = "fari/brief-1"
 TIMELINE_SCHEMA = "fari/timeline-1"
 KEY_VERSION = "fari/render-key-1"
 
 DEFAULT_KIND = "prose"
 KNOWN_KINDS = frozenset({"prose", "dialogue", "heading", "verse", "footnote", "code"})
+KNOWN_CUES = frozenset({"pause", "sigh", "laugh", "gasp"})
+
+
+@dataclass(frozen=True)
+class PointCue:
+    """One structured point cue anchored to a character offset in ``Segment.text``."""
+
+    at: int
+    cue: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"at": int(self.at), "cue": str(self.cue)}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PointCue:
+        raw_at = data.get("at")
+        if isinstance(raw_at, bool) or raw_at is None:
+            raise ValueError(f"invalid point cue offset: {raw_at!r}")
+        at = int(raw_at)
+        if at < 0:
+            raise ValueError(f"point cue offset must be non-negative: {at}")
+        cue = str(data.get("cue", "")).strip().lower()
+        if not cue:
+            raise ValueError("point cue name cannot be empty")
+        return cls(at=at, cue=cue)
+
+
+def normalize_cues(
+    cues: Sequence[PointCue | Mapping[str, Any]] | None,
+) -> tuple[PointCue, ...]:
+    """Coerce, sort canonically by ``(at, cue)``, and deduplicate structured cues."""
+    if not cues:
+        return ()
+    items: list[PointCue] = []
+    for entry in cues:
+        if isinstance(entry, PointCue):
+            pc = PointCue(at=int(entry.at), cue=str(entry.cue).strip().lower())
+            if pc.at < 0 or not pc.cue:
+                raise ValueError(f"invalid point cue: {entry!r}")
+            items.append(pc)
+        elif isinstance(entry, Mapping):
+            items.append(PointCue.from_dict(entry))
+        else:
+            raise TypeError(f"cues must be PointCue or mapping objects, not {entry!r}")
+    unique = sorted(set(items), key=lambda c: (c.at, c.cue))
+    return tuple(unique)
 
 
 def normalize_text(text: str) -> str:
@@ -42,10 +90,11 @@ def render_key(
     voice_spec: str,
     render_params: dict[str, Any] | None,
     style: str,
-    cues: tuple[str, ...] | list[str],
+    cues: Sequence[PointCue | Mapping[str, Any]],
     text: str,
 ) -> str:
     """Compute a repeatable versioned content hash for one rendered segment."""
+    canonical_cues = [c.to_dict() for c in normalize_cues(cues)]
     payload = {
         "key_version": KEY_VERSION,
         "route": route,
@@ -56,7 +105,7 @@ def render_key(
         "voice_spec": voice_spec,
         "render_params": render_params or {},
         "style": style,
-        "cues": list(cues),
+        "cues": canonical_cues,
         "text": normalize_text(text),
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -69,7 +118,9 @@ class Segment:
 
     ``id`` is stable and unique within its script so identical repeated lines
     never collide. ``render_key`` is a repeatable content hash shared whenever
-    two segments carry identical synthesis inputs.
+    two segments carry identical synthesis inputs. ``text`` is pure spoken text
+    and never carries inline markup; ``style`` holds the delivery direction and
+    ``cues`` holds structured point cues anchored by character offset.
     """
 
     id: str
@@ -78,10 +129,14 @@ class Segment:
     speaker: str = "narrator"
     lang: str = "a"
     style: str = ""
-    cues: tuple[str, ...] = ()
+    cues: tuple[PointCue, ...] = ()
     kind: str = DEFAULT_KIND
     source_span: tuple[int, int] | None = None
     route: str = ""
+
+    def __post_init__(self) -> None:
+        if self.cues:
+            object.__setattr__(self, "cues", normalize_cues(self.cues))
 
     def to_dict(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -91,7 +146,7 @@ class Segment:
             "speaker": self.speaker,
             "lang": self.lang,
             "style": self.style,
-            "cues": list(self.cues),
+            "cues": [c.to_dict() for c in normalize_cues(self.cues)],
             "kind": self.kind,
         }
         if self.route:
@@ -115,7 +170,7 @@ class Segment:
             speaker=str(data.get("speaker", "narrator")),
             lang=str(data.get("lang", "a")),
             style=str(data.get("style", "")),
-            cues=tuple(str(c) for c in data.get("cues", ())),
+            cues=normalize_cues(data.get("cues", ())),
             kind=str(data.get("kind", DEFAULT_KIND)),
             source_span=span,
             route=str(data.get("route", "")),
@@ -134,6 +189,242 @@ def write_script(path: Path, segments: list[Segment]) -> None:
         encoding="utf-8",
     )
     temporary.replace(path)
+
+
+def read_script(path: Path) -> list[Segment]:
+    """Read ``script.json`` into ordered ``Segment`` records."""
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    raw_segments = payload.get("segments", []) if isinstance(payload, dict) else []
+    return [Segment.from_dict(item) for item in raw_segments if isinstance(item, dict)]
+
+
+@dataclass
+class CastMember:
+    """One speaker entry in a run's document brief."""
+
+    name: str
+    voice_hint: str = ""
+    is_narrator: bool = False
+    voices: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            "name": self.name,
+            "voice_hint": self.voice_hint,
+        }
+        if self.is_narrator:
+            record["is_narrator"] = True
+        if self.voices:
+            record["voices"] = dict(sorted(self.voices.items()))
+        return record
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CastMember:
+        name = str(data.get("name", "")).strip()
+        hint = str(data.get("voice_hint", "") or "").strip()
+        raw_voices = data.get("voices")
+        voices: dict[str, str] = {}
+        if isinstance(raw_voices, Mapping):
+            for fam, vid in raw_voices.items():
+                fam_s = str(fam).strip()
+                vid_s = str(vid).strip()
+                if fam_s and vid_s:
+                    voices[fam_s] = vid_s
+        return cls(
+            name=name,
+            voice_hint=hint,
+            is_narrator=bool(data.get("is_narrator", False)),
+            voices=voices,
+        )
+
+
+@dataclass
+class DocumentBrief:
+    """Scene-level context and cast assignments stored in ``brief.json``."""
+
+    kind: str = ""
+    register: str = ""
+    cast: list[CastMember] = field(default_factory=list)
+    lexicon: dict[str, str] = field(default_factory=dict)
+    narrator: str = ""
+    schema: str = BRIEF_SCHEMA
+
+    def _find_member(self, name: str) -> CastMember | None:
+        needle = name.strip().lower()
+        if not needle:
+            return None
+        for member in self.cast:
+            if member.name.strip().lower() == needle:
+                return member
+        return None
+
+    def ensure_speaker(
+        self,
+        name: str,
+        *,
+        voice_hint: str = "",
+        is_narrator: bool = False,
+    ) -> CastMember:
+        cleaned = " ".join(name.split())
+        if not cleaned:
+            cleaned = "narrator"
+        existing = self._find_member(cleaned)
+        if existing is not None:
+            if voice_hint and not existing.voice_hint:
+                existing.voice_hint = voice_hint.strip()
+            if is_narrator:
+                existing.is_narrator = True
+                if not self.narrator:
+                    self.narrator = existing.name
+            return existing
+        member = CastMember(
+            name=cleaned,
+            voice_hint=voice_hint.strip(),
+            is_narrator=is_narrator,
+        )
+        if is_narrator:
+            self.cast.insert(0, member)
+            if not self.narrator:
+                self.narrator = member.name
+        else:
+            self.cast.append(member)
+        return member
+
+    def canonical_speaker(self, name: str) -> str:
+        existing = self._find_member(name)
+        if existing is not None:
+            return existing.name
+        cleaned = " ".join(name.split())
+        return cleaned or "narrator"
+
+    def voice_hint_for(self, name: str) -> str:
+        existing = self._find_member(name)
+        return existing.voice_hint if existing is not None else ""
+
+    def set_voice(
+        self,
+        name: str,
+        family: str,
+        voice: str,
+        *,
+        voice_hint: str = "",
+        is_narrator: bool = False,
+    ) -> None:
+        member = self.ensure_speaker(name, voice_hint=voice_hint, is_narrator=is_narrator)
+        if family and voice:
+            member.voices[family] = voice
+
+    def merge(self, other: DocumentBrief) -> None:
+        """Merge incremental brief updates from later chunks without dropping prior data."""
+        if other.kind and not self.kind:
+            self.kind = other.kind
+        if other.register and not self.register:
+            self.register = other.register
+        if other.narrator and not self.narrator:
+            self.narrator = other.narrator
+        for member in other.cast:
+            if not member.name.strip():
+                continue
+            target = self.ensure_speaker(
+                member.name,
+                voice_hint=member.voice_hint,
+                is_narrator=member.is_narrator,
+            )
+            for fam, vid in member.voices.items():
+                if fam and vid and fam not in target.voices:
+                    target.voices[fam] = vid
+        for word, respelling in other.lexicon.items():
+            w = word.strip()
+            r = respelling.strip()
+            if w and r and w not in self.lexicon:
+                self.lexicon[w] = r
+
+    def prompt_context(self) -> dict[str, Any]:
+        """Compact representation passed as context to later chunk prep calls."""
+        return {
+            "kind": self.kind,
+            "register": self.register,
+            "cast": [
+                {"name": m.name, "voice_hint": m.voice_hint}
+                for m in self.cast
+                if m.name
+            ],
+            "lexicon": dict(self.lexicon),
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema": self.schema or BRIEF_SCHEMA,
+            "kind": self.kind,
+            "register": self.register,
+            "cast": [m.to_dict() for m in self.cast],
+            "lexicon": dict(self.lexicon),
+        }
+        if self.narrator:
+            payload["narrator"] = self.narrator
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DocumentBrief:
+        cast_members: list[CastMember] = []
+        raw_cast = data.get("cast")
+        if isinstance(raw_cast, list):
+            for entry in raw_cast:
+                if isinstance(entry, Mapping):
+                    member = CastMember.from_dict(entry)
+                    if member.name:
+                        cast_members.append(member)
+        lexicon: dict[str, str] = {}
+        raw_lex = data.get("lexicon")
+        if isinstance(raw_lex, Mapping):
+            for word, respelling in raw_lex.items():
+                w = str(word).strip()
+                r = str(respelling).strip()
+                if w and r:
+                    lexicon[w] = r
+        elif isinstance(raw_lex, list):
+            for entry in raw_lex:
+                if isinstance(entry, Mapping):
+                    w = str(entry.get("word", "")).strip()
+                    r = str(entry.get("respelling", "")).strip()
+                    if w and r:
+                        lexicon[w] = r
+        narrator = str(data.get("narrator", "") or "").strip()
+        if narrator:
+            for member in cast_members:
+                if member.name.lower() == narrator.lower():
+                    member.is_narrator = True
+        return cls(
+            kind=str(data.get("kind", "") or "").strip(),
+            register=str(data.get("register", "") or "").strip(),
+            cast=cast_members,
+            lexicon=lexicon,
+            narrator=narrator,
+            schema=str(data.get("schema", BRIEF_SCHEMA) or BRIEF_SCHEMA),
+        )
+
+
+def write_brief(path: Path, brief: DocumentBrief) -> None:
+    """Write ``brief.json`` atomically beside ``script.json``."""
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(
+        json.dumps(brief.to_dict(), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(path)
+
+
+def read_brief(path: Path) -> DocumentBrief | None:
+    """Read ``brief.json`` when present and valid, else return ``None``."""
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    return DocumentBrief.from_dict(payload)
 
 
 @dataclass(frozen=True)

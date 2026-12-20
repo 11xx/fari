@@ -324,7 +324,7 @@ def test_gemini_adapter_payload_multispeaker_and_token_accounting():
         )
         req = adapters.SynthesisRequest(
             segments=(
-                script.Segment(id="seg-0001", render_key="k1", text="Hello Bob.", speaker="Alice", cues=("calm",)),
+                script.Segment(id="seg-0001", render_key="k1", text="Hello Bob.", speaker="Alice", style="calm"),
                 script.Segment(id="seg-0002", render_key="k2", text="Hi Alice.", speaker="Bob"),
             ),
             voice="Kore",
@@ -361,14 +361,14 @@ def _gemini_adapter(**kwargs):
     return GeminiTTSAdapter(spec, cred, client=PersistentHttpsClient("https://127.0.0.1"), **kwargs)
 
 
-def _seg(n, text, speaker="narrator", cues=()):
-    return script.Segment(id=f"seg-{n:04d}", render_key=f"k{n}", text=text, speaker=speaker, cues=cues)
+def _seg(n, text, speaker="narrator", style="", cues=()):
+    return script.Segment(id=f"seg-{n:04d}", render_key=f"k{n}", text=text, speaker=speaker, style=style, cues=cues)
 
 
 def test_gemini_payload_single_speaker_keeps_style_out_of_transcript():
     adapter = _gemini_adapter(voice="Kore", style="warm narrator")
     req = adapters.SynthesisRequest(
-        segments=(_seg(1, "First line.", cues=("calm",)), _seg(2, "Second line.")),
+        segments=(_seg(1, "First line.", style="calm"), _seg(2, "Second line.")),
         voice="Charon",
         lang="a",
     )
@@ -396,7 +396,7 @@ def test_gemini_payload_two_speakers_one_part_per_turn():
     req = adapters.SynthesisRequest(
         segments=(
             _seg(1, "Did the boats come in?", speaker="Ana"),
-            _seg(2, "Just before dawn.", speaker="Ben", cues=("sleepy",)),
+            _seg(2, "Just before dawn.", speaker="Ben", style="sleepy"),
             _seg(3, "", speaker="Ana"),
             _seg(4, "Good.", speaker="Ana"),
         ),
