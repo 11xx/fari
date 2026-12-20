@@ -1,4 +1,5 @@
 id = "elevenlabs"
+version = 1
 label = "ElevenLabs"
 max_speakers = 10
 honors_delivery = true

@@ -113,7 +113,6 @@ class GeminiTTSAdapter:
 
     def render_params(self) -> dict[str, Any]:
         return {
-            "provider": self.spec.provider,
             "output": self.spec.output,
             "style": self.style,
         }

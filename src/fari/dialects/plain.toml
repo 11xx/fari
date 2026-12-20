@@ -1,4 +1,5 @@
 id = "plain"
+version = 1
 label = "Plain"
 max_speakers = 8
 honors_delivery = false

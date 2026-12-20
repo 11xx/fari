@@ -157,11 +157,13 @@ class ElevenLabsAdapter:
         return "metered"
 
     def render_params(self) -> dict[str, Any]:
-        return {
-            "provider": self.spec.provider,
+        params: dict[str, Any] = {
             "output": f"pcm_{self.sample_rate}",
             "model_id": self.spec.model,
         }
+        if self.voice_settings:
+            params["voice_settings"] = dict(self.voice_settings)
+        return params
 
     def ping(self) -> bool:
         return True

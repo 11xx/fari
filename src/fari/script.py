@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,7 +19,9 @@ from typing import Any
 SCRIPT_SCHEMA = "fari/script-2"
 BRIEF_SCHEMA = "fari/brief-1"
 TIMELINE_SCHEMA = "fari/timeline-1"
-KEY_VERSION = "fari/render-key-1"
+KEY_VERSION = "fari/render-key-2"
+
+_SENTENCE_BOUNDARY = re.compile(r"[.!?]+[\"')\]]*(?=[ \t\r\n])")
 
 DEFAULT_KIND = "prose"
 KNOWN_KINDS = frozenset({"prose", "dialogue", "heading", "verse", "footnote", "code"})
@@ -80,6 +83,136 @@ def effective_kind(kind: str) -> str:
     return kind if kind in KNOWN_KINDS else DEFAULT_KIND
 
 
+def matching_lexicon_digest(
+    text: str,
+    lexicon: Mapping[str, str] | Sequence[tuple[str, str]] | None,
+) -> str | None:
+    """Return a ``sha256:`` digest of lexicon entries occurring as whole words in ``text``.
+
+    Returns ``None`` when ``lexicon`` is empty or no lexicon word matches
+    ``text`` (case-insensitive whole-word match).
+    """
+    if not text or not lexicon:
+        return None
+    norm_text = normalize_text(text)
+    if not norm_text:
+        return None
+    items = lexicon.items() if isinstance(lexicon, Mapping) else lexicon
+    matched: dict[str, str] = {}
+    lower_to_key: dict[str, str] = {}
+    for raw_word, raw_respelling in items:
+        word = " ".join(str(raw_word).split()).strip()
+        respelling = " ".join(str(raw_respelling).split()).strip()
+        if not word or not respelling:
+            continue
+        if re.search(rf"(?<!\w){re.escape(word)}(?!\w)", norm_text, flags=re.IGNORECASE):
+            existing = lower_to_key.get(word.lower())
+            if existing is not None and existing != word:
+                del matched[existing]
+            matched[word] = respelling
+            lower_to_key[word.lower()] = word
+    if not matched:
+        return None
+    canonical = json.dumps(
+        {k: matched[k] for k in sorted(matched)},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def split_text_with_cues(
+    text: str,
+    cues: Sequence[PointCue | Mapping[str, Any]] | None,
+    max_chars: int,
+) -> list[tuple[str, tuple[PointCue, ...]]]:
+    """Split ``text`` into pieces no longer than ``max_chars`` and rebase ``cues``.
+
+    Splits at sentence boundaries first, then word boundaries, falling back to
+    a hard character cut only for a single unspaced token longer than
+    ``max_chars``. Every cue is preserved on the piece containing its anchor
+    offset, with its ``at`` offset rebased to the piece's local coordinates.
+    """
+    norm_cues = normalize_cues(cues)
+    if max_chars <= 0 or len(text) <= max_chars:
+        return [(text, norm_cues)]
+
+    n = len(text)
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    while pos < n and text[pos].isspace():
+        pos += 1
+    while pos < n:
+        if n - pos <= max_chars:
+            end = n
+            while end > pos and text[end - 1].isspace():
+                end -= 1
+            if end > pos:
+                spans.append((pos, end))
+            break
+
+        window_end = min(n, pos + max_chars + 1)
+        window = text[pos:window_end]
+        cut: int | None = None
+
+        # Prefer the last sentence boundary fitting within max_chars.
+        for match in _SENTENCE_BOUNDARY.finditer(window):
+            candidate = pos + match.end()
+            if candidate > pos and candidate <= pos + max_chars:
+                cut = candidate
+
+        # Also consider a paragraph break (\n\n) if no sentence boundary was found.
+        if cut is None:
+            para_idx = window[:max_chars].rfind("\n\n")
+            if para_idx > 0:
+                cut = pos + para_idx
+
+        # Next prefer a word boundary (whitespace).
+        if cut is None:
+            if pos + max_chars < n and text[pos + max_chars].isspace():
+                cut = pos + max_chars
+            else:
+                for idx in range(pos + max_chars - 1, pos, -1):
+                    if text[idx].isspace():
+                        cut = idx
+                        break
+
+        # Hard cut only when a single token exceeds max_chars.
+        if cut is None or cut <= pos:
+            cut = pos + max_chars
+
+        end = cut
+        while end > pos and text[end - 1].isspace():
+            end -= 1
+        if end > pos:
+            spans.append((pos, end))
+
+        pos = cut
+        while pos < n and text[pos].isspace():
+            pos += 1
+
+    if not spans:
+        return [(text, norm_cues)]
+
+    piece_cues: list[list[PointCue]] = [[] for _ in spans]
+    last_idx = len(spans) - 1
+    for pc in norm_cues:
+        target = last_idx
+        for idx in range(last_idx):
+            if pc.at < spans[idx + 1][0]:
+                target = idx
+                break
+        sk, ek = spans[target]
+        rebased = max(0, min(ek, pc.at) - sk)
+        piece_cues[target].append(PointCue(at=rebased, cue=pc.cue))
+
+    return [
+        (text[sk:ek], normalize_cues(piece_cues[idx]))
+        for idx, (sk, ek) in enumerate(spans)
+    ]
+
+
 def render_key(
     *,
     route: str,
@@ -92,10 +225,12 @@ def render_key(
     style: str,
     cues: Sequence[PointCue | Mapping[str, Any]],
     text: str,
+    lexicon: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
 ) -> str:
     """Compute a repeatable versioned content hash for one rendered segment."""
     canonical_cues = [c.to_dict() for c in normalize_cues(cues)]
-    payload = {
+    norm_text = normalize_text(text)
+    payload: dict[str, Any] = {
         "key_version": KEY_VERSION,
         "route": route,
         "model": model,
@@ -106,8 +241,11 @@ def render_key(
         "render_params": render_params or {},
         "style": style,
         "cues": canonical_cues,
-        "text": normalize_text(text),
+        "text": norm_text,
     }
+    lex_hash = matching_lexicon_digest(norm_text, lexicon)
+    if lex_hash is not None:
+        payload["lexicon"] = lex_hash
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 

@@ -169,9 +169,8 @@ class OpenAISpeechAdapter:
 
     def render_params(self) -> dict[str, Any]:
         return {
-            "provider": self.spec.provider,
             "output": self.spec.output,
-            "zdr": self.zdr,
+            "style": self.style,
         }
 
     def ping(self) -> bool:

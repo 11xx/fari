@@ -1,4 +1,5 @@
 id = "openai"
+version = 1
 label = "OpenAI"
 max_speakers = 1
 honors_delivery = true

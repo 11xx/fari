@@ -35,6 +35,7 @@ class DialectProfile:
     cue_syntax: tuple[tuple[str, str], ...] = ()
     reads_inline_tags: bool = False
     guidance: str = ""
+    version: int = 1
 
     def cue_syntax_map(self) -> dict[str, str]:
         """Return ``{neutral_cue: engine_tag}`` for this dialect."""
@@ -110,6 +111,7 @@ def load_dialect(name: str) -> DialectProfile:
         cue_syntax=tuple(syntax_pairs),
         reads_inline_tags=bool(raw.get("reads_inline_tags", False)),
         guidance=str(raw.get("guidance", "") or "").strip(),
+        version=int(raw.get("version", 1)),
     )
 
 
