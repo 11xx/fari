@@ -14,6 +14,7 @@ import textwrap
 import traceback
 import wave
 from collections.abc import Iterator
+from copy import deepcopy
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from . import (
     artifacts,
     audio,
     batch,
+    casting,
     catalog,
     config,
     credentials,
@@ -386,8 +388,127 @@ def models_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     return 0
 
 
+VOICE_PREVIEW_LINE = policy.BUILTIN_PREVIEW_SENTENCES[1]
+
+
+def resolve_preview_route(
+    family: str,
+    configured: dict[str, Any],
+    *,
+    route_override: str | None = None,
+    route_catalog: dict[str, catalog.RouteSpec] | None = None,
+) -> catalog.RouteSpec:
+    """Resolve the catalog route used to preview a voice in ``family``."""
+    loaded = catalog.load_catalog() if route_catalog is None else route_catalog
+    fam = family.strip().lower()
+    if not fam:
+        raise ValueError("voice family cannot be empty")
+    if route_override:
+        spec = catalog.get_route(route_override, catalog=loaded)
+        if casting.route_family(spec) != fam:
+            raise ValueError(
+                f"route {spec.route!r} belongs to family {casting.route_family(spec)!r}, not {fam!r}"
+            )
+        return spec
+
+    speech_cfg = configured.get("speech", {})
+    for candidate_route in (
+        str(speech_cfg.get("route", "") or "").strip(),
+        str(speech_cfg.get("fallback_route", "") or "").strip(),
+    ):
+        if candidate_route and candidate_route in loaded:
+            cand_spec = loaded[candidate_route]
+            if casting.route_family(cand_spec) == fam:
+                return cand_spec
+
+    if fam == "kokoro" and "local:kokoro" in loaded:
+        return loaded["local:kokoro"]
+
+    for spec in catalog.rank_routes(loaded, include_fixtures=False):
+        if casting.route_family(spec) == fam:
+            return spec
+    raise ValueError(f"unknown voice family: {family!r}")
+
+
+def preview_voice(
+    family: str,
+    voice: str,
+    configured: dict[str, Any],
+    *,
+    route_override: str | None = None,
+    route_catalog: dict[str, catalog.RouteSpec] | None = None,
+    today: date | None = None,
+) -> tuple[catalog.RouteSpec, str, pipeline.Result]:
+    """Speak one short neutral line in ``voice`` through the active privacy and cost preflight."""
+    spec = resolve_preview_route(
+        family, configured, route_override=route_override, route_catalog=route_catalog
+    )
+    canonical = catalog._canonical_voice_name(spec, voice.strip())
+    if canonical is None:
+        valid = ", ".join(spec.voices)
+        raise ValueError(
+            f"voice {voice!r} is not supported by route {spec.route!r}; valid voices: {valid}"
+        )
+
+    preview_cfg = deepcopy(configured)
+    preview_cfg["routing"]["setup"] = ""
+    preview_cfg["prep"]["enabled"] = False
+    preview_cfg["artifacts"]["retain"] = False
+    speech_cfg = preview_cfg["speech"]
+    speech_cfg["route"] = spec.route
+    speech_cfg["fallback_route"] = ""
+    speech_cfg["local_fallback"] = False
+    speech_cfg["expression"] = "clean"
+    speech_cfg["window"] = False
+    speech_cfg["linger"] = "0"
+    speech_cfg["gen_voice"] = canonical
+    speech_cfg["voices"] = {spec.route: canonical}
+    if spec.route == "local:kokoro":
+        speech_cfg["gen_lang"] = casting.kokoro_lang_for_voice(
+            canonical, str(speech_cfg.get("gen_lang", "a"))
+        )
+
+    result = pipeline.speak(
+        VOICE_PREVIEW_LINE,
+        preview_cfg,
+        source="voice-preview",
+        today=today,
+        route_catalog=route_catalog,
+    )
+    return spec, canonical, result
+
+
 def voices_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
-    """List voices, URLs, and sample metadata for a catalog route."""
+    """List voices for a route, or preview one voice via ``fari voices preview <family> <voice>``."""
+    pos = list(getattr(args, "voice_args", ()) or ())
+    if pos:
+        if pos[0] != "preview" or len(pos) != 3:
+            raise ValueError("usage: fari voices preview <family> <voice> (or fari voices --route ROUTE)")
+        _, family, voice = pos
+        spec, canonical, result = preview_voice(
+            family,
+            voice,
+            configured,
+            route_override=args.route,
+        )
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "family": casting.route_family(spec),
+                        "route": spec.route,
+                        "voice": canonical,
+                        "audio_seconds": round(result.audio_seconds, 3),
+                        "synthesis": result.synth_source,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+        return 0
+
+    if not args.route:
+        raise ValueError("pass --route ROUTE or 'preview <family> <voice>'")
     spec = catalog.get_route(args.route)
     voices = list(spec.voices)
     if args.live and spec.provider == "openrouter":
@@ -1706,11 +1827,22 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
 
     voices_parser = subcommands.add_parser(
         "voices",
-        help="list voices and provider links for a route",
+        help="list voices for a route, or preview one voice (fari voices preview <family> <voice>)",
         formatter_class=Help,
     )
-    voices_parser.add_argument("--route", required=True, metavar="ROUTE", help="catalog route id")
+    voices_parser.add_argument(
+        "voice_args",
+        nargs="*",
+        metavar="ARG",
+        help="optional 'preview <family> <voice>' to audition one voice",
+    )
+    voices_parser.add_argument("--route", metavar="ROUTE", help="catalog route id")
     voices_parser.add_argument("--live", action="store_true", help="query live provider model metadata")
+    voices_parser.add_argument("--no-play", action="store_true", help="synthesize preview without playing")
+    voices_parser.add_argument("--zdr", action=argparse.BooleanOptionalAction, default=None, help="require zero data retention")
+    voices_parser.add_argument("--max-cost", type=float, metavar="USD", help="maximum USD spend ceiling")
+    voices_parser.add_argument("--allow-training", action="store_true", help="allow routes permitting provider training")
+    voices_parser.add_argument("--public-preview", action="store_true", help="allow built-in preview line without strict privacy")
     voices_parser.add_argument("--json", action="store_true", help="emit voice metadata as JSON")
     voices_parser.set_defaults(handler=voices_cmd, **_speech_defaults())
 

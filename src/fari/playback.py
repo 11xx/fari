@@ -20,7 +20,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import catalog, credentials, prep, telemetry
+from . import artifacts, casting, catalog, credentials, prep, script, telemetry
 from . import config as configlib
 from .protocol import CHANNELS, SAMPLE_RATE, SAMPLE_WIDTH
 
@@ -37,6 +37,7 @@ UI_SETTINGS_KEYS: tuple[str, ...] = (
     "prep.fallback_entry",
     "speech.fallback_route",
     "speech.local_fallback",
+    "speech.expression",
     "speech.sound_effects",
     "speech.horizon_seconds",
     "speech.max_in_flight",
@@ -712,6 +713,250 @@ def _build_snapshot_settings(
     return out
 
 
+def _resolve_latest_run_dir(environ: dict[str, str] | None = None) -> Path | None:
+    """Locate the latest retained run directory using ``environ`` or process XDG_DATA_HOME."""
+    if environ is not None and environ.get("XDG_DATA_HOME"):
+        root = Path(environ["XDG_DATA_HOME"]) / "fari"
+    else:
+        root = artifacts.data_root()
+    latest = root / "latest"
+    if latest.exists():
+        resolved = latest.resolve()
+        if resolved.is_dir():
+            return resolved
+    runs_dir = root / "runs"
+    if not runs_dir.is_dir():
+        return None
+    candidates = [p for p in sorted(runs_dir.iterdir()) if p.is_dir()]
+    return candidates[-1] if candidates else None
+
+
+def _build_expression_hints(
+    active_family: str,
+    active_is_local: bool,
+    fallback_families: list[str],
+) -> dict[str, str]:
+    """Build honest, plain-English single-sentence hints for each expression level."""
+    active_label = casting.family_label(active_family)
+    fb_labels = [casting.family_label(f) for f in fallback_families if f != active_family]
+    clean_hint = "One voice reads everything straight through, with only light text cleanup."
+
+    if not fb_labels:
+        speakers_hint = f"Each speaker gets a distinct voice on {active_label}, read plainly."
+        if active_is_local and active_family == "kokoro":
+            directed_hint = (
+                "Each speaker gets a voice with brief pauses where marked, "
+                "while Kokoro reads the mood plainly."
+            )
+        else:
+            directed_hint = (
+                f"Each speaker gets a voice, while {active_label} currently reads the mood plainly."
+            )
+    else:
+        if len(fb_labels) == 1:
+            fb_phrase = fb_labels[0]
+            verb = "keeps"
+            all_phrase = f"{active_label} and {fb_labels[0]}"
+        else:
+            fb_phrase = ", ".join(fb_labels[:-1]) + f", and {fb_labels[-1]}"
+            verb = "keep"
+            all_names = [active_label, *fb_labels]
+            all_phrase = ", ".join(all_names[:-1]) + f", and {all_names[-1]}"
+        speakers_hint = (
+            f"Each speaker gets a distinct voice on {active_label}, "
+            f"and {fb_phrase} {verb} separate voices on fallback."
+        )
+        directed_hint = (
+            f"Each speaker gets a voice, while {all_phrase} currently read the mood plainly."
+        )
+    return {
+        "clean": clean_hint,
+        "speakers": speakers_hint,
+        "directed": directed_hint,
+    }
+
+
+def _build_snapshot_cast(
+    configured: dict[str, Any],
+    loaded: dict[str, catalog.RouteSpec],
+    *,
+    environ: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build the top-level ``cast`` object for the Settings UI snapshot contract."""
+    speech_cfg = configured.get("speech", {})
+    active_route = str(speech_cfg.get("route", "local:kokoro") or "local:kokoro").strip()
+    fallback_route = str(speech_cfg.get("fallback_route", "") or "").strip()
+    local_fallback = bool(speech_cfg.get("local_fallback", True))
+
+    active_spec = loaded.get(active_route)
+    active_is_local = (
+        active_spec.is_local if active_spec is not None else active_route.startswith(("local:", "fixture:"))
+    )
+    active_family = casting.route_family(active_spec if active_spec is not None else active_route)
+
+    active_family_order: list[str] = []
+    fallback_families: list[str] = []
+    if active_family != "fixture":
+        active_family_order.append(active_family)
+    if not active_is_local:
+        if fallback_route and fallback_route in loaded:
+            fb_fam = casting.route_family(loaded[fallback_route])
+            if fb_fam != "fixture":
+                if fb_fam not in active_family_order:
+                    active_family_order.append(fb_fam)
+                if fb_fam != active_family and fb_fam not in fallback_families:
+                    fallback_families.append(fb_fam)
+        if local_fallback and "kokoro" in {
+            casting.route_family(s) for s in loaded.values() if s.provider != "fixture"
+        }:
+            if "kokoro" not in active_family_order:
+                active_family_order.append("kokoro")
+            if active_family != "kokoro" and "kokoro" not in fallback_families:
+                fallback_families.append("kokoro")
+    active_families = set(active_family_order)
+
+    by_family: dict[str, list[catalog.RouteSpec]] = {}
+    for spec in loaded.values():
+        if spec.provider == "fixture":
+            continue
+        fam = casting.route_family(spec)
+        if fam == "fixture":
+            continue
+        by_family.setdefault(fam, []).append(spec)
+
+    def _roster_rep(fam: str, specs: list[catalog.RouteSpec]) -> catalog.RouteSpec:
+        if fam == "kokoro":
+            for s in specs:
+                if s.route == "local:kokoro":
+                    return s
+        if fam == "elevenlabs":
+            for s in specs:
+                if s.provider == "elevenlabs":
+                    return s
+        if fam == "gemini":
+            for s in specs:
+                if s.provider == "gemini":
+                    return s
+        for s in specs:
+            if s.route == active_route:
+                return s
+        return sorted(specs, key=lambda s: s.route)[0]
+
+    def _narrator_rep(fam: str, specs: list[catalog.RouteSpec]) -> catalog.RouteSpec:
+        for s in specs:
+            if s.route == active_route:
+                return s
+        for s in specs:
+            if fallback_route and s.route == fallback_route:
+                return s
+        return _roster_rep(fam, specs)
+
+    ordered_families: list[str] = []
+    for fam in active_family_order:
+        if fam in by_family and fam not in ordered_families:
+            ordered_families.append(fam)
+    for fam in casting.FAMILY_ORDER:
+        if fam in by_family and fam not in ordered_families:
+            ordered_families.append(fam)
+    for fam in sorted(by_family):
+        if fam not in ordered_families:
+            ordered_families.append(fam)
+
+    pins: dict[str, dict[str, str]] = {}
+    raw_cast = configured.get("cast")
+    if isinstance(raw_cast, dict):
+        for speaker in sorted(raw_cast):
+            entry = raw_cast[speaker]
+            if not isinstance(entry, dict):
+                continue
+            raw_voices = entry.get("voices")
+            if not isinstance(raw_voices, dict):
+                continue
+            vmap = {
+                str(fam).strip(): str(vid).strip()
+                for fam, vid in sorted(raw_voices.items())
+                if str(fam).strip() and str(vid).strip()
+            }
+            if vmap:
+                pins[str(speaker)] = vmap
+
+    pins_lower = {sp.strip().lower(): vmap for sp, vmap in pins.items()}
+
+    families_out: list[dict[str, Any]] = []
+    summary_out: dict[str, str] = {}
+    for fam in ordered_families:
+        specs = by_family[fam]
+        roster_spec = _roster_rep(fam, specs)
+        narr_spec = _narrator_rep(fam, specs)
+        voices_out = [casting.describe_voice(fam, v).to_dict() for v in roster_spec.voices]
+        families_out.append(
+            {
+                "id": fam,
+                "label": casting.family_label(fam),
+                "active": fam in active_families,
+                "voices": voices_out,
+            }
+        )
+        try:
+            narrator_voice = catalog.resolve_route_voice(narr_spec, speech_cfg)
+        except ValueError:
+            narrator_voice = narr_spec.default_voice or (narr_spec.voices[0] if narr_spec.voices else "")
+        pinned_count = sum(1 for vmap in pins.values() if fam in vmap)
+        if pinned_count > 0:
+            summary_out[fam] = f"Narrator {narrator_voice}, {pinned_count} pinned, others chosen per reading"
+        else:
+            summary_out[fam] = f"Narrator {narrator_voice}, others chosen per reading"
+
+    last_reading: dict[str, Any] | None = None
+    latest_dir = _resolve_latest_run_dir(environ)
+    if latest_dir is not None:
+        brief = script.read_brief(latest_dir / "brief.json")
+        if brief is not None:
+            run_id = latest_dir.name
+            manifest_path = latest_dir / "manifest.json"
+            if manifest_path.is_file():
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    if isinstance(manifest, dict) and manifest.get("id"):
+                        run_id = str(manifest["id"])
+                except (OSError, json.JSONDecodeError):
+                    pass
+            speakers_rows: list[dict[str, Any]] = []
+            for member in brief.cast:
+                if not member.name:
+                    continue
+                is_narr = (
+                    member.is_narrator
+                    or member.name.lower() == "narrator"
+                    or (bool(brief.narrator) and member.name.lower() == brief.narrator.lower())
+                )
+                pin_map = pins.get(member.name) or pins_lower.get(member.name.lower()) or {}
+                speakers_rows.append(
+                    {
+                        "name": member.name,
+                        "is_narrator": bool(is_narr),
+                        "voices": dict(sorted(member.voices.items())),
+                        "pinned_families": sorted(pin_map.keys()),
+                    }
+                )
+            # Narrator always appears first, preserving appearance order for others.
+            speakers_rows.sort(key=lambda row: (0 if row["is_narrator"] else 1))
+            last_reading = {
+                "run_id": run_id,
+                "speakers": speakers_rows,
+            }
+
+    return {
+        "families": families_out,
+        "pins": pins,
+        "last_reading": last_reading,
+        "summary": summary_out,
+        "expression_hints": _build_expression_hints(
+            active_family, active_is_local, fallback_families
+        ),
+    }
+
+
 def build_ui_snapshot(
     configured: dict[str, Any],
     *,
@@ -836,6 +1081,7 @@ def build_ui_snapshot(
             environ=environ,
             cli_overrides=cli_overrides,
         ),
+        "cast": _build_snapshot_cast(configured, loaded, environ=environ),
         "items": items,
     }
 
