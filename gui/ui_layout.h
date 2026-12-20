@@ -17,6 +17,8 @@ enum {
     FARI_MAX_PICKER_ENTRIES = FARI_MAX_CATALOG_ITEMS + FARI_MAX_PICKER_GROUPS,
     FARI_MAX_PREP_ITEMS = 12,
     FARI_MAX_PREP_MODELS = 8,
+    FARI_MAX_PREP_ENTRIES = 32,
+    FARI_MAX_OPENROUTER_PROVIDERS = 24,
     FARI_PICKER_FILTER_BYTES = 64,
     FARI_SHADOW_GUTTER = 12,
     FARI_LEGEND_KEYS = 5,
@@ -346,6 +348,89 @@ typedef struct fari_prep_item {
     size_t model_count;
 } fari_prep_item;
 
+typedef enum fari_setting_origin {
+    FARI_ORIGIN_DEFAULT = 0,
+    FARI_ORIGIN_CONFIG,
+    FARI_ORIGIN_SETTINGS,
+    FARI_ORIGIN_ENV,
+    FARI_ORIGIN_CLI,
+} fari_setting_origin;
+
+typedef struct fari_setting_bool {
+    bool value;
+    bool config_value;
+    fari_setting_origin origin;
+    bool present;
+} fari_setting_bool;
+
+typedef struct fari_setting_str {
+    char value[160];
+    char config_value[160];
+    fari_setting_origin origin;
+    bool present;
+} fari_setting_str;
+
+typedef struct fari_setting_double {
+    double value;
+    double config_value;
+    fari_setting_origin origin;
+    bool present;
+} fari_setting_double;
+
+typedef struct fari_settings_snapshot {
+    fari_setting_bool prep_enabled;
+    fari_setting_str prep_entry;
+    fari_setting_str prep_fallback_entry;
+    fari_setting_str speech_fallback_route;
+    fari_setting_bool speech_local_fallback;
+    fari_setting_bool routing_zdr;
+    fari_setting_bool routing_training; /* true = "allow", false = "forbid" */
+    fari_setting_double routing_max_cost_usd;
+} fari_settings_snapshot;
+
+typedef struct fari_prep_pin {
+    bool active;
+    char tag[64];
+    double prompt_usd_per_mtok;
+    double completion_usd_per_mtok;
+    double discount;
+    char set_at[24];
+    char state[24];
+} fari_prep_pin;
+
+typedef struct fari_prep_entry {
+    char id[160];
+    char backend[32];
+    char model[96];
+    char effort[16];
+    char label[80];
+    char short_name[32];
+    char provider[32];
+    char group[24];
+    char origin[16];
+    char badge[24];
+    char reason[64];
+    bool enabled;
+    bool hidden;
+    bool available;
+    bool effort_supported;
+    fari_prep_pin pin;
+} fari_prep_entry;
+
+typedef struct fari_or_provider {
+    char tag[64];
+    char provider_name[64];
+    bool zdr;
+    double prompt_usd_per_mtok;
+    double completion_usd_per_mtok;
+    double discount;
+    bool has_est_seconds;
+    double estimated_seconds;
+    bool has_tps;
+    double throughput_tps;
+    double estimated_cost_usd;
+} fari_or_provider;
+
 typedef struct fari_route_catalog {
     fari_route_item items[FARI_MAX_CATALOG_ITEMS];
     size_t count;
@@ -359,6 +444,9 @@ typedef struct fari_route_catalog {
     char prep_fallback_entry[160];
     fari_prep_item prep_items[FARI_MAX_PREP_ITEMS];
     size_t prep_count;
+    fari_prep_entry prep_entries[FARI_MAX_PREP_ENTRIES];
+    size_t prep_entry_count;
+    fari_settings_snapshot settings;
 } fari_route_catalog;
 
 typedef struct fari_output_state {
@@ -512,6 +600,16 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out);
 bool fari_catalog_load_file(const char *path, fari_route_catalog *out);
 size_t fari_catalog_find_selection(const fari_route_catalog *cat, const char *route, const char *setup);
 void fari_catalog_format_price(const fari_route_item *item, char *out, size_t cap);
+
+/* Settings snapshot, prep entries, and OpenRouter provider list helpers */
+void fari_settings_init_defaults(fari_settings_snapshot *out);
+bool fari_setting_origin_readonly(fari_setting_origin origin);
+bool fari_setting_bool_can_reset(const fari_setting_bool *s);
+bool fari_setting_str_can_reset(const fari_setting_str *s);
+bool fari_setting_double_can_reset(const fari_setting_double *s);
+double fari_cost_step(double current, int dir);
+int32_t fari_prep_entry_find(const fari_route_catalog *cat, const char *entry_id);
+bool fari_providers_parse_json(const char *json, fari_or_provider *out, size_t cap, size_t *out_count);
 
 /* Per-output UI state and overlay choices ($XDG_STATE_HOME/fari/ui-state.json) */
 void fari_ui_state_load(fari_ui_state_store *store);

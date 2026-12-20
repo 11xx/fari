@@ -3711,6 +3711,105 @@ static void test_offscreen_run_notices_and_clear_on_new_run(void) {
     rmdir(dir);
 }
 
+static void test_settings_snapshot_prep_entries_providers_and_cost_step(void) {
+    const char *snap =
+        "{"
+        "\"default_route\":\"local:kokoro\","
+        "\"default_prep\":\"openrouter\","
+        "\"prep_entry\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\","
+        "\"prep_fallback_entry\":\"groq:openai/gpt-oss-20b\","
+        "\"prep_entries\":["
+        "  {\"id\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\",\"backend\":\"openrouter\","
+        "   \"model\":\"deepseek/deepseek-v4.1-flash-1214\",\"effort\":\"lowest\","
+        "   \"label\":\"DeepSeek V4.1 Flash\",\"short\":\"DeepSeek Flash\",\"provider\":\"OpenRouter\","
+        "   \"group\":\"API\",\"origin\":\"curated\",\"enabled\":true,\"hidden\":false,\"available\":true,"
+        "   \"badge\":\"ZDR\",\"effort_supported\":true,"
+        "   \"pin\":{\"tag\":\"modal/fast\",\"prompt_usd_per_mtok\":0.14,\"completion_usd_per_mtok\":0.28,"
+        "            \"discount\":0.5,\"set_at\":\"2026-12-19\",\"state\":\"active\"}},"
+        "  {\"id\":\"claude:claude-opus-5-5#low\",\"backend\":\"claude\",\"model\":\"claude-opus-5-5\","
+        "   \"effort\":\"low\",\"label\":\"Claude Opus\",\"short\":\"Opus\",\"provider\":\"Claude Code\","
+        "   \"group\":\"Subscription CLI\",\"origin\":\"custom\",\"enabled\":true,\"hidden\":false,"
+        "   \"available\":true,\"badge\":\"\",\"effort_supported\":true,\"pin\":null}"
+        "],"
+        "\"settings\":{"
+        "  \"prep.enabled\":{\"value\":true,\"origin\":\"settings\",\"config_value\":false},"
+        "  \"prep.entry\":{\"value\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\",\"origin\":\"config\","
+        "                  \"config_value\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\"},"
+        "  \"prep.fallback_entry\":{\"value\":\"groq:openai/gpt-oss-20b\",\"origin\":\"settings\","
+        "                           \"config_value\":\"\"},"
+        "  \"speech.fallback_route\":{\"value\":\"gemini:gemini-3.8-flash-lite-tts\",\"origin\":\"config\","
+        "                             \"config_value\":\"gemini:gemini-3.8-flash-lite-tts\"},"
+        "  \"speech.local_fallback\":{\"value\":false,\"origin\":\"settings\",\"config_value\":true},"
+        "  \"routing.zdr\":{\"value\":false,\"origin\":\"env\",\"config_value\":true},"
+        "  \"routing.training\":{\"value\":\"allow\",\"origin\":\"cli\",\"config_value\":\"forbid\"},"
+        "  \"routing.max_cost_usd\":{\"value\":0.05,\"origin\":\"settings\",\"config_value\":0.25}"
+        "},"
+        "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]"
+        "}";
+
+    fari_route_catalog cat = {0};
+    assert(fari_catalog_parse_json(snap, &cat));
+    assert(cat.prep_entry_count == 2U);
+    assert(strcmp(cat.prep_entries[0].id, "openrouter:deepseek/deepseek-v4.1-flash-1214") == 0);
+    assert(cat.prep_entries[0].pin.active);
+    assert(strcmp(cat.prep_entries[0].pin.tag, "modal/fast") == 0);
+    assert(fabs(cat.prep_entries[0].pin.discount - 0.5) < 1e-6);
+    assert(strcmp(cat.prep_entries[0].pin.state, "active") == 0);
+    assert(strcmp(cat.prep_entries[1].origin, "custom") == 0);
+    assert(!cat.prep_entries[1].pin.active);
+    assert(fari_prep_entry_find(&cat, "claude:claude-opus-5-5#low") == 1);
+    assert(fari_prep_entry_find(&cat, "missing") == -1);
+
+    assert(cat.settings.prep_enabled.present && cat.settings.prep_enabled.value == true);
+    assert(cat.settings.prep_enabled.config_value == false);
+    assert(cat.settings.prep_enabled.origin == FARI_ORIGIN_SETTINGS);
+    assert(fari_setting_bool_can_reset(&cat.settings.prep_enabled));
+
+    assert(cat.settings.prep_entry.origin == FARI_ORIGIN_CONFIG);
+    assert(!fari_setting_str_can_reset(&cat.settings.prep_entry));
+    assert(cat.settings.prep_fallback_entry.origin == FARI_ORIGIN_SETTINGS);
+    assert(fari_setting_str_can_reset(&cat.settings.prep_fallback_entry));
+
+    assert(cat.settings.speech_fallback_route.origin == FARI_ORIGIN_CONFIG);
+    assert(strcmp(cat.settings.speech_fallback_route.value, "gemini:gemini-3.8-flash-lite-tts") == 0);
+    assert(fari_setting_bool_can_reset(&cat.settings.speech_local_fallback));
+
+    assert(cat.settings.routing_zdr.origin == FARI_ORIGIN_ENV);
+    assert(fari_setting_origin_readonly(cat.settings.routing_zdr.origin));
+    assert(cat.settings.routing_training.origin == FARI_ORIGIN_CLI);
+    assert(cat.settings.routing_training.value == true && cat.settings.routing_training.config_value == false);
+    assert(fari_setting_origin_readonly(cat.settings.routing_training.origin));
+    assert(fabs(cat.settings.routing_max_cost_usd.value - 0.05) < 1e-6);
+    assert(fari_setting_double_can_reset(&cat.settings.routing_max_cost_usd));
+
+    /* Providers JSON parsing */
+    const char *prov_json =
+        "["
+        "  {\"tag\":\"modal/fast\",\"provider_name\":\"Modal\",\"zdr\":true,"
+        "   \"prompt_usd_per_mtok\":0.14,\"completion_usd_per_mtok\":0.28,\"discount\":0.5,"
+        "   \"estimated_seconds\":0.48,\"throughput_tps\":220.0,\"estimated_cost_usd\":0.000238},"
+        "  {\"tag\":\"deepinfra\",\"provider_name\":\"DeepInfra\",\"zdr\":true,"
+        "   \"prompt_usd_per_mtok\":0.20,\"completion_usd_per_mtok\":0.40,\"discount\":0.0,"
+        "   \"estimated_seconds\":0.81,\"throughput_tps\":null,\"estimated_cost_usd\":0.00034}"
+        "]";
+    fari_or_provider provs[4];
+    size_t pcount = 0U;
+    assert(fari_providers_parse_json(prov_json, provs, 4U, &pcount));
+    assert(pcount == 2U);
+    assert(strcmp(provs[0].tag, "modal/fast") == 0 && provs[0].has_est_seconds && provs[0].has_tps);
+    assert(fabs(provs[0].discount - 0.5) < 1e-6 && fabs(provs[0].estimated_seconds - 0.48) < 1e-6);
+    assert(strcmp(provs[1].tag, "deepinfra") == 0 && provs[1].has_est_seconds && !provs[1].has_tps);
+
+    /* Max cost stepping: 0.01 up to 0.10, then 0.05 */
+    assert(fabs(fari_cost_step(0.00, 1) - 0.01) < 1e-6);
+    assert(fabs(fari_cost_step(0.09, 1) - 0.10) < 1e-6);
+    assert(fabs(fari_cost_step(0.10, 1) - 0.15) < 1e-6);
+    assert(fabs(fari_cost_step(0.15, -1) - 0.10) < 1e-6);
+    assert(fabs(fari_cost_step(0.10, -1) - 0.09) < 1e-6);
+    assert(fabs(fari_cost_step(0.01, -1) - 0.00) < 1e-6);
+    assert(fabs(fari_cost_step(0.00, -1) - 0.00) < 1e-6);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
@@ -3741,6 +3840,7 @@ int main(void) {
     test_prep_choice_invokes_settings_cli_and_ignores_ui_state();
     test_run_notice_format_replace_clear_and_expiry();
     test_offscreen_run_notices_and_clear_on_new_run();
+    test_settings_snapshot_prep_entries_providers_and_cost_step();
     puts("test_gui: OK");
     return 0;
 }

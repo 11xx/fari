@@ -31,6 +31,16 @@ PCM_FRAME_STRUCT = struct.Struct("<I")
 SESSION_SCHEMA = "fari/session-1"
 CONTROL_VERBS = frozenset({"pause", "resume", "toggle", "seek", "speed", "replay", "stop", "status"})
 UI_MODE_VERBS = frozenset({"open", "customize"})
+UI_SETTINGS_KEYS: tuple[str, ...] = (
+    "prep.enabled",
+    "prep.entry",
+    "prep.fallback_entry",
+    "speech.fallback_route",
+    "speech.local_fallback",
+    "routing.zdr",
+    "routing.training",
+    "routing.max_cost_usd",
+)
 OPUS_VALID_RATES = frozenset({8000, 12000, 16000, 24000, 48000})
 
 
@@ -652,11 +662,63 @@ def _median_first_audio_ms_by_route() -> dict[str, int]:
     return medians
 
 
+def _build_snapshot_settings(
+    configured: dict[str, Any],
+    *,
+    explained: dict[str, Any] | None = None,
+    config_path: Path | None = None,
+    settings_path: Path | None = None,
+    environ: dict[str, str] | None = None,
+    cli_overrides: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build the per-key settings metadata block for the overlay Settings view."""
+    report = (
+        explained
+        if isinstance(explained, dict)
+        else configlib.explain(
+            path=config_path,
+            environ=environ,
+            settings=settings_path,
+            cli_overrides=cli_overrides,
+        )
+    )
+    exp_values = report.get("values") if isinstance(report, dict) else None
+    if not isinstance(exp_values, dict):
+        exp_values = {}
+
+    out: dict[str, dict[str, Any]] = {}
+    for dotted in UI_SETTINGS_KEYS:
+        sec, key = dotted.split(".", 1)
+        exp = exp_values.get(dotted)
+        if isinstance(exp, dict):
+            value = exp.get("value")
+            origin = str(exp.get("origin", "default"))
+            config_value = exp.get("config_value")
+        else:
+            value = configlib.DEFAULTS[sec][key]
+            origin = "default"
+            config_value = value
+        sec_cfg = configured.get(sec)
+        if origin not in {"env", "cli"} and isinstance(sec_cfg, dict) and key in sec_cfg and sec_cfg[key] != value:
+            value = sec_cfg[key]
+        out[dotted] = {
+            "value": value,
+            "origin": origin,
+            "config_value": config_value,
+        }
+    return out
+
+
 def build_ui_snapshot(
     configured: dict[str, Any],
     *,
     today: date | None = None,
     route_catalog: dict[str, catalog.RouteSpec] | None = None,
+    explained: dict[str, Any] | None = None,
+    config_path: Path | None = None,
+    settings_path: Path | None = None,
+    environ: dict[str, str] | None = None,
+    cli_overrides: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build the JSON snapshot of configured setups, catalog routes, badges, and prices for ``fari-ui``."""
     now = date.today() if today is None else today
@@ -763,6 +825,14 @@ def build_ui_snapshot(
         "prep_entries": prep_entries,
         "prep_items": prep_snapshot_items(default_backend),
         "keys": credentials.snapshot_keys(configured, route_catalog=loaded),
+        "settings": _build_snapshot_settings(
+            configured,
+            explained=explained,
+            config_path=config_path,
+            settings_path=settings_path,
+            environ=environ,
+            cli_overrides=cli_overrides,
+        ),
         "items": items,
     }
 
@@ -802,9 +872,15 @@ def write_ui_snapshot(
     *,
     today: date | None = None,
     route_catalog: dict[str, catalog.RouteSpec] | None = None,
+    config_path: Path | None = None,
 ) -> Path:
     """Atomically write the route/setup catalog cache for ``fari-ui`` under ``XDG_CACHE_HOME/fari``."""
-    snapshot = build_ui_snapshot(configured, today=today, route_catalog=route_catalog)
+    snapshot = build_ui_snapshot(
+        configured,
+        today=today,
+        route_catalog=route_catalog,
+        config_path=config_path,
+    )
     path = catalog_cache_path()
     tmp = path.with_name(f".ui-catalog.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -812,10 +888,14 @@ def write_ui_snapshot(
     return path
 
 
-def refresh_ui_snapshot(configured: dict[str, Any]) -> Path | None:
+def refresh_ui_snapshot(
+    configured: dict[str, Any],
+    *,
+    config_path: Path | None = None,
+) -> Path | None:
     """Best-effort refresh of the cached ``fari-ui`` catalog snapshot."""
     try:
-        return write_ui_snapshot(configured)
+        return write_ui_snapshot(configured, config_path=config_path)
     except Exception:
         return None
 

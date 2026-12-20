@@ -634,13 +634,13 @@ def settings_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
             config_path=args.config_path,
         )
         reloaded, _ = config.load(args.config_path)
-        playback_mod.refresh_ui_snapshot(reloaded)
+        playback_mod.refresh_ui_snapshot(reloaded, config_path=args.config_path)
         print(f"{canonical_key} = {_shown(coerced)}")
         return 0
     if action == "unset":
         canonical_key, removed, _ = config.unset_setting(args.key)
         reloaded, _ = config.load(args.config_path)
-        playback_mod.refresh_ui_snapshot(reloaded)
+        playback_mod.refresh_ui_snapshot(reloaded, config_path=args.config_path)
         print(f"unset {canonical_key}" if removed else f"{canonical_key} not set")
         return 0
     if action == "show":
@@ -777,7 +777,7 @@ def prep_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         )
         config.set_prep_pin(entry.id, pin, config_path=args.config_path)
         reloaded, _ = config.load(args.config_path)
-        playback_mod.refresh_ui_snapshot(reloaded)
+        playback_mod.refresh_ui_snapshot(reloaded, config_path=args.config_path)
         if args.json:
             print(json.dumps({"entry": entry.id, "pin": pin.to_dict()}, indent=2, ensure_ascii=False))
             return 0
@@ -793,7 +793,7 @@ def prep_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         entry_id = args.entry_id.strip()
         removed, _ = config.clear_prep_pin(entry_id, config_path=args.config_path)
         reloaded, _ = config.load(args.config_path)
-        playback_mod.refresh_ui_snapshot(reloaded)
+        playback_mod.refresh_ui_snapshot(reloaded, config_path=args.config_path)
         if args.json:
             print(json.dumps({"entry": entry_id, "unpinned": removed}, indent=2, ensure_ascii=False))
             return 0
@@ -830,8 +830,8 @@ def config_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
 def open_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     """Open the unified floating helper in Compose / Launcher mode, or morph an active session."""
     if getattr(args, "snapshot", False):
-        snap = playback_mod.build_ui_snapshot(configured)
-        playback_mod.refresh_ui_snapshot(configured)
+        snap = playback_mod.build_ui_snapshot(configured, config_path=args.config_path)
+        playback_mod.refresh_ui_snapshot(configured, config_path=args.config_path)
         print(json.dumps(snap, indent=2, ensure_ascii=False))
         return 0
     result = playback_mod.launch_ui(

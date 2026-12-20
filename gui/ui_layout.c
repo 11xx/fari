@@ -2089,11 +2089,94 @@ void fari_catalog_fill_display(fari_route_item *item) {
     }
 }
 
+void fari_settings_init_defaults(fari_settings_snapshot *out) {
+    if (out == NULL) {
+        return;
+    }
+    *out = (fari_settings_snapshot){0};
+    out->prep_enabled.value = false;
+    out->prep_enabled.config_value = false;
+    out->prep_enabled.origin = FARI_ORIGIN_DEFAULT;
+    out->speech_local_fallback.value = true;
+    out->speech_local_fallback.config_value = true;
+    out->speech_local_fallback.origin = FARI_ORIGIN_DEFAULT;
+    out->routing_zdr.value = true;
+    out->routing_zdr.config_value = true;
+    out->routing_zdr.origin = FARI_ORIGIN_DEFAULT;
+    out->routing_training.value = false;
+    out->routing_training.config_value = false;
+    out->routing_training.origin = FARI_ORIGIN_DEFAULT;
+    out->routing_max_cost_usd.value = 0.25;
+    out->routing_max_cost_usd.config_value = 0.25;
+    out->routing_max_cost_usd.origin = FARI_ORIGIN_DEFAULT;
+}
+
+bool fari_setting_origin_readonly(fari_setting_origin origin) {
+    return origin == FARI_ORIGIN_ENV || origin == FARI_ORIGIN_CLI;
+}
+
+bool fari_setting_bool_can_reset(const fari_setting_bool *s) {
+    return s != NULL && s->origin == FARI_ORIGIN_SETTINGS && s->value != s->config_value;
+}
+
+bool fari_setting_str_can_reset(const fari_setting_str *s) {
+    return s != NULL && s->origin == FARI_ORIGIN_SETTINGS && strcmp(s->value, s->config_value) != 0;
+}
+
+bool fari_setting_double_can_reset(const fari_setting_double *s) {
+    return s != NULL && s->origin == FARI_ORIGIN_SETTINGS && fabs(s->value - s->config_value) > 1e-6;
+}
+
+double fari_cost_step(double current, int dir) {
+    if (!isfinite(current) || current < 0.0) {
+        current = 0.0;
+    }
+    double next = current;
+    if (dir > 0) {
+        if (current < 0.095) {
+            next = round((current + 0.01) * 100.0) / 100.0;
+        } else {
+            next = round((current + 0.05) * 20.0) / 20.0;
+        }
+    } else if (dir < 0) {
+        if (current > 0.105) {
+            next = round((current - 0.05) * 20.0) / 20.0;
+            if (next < 0.10) {
+                next = 0.10;
+            }
+        } else if (current > 0.005) {
+            next = round((current - 0.01) * 100.0) / 100.0;
+        } else {
+            next = 0.0;
+        }
+    }
+    if (next < 0.0) {
+        next = 0.0;
+    }
+    if (next > 10.0) {
+        next = 10.0;
+    }
+    return next;
+}
+
+int32_t fari_prep_entry_find(const fari_route_catalog *cat, const char *entry_id) {
+    if (cat == NULL || entry_id == NULL || entry_id[0] == '\0') {
+        return -1;
+    }
+    for (size_t i = 0U; i < cat->prep_entry_count; ++i) {
+        if (strcmp(cat->prep_entries[i].id, entry_id) == 0) {
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
 void fari_catalog_init_fallback(fari_route_catalog *cat) {
     if (cat == NULL) {
         return;
     }
     *cat = (fari_route_catalog){0};
+    fari_settings_init_defaults(&cat->settings);
     snprintf(cat->default_route, sizeof cat->default_route, "local:kokoro");
     snprintf(cat->default_prep, sizeof cat->default_prep, "none");
     cat->items[0] = (fari_route_item){
@@ -2225,11 +2308,400 @@ static void parse_prep_items(const char *root, const char *root_end, fari_route_
     }
 }
 
+/* Skips one JSON value starting at P within [P, END), returning the pointer after it. */
+static const char *skip_json_value(const char *p, const char *end) {
+    p = skip_ws(p);
+    if (p >= end) {
+        return end;
+    }
+    if (*p == '{') {
+        const char *m = find_matching_brace(p);
+        return (m != NULL && m < end) ? (m + 1) : end;
+    }
+    if (*p == '[') {
+        const char *m = find_matching_bracket(p);
+        return (m != NULL && m < end) ? (m + 1) : end;
+    }
+    if (*p == '"') {
+        const char *q = p;
+        if (parse_json_str(&q, NULL, 0U) && q <= end) {
+            return q;
+        }
+        return end;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' && !isspace((unsigned char)*p)) {
+        ++p;
+    }
+    return p;
+}
+
+/* Locates a direct child field named KEY inside JSON object [OBJ_START, OBJ_END], returning
+ * a pointer to the start of its value (after ':'), or NULL if absent. */
+static const char *find_obj_field(const char *obj_start, const char *obj_end, const char *key) {
+    if (obj_start == NULL || obj_end == NULL || key == NULL || *obj_start != '{') {
+        return NULL;
+    }
+    const char *p = obj_start + 1;
+    while (p < obj_end) {
+        p = skip_ws(p);
+        if (p >= obj_end || *p == '}') {
+            break;
+        }
+        if (*p == ',') {
+            ++p;
+            continue;
+        }
+        if (*p != '"') {
+            break;
+        }
+        char kbuf[128] = "";
+        if (!parse_json_str(&p, kbuf, sizeof kbuf)) {
+            break;
+        }
+        p = skip_ws(p);
+        if (p >= obj_end || *p != ':') {
+            break;
+        }
+        p = skip_ws(p + 1);
+        if (strcmp(kbuf, key) == 0) {
+            return p;
+        }
+        p = skip_json_value(p, obj_end);
+    }
+    return NULL;
+}
+
+static fari_setting_origin parse_origin_str(const char *s) {
+    if (s == NULL) {
+        return FARI_ORIGIN_DEFAULT;
+    }
+    if (strcmp(s, "config") == 0) {
+        return FARI_ORIGIN_CONFIG;
+    }
+    if (strcmp(s, "settings") == 0) {
+        return FARI_ORIGIN_SETTINGS;
+    }
+    if (strcmp(s, "env") == 0) {
+        return FARI_ORIGIN_ENV;
+    }
+    if (strcmp(s, "cli") == 0) {
+        return FARI_ORIGIN_CLI;
+    }
+    return FARI_ORIGIN_DEFAULT;
+}
+
+static bool parse_bool_or_training_val(const char *val, const char *obj_end, bool *out) {
+    if (val == NULL || val >= obj_end) {
+        return false;
+    }
+    if (val + 4 <= obj_end && strncmp(val, "true", 4U) == 0) {
+        *out = true;
+        return true;
+    }
+    if (val + 5 <= obj_end && strncmp(val, "false", 5U) == 0) {
+        *out = false;
+        return true;
+    }
+    if (*val == '"') {
+        char buf[32] = "";
+        const char *q = val;
+        if (parse_json_str(&q, buf, sizeof buf)) {
+            *out = (strcmp(buf, "allow") == 0 || strcmp(buf, "true") == 0);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void parse_setting_bool_entry(const char *settings_obj, const char *settings_end, const char *key,
+                                     fari_setting_bool *out) {
+    const char *v = find_obj_field(settings_obj, settings_end, key);
+    if (v == NULL || *v != '{') {
+        return;
+    }
+    const char *ve = find_matching_brace(v);
+    if (ve == NULL || ve > settings_end) {
+        return;
+    }
+    char orig[24] = "";
+    const char *fv = find_obj_field(v, ve, "value");
+    const char *fc = find_obj_field(v, ve, "config_value");
+    const char *fo = find_obj_field(v, ve, "origin");
+    if (fo != NULL && *fo == '"') {
+        const char *q = fo;
+        if (parse_json_str(&q, orig, sizeof orig)) {
+            out->origin = parse_origin_str(orig);
+        }
+    }
+    if (parse_bool_or_training_val(fv, ve, &out->value)) {
+        out->present = true;
+    }
+    (void)parse_bool_or_training_val(fc, ve, &out->config_value);
+}
+
+static void parse_setting_str_entry(const char *settings_obj, const char *settings_end, const char *key,
+                                    fari_setting_str *out) {
+    const char *v = find_obj_field(settings_obj, settings_end, key);
+    if (v == NULL || *v != '{') {
+        return;
+    }
+    const char *ve = find_matching_brace(v);
+    if (ve == NULL || ve > settings_end) {
+        return;
+    }
+    char orig[24] = "";
+    const char *fv = find_obj_field(v, ve, "value");
+    const char *fc = find_obj_field(v, ve, "config_value");
+    const char *fo = find_obj_field(v, ve, "origin");
+    if (fo != NULL && *fo == '"') {
+        const char *q = fo;
+        if (parse_json_str(&q, orig, sizeof orig)) {
+            out->origin = parse_origin_str(orig);
+        }
+    }
+    if (fv != NULL && *fv == '"') {
+        const char *q = fv;
+        if (parse_json_str(&q, out->value, sizeof out->value)) {
+            out->present = true;
+        }
+    }
+    if (fc != NULL && *fc == '"') {
+        const char *q = fc;
+        (void)parse_json_str(&q, out->config_value, sizeof out->config_value);
+    }
+}
+
+static void parse_setting_double_entry(const char *settings_obj, const char *settings_end, const char *key,
+                                       fari_setting_double *out) {
+    const char *v = find_obj_field(settings_obj, settings_end, key);
+    if (v == NULL || *v != '{') {
+        return;
+    }
+    const char *ve = find_matching_brace(v);
+    if (ve == NULL || ve > settings_end) {
+        return;
+    }
+    char orig[24] = "";
+    const char *fv = find_obj_field(v, ve, "value");
+    const char *fc = find_obj_field(v, ve, "config_value");
+    const char *fo = find_obj_field(v, ve, "origin");
+    if (fo != NULL && *fo == '"') {
+        const char *q = fo;
+        if (parse_json_str(&q, orig, sizeof orig)) {
+            out->origin = parse_origin_str(orig);
+        }
+    }
+    if (fv != NULL && (isdigit((unsigned char)*fv) || *fv == '-' || *fv == '+')) {
+        char *ep = NULL;
+        double d = strtod(fv, &ep);
+        if (ep != fv) {
+            out->value = d;
+            out->present = true;
+        }
+    }
+    if (fc != NULL && (isdigit((unsigned char)*fc) || *fc == '-' || *fc == '+')) {
+        char *ep = NULL;
+        double d = strtod(fc, &ep);
+        if (ep != fc) {
+            out->config_value = d;
+        }
+    }
+}
+
+static void parse_settings_snapshot(const char *root, const char *root_end, fari_settings_snapshot *out) {
+    const char *sval = find_obj_field(root, root_end, "settings");
+    if (sval == NULL || *sval != '{') {
+        return;
+    }
+    const char *send = find_matching_brace(sval);
+    if (send == NULL || send > root_end) {
+        return;
+    }
+    parse_setting_bool_entry(sval, send, "prep.enabled", &out->prep_enabled);
+    parse_setting_str_entry(sval, send, "prep.entry", &out->prep_entry);
+    parse_setting_str_entry(sval, send, "prep.fallback_entry", &out->prep_fallback_entry);
+    parse_setting_str_entry(sval, send, "speech.fallback_route", &out->speech_fallback_route);
+    parse_setting_bool_entry(sval, send, "speech.local_fallback", &out->speech_local_fallback);
+    parse_setting_bool_entry(sval, send, "routing.zdr", &out->routing_zdr);
+    parse_setting_bool_entry(sval, send, "routing.training", &out->routing_training);
+    parse_setting_double_entry(sval, send, "routing.max_cost_usd", &out->routing_max_cost_usd);
+}
+
+static bool extract_direct_string(const char *obj, const char *obj_end, const char *key, char *out, size_t cap) {
+    const char *v = find_obj_field(obj, obj_end, key);
+    if (v == NULL || *v != '"') {
+        return false;
+    }
+    return parse_json_str(&v, out, cap);
+}
+
+static bool extract_direct_bool(const char *obj, const char *obj_end, const char *key, bool *out) {
+    const char *v = find_obj_field(obj, obj_end, key);
+    if (v == NULL) {
+        return false;
+    }
+    if (v + 4 <= obj_end && strncmp(v, "true", 4U) == 0) {
+        *out = true;
+        return true;
+    }
+    if (v + 5 <= obj_end && strncmp(v, "false", 5U) == 0) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static bool extract_direct_double(const char *obj, const char *obj_end, const char *key, double *out) {
+    const char *v = find_obj_field(obj, obj_end, key);
+    if (v == NULL || (!isdigit((unsigned char)*v) && *v != '-' && *v != '+')) {
+        return false;
+    }
+    char *ep = NULL;
+    double d = strtod(v, &ep);
+    if (ep == v) {
+        return false;
+    }
+    *out = d;
+    return true;
+}
+
+static void parse_prep_entries(const char *root, const char *root_end, fari_route_catalog *out) {
+    const char *arr = find_obj_field(root, root_end, "prep_entries");
+    if (arr == NULL || *arr != '[') {
+        return;
+    }
+    const char *arr_end = find_matching_bracket(arr);
+    if (arr_end == NULL || arr_end > root_end) {
+        return;
+    }
+    const char *p = arr + 1;
+    while (p < arr_end && out->prep_entry_count < (size_t)FARI_MAX_PREP_ENTRIES) {
+        p = skip_ws(p);
+        if (p >= arr_end || *p == ']') {
+            break;
+        }
+        if (*p == ',') {
+            ++p;
+            continue;
+        }
+        if (*p != '{') {
+            break;
+        }
+        const char *oe = find_matching_brace(p);
+        if (oe == NULL || oe > arr_end) {
+            break;
+        }
+        fari_prep_entry e = {.enabled = true, .available = true};
+        (void)extract_direct_string(p, oe, "id", e.id, sizeof e.id);
+        (void)extract_direct_string(p, oe, "backend", e.backend, sizeof e.backend);
+        (void)extract_direct_string(p, oe, "model", e.model, sizeof e.model);
+        (void)extract_direct_string(p, oe, "effort", e.effort, sizeof e.effort);
+        (void)extract_direct_string(p, oe, "label", e.label, sizeof e.label);
+        (void)extract_direct_string(p, oe, "short", e.short_name, sizeof e.short_name);
+        (void)extract_direct_string(p, oe, "provider", e.provider, sizeof e.provider);
+        (void)extract_direct_string(p, oe, "group", e.group, sizeof e.group);
+        (void)extract_direct_string(p, oe, "origin", e.origin, sizeof e.origin);
+        (void)extract_direct_string(p, oe, "badge", e.badge, sizeof e.badge);
+        (void)extract_direct_string(p, oe, "reason", e.reason, sizeof e.reason);
+        (void)extract_direct_bool(p, oe, "enabled", &e.enabled);
+        (void)extract_direct_bool(p, oe, "hidden", &e.hidden);
+        (void)extract_direct_bool(p, oe, "available", &e.available);
+        (void)extract_direct_bool(p, oe, "effort_supported", &e.effort_supported);
+        const char *pv = find_obj_field(p, oe, "pin");
+        if (pv != NULL && *pv == '{') {
+            const char *pe = find_matching_brace(pv);
+            if (pe != NULL && pe <= oe) {
+                (void)extract_direct_string(pv, pe, "tag", e.pin.tag, sizeof e.pin.tag);
+                (void)extract_direct_double(pv, pe, "prompt_usd_per_mtok", &e.pin.prompt_usd_per_mtok);
+                (void)extract_direct_double(pv, pe, "completion_usd_per_mtok", &e.pin.completion_usd_per_mtok);
+                (void)extract_direct_double(pv, pe, "discount", &e.pin.discount);
+                (void)extract_direct_string(pv, pe, "set_at", e.pin.set_at, sizeof e.pin.set_at);
+                (void)extract_direct_string(pv, pe, "state", e.pin.state, sizeof e.pin.state);
+                if (e.pin.state[0] == '\0') {
+                    copy_text(e.pin.state, sizeof e.pin.state, "active");
+                }
+                e.pin.active = (e.pin.tag[0] != '\0');
+            }
+        }
+        if (e.id[0] != '\0' && e.backend[0] != '\0') {
+            if (e.effort[0] == '\0') {
+                copy_text(e.effort, sizeof e.effort, "lowest");
+            }
+            if (e.label[0] == '\0') {
+                copy_text(e.label, sizeof e.label, e.model[0] != '\0' ? e.model : e.id);
+            }
+            if (e.short_name[0] == '\0') {
+                copy_text(e.short_name, sizeof e.short_name, e.label);
+            }
+            if (e.origin[0] == '\0') {
+                copy_text(e.origin, sizeof e.origin, "curated");
+            }
+            out->prep_entries[out->prep_entry_count++] = e;
+        }
+        p = oe + 1;
+    }
+}
+
+bool fari_providers_parse_json(const char *json, fari_or_provider *out, size_t cap, size_t *out_count) {
+    if (out_count != NULL) {
+        *out_count = 0U;
+    }
+    if (json == NULL || out == NULL || cap == 0U) {
+        return false;
+    }
+    const char *start = skip_ws(json);
+    if (*start != '[') {
+        return false;
+    }
+    const char *arr_end = find_matching_bracket(start);
+    if (arr_end == NULL) {
+        return false;
+    }
+    size_t count = 0U;
+    const char *p = start + 1;
+    while (p < arr_end && count < cap) {
+        p = skip_ws(p);
+        if (p >= arr_end || *p == ']') {
+            break;
+        }
+        if (*p == ',') {
+            ++p;
+            continue;
+        }
+        if (*p != '{') {
+            break;
+        }
+        const char *oe = find_matching_brace(p);
+        if (oe == NULL || oe > arr_end) {
+            break;
+        }
+        fari_or_provider ep = {.zdr = true};
+        (void)extract_direct_string(p, oe, "tag", ep.tag, sizeof ep.tag);
+        (void)extract_direct_string(p, oe, "provider_name", ep.provider_name, sizeof ep.provider_name);
+        (void)extract_direct_bool(p, oe, "zdr", &ep.zdr);
+        (void)extract_direct_double(p, oe, "prompt_usd_per_mtok", &ep.prompt_usd_per_mtok);
+        (void)extract_direct_double(p, oe, "completion_usd_per_mtok", &ep.completion_usd_per_mtok);
+        (void)extract_direct_double(p, oe, "discount", &ep.discount);
+        ep.has_est_seconds = extract_direct_double(p, oe, "estimated_seconds", &ep.estimated_seconds);
+        ep.has_tps = extract_direct_double(p, oe, "throughput_tps", &ep.throughput_tps);
+        (void)extract_direct_double(p, oe, "estimated_cost_usd", &ep.estimated_cost_usd);
+        if (ep.tag[0] != '\0') {
+            out[count++] = ep;
+        }
+        p = oe + 1;
+    }
+    if (out_count != NULL) {
+        *out_count = count;
+    }
+    return true;
+}
+
 bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
     if (json == NULL || out == NULL) {
         return false;
     }
     fari_route_catalog parsed = {0};
+    fari_settings_init_defaults(&parsed.settings);
     snprintf(parsed.default_route, sizeof parsed.default_route, "local:kokoro");
     snprintf(parsed.default_prep, sizeof parsed.default_prep, "none");
 
@@ -2242,30 +2714,55 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
         if (root_end == NULL) {
             return false;
         }
-        (void)extract_obj_string(start, root_end, "default_route", parsed.default_route, sizeof parsed.default_route);
-        (void)extract_obj_string(start, root_end, "default_setup", parsed.default_setup, sizeof parsed.default_setup);
-        (void)extract_obj_string(start, root_end, "default_prep", parsed.default_prep, sizeof parsed.default_prep);
-        if (extract_obj_string(start, root_end, "prep_on_backend", parsed.prep_on_backend,
-                               sizeof parsed.prep_on_backend) &&
+        (void)extract_direct_string(start, root_end, "default_route", parsed.default_route, sizeof parsed.default_route);
+        (void)extract_direct_string(start, root_end, "default_setup", parsed.default_setup, sizeof parsed.default_setup);
+        (void)extract_direct_string(start, root_end, "default_prep", parsed.default_prep, sizeof parsed.default_prep);
+        if (extract_direct_string(start, root_end, "prep_on_backend", parsed.prep_on_backend,
+                                  sizeof parsed.prep_on_backend) &&
             strcmp(parsed.prep_on_backend, "none") == 0) {
             parsed.prep_on_backend[0] = '\0';
         }
-        (void)extract_obj_string(start, root_end, "prep_default_backend", parsed.prep_default_backend,
-                                 sizeof parsed.prep_default_backend);
-        (void)extract_obj_string(start, root_end, "prep_default_model", parsed.prep_default_model,
-                                 sizeof parsed.prep_default_model);
-        (void)extract_obj_string(start, root_end, "prep_entry", parsed.prep_entry, sizeof parsed.prep_entry);
-        (void)extract_obj_string(start, root_end, "prep_fallback_entry", parsed.prep_fallback_entry,
-                                 sizeof parsed.prep_fallback_entry);
+        (void)extract_direct_string(start, root_end, "prep_default_backend", parsed.prep_default_backend,
+                                    sizeof parsed.prep_default_backend);
+        (void)extract_direct_string(start, root_end, "prep_default_model", parsed.prep_default_model,
+                                    sizeof parsed.prep_default_model);
+        (void)extract_direct_string(start, root_end, "prep_entry", parsed.prep_entry, sizeof parsed.prep_entry);
+        (void)extract_direct_string(start, root_end, "prep_fallback_entry", parsed.prep_fallback_entry,
+                                    sizeof parsed.prep_fallback_entry);
         parse_prep_items(start, root_end, &parsed);
-
-        const char *items_key = strstr(start, "\"items\"");
-        if (items_key != NULL && items_key < root_end) {
-            const char *br = strchr(items_key, '[');
-            if (br != NULL && br < root_end) {
-                arr_start = br;
-                arr_end = find_matching_bracket(br);
+        parse_prep_entries(start, root_end, &parsed);
+        parse_settings_snapshot(start, root_end, &parsed.settings);
+        /* Fallback when an older snapshot omits prep_entries: synthesize from prep_items. */
+        if (parsed.prep_entry_count == 0U && parsed.prep_count > 0U) {
+            for (size_t i = 0U; i < parsed.prep_count && parsed.prep_entry_count < (size_t)FARI_MAX_PREP_ENTRIES;
+                 ++i) {
+                const fari_prep_item *pi = &parsed.prep_items[i];
+                size_t mcount = (pi->model_count > 0U) ? pi->model_count : 1U;
+                for (size_t m = 0U; m < mcount && parsed.prep_entry_count < (size_t)FARI_MAX_PREP_ENTRIES; ++m) {
+                    const char *mid = (pi->model_count > 0U) ? pi->models[m].id : pi->model;
+                    const char *mname = (pi->model_count > 0U) ? pi->models[m].name : pi->name;
+                    const char *mshort = (pi->model_count > 0U) ? pi->models[m].short_name : pi->short_name;
+                    fari_prep_entry e = {.enabled = true, .available = pi->available};
+                    snprintf(e.id, sizeof e.id, "%s:%s", pi->backend, mid);
+                    copy_text(e.backend, sizeof e.backend, pi->backend);
+                    copy_text(e.model, sizeof e.model, mid);
+                    copy_text(e.effort, sizeof e.effort, "lowest");
+                    copy_text(e.label, sizeof e.label, mname[0] != '\0' ? mname : pi->name);
+                    copy_text(e.short_name, sizeof e.short_name, mshort[0] != '\0' ? mshort : e.label);
+                    copy_text(e.provider, sizeof e.provider, pi->provider);
+                    copy_text(e.group, sizeof e.group, pi->group);
+                    copy_text(e.origin, sizeof e.origin, "curated");
+                    copy_text(e.badge, sizeof e.badge, pi->badge);
+                    copy_text(e.reason, sizeof e.reason, pi->reason);
+                    parsed.prep_entries[parsed.prep_entry_count++] = e;
+                }
             }
+        }
+
+        const char *items_val = find_obj_field(start, root_end, "items");
+        if (items_val != NULL && *items_val == '[') {
+            arr_start = items_val;
+            arr_end = find_matching_bracket(items_val);
         }
     } else if (*start == '[') {
         /* Fallback compatibility with plain `fari models --json` array output. */

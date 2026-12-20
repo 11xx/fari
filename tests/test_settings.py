@@ -581,3 +581,89 @@ def test_snapshot_falls_back_to_backend_model_when_prep_entry_disabled_or_unavai
     snap2 = playback.build_ui_snapshot(loaded2)
     assert snap2["prep_default_backend"] == "openrouter"
     assert snap2["prep_default_model"] == "openai/gpt-oss-20b"
+
+
+def test_snapshot_settings_object_reports_values_origins_and_config_values(tmp_path):
+    cfg_path = tmp_path / "config" / "fari" / "config.toml"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text(
+        '[prep]\n'
+        'enabled = false\n'
+        'entry = "groq:openai/gpt-oss-20b"\n'
+        '[speech]\n'
+        'fallback_route = "gemini:gemini-3.8-flash-lite-tts"\n'
+        'local_fallback = true\n'
+        '[routing]\n'
+        'zdr = true\n'
+        'training = "forbid"\n'
+        'max_cost_usd = 0.25\n',
+        encoding="utf-8",
+    )
+    settings_file = tmp_path / "state" / "fari" / "settings.toml"
+    env = _isolated_env(
+        tmp_path,
+        FARI_CONFIG=str(cfg_path),
+        FARI_SETTINGS=str(settings_file),
+        FARI_ROUTING_ZDR="0",
+    )
+    config.set_setting("prep.enabled", "true", path=settings_file, environ=env, config_path=cfg_path)
+    config.set_setting("speech.local_fallback", "false", path=settings_file, environ=env, config_path=cfg_path)
+    config.set_setting("routing.max_cost_usd", "0.05", path=settings_file, environ=env, config_path=cfg_path)
+
+    loaded, _ = config.load(cfg_path, env)
+    snap = playback.build_ui_snapshot(
+        loaded,
+        config_path=cfg_path,
+        settings_path=settings_file,
+        environ=env,
+        cli_overrides={"routing": {"training": "allow"}},
+    )
+    settings = snap["settings"]
+    expected_keys = {
+        "prep.enabled",
+        "prep.entry",
+        "prep.fallback_entry",
+        "speech.fallback_route",
+        "speech.local_fallback",
+        "routing.zdr",
+        "routing.training",
+        "routing.max_cost_usd",
+    }
+    assert set(settings) == expected_keys
+
+    # Settings override over config.toml
+    assert settings["prep.enabled"] == {"value": True, "origin": "settings", "config_value": False}
+    assert settings["speech.local_fallback"] == {"value": False, "origin": "settings", "config_value": True}
+    assert settings["routing.max_cost_usd"] == {"value": 0.05, "origin": "settings", "config_value": 0.25}
+
+    # Direct config.toml values
+    assert settings["prep.entry"] == {
+        "value": "groq:openai/gpt-oss-20b",
+        "origin": "config",
+        "config_value": "groq:openai/gpt-oss-20b",
+    }
+    assert settings["speech.fallback_route"] == {
+        "value": "gemini:gemini-3.8-flash-lite-tts",
+        "origin": "config",
+        "config_value": "gemini:gemini-3.8-flash-lite-tts",
+    }
+
+    # Built-in default
+    assert settings["prep.fallback_entry"] == {"value": "", "origin": "default", "config_value": ""}
+
+    # Environment and CLI overrides
+    assert settings["routing.zdr"] == {"value": False, "origin": "env", "config_value": True}
+    assert settings["routing.training"] == {"value": "allow", "origin": "cli", "config_value": "forbid"}
+
+    # CLI `fari open --snapshot` includes the same settings block
+    res = _run_fari(["open", "--snapshot"], env=env)
+    assert res.returncode == 0, res.stderr
+    cli_snap = json.loads(res.stdout)
+    assert cli_snap["settings"]["speech.fallback_route"]["origin"] == "config"
+    assert cli_snap["settings"]["speech.local_fallback"] == {
+        "value": False,
+        "origin": "settings",
+        "config_value": True,
+    }
+    assert cli_snap["settings"]["routing.zdr"]["origin"] == "env"
+
