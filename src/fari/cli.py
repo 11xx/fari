@@ -40,6 +40,7 @@ from . import (
     ids,
     jobs,
     library,
+    lipsync as lipsync_mod,
     pipeline,
     playback as playback_mod,
     policy,
@@ -742,6 +743,37 @@ def timing_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         )
     if payload["cue_count"] > 20:
         print(f"  ... ({payload['cue_count'] - 20} more cues)")
+    return 0
+
+
+def lipsync_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Derive per-line phoneme and viseme lip-sync data for a retained take."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    take = library.find_take_for_ref(resolved.path, args.ref)
+    cache_enabled = bool(
+        configured.get("cache", config.DEFAULTS["cache"]).get("enabled", True)
+    )
+    payload = lipsync_mod.compute_take_lipsync(
+        take,
+        viseme_set=str(args.viseme_set),
+        fps=args.fps,
+        min_rest_ms=float(args.min_rest_ms),
+        recompute_timing=bool(args.recompute_timing),
+        timing_method=str(args.timing_method),
+        cache_enabled=cache_enabled,
+    )
+    if args.out is not None:
+        out_path = lipsync_mod.resolve_output_path(args.out)
+        lipsync_mod.write_lipsync(out_path, payload, force=bool(args.force))
+        if args.json:
+            cli_output.emit_success({**payload, "path": str(out_path)})
+            return 0
+        print(str(out_path))
+        return 0
+    if args.json:
+        cli_output.emit_success(payload)
+        return 0
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -2849,6 +2881,76 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     )
     timing_parser.set_defaults(handler=timing_cmd, **_speech_defaults())
 
+    lipsync_parser = subcommands.add_parser(
+        "lipsync",
+        help="derive per-line phoneme and viseme lip-sync data for a take",
+        description=(
+            "Derive fari.lipsync/1 IPA phoneme and Rhubarb / Preston Blair "
+            "9-shape viseme timings (A..H, X) from a take's fari.timing/1 cues "
+            "and espeak-ng G2P."
+        ),
+        epilog=_epilog(config_path),
+        formatter_class=Help,
+    )
+    lipsync_parser.add_argument(
+        "ref",
+        nargs="?",
+        default="latest",
+        metavar="REF",
+        help="latest, a reading or take TypeID, a unique prefix of its random part, or a path [latest]",
+    )
+    lipsync_parser.add_argument(
+        "--out",
+        default=None,
+        metavar="PATH",
+        help="output JSON file path or directory (writes lipsync.json inside a directory); omit for stdout",
+    )
+    lipsync_parser.add_argument(
+        "--viseme-set",
+        choices=lipsync_mod.VISEME_SETS,
+        default=lipsync_mod.DEFAULT_VISEME_SET,
+        help=f"target viseme naming set [{lipsync_mod.DEFAULT_VISEME_SET}]",
+    )
+    lipsync_parser.add_argument(
+        "--fps",
+        type=float,
+        default=None,
+        metavar="FPS",
+        help="quantize mouth-cue boundaries to frame ticks at FPS",
+    )
+    lipsync_parser.add_argument(
+        "--min-rest-ms",
+        type=float,
+        default=lipsync_mod.DEFAULT_MIN_REST_MS,
+        metavar="MS",
+        help=f"minimum silence gap in milliseconds for explicit X rest cues [{lipsync_mod.DEFAULT_MIN_REST_MS:g}]",
+    )
+    lipsync_parser.add_argument(
+        "--recompute-timing",
+        action="store_true",
+        default=False,
+        help="recompute timing.jsonl even if it already exists",
+    )
+    lipsync_parser.add_argument(
+        "--timing-method",
+        choices=timing_mod.TIMING_METHODS,
+        default="auto",
+        help="alignment method when computing timing.jsonl [auto]",
+    )
+    lipsync_parser.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="overwrite an existing output file",
+    )
+    lipsync_parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="emit lip-sync payload in a fari.result/1 envelope",
+    )
+    lipsync_parser.set_defaults(handler=lipsync_cmd, **_speech_defaults())
+
     script_parser = subcommands.add_parser(
         "script",
         help="inspect, edit, and re-render versioned reading scripts",
@@ -3444,6 +3546,7 @@ def main() -> None:
                 "storage",
                 "export",
                 "timing",
+                "lipsync",
             }
             and not (
                 getattr(arguments, "command", None) == "script"

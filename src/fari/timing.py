@@ -1480,6 +1480,14 @@ class _EspeakEngine:
             ctypes.c_void_p,
         ]
         lib.espeak_Synth.restype = ctypes.c_int
+        t2p = getattr(lib, "espeak_TextToPhonemes", None)
+        if t2p is not None:
+            t2p.argtypes = [
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            t2p.restype = ctypes.c_char_p
         self._sample_rate = sr
         self._lib = lib
         return lib
@@ -1538,6 +1546,46 @@ class _EspeakEngine:
                 return None
             return b"".join(self._chunks), self._sample_rate, list(self._events)
 
+    def text_to_phonemes(
+        self,
+        text: str,
+        *,
+        voice: str = "en-us",
+    ) -> str | None:
+        """Convert ``text`` to an IPA phoneme string using ``libespeak-ng``.
+
+        Phonemes are separated by ``_`` (``phonememode = 0x02 | (ord("_") << 8)``)
+        so multi-character symbols remain unambiguous for downstream tokenizers.
+        Returns ``None`` if ``libespeak-ng`` or ``espeak_TextToPhonemes`` is
+        unavailable or produces no output.
+        """
+        if not text.strip():
+            return None
+        with self._lock:
+            lib = self._ensure_loaded()
+            if lib is None:
+                return None
+            t2p = getattr(lib, "espeak_TextToPhonemes", None)
+            if t2p is None:
+                return None
+            self._select_voice(lib, voice)
+            encoded = text.encode("utf-8")
+            buf = ctypes.create_string_buffer(encoded)
+            ptr = ctypes.c_void_p(ctypes.addressof(buf))
+            mode = 0x02 | (ord("_") << 8)
+            parts: list[str] = []
+            while ptr.value:
+                prev_addr = ptr.value
+                raw = t2p(ctypes.byref(ptr), _ESPEAK_CHARS_UTF8, mode)
+                if raw:
+                    piece = raw.decode("utf-8", errors="replace").strip()
+                    if piece:
+                        parts.append(piece)
+                if ptr.value == prev_addr:
+                    break
+            joined = " ".join(parts).strip()
+            return joined or None
+
 
 _ESPEAK = _EspeakEngine()
 
@@ -1545,6 +1593,11 @@ _ESPEAK = _EspeakEngine()
 def espeak_available() -> bool:
     """Return ``True`` when ``libespeak-ng`` is loadable for reference synthesis."""
     return _ESPEAK.available()
+
+
+def text_to_phonemes(text: str, *, voice: str = "en-us") -> str | None:
+    """Convert ``text`` to an ``_``-separated IPA string via ``libespeak-ng``."""
+    return _ESPEAK.text_to_phonemes(text, voice=voice)
 
 
 def _trim_ref_word_end(

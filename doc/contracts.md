@@ -45,6 +45,7 @@ Covered by the v1 contract:
 - request digests and caller/operation-key replay semantics, including the concurrency guarantee;
 - the Python API `fari.api` (the names listed under Python API below);
 - the export result payload and the `fari.stems/1` manifest;
+- the `fari.lipsync/1` lip-sync payload and `fari lipsync` CLI (additive);
 - `fari readings --caller NAME` and the `caller` and `tags` fields of `fari readings --json` entries.
 
 Not covered by the v1 contract:
@@ -307,3 +308,55 @@ speaker under `<out stem>.stems/<speaker-slug>.<ext>` along with
   - `file`: filename relative to `<out stem>.stems` (`<slug>.<ext>`, lowercase ASCII with `-`, deduplicated with `-2`, `-3`, ...).
   - `segments`: number of timeline segments assigned to this speaker.
   - `estimated`: `true` when any of the speaker's extents came from an `extent: "estimated"` packed batch entry, `false` otherwise.
+
+## Lip-Sync Data (`fari.lipsync/1`)
+
+`fari lipsync [REF] [--out PATH] [--viseme-set rhubarb|preston-blair] [--fps FPS] [--min-rest-ms MS] [--recompute-timing] [--timing-method METHOD] [--force] [--json]`
+derives per-line IPA phoneme timings, coalesced viseme mouth cues, and
+non-speech animation triggers from the take's `fari.timing/1` cues (auto-computing
+`timing.jsonl` when missing or when `--recompute-timing` or a non-`auto`
+`--timing-method` is supplied).
+
+When `--out PATH` is passed, the raw `fari.lipsync/1` JSON document is written
+atomically to `PATH` (or `PATH/lipsync.json` when `PATH` is a directory or ends
+with `/`), refusing to overwrite without `--force` (`invalid_request`, exit 2).
+Without `--out`, plain invocations print raw `fari.lipsync/1` JSON to stdout.
+With `--json`, stdout carries a single-line `fari.result/1` envelope whose
+`result` is the `fari.lipsync/1` document (plus `path` when `--out` was used).
+
+Top-level fields:
+
+- `schema`: `"fari.lipsync/1"`.
+- `take_id`: parent take TypeID.
+- `reading_id`: parent reading TypeID.
+- `sample_rate`: authoritative PCM sample rate in Hz.
+- `total_samples`: authoritative take sample length.
+- `viseme_set`: `"rhubarb"` (default) or `"preston-blair"`. Both emit the
+  canonical 9-shape set (`A`..`H` plus `X` rest):
+  - `X`: silence or closed rest mouth (inserted for gaps at least `min_rest_ms`,
+    leading and trailing silence, and `{pause}` / `{long_pause}` spans)
+  - `A`: closed bilabial (`p`, `b`, `m`)
+  - `B`: clenched or neutral consonants and close front vowels (`k`, `g`, `s`,
+    `z`, `t`, `d`, `n`, `ŋ`, `tʃ`, `dʒ`, `ʃ`, `ʒ`, `h`, `j`, `ɪ`, `i`, `ɨ`)
+  - `C`: open-mid vowels (`ɛ`, `æ`, `e`, `ə`, `ʌ`, `ɜ`, `a`)
+  - `D`: wide-open vowels (`ɑ`, `aː`, `aɪ`, `aʊ`)
+  - `E`: rounded mid vowels (`o`, `ɔ`, `oʊ`, `ɔɪ`, `ɒ`)
+  - `F`: puckered lips (`u`, `ʊ`, `w`, `y`, `ju`)
+  - `G`: upper teeth on lower lip (`f`, `v`)
+  - `H`: tongue tip, liquids, and dental fricatives (`l`, `r`, `ɹ`, `ɾ`, `θ`, `ð`)
+- `fps`: frame-quantization rate in frames per second, or `null` when unquantized.
+- `estimated`: `true` if any underlying timing cue was estimated or any word
+  used orthographic fallback G2P instead of `espeak-ng`.
+- `lines`: chronologically ordered per-`segment_id` entries, each carrying
+  `segment_id`, `speaker`, `start_sample`, `end_sample`, `start_seconds`,
+  `end_seconds`, `text`, `estimated`, `phonemes` (un-coalesced per-phoneme
+  records with `phoneme`, `viseme`, integer sample bounds, seconds, `word`,
+  `spoken`, `g2p`, and `estimated`), `visemes` (coalesced mouth-shape cues
+  with `start`, `end`, `start_sample`, `end_sample`, `value`, and `phonemes`),
+  and `cues` (non-speech cues in that segment).
+- `non_speech_cues`: flat take-level list of non-speech cue triggers
+  (`{cue, display, start_sample, end_sample, start_seconds, end_seconds, segment_id, speaker}`).
+- `mouth_cues`: flat take-level Rhubarb-compatible cue list
+  (`{start, end, start_sample, end_sample, value, speaker, segment_id}`).
+  Leading, trailing, and inter-segment `X` rest cues set `speaker` and
+  `segment_id` to `null`.
