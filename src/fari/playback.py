@@ -762,6 +762,7 @@ def build_ui_snapshot(
         "prep_fallback_entry": fallback_prep_entry,
         "prep_entries": prep_entries,
         "prep_items": prep_snapshot_items(default_backend),
+        "keys": credentials.snapshot_keys(configured, route_catalog=loaded),
         "items": items,
     }
 

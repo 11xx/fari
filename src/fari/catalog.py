@@ -106,7 +106,26 @@ class RouteSpec:
     tags: tuple[str, ...] = ()
     default_voice: str = ""
     voices: tuple[str, ...] = ()
+    voice_ids: tuple[tuple[str, str], ...] = ()
     voices_observed_on: date | None = None
+
+    def voice_id_map(self) -> dict[str, str]:
+        """Return ``{voice_name: provider_voice_id}`` for routes that separate names and ids."""
+        return dict(self.voice_ids)
+
+    def resolve_voice_id(self, voice: str) -> str:
+        """Map a catalog voice name (case-insensitively) to its provider id, or pass raw ids through."""
+        cleaned = voice.strip()
+        if not cleaned or not self.voice_ids:
+            return cleaned
+        mapping = self.voice_id_map()
+        if cleaned in mapping:
+            return mapping[cleaned]
+        lowered = cleaned.lower()
+        for name, vid in self.voice_ids:
+            if name.lower() == lowered:
+                return vid
+        return cleaned
 
     @property
     def is_metered(self) -> bool:
@@ -243,6 +262,10 @@ def _parse_route(route_id: str, raw: dict[str, Any]) -> RouteSpec:
                 observed_on=obs,
             )
     free_priv_raw = raw.get("free_tier_privacy")
+    raw_voice_ids = raw.get("voice_ids")
+    voice_ids: tuple[tuple[str, str], ...] = ()
+    if isinstance(raw_voice_ids, Mapping):
+        voice_ids = tuple((str(k), str(v)) for k, v in raw_voice_ids.items() if str(k).strip() and str(v).strip())
     return RouteSpec(
         route=route_id,
         adapter=str(raw["adapter"]),
@@ -277,17 +300,32 @@ def _parse_route(route_id: str, raw: dict[str, Any]) -> RouteSpec:
         tags=tuple(str(t) for t in raw.get("tags", ())),
         default_voice=str(raw.get("default_voice", "")),
         voices=tuple(str(v) for v in raw.get("voices", ())),
+        voice_ids=voice_ids,
         voices_observed_on=_parse_date(raw.get("voices_observed_on")),
     )
 
 
-def _voice_supported(spec: RouteSpec, voice: str) -> bool:
+def _canonical_voice_name(spec: RouteSpec, voice: str) -> str | None:
     if not spec.voices:
-        return True
+        return voice
     if spec.route == "local:kokoro" and "," in voice:
         parts = [part.strip() for part in voice.split(",") if part.strip()]
-        return bool(parts) and all(part in spec.voices for part in parts)
-    return voice in spec.voices
+        return voice if (parts and all(part in spec.voices for part in parts)) else None
+    if voice in spec.voices:
+        return voice
+    if spec.voice_ids:
+        lowered = voice.lower()
+        for name in spec.voices:
+            if name.lower() == lowered:
+                return name
+        for name, vid in spec.voice_ids:
+            if vid == voice:
+                return name
+    return None
+
+
+def _voice_supported(spec: RouteSpec, voice: str) -> bool:
+    return _canonical_voice_name(spec, voice) is not None
 
 
 def resolve_route_voice(spec: RouteSpec, speech_cfg: Mapping[str, Any]) -> str:
@@ -305,17 +343,20 @@ def resolve_route_voice(spec: RouteSpec, speech_cfg: Mapping[str, Any]) -> str:
     if isinstance(voices_map, Mapping):
         explicit = str(voices_map.get(spec.route, "") or "").strip()
     if explicit:
-        if not _voice_supported(spec, explicit):
+        canonical = _canonical_voice_name(spec, explicit)
+        if canonical is None:
             valid = ", ".join(spec.voices)
             raise ValueError(
                 f"voice {explicit!r} is not supported by route {spec.route!r}; "
                 f"valid voices: {valid}"
             )
-        return explicit
+        return canonical
 
     configured = str(speech_cfg.get("gen_voice") or "").strip()
-    if configured and _voice_supported(spec, configured):
-        return configured
+    if configured:
+        canonical = _canonical_voice_name(spec, configured)
+        if canonical is not None:
+            return canonical
     if spec.default_voice:
         return spec.default_voice
     if spec.voices:

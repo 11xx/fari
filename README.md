@@ -110,14 +110,17 @@ The per-chunk timeout terminates any harness CLI and its child processes.
 calling a model.
 
 HTTP API keys resolve environment-first (`GEMINI_API_KEY` / `GOOGLE_API_KEY`,
-`GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`), then `~/.authinfo`, as
-GNU auth-source resolves them:
+`GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ELEVENLABS_API_KEY`),
+then `secret = "pass:<entry>"` under `[keys."<host>"]` (reading the first line
+of `pass show <entry>` without a shell), then `~/.authinfo`, as GNU auth-source
+resolves them:
 
 ```text
 machine api.groq.com login apikey password ...
 machine generativelanguage.googleapis.com login apikey password ...
 machine openrouter.ai login apikey password ...
 machine api.openai.com login apikey password ...
+machine api.elevenlabs.io login apikey password ...
 ```
 
 ## Runs
@@ -264,6 +267,11 @@ style = "clear, steady narration"
 
 [keys."generativelanguage.googleapis.com"]
 tier = "free"
+
+[keys."api.elevenlabs.io"]
+tier = "free"
+secret = "pass:api/elevenlabs"
+capabilities = ["tts", "sfx"]
 ```
 
 ### Cloud synthesis, privacy policy, and cost ceilings
@@ -289,9 +297,28 @@ and saved favorites in `${XDG_CONFIG_HOME:-~/.config}/fari/favorites.toml`).
   a voice, and an unsupported explicit voice fails preflight with the route's
   valid voice names.
 - Key declarations in `[keys.<provider>]` or `[keys.<host>]` bind paid tiers to
-  the active key's SHA-256 fingerprint (`fari doctor` reports mismatches and
-  catalog staleness). Keys declared `tier = "free"` record `$0` usage receipts
-  with `cost_basis = "free-tier"`.
+  the active key's SHA-256 fingerprint (`fari doctor` reports mismatches,
+  declared capabilities, observed missing permissions, remaining provider
+  allowance where available, and catalog staleness). Keys may also set
+  `secret = "pass:<entry>"` to resolve from `pass` (recorded in receipts as
+  `pass:<entry>`) and `capabilities` (for example `["tts", "sfx"]`). Observed
+  `missing_permissions` HTTP 401 responses are recorded per key fingerprint in
+  `${XDG_STATE_HOME:-~/.local/state}/fari/key-capabilities.json` and disable
+  the matching feature with one notice. Keys declared `tier = "free"` record
+  `$0` usage receipts with `cost_basis = "free-tier"`.
+- Direct ElevenLabs routes (`elevenlabs:eleven-v4` and
+  `elevenlabs:eleven-v4-turbo`) stream 24 kHz PCM with 21 cataloged premade
+  voices (default `Sarah`), support inline audio tags (`audio_tags`) and up to
+  10 speakers via `/v1/text-to-dialogue/stream`, and pass neighbouring chunk
+  text as `previous_text` and `next_text` (`future_text` on dialogue). Direct
+  free-tier keys carry retained/training claims and require explicit opt-in
+  (`[keys."api.elevenlabs.io"] tier = "free"` plus `--no-zdr --allow-training`,
+  or `--public-preview` on built-in preview sentences); quota exhaustion falls
+  through the speech fallback chain.
+- Sound effects: `fari sfx "<prompt>" [--seconds N] [--out FILE]` generates
+  one sound effect through ElevenLabs `/v1/sound-generation` when the key
+  declares the `sfx` capability. `[speech] sound_effects` (default `false`)
+  controls whether sound effects are enabled in configuration.
 - Metered routes enforce a retry-inclusive pre-flight and between-chunk
   `--max-cost` ceiling, record every run in the standalone usage ledger
   (`fari usage`), stop immediately on HTTP 402 without retrying, and check

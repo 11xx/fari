@@ -65,6 +65,9 @@ class GeminiTTSAdapter:
     def key_fingerprint(self) -> str:
         return self.credential.fingerprint
 
+    def credential_source(self) -> str:
+        return self.credential.source
+
     def cost_basis(self) -> str:
         if not self.spec.is_metered:
             return "local"

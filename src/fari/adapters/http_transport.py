@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import socket
 import ssl
 import threading
@@ -14,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
+from ..credentials import permission_to_feature
 from ..policy import PrepayExhaustedError
 from .contract import CancelToken
 
@@ -58,6 +60,45 @@ class HttpRequestError(RuntimeError):
         self.retriable = retriable
         self.route = route
         self.reason = reason or message
+
+
+class MissingPermissionError(HttpRequestError):
+    """HTTP 401 reporting a missing scoped API key permission."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        permission: str,
+        feature: str | None = None,
+        route: str | None = None,
+        reason: str | None = None,
+        already_recorded: bool = False,
+    ) -> None:
+        super().__init__(401, message, retriable=False, route=route, reason=reason or message)
+        self.permission = permission
+        self.feature = feature or permission
+        self.already_recorded = already_recorded
+
+
+_MISSING_PERM_PATTERNS = (
+    re.compile(r"missing the permission\s+([A-Za-z0-9_.:-]+)", re.IGNORECASE),
+    re.compile(r"missing the\s+\[?([A-Za-z0-9_.:-]+)\]?\s+permission", re.IGNORECASE),
+    re.compile(r"requires?\s+(?:the\s+)?\[?([A-Za-z0-9_.:-]+)\]?\s+permission", re.IGNORECASE),
+)
+
+
+def _extract_missing_permission(detail: Any, message: str) -> str:
+    if isinstance(detail, dict):
+        for field in ("permission", "missing_permission"):
+            val = detail.get(field)
+            if isinstance(val, str) and val.strip():
+                return val.strip().lower()
+    for pattern in _MISSING_PERM_PATTERNS:
+        match = pattern.search(message)
+        if match:
+            return match.group(1).strip().lower()
+    return "unknown"
 
 
 def format_http_error(error: BaseException, route: str | None = None) -> str:
@@ -116,7 +157,26 @@ def classify_error(status: int, body_bytes: bytes, headers: dict[str, str]) -> E
     message = " ".join(raw_message.split())
     err_status = str(err_obj.get("status") or "").upper()
     err_code = str(err_obj.get("code") or "").upper()
+    detail_status = (
+        str(detail.get("status") or "").strip().lower() if isinstance(detail, dict) else ""
+    )
     details = err_obj.get("details") if isinstance(err_obj.get("details"), list) else []
+
+    if status == 401 and (
+        detail_status == "missing_permissions" or err_status == "MISSING_PERMISSIONS"
+    ):
+        perm = _extract_missing_permission(detail, message)
+        return MissingPermissionError(
+            f"HTTP 401 missing_permissions ({perm}): {message}",
+            permission=perm,
+            feature=permission_to_feature(perm),
+            reason=message,
+        )
+
+    if status in (400, 401, 402, 429) and (
+        detail_status == "quota_exceeded" or err_status == "QUOTA_EXCEEDED"
+    ):
+        return QuotaExhaustedError(f"HTTP {status} quota exceeded: {message}")
 
     if status == 402:
         return PrepayExhaustedError(f"HTTP 402 payment required / prepay exhausted: {message}")

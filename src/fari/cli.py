@@ -12,8 +12,9 @@ import subprocess
 import sys
 import textwrap
 import traceback
+import wave
 from collections.abc import Iterator
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,7 @@ from . import (
     telemetry,
     usage,
 )
+from .adapters import elevenlabs as elevenlabs_adapter
 from .adapters import http_transport
 from .adapters.openai_speech import list_openrouter_speech_models
 
@@ -420,6 +422,8 @@ def voices_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         "model_url": spec.model_url,
         "sample_audio_url": spec.sample_audio_url,
     }
+    if spec.voice_ids:
+        payload["voice_ids"] = spec.voice_id_map()
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
@@ -870,6 +874,118 @@ def control_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     return 0
 
 
+def _sfx_default_output(prompt: str) -> Path:
+    slug = re.sub(r"[^a-z0-9]+", "-", prompt.lower()).strip("-")[:32] or "sfx"
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    return playback_mod.cache_dir() / "sfx" / f"{slug}-{stamp}.wav"
+
+
+def _write_wav_24k(path: Path, pcm: bytes, sample_rate: int = 24000) -> None:
+    aligned = pcm[: len(pcm) - (len(pcm) % protocol.SAMPLE_WIDTH)]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(protocol.SAMPLE_WIDTH)
+        wf.setframerate(sample_rate)
+        wf.writeframes(aligned)
+
+
+def sfx_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
+    """Generate one sound effect via ElevenLabs ``/v1/sound-generation``."""
+    prompt = " ".join(args.prompt).strip()
+    if not prompt:
+        raise ValueError("sound effect prompt cannot be empty")
+    out_path = Path(args.out) if args.out else _sfx_default_output(prompt)
+    suffix = out_path.suffix.lower()
+    if suffix == ".mp3":
+        output_format = "mp3_44100_128"
+    elif suffix == ".pcm":
+        output_format = "pcm_24000"
+    else:
+        output_format = "pcm_24000"
+
+    cred = credentials.resolve_credential(
+        "elevenlabs",
+        auth_host=elevenlabs_adapter.DEFAULT_AUTH_HOST,
+        env_vars=("ELEVENLABS_API_KEY",),
+        keys_config=configured.get("keys", {}),
+    )
+
+    try:
+        raw_audio, notice = elevenlabs_adapter.generate_sound_effect(
+            prompt,
+            cred,
+            duration_seconds=args.seconds,
+            output_format=output_format,
+        )
+    except http_transport.MissingPermissionError as err:
+        err_notice = getattr(err, "notice", None)
+        if err_notice:
+            print(f"fari: {err_notice}", file=sys.stderr)
+        elif err.already_recorded:
+            print(f"fari: {err.reason}", file=sys.stderr)
+        else:
+            print(f"fari: {http_transport.format_http_error(err)}", file=sys.stderr)
+        return 1
+
+    if notice:
+        print(f"fari: {notice}", file=sys.stderr)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if suffix in {".mp3", ".pcm"}:
+        out_path.write_bytes(raw_audio)
+        audio_seconds = (
+            round(len(raw_audio) / (24000 * protocol.SAMPLE_WIDTH), 3)
+            if suffix == ".pcm"
+            else args.seconds
+        )
+    else:
+        _write_wav_24k(out_path, raw_audio, sample_rate=24000)
+        aligned_len = len(raw_audio) - (len(raw_audio) % protocol.SAMPLE_WIDTH)
+        audio_seconds = round(aligned_len / (24000 * protocol.SAMPLE_WIDTH), 3)
+
+    cost_basis = "free-tier" if cred.declared_tier == "free" else "metered"
+    receipt = usage.Receipt(
+        stage="sfx",
+        route="elevenlabs:sound-generation",
+        model="sound-generation",
+        provider="elevenlabs",
+        key_fingerprint=cred.fingerprint,
+        credential_source=cred.source,
+        declared_tier=cred.declared_tier,
+        privacy_claims={"training": "allowed" if cred.declared_tier == "free" else "none", "retention": "retained"},
+        policy_satisfied="sfx",
+        cost_basis=cost_basis,
+        estimated_units={"seconds": float(args.seconds)} if args.seconds is not None else {},
+        actual_units={"bytes": len(raw_audio), **({"audio_seconds": audio_seconds} if audio_seconds is not None else {})},
+        estimated_usd=0.0,
+        actual_usd=0.0,
+        ephemeral=True,
+        outcome="complete",
+    )
+    try:
+        usage.record(receipt)
+    except OSError:
+        pass
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "path": str(out_path),
+                    "format": output_format,
+                    "bytes": len(raw_audio),
+                    "audio_seconds": audio_seconds,
+                    "credential_source": cred.source,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(out_path)
+    return 0
+
+
 def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     prep_config = configured["prep"]
     prep_enabled = bool(prep_config.get("enabled", False))
@@ -889,35 +1005,11 @@ def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     stale_privacy = [r.route for r in routes.values() if r.privacy.is_stale(today)]
     expired_promos = [r.route for r in routes.values() if r.promo_expired(today)]
 
-    key_warnings: list[str] = []
-    for key_name, entry in (configured.get("keys") or {}).items():
-        provider = key_name
-        host = ""
-        envs: tuple[str, ...] = ()
-        for r in routes.values():
-            if r.provider == key_name or (r.auth_host and r.auth_host == key_name):
-                provider = r.provider
-                host = r.auth_host
-                envs = r.env_vars
-                break
-        if not host:
-            for spec in prep.BACKEND_SPECS.values():
-                if spec.kind == "http" and (spec.name == key_name or spec.auth_host == key_name):
-                    provider = spec.name
-                    host = spec.auth_host
-                    envs = spec.env_vars
-                    break
-        try:
-            cred = credentials.resolve_credential(
-                provider,
-                auth_host=host,
-                env_vars=envs,
-                keys_config=configured.get("keys", {}),
-            )
-            if cred.tier_warning:
-                key_warnings.append(cred.tier_warning)
-        except ValueError as err:
-            key_warnings.append(f"[keys.{key_name}]: {err}")
+    key_records, key_notices, key_warnings = credentials.inspect_configured_keys(
+        configured,
+        route_catalog=routes,
+        fetch_allowance=True,
+    )
 
     player_name, player_ok, player_detail = playback_mod.active_player_status(
         str(configured["speech"].get("player", "auto"))
@@ -951,8 +1043,32 @@ def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     print(f"socket: {synth.socket_path()}")
     for name, value in report.items():
         print(f"{name}: {value}")
+    if key_records:
+        for krec in key_records:
+            caps = ", ".join(krec["capabilities"]) if krec["capabilities"] else "none"
+            missing = (
+                ", ".join(krec["missing_permissions"])
+                if krec["missing_permissions"]
+                else "none"
+            )
+            parts = [
+                f"key {krec['host']}: tier={krec['tier']}",
+                f"capabilities=[{caps}]",
+                f"missing=[{missing}]",
+            ]
+            if krec["source"]:
+                parts.append(f"source={krec['source']}")
+            allowance = krec.get("allowance")
+            if isinstance(allowance, dict) and "character_limit" in allowance:
+                rem = int(allowance.get("remaining", 0))
+                limit = int(allowance.get("character_limit", 0))
+                used = int(allowance.get("character_count", 0))
+                parts.append(f"allowance={rem}/{limit} remaining ({used} used)")
+            print(" ".join(parts))
     if expired_promos:
         print("expired promotions (standard rate applies): " + ", ".join(expired_promos))
+    for notice in key_notices:
+        print(f"notice: {notice}")
     for warning in key_warnings:
         print(f"warning: {warning}")
     failed = False
@@ -1809,6 +1925,32 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     c_explain.add_argument("--json", action="store_true", help="emit explanation as JSON")
     add_speech_options(c_explain, settings)
     c_explain.set_defaults(handler=config_cmd)
+
+    sfx_parser = subcommands.add_parser(
+        "sfx",
+        help="generate one sound effect through ElevenLabs sound-generation",
+        description=(
+            "Generate a single sound effect via ElevenLabs /v1/sound-generation. "
+            "Requires a configured ElevenLabs key declaring the 'sfx' capability."
+        ),
+        formatter_class=Help,
+    )
+    sfx_parser.add_argument("prompt", nargs="+", metavar="PROMPT", help="text description of the sound effect")
+    sfx_parser.add_argument(
+        "--seconds",
+        type=float,
+        default=None,
+        metavar="N",
+        help="target duration in seconds (0.5 to 30.0); omit to let the model choose",
+    )
+    sfx_parser.add_argument(
+        "--out",
+        metavar="FILE",
+        default=None,
+        help="output path (.wav, .pcm, or .mp3); defaults to cache directory",
+    )
+    sfx_parser.add_argument("--json", action="store_true", help="emit output metadata as JSON")
+    sfx_parser.set_defaults(handler=sfx_cmd, **_speech_defaults())
 
     diagnostics = subcommands.add_parser(
         "doctor",

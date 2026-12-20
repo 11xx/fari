@@ -7,6 +7,7 @@ from typing import Any
 
 from .. import catalog, credentials, synth
 from .contract import Adapter, CancelToken, SynthesisRequest
+from .elevenlabs import ElevenLabsAdapter
 from .fixture import FixtureAdapter
 from .gemini import GeminiTTSAdapter
 from .local_kokoro import LocalKokoroAdapter
@@ -80,12 +81,22 @@ def resolve(
             style=style,
             cast=configuration.get("cast", {}),
         )
+    if spec.adapter == "elevenlabs":
+        return ElevenLabsAdapter(
+            spec,
+            cred,
+            zdr=zdr,
+            voice=voice,
+            style=style,
+            cast=configuration.get("cast", {}),
+        )
     raise ValueError(f"unsupported adapter {spec.adapter!r} for route {route!r}")
 
 
 __all__ = [
     "Adapter",
     "CancelToken",
+    "ElevenLabsAdapter",
     "FIXTURE_ROUTES",
     "FixtureAdapter",
     "GeminiTTSAdapter",

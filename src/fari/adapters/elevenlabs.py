@@ -1,0 +1,530 @@
+"""Direct ElevenLabs v4 streaming speech, dialogue, subscription, and sound-effects adapter."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, urlencode
+
+from .. import credentials
+from ..catalog import RouteSpec
+from ..credentials import ResolvedCredential
+from ..protocol import SAMPLE_WIDTH
+from .contract import CancelToken, SynthesisRequest
+from .http_transport import (
+    HttpRequestError,
+    MissingPermissionError,
+    PersistentHttpsClient,
+    QuotaExhaustedError,
+    RateLimitError,
+)
+
+DEFAULT_BASE_URL = "https://api.elevenlabs.io/v1"
+DEFAULT_AUTH_HOST = "api.elevenlabs.io"
+DIALOGUE_MAX_SPEAKERS = 10
+DIALOGUE_CONTEXT_MAX_CHARS = 100
+SFX_MIN_SECONDS = 0.5
+SFX_MAX_SECONDS = 30.0
+
+
+def _collapse_ws(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _trim_tail(text: str, limit: int) -> str:
+    cleaned = _collapse_ws(text)
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[-limit:].lstrip()
+
+
+def _trim_head(text: str, limit: int) -> str:
+    cleaned = _collapse_ws(text)
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[:limit].rstrip()
+
+
+class ElevenLabsAdapter:
+    """Streaming 24 kHz PCM adapter for direct ElevenLabs v4 and v4 Turbo routes."""
+
+    def __init__(
+        self,
+        spec: RouteSpec,
+        credential: ResolvedCredential,
+        *,
+        zdr: bool = True,
+        voice: str = "",
+        style: str = "",
+        cast: Mapping[str, Mapping[str, Any]] | None = None,
+        voice_settings: Mapping[str, Any] | None = None,
+        timeout: float = 60.0,
+        client: PersistentHttpsClient | None = None,
+        caps_path: Path | None = None,
+        environ: Mapping[str, str] | None = None,
+        on_notice: Callable[[str], None] | None = None,
+    ) -> None:
+        self.spec = spec
+        self.credential = credential
+        self.route = spec.route
+        self.sample_rate = spec.sample_rate
+        self.source = "cloud:elevenlabs"
+        self.use_daemon = False
+        self.zdr = zdr
+        self.voice = voice or spec.default_voice or "Sarah"
+        self.style = style
+        self.cast = dict(cast or {})
+        self.voice_settings = dict(voice_settings) if voice_settings else None
+        self._client = client or PersistentHttpsClient(
+            spec.base_url or DEFAULT_BASE_URL, timeout=timeout
+        )
+        self._caps_path = caps_path
+        self._environ = environ
+        self._on_notice = on_notice
+        self.on_retry: Callable[[BaseException], None] | None = None
+        self.last_usage: dict[str, Any] = {}
+        self.last_cost_usd: float | None = None
+        self.last_notices: list[str] = []
+
+    def close(self) -> None:
+        self._client.close()
+
+    def identity(self) -> dict[str, Any]:
+        model_str = (
+            f"{self.spec.model}@{self.spec.model_revision}"
+            if self.spec.model_revision
+            else self.spec.model
+        )
+        return {
+            "engine": self.spec.adapter,
+            "provider": self.spec.provider,
+            "model": model_str,
+            "voice": self.voice,
+            "sample_rate": self.sample_rate,
+        }
+
+    def privacy_claims(self) -> dict[str, Any]:
+        base = self.spec.privacy_for_tier(self.credential.declared_tier).as_dict()
+        if self.credential.declared_tier == "zdr_enterprise" and self.zdr:
+            base["retention"] = "zero"
+        return base
+
+    def declared_tier(self) -> str:
+        return self.credential.declared_tier
+
+    def key_fingerprint(self) -> str:
+        return self.credential.fingerprint
+
+    def credential_source(self) -> str:
+        return self.credential.source
+
+    def cost_basis(self) -> str:
+        if not self.spec.is_metered:
+            return "local"
+        if self.credential.declared_tier == "free":
+            return "free-tier"
+        return "metered"
+
+    def render_params(self) -> dict[str, Any]:
+        return {
+            "provider": self.spec.provider,
+            "output": f"pcm_{self.sample_rate}",
+            "model_id": self.spec.model,
+        }
+
+    def ping(self) -> bool:
+        return True
+
+    def _query_string(self) -> str:
+        params: dict[str, str] = {"output_format": f"pcm_{self.sample_rate}"}
+        if self.credential.declared_tier == "zdr_enterprise" and self.zdr:
+            params["enable_logging"] = "false"
+        return urlencode(params)
+
+    def _voice_for_speaker(
+        self,
+        speaker: str,
+        default_voice: str,
+        assigned: dict[str, str],
+    ) -> str:
+        if speaker in assigned:
+            return assigned[speaker]
+        cast_entry = self.cast.get(speaker)
+        if isinstance(cast_entry, Mapping) and cast_entry.get("voice"):
+            chosen = str(cast_entry["voice"]).strip()
+            assigned[speaker] = chosen
+            return chosen
+        voice_map = self.spec.voice_id_map()
+        lowered = speaker.strip().lower()
+        for name, vid in voice_map.items():
+            if name.lower() == lowered or vid == speaker.strip():
+                assigned[speaker] = name
+                return name
+        used_ids = {self.spec.resolve_voice_id(v) for v in assigned.values()}
+        if not assigned:
+            assigned[speaker] = default_voice
+            return default_voice
+        for candidate in self.spec.voices:
+            if self.spec.resolve_voice_id(candidate) not in used_ids:
+                assigned[speaker] = candidate
+                return candidate
+        assigned[speaker] = default_voice
+        return default_voice
+
+    def build_request(self, request: SynthesisRequest) -> tuple[str, dict[str, Any]]:
+        """Build ``(path_with_query, json_body)`` for speech or dialogue synthesis.
+
+        Requests with two or more distinct speakers use ``/text-to-dialogue/stream``
+        with ``inputs: [{text, voice_id}]`` and 100-character-capped ``previous_text``
+        and ``future_text`` fields. Single-speaker requests use
+        ``/text-to-speech/{voice_id}/stream`` with ``previous_text`` and ``next_text``.
+        """
+        non_empty = [seg for seg in request.segments if seg.text and seg.text.strip()]
+        speakers: list[str] = []
+        for seg in non_empty:
+            sp = (seg.speaker or "").strip()
+            if sp and sp not in speakers:
+                speakers.append(sp)
+
+        query = self._query_string()
+        default_voice = (request.voice or self.voice).strip() or self.spec.default_voice or "Sarah"
+
+        if len(speakers) >= 2 and "multi_speaker_10" in self.spec.capabilities:
+            if len(speakers) > DIALOGUE_MAX_SPEAKERS:
+                raise ValueError(
+                    f"ElevenLabs text-to-dialogue supports at most {DIALOGUE_MAX_SPEAKERS} "
+                    f"distinct speakers per request, got {len(speakers)}"
+                )
+            assigned: dict[str, str] = {}
+            inputs: list[dict[str, str]] = []
+            for seg in non_empty:
+                sp = (seg.speaker or "narrator").strip()
+                voice_name = self._voice_for_speaker(sp, default_voice, assigned)
+                voice_id = self.spec.resolve_voice_id(voice_name)
+                inputs.append({"text": seg.text, "voice_id": voice_id})
+            payload: dict[str, Any] = {
+                "inputs": inputs,
+                "model_id": self.spec.model,
+            }
+            if request.previous_text.strip():
+                payload["previous_text"] = _trim_tail(
+                    request.previous_text, DIALOGUE_CONTEXT_MAX_CHARS
+                )
+            if request.next_text.strip():
+                payload["future_text"] = _trim_head(
+                    request.next_text, DIALOGUE_CONTEXT_MAX_CHARS
+                )
+            return f"/text-to-dialogue/stream?{query}", payload
+
+        voice_name = default_voice
+        if len(speakers) == 1:
+            cast_entry = self.cast.get(speakers[0])
+            if isinstance(cast_entry, Mapping) and cast_entry.get("voice"):
+                voice_name = str(cast_entry["voice"]).strip()
+        voice_id = self.spec.resolve_voice_id(voice_name)
+        payload = {
+            "text": request.text,
+            "model_id": self.spec.model,
+        }
+        if self.voice_settings:
+            payload["voice_settings"] = dict(self.voice_settings)
+        if request.previous_text.strip():
+            payload["previous_text"] = request.previous_text.strip()
+        if request.next_text.strip():
+            payload["next_text"] = request.next_text.strip()
+        return f"/text-to-speech/{quote(voice_id, safe='')}/stream?{query}", payload
+
+    def _record_and_emit_missing_permission(self, err: MissingPermissionError) -> None:
+        newly, notice = credentials.record_missing_permission(
+            self.credential.fingerprint,
+            err.permission,
+            host=self.spec.auth_host or DEFAULT_AUTH_HOST,
+            feature=err.feature,
+            message=err.reason,
+            path=self._caps_path,
+            environ=self._environ,
+        )
+        if newly:
+            self.last_notices.append(notice)
+            if self._on_notice is not None:
+                try:
+                    self._on_notice(notice)
+                except Exception:
+                    pass
+
+    @contextmanager
+    def frames(
+        self,
+        request: SynthesisRequest,
+        cancel: CancelToken | None = None,
+    ) -> Iterator[Iterator[bytes]]:
+        if not request.text.strip():
+            yield iter(())
+            return
+
+        disabled_reason = credentials.feature_disabled_reason(
+            self.credential.fingerprint,
+            "tts",
+            declared_capabilities=self.credential.declared_capabilities,
+            require_declared=False,
+            path=self._caps_path,
+            environ=self._environ,
+        )
+        if disabled_reason is not None:
+            raise MissingPermissionError(
+                disabled_reason,
+                permission="text_to_speech",
+                feature="tts",
+                route=self.route,
+                reason=disabled_reason,
+                already_recorded=True,
+            )
+
+        path, payload = self.build_request(request)
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "xi-api-key": self.credential.secret,
+            "Content-Type": "application/json",
+            "Accept": "application/octet-stream",
+        }
+        self.last_usage = {}
+        self.last_cost_usd = None
+
+        def _stream() -> Iterator[bytes]:
+            total_bytes = 0
+            carry = b""
+            self._client.on_retry = self.on_retry
+            try:
+                with self._client.request_stream(
+                    "POST",
+                    path,
+                    headers=headers,
+                    body=body,
+                    cancel=cancel,
+                    max_retries=1,
+                ) as (_, resp):
+                    while True:
+                        if cancel is not None and cancel.is_cancelled:
+                            break
+                        chunk = resp.read(4096)
+                        if not chunk:
+                            break
+                        data = carry + chunk
+                        rem = len(data) % SAMPLE_WIDTH
+                        if rem:
+                            carry = data[-rem:]
+                            data = data[:-rem]
+                        else:
+                            carry = b""
+                        if data:
+                            total_bytes += len(data)
+                            yield data
+            except MissingPermissionError as err:
+                if not err.route:
+                    err.route = self.route
+                self._record_and_emit_missing_permission(err)
+                raise
+            except (HttpRequestError, RateLimitError, QuotaExhaustedError) as err:
+                if not err.route:
+                    err.route = self.route
+                raise
+
+            audio_seconds = total_bytes / (self.sample_rate * SAMPLE_WIDTH)
+            self.last_usage = {
+                "chars": len(request.text),
+                "audio_seconds": round(audio_seconds, 3),
+            }
+            if self.credential.declared_tier == "free":
+                self.last_cost_usd = 0.0
+            else:
+                self.last_cost_usd = self.spec.actual_usd(
+                    chars=len(request.text),
+                    audio_seconds=audio_seconds,
+                )
+
+        yield _stream()
+
+
+def fetch_subscription(
+    credential: ResolvedCredential,
+    *,
+    base_url: str | None = None,
+    timeout: float = 15.0,
+    client: PersistentHttpsClient | None = None,
+    caps_path: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Query ``GET /v1/user/subscription`` for ElevenLabs character allowance.
+
+    Returns ``(allowance_dict_or_none, one_time_notice_or_none)``. If ``user_read``
+    was already observed missing for this key fingerprint, skips the HTTP call
+    and returns ``(None, None)``.
+    """
+    disabled = credentials.feature_disabled_reason(
+        credential.fingerprint,
+        "user_read",
+        path=caps_path,
+        environ=environ,
+    )
+    if disabled is not None:
+        return None, None
+
+    resolved_url = DEFAULT_BASE_URL if base_url is None else base_url
+    owned = client is None
+    http_client = PersistentHttpsClient(resolved_url, timeout=timeout) if owned else client
+    assert http_client is not None
+    headers = {
+        "xi-api-key": credential.secret,
+        "Accept": "application/json",
+    }
+    try:
+        with http_client.request_stream(
+            "GET",
+            "/user/subscription",
+            headers=headers,
+            max_retries=0,
+        ) as (_, resp):
+            parsed = json.loads(resp.read().decode("utf-8"))
+    except MissingPermissionError as err:
+        newly, notice = credentials.record_missing_permission(
+            credential.fingerprint,
+            err.permission,
+            host=DEFAULT_AUTH_HOST,
+            feature=err.feature,
+            message=err.reason,
+            path=caps_path,
+            environ=environ,
+        )
+        return None, (notice if newly else None)
+    finally:
+        if owned:
+            http_client.close()
+
+    if not isinstance(parsed, dict):
+        return None, None
+    count = int(parsed.get("character_count") or 0)
+    limit = int(parsed.get("character_limit") or 0)
+    tier = str(parsed.get("tier") or "")
+    allowance = credentials.record_key_allowance(
+        credential.fingerprint,
+        host=DEFAULT_AUTH_HOST,
+        character_count=count,
+        character_limit=limit,
+        tier=tier,
+        path=caps_path,
+        environ=environ,
+    )
+    return allowance, None
+
+
+def build_sound_effect_request(
+    prompt: str,
+    *,
+    duration_seconds: float | None = None,
+    output_format: str = "pcm_24000",
+) -> tuple[str, dict[str, Any]]:
+    """Build ``(path_with_query, json_body)`` for ``POST /v1/sound-generation``."""
+    text = prompt.strip()
+    if not text:
+        raise ValueError("sound effect prompt cannot be empty")
+    payload: dict[str, Any] = {"text": text}
+    if duration_seconds is not None:
+        dur = float(duration_seconds)
+        if dur < SFX_MIN_SECONDS or dur > SFX_MAX_SECONDS:
+            raise ValueError(
+                f"--seconds must be between {SFX_MIN_SECONDS} and {SFX_MAX_SECONDS}, got {dur}"
+            )
+        payload["duration_seconds"] = dur
+    query = urlencode({"output_format": output_format})
+    return f"/sound-generation?{query}", payload
+
+
+def generate_sound_effect(
+    prompt: str,
+    credential: ResolvedCredential,
+    *,
+    duration_seconds: float | None = None,
+    output_format: str = "pcm_24000",
+    base_url: str | None = None,
+    timeout: float = 60.0,
+    client: PersistentHttpsClient | None = None,
+    caps_path: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[bytes, str | None]:
+    """Generate one sound effect via ``POST /v1/sound-generation``.
+
+    Requires the active key to declare the ``sfx`` capability and not have
+    ``sound_generation`` / ``sfx`` recorded as missing. Returns
+    ``(audio_bytes, notice)`` or raises on refusal/error.
+    """
+    declared = credentials._normalize_capabilities(credential.declared_capabilities)
+    if "sfx" not in declared:
+        raise PermissionError(
+            'ElevenLabs key does not declare the "sfx" capability; '
+            'add capabilities = ["tts", "sfx"] under [keys."api.elevenlabs.io"]'
+        )
+    observed_disabled = credentials.feature_disabled_reason(
+        credential.fingerprint,
+        "sfx",
+        declared_capabilities=credential.declared_capabilities,
+        require_declared=False,
+        path=caps_path,
+        environ=environ,
+    )
+    if observed_disabled is not None:
+        raise MissingPermissionError(
+            observed_disabled,
+            permission="sound_generation",
+            feature="sfx",
+            route="elevenlabs:sound-generation",
+            reason=observed_disabled,
+            already_recorded=True,
+        )
+
+    path, payload = build_sound_effect_request(
+        prompt,
+        duration_seconds=duration_seconds,
+        output_format=output_format,
+    )
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "xi-api-key": credential.secret,
+        "Content-Type": "application/json",
+        "Accept": "application/octet-stream",
+    }
+
+    resolved_url = DEFAULT_BASE_URL if base_url is None else base_url
+    owned = client is None
+    http_client = PersistentHttpsClient(resolved_url, timeout=timeout) if owned else client
+    assert http_client is not None
+    try:
+        with http_client.request_stream(
+            "POST",
+            path,
+            headers=headers,
+            body=body,
+            max_retries=1,
+        ) as (_, resp):
+            data = resp.read()
+    except MissingPermissionError as err:
+        newly, notice = credentials.record_missing_permission(
+            credential.fingerprint,
+            err.permission,
+            host=DEFAULT_AUTH_HOST,
+            feature=err.feature,
+            message=err.reason,
+            path=caps_path,
+            environ=environ,
+        )
+        err.route = "elevenlabs:sound-generation"
+        err.already_recorded = not newly
+        setattr(err, "notice", notice if newly else None)
+        raise
+    finally:
+        if owned:
+            http_client.close()
+
+    return data, None

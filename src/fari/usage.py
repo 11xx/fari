@@ -49,6 +49,7 @@ class Receipt:
     actual_usd: float = 0.0
     provider: str | None = None
     key_fingerprint: str | None = None
+    credential_source: str | None = None
     run_id: str | None = None
     ephemeral: bool = False
     outcome: str = "complete"
@@ -76,6 +77,8 @@ class Receipt:
             record["provider"] = self.provider
         if self.key_fingerprint is not None:
             record["key_fingerprint"] = self.key_fingerprint
+        if self.credential_source is not None:
+            record["credential_source"] = self.credential_source
         if self.run_id is not None:
             record["run_id"] = self.run_id
         return record

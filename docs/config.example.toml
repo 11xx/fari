@@ -79,6 +79,9 @@
 # routing.max_cost_usd is reached mid-reading.
 # local_fallback = true
 
+# Enable sound effects when the active key supports them.
+# sound_effects = false
+
 # Bound a run for auditioning: a duration ("60s", "1.5m") or characters ("800c").
 # clip = ""
 
@@ -236,8 +239,16 @@
 # Declarations about an API key, by provider or host: its tier ("free", "paid",
 # "zdr_enterprise" or "unknown") decides privacy claims and whether usage is
 # recorded at $0. A fingerprint binds a paid tier to one specific key.
+# Optional `secret = "pass:<entry>"` resolves the key via `pass show <entry>`
+# (after environment variables and before ~/.authinfo), and `capabilities`
+# declares the scoped features allowed on the key (for example `["tts", "sfx"]`).
 # [keys."generativelanguage.googleapis.com"]
 # tier = "free"
+#
+# [keys."api.elevenlabs.io"]
+# tier = "free"
+# secret = "pass:api/elevenlabs"
+# capabilities = ["tts", "sfx"]
 
 # Custom preparation entries (and enabled/hidden/pin overrides for curated entries).
 # Entry ids use "<backend>:<model>", adding "#<effort>" when matching a curated

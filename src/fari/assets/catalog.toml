@@ -247,7 +247,7 @@ chars_per_second = 15.0
 price_unit = "per_char"
 standard_price = 0.00004
 price_observed_on = "2026-12-18"
-capabilities = ["streaming", "style"]
+capabilities = ["streaming", "audio_tags"]
 voices_url = "https://elevenlabs.io/voice-library"
 model_url = "https://openrouter.ai/elevenlabs/eleven-v4-turbo"
 tags = ["natural", "fast", "zdr"]
@@ -279,7 +279,7 @@ chars_per_second = 15.0
 price_unit = "per_char"
 standard_price = 0.00008
 price_observed_on = "2026-12-18"
-capabilities = ["streaming", "style"]
+capabilities = ["streaming", "audio_tags"]
 voices_url = "https://elevenlabs.io/voice-library"
 model_url = "https://openrouter.ai/elevenlabs/eleven-v4"
 tags = ["natural", "high-quality", "zdr"]
@@ -425,3 +425,127 @@ retention_days = 30
 observed_on = "2026-12-18"
 sources = ["https://openai.com/enterprise-privacy"]
 requires_paid_tier = true
+
+[routes."elevenlabs:eleven-v4-turbo"]
+adapter = "elevenlabs"
+provider = "elevenlabs"
+base_url = "https://api.elevenlabs.io/v1"
+auth_host = "api.elevenlabs.io"
+env_vars = ["ELEVENLABS_API_KEY"]
+model = "eleven_v4_turbo"
+model_revision = "v4-turbo"
+transport = "body"
+output = "pcm"
+sample_rate = 24000
+max_chars = 2000
+chunk_chars = 1000
+first_chunk_chars = 250
+chars_per_second = 15.0
+price_unit = "per_char"
+standard_price = 0.00004
+price_observed_on = "2026-12-19"
+capabilities = ["streaming", "multi_speaker_10", "audio_tags"]
+voices_url = "https://elevenlabs.io/voice-library"
+model_url = "https://elevenlabs.io/docs/models"
+tags = ["natural", "fast", "expressive"]
+default_voice = "Sarah"
+voices_observed_on = "2026-12-19"
+voices = ["Sarah", "George", "Roger", "Laura", "Charlie", "Callum", "River", "Harry", "Liam", "Alice", "Matilda", "Will", "Jessica", "Eric", "Bella", "Chris", "Brian", "Daniel", "Lily", "Adam", "Bill"]
+
+[routes."elevenlabs:eleven-v4-turbo".voice_ids]
+Sarah = "EXAVITQu4vr4xnSDxMaL"
+George = "JBFqnCBsd6RMkjVDRZzb"
+Roger = "CwhRBWXzGAHq8TQ4Fs17"
+Laura = "FGY2WhTYpPnrIDTdsKH5"
+Charlie = "IKne3meq5aSn9XLyUdCD"
+Callum = "N2lVS1w4EtoT3dr4eOWO"
+River = "SAz9YHcvj6GT2YYXdXww"
+Harry = "SOYHLrjzK2X1ezoPC6cr"
+Liam = "TX3LPaxmHKxFdv7VOQHJ"
+Alice = "Xb7hH8MSUJpSbSDYk0k2"
+Matilda = "XrExE9yKIg1WjnnlVkGX"
+Will = "bIHbv24MWmeRgasZH58o"
+Jessica = "cgSgspJ2msm6clMCkdW9"
+Eric = "cjVigY5qzO86Huf0OWal"
+Bella = "hpp4J3VqNfWAUOO0d1Us"
+Chris = "iP95p4xoKVk53GoZ742B"
+Brian = "nPczCjzI2devNBz1zQrb"
+Daniel = "onwK4e9ZLuTAKqWW03F9"
+Lily = "pFZP5JQG7iQjIQuC4Bku"
+Adam = "pNInz6obpgDQGcFmaJgB"
+Bill = "pqHfZKP75CvOlQylNhV4"
+
+[routes."elevenlabs:eleven-v4-turbo".privacy]
+training_claim = "none"
+retention_claim = "retained"
+observed_on = "2026-12-19"
+sources = ["https://elevenlabs.io/terms-of-use", "https://elevenlabs.io/privacy-policy"]
+requires_paid_tier = true
+
+[routes."elevenlabs:eleven-v4-turbo".free_tier_privacy]
+training_claim = "allowed"
+retention_claim = "retained"
+observed_on = "2026-12-19"
+sources = ["https://elevenlabs.io/terms-of-use", "https://elevenlabs.io/privacy-policy"]
+
+[routes."elevenlabs:eleven-v4"]
+adapter = "elevenlabs"
+provider = "elevenlabs"
+base_url = "https://api.elevenlabs.io/v1"
+auth_host = "api.elevenlabs.io"
+env_vars = ["ELEVENLABS_API_KEY"]
+model = "eleven_v4"
+model_revision = "v4"
+transport = "body"
+output = "pcm"
+sample_rate = 24000
+max_chars = 2000
+chunk_chars = 1000
+first_chunk_chars = 250
+chars_per_second = 15.0
+price_unit = "per_char"
+standard_price = 0.00008
+price_observed_on = "2026-12-19"
+capabilities = ["streaming", "multi_speaker_10", "audio_tags"]
+voices_url = "https://elevenlabs.io/voice-library"
+model_url = "https://elevenlabs.io/docs/models"
+tags = ["natural", "high-quality", "expressive"]
+default_voice = "Sarah"
+voices_observed_on = "2026-12-19"
+voices = ["Sarah", "George", "Roger", "Laura", "Charlie", "Callum", "River", "Harry", "Liam", "Alice", "Matilda", "Will", "Jessica", "Eric", "Bella", "Chris", "Brian", "Daniel", "Lily", "Adam", "Bill"]
+
+[routes."elevenlabs:eleven-v4".voice_ids]
+Sarah = "EXAVITQu4vr4xnSDxMaL"
+George = "JBFqnCBsd6RMkjVDRZzb"
+Roger = "CwhRBWXzGAHq8TQ4Fs17"
+Laura = "FGY2WhTYpPnrIDTdsKH5"
+Charlie = "IKne3meq5aSn9XLyUdCD"
+Callum = "N2lVS1w4EtoT3dr4eOWO"
+River = "SAz9YHcvj6GT2YYXdXww"
+Harry = "SOYHLrjzK2X1ezoPC6cr"
+Liam = "TX3LPaxmHKxFdv7VOQHJ"
+Alice = "Xb7hH8MSUJpSbSDYk0k2"
+Matilda = "XrExE9yKIg1WjnnlVkGX"
+Will = "bIHbv24MWmeRgasZH58o"
+Jessica = "cgSgspJ2msm6clMCkdW9"
+Eric = "cjVigY5qzO86Huf0OWal"
+Bella = "hpp4J3VqNfWAUOO0d1Us"
+Chris = "iP95p4xoKVk53GoZ742B"
+Brian = "nPczCjzI2devNBz1zQrb"
+Daniel = "onwK4e9ZLuTAKqWW03F9"
+Lily = "pFZP5JQG7iQjIQuC4Bku"
+Adam = "pNInz6obpgDQGcFmaJgB"
+Bill = "pqHfZKP75CvOlQylNhV4"
+
+[routes."elevenlabs:eleven-v4".privacy]
+training_claim = "none"
+retention_claim = "retained"
+observed_on = "2026-12-19"
+sources = ["https://elevenlabs.io/terms-of-use", "https://elevenlabs.io/privacy-policy"]
+requires_paid_tier = true
+
+[routes."elevenlabs:eleven-v4".free_tier_privacy]
+training_claim = "allowed"
+retention_claim = "retained"
+observed_on = "2026-12-19"
+sources = ["https://elevenlabs.io/terms-of-use", "https://elevenlabs.io/privacy-policy"]

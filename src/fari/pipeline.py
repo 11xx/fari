@@ -44,6 +44,7 @@ from . import (
 from .adapters.contract import Adapter, CancelToken, SynthesisRequest
 from .adapters.http_transport import (
     HttpRequestError,
+    MissingPermissionError,
     QuotaExhaustedError,
     RateLimitError,
     format_http_error,
@@ -232,6 +233,7 @@ class _PrepBackendPolicy:
     key_fingerprint: str | None
     api_key: str | None
     privacy_claims: dict[str, Any]
+    credential_source: str | None = None
 
 
 def _record_prep_receipts(
@@ -284,11 +286,17 @@ def _record_prep_receipts(
             if cost_basis == "local"
             else (decision.policy_label if decision is not None else "unknown")
         )
+        cred_source = (
+            decision.credential_source
+            if (decision is not None and cost_basis in {"metered", "free-tier"})
+            else None
+        )
         receipt = usage.Receipt(
             stage="prep",
             route=f"prep:{backend}",
             model=model or backend,
             key_fingerprint=fp,
+            credential_source=cred_source,
             declared_tier=tier,
             privacy_claims=claims,
             policy_satisfied=pol_label,
@@ -328,6 +336,7 @@ def _check_single_prep_backend(
     spec = prep.backend_spec(backend)
     declared_tier = "subscription" if spec.is_subscription_cli else "unknown"
     key_fp: str | None = None
+    cred_source: str | None = None
     api_key: str | None = None
     tier_warning: str | None = None
     if spec.kind == "http":
@@ -340,6 +349,7 @@ def _check_single_prep_backend(
             )
             declared_tier = cred.declared_tier
             key_fp = cred.fingerprint
+            cred_source = cred.source
             api_key = cred.secret
             tier_warning = cred.tier_warning
         except ValueError:
@@ -374,6 +384,7 @@ def _check_single_prep_backend(
         key_fingerprint=key_fp,
         api_key=api_key,
         privacy_claims=raw_claims,
+        credential_source=cred_source,
     )
 
 
@@ -562,6 +573,8 @@ def _availability_failure_reason(error: BaseException) -> str | None:
         return "quota exhausted"
     if isinstance(error, RateLimitError):
         return "rate limited"
+    if isinstance(error, MissingPermissionError):
+        return f"missing key permission ({error.permission})"
     if isinstance(error, HttpRequestError):
         if error.status in (401, 403):
             return f"rejected API key (HTTP {error.status})"
@@ -1088,6 +1101,7 @@ def _speak(
         first_limit = min(first_limit, chunk_limit)
 
     spans: list[tuple[int, int] | None] = []
+    parts_list: list[str] = []
     if not is_streaming:
         assert isinstance(stream_source, str)
         units = textlib.chunks(stream_source, chunk_limit)
@@ -1541,13 +1555,44 @@ def _speak(
                     return True
                 return False
 
+            def _drain_adapter_notices(adapter: Adapter) -> None:
+                pending = getattr(adapter, "last_notices", None)
+                if not isinstance(pending, list) or not pending:
+                    return
+                with notices_lock:
+                    batch = list(pending)
+                    pending.clear()
+                    notices.extend(batch)
+                if status is not None:
+                    for msg in batch:
+                        status.emit(
+                            "notice",
+                            route=active.route,
+                            prep_backend=prep_backend,
+                            run_id=active_run_id,
+                            message=msg,
+                        )
+
             def _make_segment(
                 idx: int,
                 prep_item: prep.Preparation,
                 state: _RouteState | None = None,
+                *,
+                previous_text: str | None = None,
+                next_text: str | None = None,
             ) -> tuple[script.Segment, SynthesisRequest]:
                 st = active if state is None else state
                 span = spans[idx - 1] if idx - 1 < len(spans) else None
+                prev_ctx = (
+                    previous_text
+                    if previous_text is not None
+                    else (spoken[-1] if spoken else "")
+                )
+                next_ctx = (
+                    next_text
+                    if next_text is not None
+                    else (parts_list[idx] if (not is_streaming and idx < len(parts_list)) else "")
+                )
                 seg = script.Segment(
                     id=f"seg-{idx:04d}",
                     render_key=script.render_key(
@@ -1578,6 +1623,8 @@ def _speak(
                     speed=st.gen_speed,
                     device=gen_device,
                     style=style_text,
+                    previous_text=prev_ctx,
+                    next_text=next_ctx,
                 )
                 return seg, req
 
@@ -1733,7 +1780,11 @@ def _speak(
                         except StopIteration:
                             return None, None
                         nxt_index = index + 1
-                        nxt_seg, nxt_req = _make_segment(nxt_index, nxt_prep)
+                        nxt_seg, nxt_req = _make_segment(
+                            nxt_index,
+                            nxt_prep,
+                            previous_text=segment.text,
+                        )
                         try:
                             active.cost_guard.check_before_chunk(len(nxt_seg.text))
                         except policy.CostLimitError as err:
@@ -1767,6 +1818,7 @@ def _speak(
                                     break
                                 raise
                             except BaseException as err:
+                                _drain_adapter_notices(prefetched_state.adapter)
                                 avail_reason = _availability_failure_reason(err)
                                 if avail_reason is not None and _switch_to_fallback(
                                     avail_reason, index, segment.text
@@ -1833,6 +1885,7 @@ def _speak(
                             if not run_cancel.is_cancelled:
                                 raise
                         except BaseException as err:
+                            _drain_adapter_notices(active.adapter)
                             avail_reason = _availability_failure_reason(err)
                             if avail_reason is not None and _switch_to_fallback(
                                 avail_reason, index, segment.text
@@ -1961,11 +2014,13 @@ def _speak(
         for st in receipt_states:
             st_seconds = _seconds(st.audio_bytes_rendered, sample_rate)
             key_fp_fn = getattr(st.adapter, "key_fingerprint", None)
+            cred_src_fn = getattr(st.adapter, "credential_source", None)
             receipt = usage.Receipt(
                 stage="synth",
                 route=st.route,
                 model=st.model_id,
                 key_fingerprint=key_fp_fn() if callable(key_fp_fn) else None,
+                credential_source=cred_src_fn() if callable(cred_src_fn) else None,
                 declared_tier=st.adapter.declared_tier(),
                 privacy_claims=st.adapter.privacy_claims(),
                 policy_satisfied=st.policy_label,

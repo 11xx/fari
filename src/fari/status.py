@@ -46,8 +46,8 @@ _AUTH_HEADER_RE = re.compile(
     r"(\s*[:=]\s*)([^\s,;\"'&]+)"
 )
 _KEY_PREFIX_RE = re.compile(
-    r"\b(?:sk-or-v1-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{16,}|"
-    r"gsk_[A-Za-z0-9_-]{12,}|xai-[A-Za-z0-9_-]{12,})"
+    r"\b(?:sk-or-v1-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|sk_[A-Za-z0-9_-]{12,}|"
+    r"AIza[0-9A-Za-z_-]{16,}|gsk_[A-Za-z0-9_-]{12,}|xai-[A-Za-z0-9_-]{12,})"
 )
 
 

@@ -55,6 +55,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "fallback_route": "",
         # Fall back to local Kokoro on availability failures or mid-reading cost ceilings.
         "local_fallback": True,
+        # Allow sound effects when supported by the active key and script.
+        "sound_effects": False,
         "clip": "",
         "style": "",
         # Generation: what Kokoro is asked for. `gen_speed` is its own rate,
@@ -154,6 +156,8 @@ NESTED_SECTIONS: dict[str, dict[str, Any]] = {
         "tier": "unknown",
         "key_fingerprint": "",
         "known_balance_usd": -1.0,
+        "secret": "",
+        "capabilities": [],
     },
     "prep_entries": {
         "backend": "",
@@ -236,6 +240,21 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
                 raise ValueError(f"{name}.{subkey} must be text, not {subval!r}")
             coerced[str(subkey)] = str(subval)
         return coerced
+    if isinstance(default, list):
+        if isinstance(value, str):
+            raw_items: list[Any] = [part.strip() for part in value.split(",") if part.strip()]
+        elif isinstance(value, (list, tuple)):
+            raw_items = list(value)
+        else:
+            raise ValueError(f"{name} must be a list of strings, not {value!r}")
+        items: list[str] = []
+        for entry in raw_items:
+            if isinstance(entry, (dict, list, bool)):
+                raise ValueError(f"{name} entries must be strings, not {entry!r}")
+            text = str(entry).strip()
+            if text and text not in items:
+                items.append(text)
+        return items
     if isinstance(default, bool):
         if isinstance(value, bool):
             return value
@@ -322,6 +341,8 @@ def _format_toml_value(value: Any) -> str:
         return repr(value)
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ", ".join(_format_toml_value(item) for item in value) + "]"
     raise ValueError(f"unsupported TOML value: {value!r}")
 
 

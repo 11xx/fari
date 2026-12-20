@@ -71,6 +71,8 @@ class SynthesisRequest:
     speed: float = 1.0
     device: str = "cpu"
     style: str = ""
+    previous_text: str = ""
+    next_text: str = ""
 
     @property
     def text(self) -> str:
