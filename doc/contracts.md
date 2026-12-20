@@ -45,6 +45,7 @@ Covered by the v1 contract:
 - request digests and caller/operation-key replay semantics, including the concurrency guarantee;
 - the Python API `fari.api` (the names listed under Python API below);
 - the export result payload and the `fari.stems/1`, `fari.chapters/1`, and `fari.clips/1` manifests;
+- the `fari.manifest/1` per-take handoff manifest and `fari handoff` CLI (additive);
 - the `fari.lipsync/1` lip-sync payload and `fari lipsync` CLI (additive);
 - the subtitles result payload and the `fari.subtitles/1` document;
 - `fari readings --caller NAME` and the `caller` and `tags` fields of `fari readings --json` entries.
@@ -120,7 +121,7 @@ object declaring `"schema": "fari.speak-request/1"`.
 Accepted fields:
 
 - `schema` (required): `"fari.speak-request/1"`. Any other string fails with `unsupported_schema`.
-- `text`, `text_file`, `capture`, or `capture_file` (required, mutually exclusive): non-empty inline text, a UTF-8 file path, an inline `rotulus/capture-1` JSON object, or a path to a `rotulus/capture-1` JSON file.
+- `text`, `text_file`, `capture`, `capture_file`, `script`, or `script_file` (required, mutually exclusive): non-empty inline text, a UTF-8 file path, an inline `rotulus/capture-1` JSON object, a path to a `rotulus/capture-1` JSON file, an inline structured script (`fari/script-2` JSON object or `fari-script/1` plain-text string), or a UTF-8 file path containing either a `fari/script-2` JSON document or a `fari-script/1` plain-text script. Structured script requests bypass LLM preparation while preserving segment `speaker`, `style`, `cues`, `kind`, `group`, `group_title`, `line_id`, and `alias`, and honoring project/configured cast pins, `route`, `voice`, `expression`, `keep`, `caller`, `tags`, `operation_key`, and project `no_pack` settings.
 - `caller` (optional): string matching `^[a-z0-9][a-z0-9._-]{0,63}$`. Required when `operation_key` is set.
 - `operation_key` (optional): 1 to 128 printable single-line characters.
 - `tags` (optional): object mapping string keys matching `^[a-z0-9_.-]{1,64}$` to strings up to 256 characters, at most 32 entries. Default `{}`.
@@ -172,7 +173,7 @@ A request digest is `"sha256:"` followed by the lowercase hex SHA-256 of the
 canonical JSON (UTF-8, sorted keys, compact `","` and `":"` separators) of the
 validated normalized request with:
 
-- `text_file` replaced by `"text"` containing the file's UTF-8 contents (or `capture_file` replaced by `"capture"` containing the validated capture record with resolved image paths);
+- `text_file` replaced by `"text"` containing the file's UTF-8 contents (or `capture_file` replaced by `"capture"` containing the validated capture record with resolved image paths; or `script` / `script_file` replaced by `"script"` containing the normalized canonical `fari/script-2` object without minting random `line_` IDs);
 - schema defaults filled in;
 - `play` and `tags` excluded (they do not change synthesized output).
 
@@ -629,6 +630,46 @@ funds, returning inside the `fari.result/1` envelope:
 - `max_cost_usd`: effective spend ceiling.
 - `within_budget`: boolean (`false` when retry-inclusive preflight spend exceeds `max_cost_usd` or known prepay balance).
 - `warnings`: list of warning strings (over budget, privacy/ZDR refusal preview, stale claims/pricing, expired promotions, missing credentials, or unsupported batch routes).
+
+## Handoff Manifest (`fari.manifest/1`)
+
+`fari handoff [REF] [--out DIR] [--format wav|flac|opus] [--bitrate KBPS] [--stems] [--split lines|sections|none] [--strict-cuts] [--chapters/--no-chapters] [--subtitles FORMATS] [--subtitle-style phrase|word|karaoke] [--speakers] [--include-cues] [--lipsync/--no-lipsync] [--viseme-set rhubarb|preston-blair] [--timing/--no-timing] [--recompute-timing] [--timing-method METHOD] [--loudness PRESET|LUFS] [--true-peak DBTP] [--sample-rate HZ] [--bit-depth 16|24] [--trim-silence] [--pad-ms MS] [--fade-ms MS] [--fps FPS] [--embed-provenance] [--include-text] [--manifest-only] [--force] [--root DIR] [--json]`
+writes a self-contained bundle per take (default directory `<cwd>/<take_id>-handoff`)
+containing:
+
+- `master.<ext>` (default `flac`, preserving the take's source sample rate unless `--sample-rate` is set);
+- optional `stems/` (when `--stems`, with speaker stems and `stems.json`);
+- optional `lines/` or `sections/` (default `--split lines` when a timeline exists; `--split none` skips splitting);
+- optional `chapters.json` (default on when sections exist; embedded in FLAC/Opus masters);
+- optional `timing.json` (default on: `fari.timing/1` JSON copy of word and cue timings);
+- optional `subtitles.<fmt>` (default `--subtitles srt`; accepts comma-separated formats from `srt`, `vtt`, `ass`, `json`, or `none`);
+- optional `lipsync.json` (when `--lipsync`: `fari.lipsync/1` output);
+- `manifest.json` written atomically last with `"schema": "fari.manifest/1"`.
+
+All paths inside `manifest.json` are POSIX relative paths from the bundle
+directory. Existing outputs are refused unless `--force` is passed
+(`invalid_request`, exit 2). With `--json`, stdout emits a `fari.result/1`
+envelope carrying the `fari.manifest/1` fields plus absolute `directory` and
+`manifest_path` paths.
+
+Top-level `fari.manifest/1` fields:
+
+- `schema`: `"fari.manifest/1"`.
+- `take_id`, `reading_id`, `script_id`: TypeIDs identifying the take and its parents.
+- `created_at`: UTC ISO timestamp.
+- `sample_rate`, `total_samples`, `duration_seconds`: output master sample rate, total sample count, and duration in seconds.
+- `fps`: frame rate number or `null`.
+- `master`: `{file, format, bytes, sample_rate, bit_depth, total_samples, duration_seconds, source, mastering}`.
+- `speakers`: ordered unique speaker summaries `{speaker, family, voice, accent, stem_file, line_count, estimated}`.
+- `sections`: section/chapter entries with `index`, `group`, `title`, sample/second/timecode bounds, `segment_ids`, `line_ids`, `aliases`, `speakers`, `file` (when `--split sections`), and `estimated`.
+- `clips`: ordered per-line entries with `index`, `segment_id`, `line_id`, `alias`, `speaker`, `kind`, `group`, `group_title`, `text`, `file` (when `--split lines`), untrimmed/trimmed/placement sample bounds, `start_seconds`, `end_seconds`, `duration_seconds`, `boundary_source`, `estimated`, inline `words` scaled to output `sample_rate` (and adjusted for master head trim when `--trim-silence` is used), and inline non-speech `cues`.
+- `artifacts`: `{stems_manifest, clips_manifest, chapters, timing, lipsync, subtitles}` where `subtitles` lists `{format, style, file, cue_count}`.
+- `provenance`: summary built from `fari.provenance/1` plus `sha256` digest, including `ai_generated`, `disclosure`, `synthesizer`, `preparation`, `cast`, `source` (text omitted unless `--include-text`), `privacy`, `usage`, `usage_rights`, and `timing`.
+- `notices`: aggregated notices from export, timing, subtitles, and lip-sync.
+
+With `--manifest-only`, no audio, stem, clip, chapter, subtitle, timing, or
+lip-sync files are exported; `manifest.json` is written only when `--out` is
+provided, otherwise the document is emitted to stdout.
 
 ## Take Provenance (`fari.provenance/1`)
 

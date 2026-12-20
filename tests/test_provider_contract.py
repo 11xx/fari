@@ -1160,3 +1160,240 @@ def test_speak_request_capture_and_capture_file_execution_and_replay(tmp_path, m
     assert second["replayed"] is False
     assert second["reading_id"] != first["reading_id"]
     assert ocr_calls["count"] == 2
+
+
+# ---------------------------------------------------------------------------
+# 9. Additive structured script input (script / script_file) on speak-request/1
+# ---------------------------------------------------------------------------
+
+
+def test_speak_request_script_validation_and_mutual_exclusion(tmp_path):
+    from fari import ids, script as script_mod
+
+    line_id = ids.new_id("line")
+    valid_script_obj = {
+        "schema": "fari/script-2",
+        "segments": [
+            {
+                "speaker": "Alice",
+                "style": "warm",
+                "kind": "dialogue",
+                "group": 1,
+                "group_title": "Scene One",
+                "line_id": line_id,
+                "alias": "alice-open",
+                "text": "Hello there.",
+                "cues": [{"at": 5, "cue": "pause"}],
+            }
+        ],
+    }
+    valid_script_text = "--- Scene One\n[Alice | warm | kind=dialogue] @alice-open #" + line_id + "\nHello{pause} there.\n"
+
+    norm_obj = api.validate_speak_request(
+        {"schema": "fari.speak-request/1", "script": valid_script_obj}
+    )
+    assert norm_obj["script"]["schema"] == script_mod.SCRIPT_SCHEMA
+    assert norm_obj["script"]["segments"][0]["line_id"] == line_id
+    assert norm_obj["script"]["segments"][0]["alias"] == "alice-open"
+    assert norm_obj["script"]["segments"][0]["group_title"] == "Scene One"
+    assert norm_obj["script"]["segments"][0]["cues"] == [{"at": 5, "cue": "pause"}]
+    assert api.validate_speak_request(norm_obj) == norm_obj
+
+    norm_text = api.validate_speak_request(
+        {"schema": "fari.speak-request/1", "script": valid_script_text}
+    )
+    assert norm_text["script"] == norm_obj["script"]
+
+    norm_file = api.validate_speak_request(
+        {"schema": "fari.speak-request/1", "script_file": "/tmp/example.script"}
+    )
+    assert norm_file["script_file"] == "/tmp/example.script"
+
+    # Mutual exclusion across all 6 input keys.
+    valid_capture = {
+        "schema": "rotulus/capture-1",
+        "path": None,
+        "geometry": "0,0 10x10",
+        "gaps": [],
+        "strips": [{"index": 1, "path": "s.png", "cut_kind": "end"}],
+    }
+    for combo in (
+        {"text": "hi", "script": valid_script_obj},
+        {"text_file": "/tmp/a.txt", "script": valid_script_obj},
+        {"capture": valid_capture, "script": valid_script_obj},
+        {"capture_file": "/tmp/c.json", "script": valid_script_obj},
+        {"script": valid_script_obj, "script_file": "/tmp/s.txt"},
+        {"text": "hi", "script_file": "/tmp/s.txt"},
+    ):
+        with pytest.raises(errors.FariError) as exc:
+            api.validate_speak_request({"schema": "fari.speak-request/1", **combo})
+        assert exc.value.code == errors.INVALID_REQUEST
+
+    # Invalid fari-script/1 text fails with invalid_request.
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request({"schema": "fari.speak-request/1", "script": "not a header line"})
+    assert exc.value.code == errors.INVALID_REQUEST
+
+    # Wrong script schema fails with unsupported_schema (exit 2).
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request(
+            {"schema": "fari.speak-request/1", "script": {"schema": "fari/script-99", "segments": []}}
+        )
+    assert exc.value.code == errors.UNSUPPORTED_SCHEMA
+    assert exc.value.exit_code == 2
+
+    # Out-of-bounds cue offset fails with invalid_request.
+    with pytest.raises(errors.FariError) as exc:
+        api.validate_speak_request(
+            {
+                "schema": "fari.speak-request/1",
+                "script": {
+                    "schema": "fari/script-2",
+                    "segments": [{"text": "Hi", "cues": [{"at": 99, "cue": "pause"}]}],
+                },
+            }
+        )
+    assert exc.value.code == errors.INVALID_REQUEST
+
+
+def test_speak_request_script_and_script_file_execution_and_replay(tmp_path, monkeypatch):
+    from fari import dialects, ids, script as script_mod
+
+    monkeypatch.setattr(
+        dialects,
+        "dialect_for_route",
+        lambda _route, _spec=None: dialects.load_dialect("elevenlabs"),
+    )
+
+    proj = tmp_path / "proj"
+    library.init_root(proj)
+
+    lid1 = ids.new_id("line")
+    lid2 = ids.new_id("line")
+    script_obj = {
+        "schema": "fari/script-2",
+        "segments": [
+            {
+                "speaker": "Alice",
+                "style": "bright",
+                "kind": "dialogue",
+                "group": 1,
+                "group_title": "Opening",
+                "line_id": lid1,
+                "alias": "alice-01",
+                "text": "Good morning.",
+                "cues": [{"at": 4, "cue": "pause"}],
+            },
+            {
+                "speaker": "Bob",
+                "style": "dry",
+                "kind": "dialogue",
+                "group": 2,
+                "group_title": "Reply",
+                "line_id": lid2,
+                "alias": "bob-01",
+                "text": "Morning to you.",
+                "cues": [{"at": 0, "cue": "sigh"}],
+            },
+        ],
+    }
+    script_txt = (
+        "--- Opening\n"
+        f"[Alice | bright | kind=dialogue] @alice-01 #{lid1}\n"
+        "Good{pause} morning.\n\n"
+        "--- Reply\n"
+        f"[Bob | dry | kind=dialogue] @bob-01 #{lid2}\n"
+        "{sigh}Morning to you.\n"
+    )
+    json_file = tmp_path / "dialogue.json"
+    json_file.write_text(json.dumps(script_obj), encoding="utf-8")
+    txt_file = tmp_path / "dialogue.script"
+    txt_file.write_text(script_txt, encoding="utf-8")
+
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["play"] = False
+    cfg["prep"]["enabled"] = False
+
+    # Execute via inline fari/script-2 JSON object with operation_key.
+    req_json_inline = {
+        "schema": "fari.speak-request/1",
+        "script": script_obj,
+        "caller": "script-client",
+        "operation_key": "script-op-1",
+        "tags": {"scene": "one"},
+        "root": str(proj),
+        "route": "fixture:silence",
+    }
+    first = api.speak_request(req_json_inline, config=cfg)
+    assert first["replayed"] is False
+    assert first["request_digest"].startswith("sha256:")
+    assert first["script_id"].startswith("script_")
+
+    take = library.find_take_for_ref(proj, first["take_id"])
+    assert take.script_path is not None and take.script_path.is_file()
+    saved_segs = script_mod.read_script(take.script_path)
+    assert len(saved_segs) == 2
+    assert [s.line_id for s in saved_segs] == [lid1, lid2]
+    assert [s.alias for s in saved_segs] == ["alice-01", "bob-01"]
+    assert [s.group_title for s in saved_segs] == ["Opening", "Reply"]
+    assert [s.speaker for s in saved_segs] == ["Alice", "Bob"]
+    assert [s.style for s in saved_segs] == ["bright", "dry"]
+    assert [c.cue for c in saved_segs[0].cues] == ["pause"]
+    assert [c.cue for c in saved_segs[1].cues] == ["sigh"]
+
+    # Equivalent inline fari-script/1 string replays cleanly without re-synthesizing.
+    replay_txt = api.speak_request(
+        {
+            **req_json_inline,
+            "script": script_txt,
+            "tags": {"scene": "replay"},
+            "play": True,
+        },
+        config=cfg,
+    )
+    assert replay_txt["replayed"] is True
+    assert replay_txt["take_id"] == first["take_id"]
+
+    # Equivalent JSON script_file and plain-text script_file also replay cleanly.
+    for path in (json_file, txt_file):
+        req_file = {
+            "schema": "fari.speak-request/1",
+            "script_file": str(path),
+            "caller": "script-client",
+            "operation_key": "script-op-1",
+            "root": str(proj),
+            "route": "fixture:silence",
+        }
+        replayed = api.speak_request(req_file, config=cfg)
+        assert replayed["replayed"] is True
+        assert replayed["take_id"] == first["take_id"]
+
+    # Modifying a segment line conflicts (IDEMPOTENCY_CONFLICT, exit 5).
+    altered_obj = {
+        "schema": "fari/script-2",
+        "segments": [
+            {**script_obj["segments"][0], "text": "Good evening."},
+            script_obj["segments"][1],
+        ],
+    }
+    with pytest.raises(api.FariError) as conflict:
+        api.speak_request({**req_json_inline, "script": altered_obj}, config=cfg)
+    assert conflict.value.code == errors.IDEMPOTENCY_CONFLICT
+    assert conflict.value.exit_code == 5
+
+    # Fresh plain-text script_file request executes cleanly via CLI --request.
+    env = _isolated_env(tmp_path, root=proj)
+    cli_req = {
+        "schema": "fari.speak-request/1",
+        "script_file": str(txt_file),
+        "caller": "script-client",
+        "operation_key": "script-op-2",
+        "root": str(proj),
+        "route": "fixture:silence",
+    }
+    proc = _run_fari(["speak", "--request", "-", "--json"], env, stdin=json.dumps(cli_req))
+    assert proc.returncode == 0, proc.stderr
+    cli_res = _parse_single_line_envelope(proc.stdout)["result"]
+    assert cli_res["replayed"] is False
+    assert cli_res["take_id"] != first["take_id"]

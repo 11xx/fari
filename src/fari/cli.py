@@ -42,6 +42,7 @@ from . import (
     jobs,
     library,
     lipsync as lipsync_mod,
+    manifest as manifest_mod,
     pipeline,
     playback as playback_mod,
     policy,
@@ -809,6 +810,73 @@ def export_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
     print(payload["path"])
     for message in payload["notices"]:
         print(f"fari: {message}", file=sys.stderr)
+    return 0
+
+
+def handoff_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Export a self-contained ``fari.manifest/1`` handoff bundle for a retained take."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    take = library.find_take_for_ref(resolved.path, args.ref)
+    default_bitrate = int(
+        configured.get("library", config.DEFAULTS["library"]).get(
+            "opus_bitrate", config.DEFAULTS["library"]["opus_bitrate"]
+        )
+    )
+    cache_enabled = bool(
+        configured.get("cache", config.DEFAULTS["cache"]).get("enabled", True)
+    )
+    res = manifest_mod.handoff_take(
+        take,
+        out=args.out,
+        fmt=str(args.handoff_format),
+        bitrate=args.bitrate,
+        default_opus_bitrate=default_bitrate,
+        stems=bool(args.stems),
+        split=args.split,
+        strict_cuts=bool(args.strict_cuts),
+        chapters=bool(args.chapters),
+        subtitle_formats=args.subtitles,
+        subtitle_style=str(args.subtitle_style),
+        speakers=bool(args.speakers),
+        include_cues=bool(args.include_cues),
+        lipsync=bool(args.lipsync),
+        viseme_set=str(args.viseme_set),
+        timing=bool(args.timing),
+        recompute_timing=bool(args.recompute_timing),
+        timing_method=str(args.timing_method),
+        loudness=args.loudness,
+        true_peak=args.true_peak,
+        sample_rate=args.sample_rate,
+        bit_depth=args.bit_depth,
+        trim_silence=bool(args.trim_silence),
+        pad_ms=args.pad_ms,
+        fade_ms=args.fade_ms,
+        fps=args.fps,
+        embed_provenance=bool(args.embed_provenance),
+        include_text=bool(args.include_text),
+        cache_enabled=cache_enabled,
+        manifest_only=bool(args.manifest_only),
+        force=bool(args.force),
+    )
+    doc = res["manifest"]
+    if args.json:
+        if res["manifest_path"] is not None:
+            cli_output.emit_success(
+                {
+                    **doc,
+                    "directory": res["directory"],
+                    "manifest_path": res["manifest_path"],
+                }
+            )
+        else:
+            cli_output.emit_success(doc)
+        return 0
+    if res["manifest_path"] is not None:
+        print(res["manifest_path"])
+        for message in doc["notices"]:
+            print(f"fari: {message}", file=sys.stderr)
+        return 0
+    print(json.dumps(doc, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -3730,6 +3798,220 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     prov_parser.add_argument("--json", action="store_true", help="emit fari.provenance/1 envelope as JSON")
     prov_parser.set_defaults(handler=provenance_cmd, **_speech_defaults())
 
+    handoff_parser = subcommands.add_parser(
+        "handoff",
+        help="export a self-contained fari.manifest/1 handoff bundle for a take",
+        description=(
+            "Export a mastered audio file, optional stems, per-line or per-section clips, "
+            "chapters, word timings, subtitles, lip-sync cues, and provenance with one "
+            "atomic fari.manifest/1 manifest.json."
+        ),
+        epilog=_epilog(config_path),
+        formatter_class=Help,
+    )
+    handoff_parser.add_argument(
+        "ref",
+        nargs="?",
+        default="latest",
+        metavar="REF",
+        help="latest, a reading or take TypeID, a unique prefix of its random part, or a path [latest]",
+    )
+    handoff_parser.add_argument(
+        "--out",
+        default=None,
+        metavar="DIR",
+        help="output bundle directory [./<take_id>-handoff]",
+    )
+    handoff_parser.add_argument(
+        "--format",
+        dest="handoff_format",
+        choices=export_mod.EXPORT_FORMATS,
+        default=manifest_mod.DEFAULT_FORMAT,
+        help=f"master and clip audio format [{manifest_mod.DEFAULT_FORMAT}]",
+    )
+    handoff_parser.add_argument(
+        "--bitrate",
+        type=int,
+        default=None,
+        metavar="KBPS",
+        help=(
+            "Opus bitrate in kbps when encoding Opus "
+            f"[{settings['library']['opus_bitrate']}]"
+        ),
+    )
+    handoff_parser.add_argument(
+        "--stems",
+        action="store_true",
+        default=False,
+        help="include sample-aligned per-speaker stems under stems/",
+    )
+    handoff_parser.add_argument(
+        "--split",
+        choices=manifest_mod.SPLIT_CHOICES,
+        default=None,
+        help="split clips into lines/ or sections/, or none [lines when timeline exists]",
+    )
+    handoff_parser.add_argument(
+        "--strict-cuts",
+        action="store_true",
+        default=False,
+        help="fail instead of warning when line splitting hits unaligned estimated packed segments",
+    )
+    handoff_parser.add_argument(
+        "--chapters",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="include chapters.json and embed chapters in FLAC/Opus masters when sections exist [on]",
+    )
+    handoff_parser.add_argument(
+        "--subtitles",
+        default=None,
+        metavar="FORMATS",
+        help="comma-separated subtitle formats from srt,vtt,ass,json or 'none' [srt]",
+    )
+    handoff_parser.add_argument(
+        "--subtitle-style",
+        choices=subtitles_mod.SUBTITLE_STYLES,
+        default=subtitles_mod.DEFAULT_STYLE,
+        help=f"subtitle cue style [{subtitles_mod.DEFAULT_STYLE}]",
+    )
+    handoff_parser.add_argument(
+        "--speakers",
+        action="store_true",
+        default=False,
+        help="label non-narrator speakers in generated subtitles",
+    )
+    handoff_parser.add_argument(
+        "--include-cues",
+        action="store_true",
+        default=False,
+        help="include non-pause SDH cues such as [laugh] in generated subtitles",
+    )
+    handoff_parser.add_argument(
+        "--lipsync",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="include fari.lipsync/1 output as lipsync.json [off]",
+    )
+    handoff_parser.add_argument(
+        "--viseme-set",
+        choices=lipsync_mod.VISEME_SETS,
+        default=lipsync_mod.DEFAULT_VISEME_SET,
+        help=f"viseme naming set when --lipsync is enabled [{lipsync_mod.DEFAULT_VISEME_SET}]",
+    )
+    handoff_parser.add_argument(
+        "--timing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="include fari.timing/1 copy as timing.json [on]",
+    )
+    handoff_parser.add_argument(
+        "--recompute-timing",
+        action="store_true",
+        default=False,
+        help="recompute timing.jsonl even if it already exists",
+    )
+    handoff_parser.add_argument(
+        "--timing-method",
+        choices=timing_mod.TIMING_METHODS,
+        default="auto",
+        help="alignment method when computing timing.jsonl [auto]",
+    )
+    handoff_parser.add_argument(
+        "--loudness",
+        default=None,
+        metavar="PRESET|LUFS",
+        help="programme-wide loudness target: streaming/video (-14), podcast (-16), broadcast (-23), or LUFS",
+    )
+    handoff_parser.add_argument(
+        "--true-peak",
+        type=float,
+        default=None,
+        metavar="DBTP",
+        help=f"true-peak ceiling in dBTP when --loudness is set [{export_mod.DEFAULT_TRUE_PEAK_DBTP:g}]",
+    )
+    handoff_parser.add_argument(
+        "--sample-rate",
+        type=int,
+        default=None,
+        metavar="HZ",
+        help="output sample rate in Hz (for example 48000, 44100, 24000, or 16000)",
+    )
+    handoff_parser.add_argument(
+        "--bit-depth",
+        type=int,
+        default=None,
+        metavar="BITS",
+        help="output PCM bit depth for WAV or FLAC (16 or 24)",
+    )
+    handoff_parser.add_argument(
+        "--trim-silence",
+        action="store_true",
+        default=False,
+        help="trim leading and trailing silence using shared master bounds",
+    )
+    handoff_parser.add_argument(
+        "--pad-ms",
+        type=float,
+        default=0.0,
+        metavar="MS",
+        help="head and tail padding in ms retained when trimming silence [0]",
+    )
+    handoff_parser.add_argument(
+        "--fade-ms",
+        type=float,
+        default=None,
+        metavar="MS",
+        help=(
+            "raised-cosine micro-fade in ms at trimmed edges "
+            f"[{export_mod.DEFAULT_TRIM_FADE_MS:g} with --trim-silence, 0 otherwise]"
+        ),
+    )
+    handoff_parser.add_argument(
+        "--fps",
+        default=None,
+        metavar="FPS",
+        help="quantize subtitle and lip-sync cues to FPS (integer, decimal, or N/D fraction)",
+    )
+    handoff_parser.add_argument(
+        "--embed-provenance",
+        action="store_true",
+        default=False,
+        help="embed AI disclosure and provenance tags into exported audio metadata",
+    )
+    handoff_parser.add_argument(
+        "--include-text",
+        action="store_true",
+        default=False,
+        help="include source text inside manifest provenance.source",
+    )
+    handoff_parser.add_argument(
+        "--manifest-only",
+        action="store_true",
+        default=False,
+        help="build manifest.json without exporting audio, clips, stems, subtitles, or lip-sync files",
+    )
+    handoff_parser.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="overwrite existing files or directories inside the handoff bundle",
+    )
+    handoff_parser.add_argument(
+        "--root",
+        dest="root",
+        default=argparse.SUPPRESS,
+        metavar="DIR",
+        help="project root directory",
+    )
+    handoff_parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="emit fari.manifest/1 payload inside a fari.result/1 envelope",
+    )
+    handoff_parser.set_defaults(handler=handoff_cmd, **_speech_defaults())
+
     script_parser = subcommands.add_parser(
         "script",
         help="inspect, edit, and re-render versioned reading scripts",
@@ -4340,6 +4622,7 @@ def main() -> None:
                 "cache",
                 "storage",
                 "export",
+                "handoff",
                 "timing",
                 "lipsync",
                 "subtitles",

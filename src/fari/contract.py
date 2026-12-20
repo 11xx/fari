@@ -13,7 +13,17 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from . import catalog, config as configlib, errors, library, status as status_mod, text as textlib
+from . import (
+    catalog,
+    config as configlib,
+    errors,
+    ids,
+    library,
+    script as script_mod,
+    script_text,
+    status as status_mod,
+    text as textlib,
+)
 
 SPEAK_REQUEST_SCHEMA = "fari.speak-request/1"
 
@@ -37,6 +47,8 @@ SPEAK_REQUEST_FIELDS: frozenset[str] = frozenset(
         "text_file",
         "capture",
         "capture_file",
+        "script",
+        "script_file",
         "caller",
         "operation_key",
         "tags",
@@ -53,6 +65,26 @@ SPEAK_REQUEST_FIELDS: frozenset[str] = frozenset(
     }
 )
 PREP_FIELDS: frozenset[str] = frozenset({"enabled", "entry"})
+SCRIPT_FIELDS: frozenset[str] = frozenset({"schema", "segments"})
+SCRIPT_SEGMENT_FIELDS: frozenset[str] = frozenset(
+    {
+        "id",
+        "render_key",
+        "text",
+        "speaker",
+        "lang",
+        "style",
+        "cues",
+        "kind",
+        "source_span",
+        "route",
+        "group",
+        "line_id",
+        "alias",
+        "group_title",
+    }
+)
+SCRIPT_CUE_FIELDS: frozenset[str] = frozenset({"at", "cue"})
 
 SPEAK_RESULT_FIELDS: frozenset[str] = frozenset(
     {
@@ -124,6 +156,371 @@ def _require_nonempty_str(name: str, value: Any) -> str:
     return value
 
 
+def _canonical_segment_dict(seg: script_mod.Segment) -> dict[str, Any]:
+    return seg.to_dict()
+
+
+def _normalize_script_payload(raw_script: Any) -> dict[str, Any]:
+    """Validate and normalize a ``fari/script-2`` mapping or ``fari-script/1`` string.
+
+    The returned dict is deterministic and never mints random ``line_`` TypeIDs,
+    so canonical request digests stay stable across idempotent retries.
+    """
+    if isinstance(raw_script, str):
+        if not raw_script.strip():
+            raise errors.FariError(errors.INVALID_REQUEST, "field 'script' must not be empty")
+        try:
+            parsed = script_text.from_text(raw_script)
+        except (script_text.ScriptParseError, ValueError) as err:
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"invalid fari-script/1 text: {err}",
+            ) from err
+        seen_line_ids: set[str] = set()
+        normalized_segments: list[dict[str, Any]] = []
+        for idx, item in enumerate(parsed, start=1):
+            if item.line_id:
+                if item.line_id in seen_line_ids:
+                    raise errors.FariError(
+                        errors.INVALID_REQUEST,
+                        f"duplicate line_id {item.line_id!r} in script",
+                    )
+                seen_line_ids.add(item.line_id)
+            seg = script_mod.Segment(
+                id=f"seg-{idx:04d}",
+                render_key="",
+                text=item.text,
+                speaker=item.speaker,
+                lang="a",
+                style=item.delivery,
+                cues=item.cues,
+                kind=item.kind,
+                source_span=None,
+                route="",
+                group=item.group,
+                line_id=item.line_id,
+                alias=item.alias,
+                group_title=item.group_title,
+            )
+            normalized_segments.append(_canonical_segment_dict(seg))
+        return {
+            "schema": script_mod.SCRIPT_SCHEMA,
+            "segments": normalized_segments,
+        }
+
+    if not isinstance(raw_script, Mapping):
+        raise errors.FariError(
+            errors.INVALID_REQUEST,
+            "field 'script' must be a fari/script-2 JSON object or a fari-script/1 string",
+        )
+    unknown_top = sorted(str(k) for k in raw_script.keys() if k not in SCRIPT_FIELDS)
+    if unknown_top:
+        raise errors.FariError(
+            errors.INVALID_REQUEST,
+            f"unknown field(s) in script: {', '.join(unknown_top)}",
+        )
+    if "schema" not in raw_script:
+        raise errors.FariError(errors.INVALID_REQUEST, "missing required field 'script.schema'")
+    raw_schema = raw_script["schema"]
+    if not isinstance(raw_schema, str):
+        raise errors.FariError(errors.INVALID_REQUEST, "field 'script.schema' must be a string")
+    if raw_schema != script_mod.SCRIPT_SCHEMA:
+        raise errors.FariError(
+            errors.UNSUPPORTED_SCHEMA,
+            f"unsupported script schema {raw_schema!r}; expected {script_mod.SCRIPT_SCHEMA!r}",
+        )
+    raw_segments = raw_script.get("segments")
+    if not isinstance(raw_segments, list) or not raw_segments:
+        raise errors.FariError(
+            errors.INVALID_REQUEST,
+            "field 'script.segments' must be a non-empty array",
+        )
+
+    seen_line_ids = set()
+    normalized_segments = []
+    for idx, raw_seg in enumerate(raw_segments, start=1):
+        if not isinstance(raw_seg, Mapping):
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"script.segments[{idx - 1}] must be a JSON object",
+            )
+        unknown_seg = sorted(str(k) for k in raw_seg.keys() if k not in SCRIPT_SEGMENT_FIELDS)
+        if unknown_seg:
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"unknown field(s) in script.segments[{idx - 1}]: {', '.join(unknown_seg)}",
+            )
+        raw_text = raw_seg.get("text")
+        seg_text = _require_nonempty_str(f"script.segments[{idx - 1}].text", raw_text)
+
+        raw_id = raw_seg.get("id")
+        if raw_id is not None and not isinstance(raw_id, str):
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"script.segments[{idx - 1}].id must be a string",
+            )
+        seg_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else f"seg-{idx:04d}"
+
+        raw_rk = raw_seg.get("render_key", "")
+        if not isinstance(raw_rk, str):
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"script.segments[{idx - 1}].render_key must be a string",
+            )
+
+        raw_speaker = raw_seg.get("speaker", "narrator")
+        if not isinstance(raw_speaker, str):
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"script.segments[{idx - 1}].speaker must be a string",
+            )
+        seg_speaker = raw_speaker.strip() or "narrator"
+
+        raw_lang = raw_seg.get("lang", "a")
+        if not isinstance(raw_lang, str):
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"script.segments[{idx - 1}].lang must be a string",
+            )
+        seg_lang = raw_lang.strip() or "a"
+
+        raw_style = raw_seg.get("style", "")
+        if not isinstance(raw_style, str):
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"script.segments[{idx - 1}].style must be a string",
+            )
+
+        raw_kind = raw_seg.get("kind", script_mod.DEFAULT_KIND)
+        if not isinstance(raw_kind, str) or not raw_kind.strip():
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"script.segments[{idx - 1}].kind must be a non-empty string",
+            )
+        seg_kind = raw_kind.strip().lower()
+
+        raw_route = raw_seg.get("route", "")
+        if not isinstance(raw_route, str):
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"script.segments[{idx - 1}].route must be a string",
+            )
+
+        raw_group = raw_seg.get("group", 1)
+        if isinstance(raw_group, bool) or not isinstance(raw_group, int) or raw_group < 0:
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"script.segments[{idx - 1}].group must be a non-negative integer",
+            )
+
+        raw_line_id = raw_seg.get("line_id", "")
+        if raw_line_id is None:
+            raw_line_id = ""
+        if not isinstance(raw_line_id, str):
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"script.segments[{idx - 1}].line_id must be a string",
+            )
+
+        raw_alias = raw_seg.get("alias", "")
+        if raw_alias is None:
+            raw_alias = ""
+        if not isinstance(raw_alias, str):
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"script.segments[{idx - 1}].alias must be a string",
+            )
+
+        raw_group_title = raw_seg.get("group_title", "")
+        if raw_group_title is None:
+            raw_group_title = ""
+        if not isinstance(raw_group_title, str):
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"script.segments[{idx - 1}].group_title must be a string",
+            )
+
+        raw_cues = raw_seg.get("cues", [])
+        if raw_cues is None:
+            raw_cues = []
+        if not isinstance(raw_cues, list):
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"script.segments[{idx - 1}].cues must be an array",
+            )
+        checked_cues: list[dict[str, Any]] = []
+        for cue_idx, cue_item in enumerate(raw_cues):
+            if not isinstance(cue_item, Mapping):
+                raise errors.FariError(
+                    errors.INVALID_REQUEST,
+                    f"script.segments[{idx - 1}].cues[{cue_idx}] must be an object",
+                )
+            unknown_cue = sorted(str(k) for k in cue_item.keys() if k not in SCRIPT_CUE_FIELDS)
+            if unknown_cue:
+                raise errors.FariError(
+                    errors.INVALID_REQUEST,
+                    f"unknown field(s) in script.segments[{idx - 1}].cues[{cue_idx}]: {', '.join(unknown_cue)}",
+                )
+            c_at = cue_item.get("at")
+            if isinstance(c_at, bool) or not isinstance(c_at, int) or c_at < 0:
+                raise errors.FariError(
+                    errors.INVALID_REQUEST,
+                    f"script.segments[{idx - 1}].cues[{cue_idx}].at must be a non-negative integer",
+                )
+            if c_at > len(seg_text):
+                raise errors.FariError(
+                    errors.INVALID_REQUEST,
+                    f"script.segments[{idx - 1}].cues[{cue_idx}].at ({c_at}) exceeds text length ({len(seg_text)})",
+                )
+            c_name = _require_nonempty_str(f"script.segments[{idx - 1}].cues[{cue_idx}].cue", cue_item.get("cue"))
+            checked_cues.append({"at": c_at, "cue": c_name.strip().lower()})
+
+        raw_span = raw_seg.get("source_span")
+        span_list: list[int] | None = None
+        if raw_span is not None:
+            if (
+                not isinstance(raw_span, list)
+                or len(raw_span) != 2
+                or any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in raw_span)
+            ):
+                raise errors.FariError(
+                    errors.INVALID_REQUEST,
+                    f"script.segments[{idx - 1}].source_span must be a 2-element array of non-negative integers",
+                )
+            span_list = [raw_span[0], raw_span[1]]
+
+        seg_data: dict[str, Any] = {
+            "id": seg_id,
+            "render_key": raw_rk,
+            "text": seg_text,
+            "speaker": seg_speaker,
+            "lang": seg_lang,
+            "style": raw_style,
+            "cues": checked_cues,
+            "kind": seg_kind,
+            "group": raw_group,
+            "route": raw_route,
+            "line_id": raw_line_id,
+            "alias": raw_alias,
+            "group_title": raw_group_title,
+        }
+        if span_list is not None:
+            seg_data["source_span"] = span_list
+        try:
+            seg = script_mod.Segment.from_dict(seg_data)
+        except ValueError as err:
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"invalid script.segments[{idx - 1}]: {err}",
+            ) from err
+        if seg.line_id:
+            if seg.line_id in seen_line_ids:
+                raise errors.FariError(
+                    errors.INVALID_REQUEST,
+                    f"duplicate line_id {seg.line_id!r} in script",
+                )
+            seen_line_ids.add(seg.line_id)
+        normalized_segments.append(_canonical_segment_dict(seg))
+
+    return {
+        "schema": script_mod.SCRIPT_SCHEMA,
+        "segments": normalized_segments,
+    }
+
+
+def _load_script_file(path_str: str) -> tuple[dict[str, Any], str]:
+    """Load and normalize a ``fari/script-2`` JSON or ``fari-script/1`` plain-text file."""
+    script_path = Path(path_str).expanduser()
+    try:
+        raw = script_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as err:
+        raise errors.FariError(
+            errors.INVALID_REQUEST,
+            f"script_file {script_path} is not valid UTF-8: {err}",
+        ) from err
+    except OSError as err:
+        raise errors.from_exception(err) from err
+    if not raw.strip():
+        raise errors.FariError(
+            errors.INVALID_REQUEST,
+            f"script_file {script_path} contains no script",
+        )
+    if raw.lstrip().startswith("{"):
+        try:
+            parsed = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
+        except errors.FariError:
+            raise
+        except (ValueError, TypeError) as err:
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"invalid JSON in script_file {script_path}: {err}",
+            ) from err
+        if not isinstance(parsed, dict):
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"script_file {script_path} JSON must be an object",
+            )
+        normalized = _normalize_script_payload(parsed)
+        return normalized, _script_source_text(normalized)
+    normalized = _normalize_script_payload(raw)
+    return normalized, raw
+
+
+def _script_source_text(normalized_script: Mapping[str, Any]) -> str:
+    raw_segments = normalized_script.get("segments") or ()
+    segs = [script_mod.Segment.from_dict(dict(item)) for item in raw_segments if isinstance(item, Mapping)]
+    try:
+        return script_text.to_text(segs)
+    except ValueError:
+        return "\n\n".join(seg.text for seg in segs if seg.text)
+
+
+def _materialize_script_segments(normalized_script: Mapping[str, Any]) -> list[script_mod.Segment]:
+    """Convert normalized canonical script payload into ``Segment`` objects with IDs and aliases."""
+    out: list[script_mod.Segment] = []
+    seen_line_ids: set[str] = set()
+    used_aliases: set[str] = set()
+    for idx, raw_item in enumerate(normalized_script.get("segments") or (), start=1):
+        seg = script_mod.Segment.from_dict(dict(raw_item))
+        lid = seg.line_id
+        if not lid or lid in seen_line_ids:
+            lid = ids.new_id("line")
+        seen_line_ids.add(lid)
+
+        alias = seg.alias
+        if not alias:
+            alias = script_mod.derive_line_alias(seg.speaker, idx, existing=used_aliases)
+        elif alias in used_aliases:
+            counter = 2
+            base = alias[:58].rstrip("-")
+            while f"{base}-{counter}" in used_aliases:
+                counter += 1
+            alias = f"{base}-{counter}"
+            used_aliases.add(alias)
+        else:
+            used_aliases.add(alias)
+
+        out.append(
+            script_mod.Segment(
+                id=seg.id or f"seg-{idx:04d}",
+                render_key=seg.render_key,
+                text=seg.text,
+                speaker=seg.speaker,
+                lang=seg.lang,
+                style=seg.style,
+                cues=seg.cues,
+                kind=seg.kind,
+                source_span=seg.source_span,
+                route=seg.route,
+                group=seg.group,
+                line_id=lid,
+                alias=alias,
+                group_title=seg.group_title,
+            )
+        )
+    return out
+
+
 def validate_speak_request(request: Mapping[str, Any]) -> dict[str, Any]:
     """Validate a speak request mapping and return a normalized dict with defaults."""
     if not isinstance(request, Mapping):
@@ -147,22 +544,28 @@ def validate_speak_request(request: Mapping[str, Any]) -> dict[str, Any]:
             f"unsupported speak request schema {raw_schema!r}; expected {SPEAK_REQUEST_SCHEMA!r}",
         )
 
-    input_keys = [k for k in ("text", "text_file", "capture", "capture_file") if k in request]
+    input_keys = [
+        k
+        for k in ("text", "text_file", "capture", "capture_file", "script", "script_file")
+        if k in request
+    ]
     if len(input_keys) > 1:
         raise errors.FariError(
             errors.INVALID_REQUEST,
-            "specify exactly one of 'text', 'text_file', 'capture', or 'capture_file'",
+            "specify exactly one of 'text', 'text_file', 'capture', 'capture_file', 'script', or 'script_file'",
         )
     if not input_keys:
         raise errors.FariError(
             errors.INVALID_REQUEST,
-            "specify one of 'text', 'text_file', 'capture', or 'capture_file'",
+            "specify one of 'text', 'text_file', 'capture', 'capture_file', 'script', or 'script_file'",
         )
 
     text_val: str | None = None
     text_file_val: str | None = None
     capture_val: dict[str, Any] | None = None
     capture_file_val: str | None = None
+    script_val: dict[str, Any] | None = None
+    script_file_val: str | None = None
     if input_keys[0] == "text":
         text_val = _require_nonempty_str("text", request["text"])
     elif input_keys[0] == "text_file":
@@ -174,8 +577,12 @@ def validate_speak_request(request: Mapping[str, Any]) -> dict[str, Any]:
         from . import region
 
         capture_val = region.validate_capture_record(raw_capture, check_files=False)
-    else:
+    elif input_keys[0] == "capture_file":
         capture_file_val = _require_nonempty_str("capture_file", request["capture_file"])
+    elif input_keys[0] == "script":
+        script_val = _normalize_script_payload(request["script"])
+    else:
+        script_file_val = _require_nonempty_str("script_file", request["script_file"])
 
     caller: str | None = None
     if "caller" in request:
@@ -341,9 +748,13 @@ def validate_speak_request(request: Mapping[str, Any]) -> dict[str, Any]:
         normalized["text_file"] = text_file_val
     elif capture_val is not None:
         normalized["capture"] = capture_val
-    else:
-        assert capture_file_val is not None
+    elif capture_file_val is not None:
         normalized["capture_file"] = capture_file_val
+    elif script_val is not None:
+        normalized["script"] = script_val
+    else:
+        assert script_file_val is not None
+        normalized["script_file"] = script_file_val
     if caller is not None:
         normalized["caller"] = caller
     if operation_key is not None:
@@ -374,10 +785,16 @@ def compute_request_digest(
     *,
     resolved_text: str | None = None,
     resolved_capture: Mapping[str, Any] | None = None,
+    resolved_script: Mapping[str, Any] | None = None,
 ) -> str:
     """Return ``sha256:`` of canonical JSON for ``normalized`` with input resolved and play/tags excluded."""
-    if (resolved_text is None) == (resolved_capture is None):
-        raise ValueError("specify exactly one of resolved_text or resolved_capture")
+    present = sum(
+        1 for item in (resolved_text, resolved_capture, resolved_script) if item is not None
+    )
+    if present != 1:
+        raise ValueError(
+            "specify exactly one of resolved_text, resolved_capture, or resolved_script"
+        )
     prep_raw = normalized.get("prep")
     prep_norm = {
         "enabled": prep_raw.get("enabled") if isinstance(prep_raw, Mapping) else None,
@@ -399,6 +816,8 @@ def compute_request_digest(
     }
     if resolved_capture is not None:
         payload["capture"] = resolved_capture
+    elif resolved_script is not None:
+        payload["script"] = resolved_script
     else:
         payload["text"] = resolved_text
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -568,6 +987,8 @@ def execute_speak_request(
 
     resolved_text: str | None = None
     resolved_capture: dict[str, Any] | None = None
+    resolved_script: dict[str, Any] | None = None
+    script_source_text: str | None = None
     if "text" in normalized:
         resolved_text = str(normalized["text"])
     elif "text_file" in normalized:
@@ -592,11 +1013,22 @@ def execute_speak_request(
             base_dir=Path.cwd(),
             check_files=True,
         )
-    else:
+    elif "capture_file" in normalized:
         resolved_capture = region.load_capture_record(str(normalized["capture_file"]))
+    elif "script" in normalized:
+        resolved_script = normalized["script"]
+        raw_input_script = request.get("script")
+        if isinstance(raw_input_script, str):
+            script_source_text = raw_input_script
+        else:
+            script_source_text = _script_source_text(resolved_script)
+    else:
+        resolved_script, script_source_text = _load_script_file(str(normalized["script_file"]))
 
     if resolved_capture is not None:
         digest = compute_request_digest(normalized, resolved_capture=resolved_capture)
+    elif resolved_script is not None:
+        digest = compute_request_digest(normalized, resolved_script=resolved_script)
     else:
         assert resolved_text is not None
         digest = compute_request_digest(normalized, resolved_text=resolved_text)
@@ -708,6 +1140,21 @@ def execute_speak_request(
                         caller=caller,
                         tags=tags,
                     )
+                elif resolved_script is not None:
+                    script_opening = "\n\n".join(
+                        str(seg.get("text") or "")
+                        for seg in (resolved_script.get("segments") or ())
+                        if isinstance(seg, Mapping) and seg.get("text")
+                    )
+                    reserved_reading = library.create_reading(
+                        lib_root,
+                        kind="speak",
+                        source="request",
+                        title_text=library.title(script_opening),
+                        source_text=script_source_text,
+                        caller=caller,
+                        tags=tags,
+                    )
                 else:
                     assert resolved_text is not None
                     reserved_reading = library.create_reading(
@@ -721,11 +1168,17 @@ def execute_speak_request(
                     )
 
             take_source = "region-ingest" if resolved_capture is not None else "request"
-            take_title = (
-                "Region capture"
-                if resolved_capture is not None
-                else library.title(resolved_text or "")
-            )
+            if resolved_capture is not None:
+                take_title = "Region capture"
+            elif resolved_script is not None:
+                script_opening = "\n\n".join(
+                    str(seg.get("text") or "")
+                    for seg in (resolved_script.get("segments") or ())
+                    if isinstance(seg, Mapping) and seg.get("text")
+                )
+                take_title = library.title(script_opening)
+            else:
+                take_title = library.title(resolved_text or "")
             reserved_take = library.create_take(
                 reserved_reading,
                 script_id=None,
@@ -765,6 +1218,28 @@ def execute_speak_request(
                 status=status,
                 surface=surface or "region",
                 pcm_fd=pcm_fd,
+            )
+        elif resolved_script is not None:
+            script_segments = _materialize_script_segments(resolved_script)
+            result = pipeline.speak_script(
+                script_segments,
+                cfg,
+                source="request",
+                source_text=script_source_text,
+                play=bool(normalized["play"]),
+                today=today,
+                route_catalog=route_catalog,
+                status=status,
+                surface=surface,
+                pcm_fd=pcm_fd,
+                root=lib_root,
+                keep=normalized.get("keep"),
+                reading=reserved_reading,
+                existing_take=reserved_take,
+                caller=caller,
+                operation_key=op_key,
+                tags=tags,
+                request_digest=digest,
             )
         else:
             assert resolved_text is not None

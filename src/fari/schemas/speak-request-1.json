@@ -10,7 +10,9 @@
         "anyOf": [
           {"required": ["text_file"]},
           {"required": ["capture"]},
-          {"required": ["capture_file"]}
+          {"required": ["capture_file"]},
+          {"required": ["script"]},
+          {"required": ["script_file"]}
         ]
       }
     },
@@ -20,7 +22,9 @@
         "anyOf": [
           {"required": ["text"]},
           {"required": ["capture"]},
-          {"required": ["capture_file"]}
+          {"required": ["capture_file"]},
+          {"required": ["script"]},
+          {"required": ["script_file"]}
         ]
       }
     },
@@ -30,7 +34,9 @@
         "anyOf": [
           {"required": ["text"]},
           {"required": ["text_file"]},
-          {"required": ["capture_file"]}
+          {"required": ["capture_file"]},
+          {"required": ["script"]},
+          {"required": ["script_file"]}
         ]
       }
     },
@@ -40,7 +46,33 @@
         "anyOf": [
           {"required": ["text"]},
           {"required": ["text_file"]},
-          {"required": ["capture"]}
+          {"required": ["capture"]},
+          {"required": ["script"]},
+          {"required": ["script_file"]}
+        ]
+      }
+    },
+    {
+      "required": ["script"],
+      "not": {
+        "anyOf": [
+          {"required": ["text"]},
+          {"required": ["text_file"]},
+          {"required": ["capture"]},
+          {"required": ["capture_file"]},
+          {"required": ["script_file"]}
+        ]
+      }
+    },
+    {
+      "required": ["script_file"],
+      "not": {
+        "anyOf": [
+          {"required": ["text"]},
+          {"required": ["text_file"]},
+          {"required": ["capture"]},
+          {"required": ["capture_file"]},
+          {"required": ["script"]}
         ]
       }
     }
@@ -71,6 +103,69 @@
       "additionalProperties": true
     },
     "capture_file": {
+      "type": "string",
+      "minLength": 1
+    },
+    "script": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "required": ["schema", "segments"],
+          "properties": {
+            "schema": {
+              "const": "fari/script-2"
+            },
+            "segments": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": ["text"],
+                "properties": {
+                  "id": {"type": "string"},
+                  "render_key": {"type": "string"},
+                  "text": {"type": "string", "minLength": 1},
+                  "speaker": {"type": "string"},
+                  "lang": {"type": "string"},
+                  "style": {"type": "string"},
+                  "cues": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": ["at", "cue"],
+                      "properties": {
+                        "at": {"type": "integer", "minimum": 0},
+                        "cue": {"type": "string", "minLength": 1}
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "kind": {"type": "string"},
+                  "source_span": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "minItems": 2,
+                    "maxItems": 2
+                  },
+                  "route": {"type": "string"},
+                  "group": {"type": "integer", "minimum": 0},
+                  "line_id": {"type": "string"},
+                  "alias": {"type": "string"},
+                  "group_title": {"type": "string"}
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "script_file": {
       "type": "string",
       "minLength": 1
     },

@@ -15,7 +15,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from . import config as configlib, contract, errors, prep, synth, usage
+from . import config as configlib, contract, errors, manifest, prep, synth, usage
 from .adapters.contract import CancelToken
 from .errors import (
     AUTHENTICATION,
@@ -99,6 +99,14 @@ def usage_summary(path: Path | None = None) -> dict[str, Any]:
     return usage.summarize(usage.read_all(path))
 
 
+def handoff(
+    take_or_path: Any,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Export a self-contained ``fari.manifest/1`` handoff bundle for a take."""
+    return manifest.handoff_take(take_or_path, **kwargs)
+
+
 __all__ = [
     "API_STATUS",
     "API_VERSION",
@@ -122,6 +130,7 @@ __all__ = [
     "THROTTLED",
     "UNSUPPORTED_SCHEMA",
     "default_config",
+    "handoff",
     "load_config",
     "prep_available",
     "prep_backends",

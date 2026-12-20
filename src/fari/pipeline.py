@@ -1375,19 +1375,25 @@ def speak(
 
 @dataclass(frozen=True)
 class _PrebuiltScript:
-    """An existing versioned script passed directly to ``_speak`` without prep."""
+    """An existing or structured script passed directly to ``_speak`` without prep."""
 
-    reading: library.Reading
-    script_id: str
+    reading: library.Reading | None
+    script_id: str | None
     segments: tuple[script.Segment, ...]
     brief: script.DocumentBrief | None
+    persist_script: bool = False
+    source_text: str | None = None
 
 
-def render_script(
-    reading: library.Reading,
-    script_id: str,
+def _run_prebuilt_script(
+    source_segments: Sequence[script.Segment],
     configuration: dict[str, Any],
     *,
+    prebuilt: _PrebuiltScript,
+    source: str,
+    lib_root: Path | None,
+    kind: str,
+    retain_source: bool,
     play: bool | None = None,
     cancel: CancelToken | None = None,
     today: date | None = None,
@@ -1396,17 +1402,22 @@ def render_script(
     surface: str | None = None,
     pcm_fd: int | None = None,
     keep: str | None = None,
+    existing_reading: library.Reading | None = None,
+    existing_take: library.Take | None = None,
+    caller: str | None = None,
+    operation_key: str | None = None,
+    tags: dict[str, str] | None = None,
+    request_digest: str | None = None,
     no_pack: bool | None = None,
     lossless: bool | None = None,
 ) -> Result:
-    """Render an existing script version into a new take on ``reading`` without prep."""
+    """Shared execution path for ``render_script`` and ``speak_script``."""
     timings = Timings(started=time.monotonic())
-    resolved_surface = telemetry.infer_surface("script", surface)
+    resolved_surface = telemetry.infer_surface(source, surface)
     resolved_cfg = deepcopy(configuration)
     keep_logs = bool(resolved_cfg.get("logs", {}).get("keep", True))
     requested_route = str(resolved_cfg.get("speech", {}).get("route", "local:kokoro") or "local:kokoro")
     pcm_fd_handed_off = False
-    lib_root = reading.root
     project_lexicon: dict[str, str] = {}
     project_settings: dict[str, Any] = {}
     resolved_keep = str(resolved_cfg.get("library", {}).get("keep", "everything"))
@@ -1419,33 +1430,35 @@ def render_script(
         requested_route = str(resolved_cfg.get("speech", {}).get("route", "local:kokoro") or "local:kokoro")
         keep_logs = bool(resolved_cfg.get("logs", {}).get("keep", True))
 
-        project_cast = library.load_project_cast(lib_root)
-        if project_cast:
-            resolved_cfg["cast"] = library.merge_cast_pins(
-                resolved_cfg.get("cast"), project_cast
+        if lib_root is not None:
+            project_cast = library.load_project_cast(lib_root)
+            if project_cast:
+                resolved_cfg["cast"] = library.merge_cast_pins(
+                    resolved_cfg.get("cast"), project_cast
+                )
+            project_lexicon = library.load_project_lexicon(lib_root)
+            project_settings = library.load_project_settings(lib_root)
+            resolved_keep = library.effective_keep(
+                lib_root,
+                str(resolved_cfg.get("library", {}).get("keep", "everything")),
+                explicit_keep=keep,
             )
-        project_lexicon = library.load_project_lexicon(lib_root)
-        project_settings = library.load_project_settings(lib_root)
-        resolved_keep = library.effective_keep(
-            lib_root,
-            str(resolved_cfg.get("library", {}).get("keep", "everything")),
-            explicit_keep=keep,
-        )
-        resolved_lossless = library.effective_lossless(
-            lib_root,
-            explicit_lossless=lossless,
-        )
-        if no_pack is None and isinstance(project_settings.get("no_pack"), bool):
-            resolved_no_pack = project_settings["no_pack"]
+            resolved_lossless = library.effective_lossless(
+                lib_root,
+                explicit_lossless=lossless,
+            )
+            if no_pack is None and isinstance(project_settings.get("no_pack"), bool):
+                resolved_no_pack = project_settings["no_pack"]
+        elif keep is not None:
+            norm_keep = str(keep).strip().lower()
+            if norm_keep not in library.KEEP_LEVELS:
+                allowed = ", ".join(library.KEEP_LEVELS)
+                raise ValueError(f"keep must be one of {allowed}, not {keep!r}")
+            resolved_keep = norm_keep
+            resolved_lossless = bool(lossless) if lossless is not None else False
 
-        sdir = reading.script_dir(script_id)
-        script_file = sdir / "script.json"
-        if not script_file.is_file():
-            raise FileNotFoundError(f"script {script_id} not found in reading {reading.id}")
-        source_segments = script.read_script(script_file)
         if not source_segments:
-            raise ValueError(f"script {script_id} contains no segments")
-        loaded_brief = script.read_brief(sdir / "brief.json")
+            raise ValueError("script contains no segments")
 
         clip = textlib.parse_clip(str(resolved_cfg["speech"].get("clip", "")))
         now_date = date.today() if today is None else today
@@ -1513,6 +1526,11 @@ def render_script(
             active_state = activated
         requested_route = active_state.route
     except BaseException as error:
+        if existing_take is not None and existing_take.manifest.get("phase") in library.LIVE_PHASES:
+            if isinstance(error, KeyboardInterrupt):
+                existing_take.phase("interrupted")
+            else:
+                existing_take.fail(error)
         timings.completed = timings.mark()
         outcome, exit_code, err_cls, err_msg = _classify_error(error, requested_route)
         if status is not None:
@@ -1590,10 +1608,10 @@ def render_script(
                 opening,
                 opening,
                 resolved_cfg,
-                "script",
+                source,
                 play,
                 None,
-                False,
+                retain_source,
                 active_state,
                 {},
                 preflight_notices,
@@ -1617,24 +1635,182 @@ def render_script(
                 preconnect_cancel=preconnect_cancel,
                 lib_root=lib_root,
                 resolved_keep=resolved_keep,
-                kind=reading.kind,
-                existing_reading=reading,
+                kind=kind,
+                existing_reading=existing_reading,
+                existing_take=existing_take,
+                caller=caller,
+                operation_key=operation_key,
+                tags=tags,
+                request_digest=request_digest,
                 project_lexicon=project_lexicon,
                 keep_logs=keep_logs,
                 no_pack=resolved_no_pack,
                 lossless=resolved_lossless,
-                prebuilt_script=_PrebuiltScript(
-                    reading=reading,
-                    script_id=script_id,
-                    segments=tuple(source_segments),
-                    brief=loaded_brief,
-                ),
+                prebuilt_script=prebuilt,
             )
     finally:
         preconnect_cancel.cancel()
         caller_cancel.unregister_closer(preconnect_cancel.cancel)
         if preconnect_pool is not None:
             preconnect_pool.shutdown(wait=False, cancel_futures=True)
+
+
+def render_script(
+    reading: library.Reading,
+    script_id: str,
+    configuration: dict[str, Any],
+    *,
+    play: bool | None = None,
+    cancel: CancelToken | None = None,
+    today: date | None = None,
+    route_catalog: dict[str, catalog.RouteSpec] | None = None,
+    status: status_mod.StatusEmitter | None = None,
+    surface: str | None = None,
+    pcm_fd: int | None = None,
+    keep: str | None = None,
+    no_pack: bool | None = None,
+    lossless: bool | None = None,
+) -> Result:
+    """Render an existing script version into a new take on ``reading`` without prep."""
+    sdir = reading.script_dir(script_id)
+    script_file = sdir / "script.json"
+    try:
+        if not script_file.is_file():
+            raise FileNotFoundError(f"script {script_id} not found in reading {reading.id}")
+        source_segments = script.read_script(script_file)
+        if not source_segments:
+            raise ValueError(f"script {script_id} contains no segments")
+        loaded_brief = script.read_brief(sdir / "brief.json")
+    except BaseException as error:
+        requested_route = str(configuration.get("speech", {}).get("route", "local:kokoro") or "local:kokoro")
+        outcome, exit_code, err_cls, err_msg = _classify_error(error, requested_route)
+        if status is not None:
+            event_name = "refused" if outcome == "refused" else "failed"
+            status.emit(
+                event_name,
+                route=requested_route,
+                prep_backend="none",
+                error_class=err_cls,
+                reason=err_msg,
+                message=err_msg,
+            )
+        _safe_record_telemetry(
+            surface=telemetry.infer_surface("script", surface),
+            route=requested_route,
+            prep_backend="none",
+            outcome=outcome,
+            exit_code=exit_code,
+            error_class=err_cls,
+            error_message=err_msg,
+            keep_logs=bool(configuration.get("logs", {}).get("keep", True)),
+        )
+        try:
+            setattr(error, "_fari_telemetry_recorded", True)
+        except Exception:
+            pass
+        if pcm_fd is not None:
+            try:
+                import os as _os
+
+                _os.close(pcm_fd)
+            except OSError:
+                pass
+        raise
+
+    return _run_prebuilt_script(
+        source_segments,
+        configuration,
+        prebuilt=_PrebuiltScript(
+            reading=reading,
+            script_id=script_id,
+            segments=tuple(source_segments),
+            brief=loaded_brief,
+            persist_script=False,
+        ),
+        source="script",
+        lib_root=reading.root,
+        kind=reading.kind,
+        retain_source=False,
+        play=play,
+        cancel=cancel,
+        today=today,
+        route_catalog=route_catalog,
+        status=status,
+        surface=surface,
+        pcm_fd=pcm_fd,
+        keep=keep,
+        existing_reading=reading,
+        no_pack=no_pack,
+        lossless=lossless,
+    )
+
+
+def speak_script(
+    segments: Sequence[script.Segment],
+    configuration: dict[str, Any],
+    *,
+    source: str = "request",
+    source_text: str | None = None,
+    brief: script.DocumentBrief | None = None,
+    play: bool | None = None,
+    cancel: CancelToken | None = None,
+    today: date | None = None,
+    route_catalog: dict[str, catalog.RouteSpec] | None = None,
+    status: status_mod.StatusEmitter | None = None,
+    surface: str | None = None,
+    pcm_fd: int | None = None,
+    root: Path | str | None = None,
+    keep: str | None = None,
+    kind: str = "speak",
+    reading: library.Reading | None = None,
+    existing_take: library.Take | None = None,
+    caller: str | None = None,
+    operation_key: str | None = None,
+    tags: dict[str, str] | None = None,
+    request_digest: str | None = None,
+    no_pack: bool | None = None,
+    lossless: bool | None = None,
+) -> Result:
+    """Synthesize structured ``Segment`` records directly without LLM preparation."""
+    lib_root: Path | None
+    if reading is not None:
+        lib_root = reading.root
+    elif existing_take is not None:
+        lib_root = existing_take.root
+    else:
+        lib_root = library.resolve_root(root).path
+    return _run_prebuilt_script(
+        segments,
+        configuration,
+        prebuilt=_PrebuiltScript(
+            reading=reading,
+            script_id=None,
+            segments=tuple(segments),
+            brief=brief,
+            persist_script=True,
+            source_text=source_text,
+        ),
+        source=source,
+        lib_root=lib_root,
+        kind=kind,
+        retain_source=True,
+        play=play,
+        cancel=cancel,
+        today=today,
+        route_catalog=route_catalog,
+        status=status,
+        surface=surface,
+        pcm_fd=pcm_fd,
+        keep=keep,
+        existing_reading=reading,
+        existing_take=existing_take,
+        caller=caller,
+        operation_key=operation_key,
+        tags=tags,
+        request_digest=request_digest,
+        no_pack=no_pack,
+        lossless=lossless,
+    )
 
 
 def _effective_prep_backend_for_preconnect(
@@ -1952,7 +2128,13 @@ def _speak(
     timeline_path: Path | None = None
     audio_path: Path | None = None
 
-    if prebuilt_script is not None and resolved_keep in {"everything", "text"}:
+    if (
+        prebuilt_script is not None
+        and not prebuilt_script.persist_script
+        and resolved_keep in {"everything", "text"}
+    ):
+        assert prebuilt_script.reading is not None
+        assert prebuilt_script.script_id is not None
         active_reading = prebuilt_script.reading
         active_script_id = prebuilt_script.script_id
         audio_meta = _audio(audio_format, opus_bitrate) if audio_format is not None else None
@@ -2000,9 +2182,13 @@ def _speak(
         assert lib_root is not None
         active_script_id = ids.new_id("script")
         initial_source_text = (
-            stream_source
-            if (retain_source and not is_streaming and isinstance(stream_source, str))
-            else None
+            prebuilt_script.source_text
+            if (retain_source and prebuilt_script is not None and prebuilt_script.source_text is not None)
+            else (
+                stream_source
+                if (retain_source and not is_streaming and isinstance(stream_source, str))
+                else None
+            )
         )
         if existing_take is not None:
             active_reading = existing_take.reading
@@ -2075,8 +2261,10 @@ def _speak(
             take.artifact("audio", audio_name)
     else:
         if prebuilt_script is not None:
-            active_reading = prebuilt_script.reading
-            active_script_id = prebuilt_script.script_id
+            if prebuilt_script.reading is not None:
+                active_reading = prebuilt_script.reading
+            if prebuilt_script.script_id is not None:
+                active_script_id = prebuilt_script.script_id
         ephemeral_take_id = ids.new_id("take")
         work_dir = library.create_work_dir(ephemeral_take_id)
         run = library.NullTake()
@@ -3399,6 +3587,9 @@ def _speak(
                                         source_span=seg.source_span,
                                         route=seg.route,
                                         group=seg.group,
+                                        line_id=seg.line_id,
+                                        alias=seg.alias,
+                                        group_title=seg.group_title,
                                     )
                                 )
                             break
