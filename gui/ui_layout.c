@@ -1879,6 +1879,7 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
     }
 
     fari_status_event parsed = {0};
+    parsed.chunk_index = -1;
     if (strcmp(ev_name, "accepted") == 0) {
         parsed.kind = FARI_STATUS_ACCEPTED;
     } else if (strcmp(ev_name, "refused") == 0) {
@@ -1893,6 +1894,8 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
         parsed.kind = FARI_STATUS_PLAYING;
     } else if (strcmp(ev_name, "text") == 0) {
         parsed.kind = FARI_STATUS_TEXT;
+    } else if (strcmp(ev_name, "notice") == 0) {
+        parsed.kind = FARI_STATUS_NOTICE;
     } else if (strcmp(ev_name, "complete") == 0) {
         parsed.kind = FARI_STATUS_COMPLETE;
     } else if (strcmp(ev_name, "failed") == 0) {
@@ -1902,10 +1905,18 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
     }
 
     (void)extract_obj_string(start, end, "route", parsed.route, sizeof parsed.route);
+    (void)extract_obj_string(start, end, "from_route", parsed.from_route, sizeof parsed.from_route);
     (void)extract_obj_string(start, end, "prep_backend", parsed.prep_backend, sizeof parsed.prep_backend);
     (void)extract_obj_string(start, end, "error_class", parsed.error_class, sizeof parsed.error_class);
-    if (!extract_obj_string(start, end, "message", parsed.message, sizeof parsed.message)) {
-        (void)extract_obj_string(start, end, "reason", parsed.message, sizeof parsed.message);
+    (void)extract_obj_string(start, end, "reason", parsed.reason, sizeof parsed.reason);
+    if (!extract_obj_string(start, end, "message", parsed.message, sizeof parsed.message) &&
+        parsed.reason[0] != '\0') {
+        snprintf(parsed.message, sizeof parsed.message, "%s", parsed.reason);
+    }
+    double chunk_idx = -1.0;
+    if (extract_obj_double(start, end, "chunk_index", &chunk_idx) && chunk_idx >= 0.0 &&
+        chunk_idx <= (double)INT32_MAX) {
+        parsed.chunk_index = (int32_t)chunk_idx;
     }
     (void)extract_obj_bool(start, end, "stopped", &parsed.stopped);
     if (parsed.kind == FARI_STATUS_TEXT) {
@@ -1921,6 +1932,94 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
     }
     *out = parsed;
     return true;
+}
+
+const char *fari_catalog_route_display_name(const fari_route_catalog *cat, const char *route_id) {
+    if (route_id == NULL || route_id[0] == '\0') {
+        return "";
+    }
+    if (cat != NULL) {
+        for (size_t i = 0U; i < cat->count; ++i) {
+            const fari_route_item *it = &cat->items[i];
+            if (!it->is_setup && (strcmp(it->route, route_id) == 0 || strcmp(it->id, route_id) == 0) &&
+                it->name[0] != '\0') {
+                return it->name;
+            }
+        }
+        for (size_t i = 0U; i < cat->count; ++i) {
+            const fari_route_item *it = &cat->items[i];
+            if ((strcmp(it->route, route_id) == 0 || strcmp(it->id, route_id) == 0) && it->name[0] != '\0') {
+                return it->name;
+            }
+        }
+    }
+    return route_id;
+}
+
+bool fari_notice_format(const fari_route_catalog *cat, const fari_status_event *ev, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return false;
+    }
+    out[0] = '\0';
+    if (ev == NULL) {
+        return false;
+    }
+    if (ev->route[0] != '\0') {
+        const char *name = fari_catalog_route_display_name(cat, ev->route);
+        if (ev->reason[0] != '\0') {
+            snprintf(out, cap, "Continuing on %s: %s", name, ev->reason);
+        } else if (ev->message[0] != '\0') {
+            snprintf(out, cap, "%s", ev->message);
+        } else {
+            snprintf(out, cap, "Continuing on %s", name);
+        }
+    } else if (ev->message[0] != '\0') {
+        snprintf(out, cap, "%s", ev->message);
+    } else if (ev->reason[0] != '\0') {
+        snprintf(out, cap, "%s", ev->reason);
+    } else {
+        return false;
+    }
+    for (char *p = out; *p != '\0'; ++p) {
+        if (*p == '\n' || *p == '\r' || *p == '\t') {
+            *p = ' ';
+        }
+    }
+    return out[0] != '\0';
+}
+
+void fari_notice_set(fari_run_notice *notice, const char *text, uint64_t now_ms) {
+    if (notice == NULL) {
+        return;
+    }
+    if (text == NULL || text[0] == '\0') {
+        fari_notice_clear(notice);
+        return;
+    }
+    snprintf(notice->text, sizeof notice->text, "%s", text);
+    notice->arrived_ms = now_ms;
+    notice->expires_ms = now_ms + (uint64_t)FARI_NOTICE_DURATION_MS;
+}
+
+void fari_notice_clear(fari_run_notice *notice) {
+    if (notice == NULL) {
+        return;
+    }
+    notice->text[0] = '\0';
+    notice->arrived_ms = 0U;
+    notice->expires_ms = 0U;
+}
+
+bool fari_notice_is_active(const fari_run_notice *notice, uint64_t now_ms) {
+    return notice != NULL && notice->text[0] != '\0' && now_ms < notice->expires_ms;
+}
+
+const char *fari_notice_active_text(const fari_run_notice *notice, uint64_t now_ms) {
+    return fari_notice_is_active(notice, now_ms) ? notice->text : "";
+}
+
+const char *fari_notice_latest_text(const fari_run_notice *notice) {
+    return (notice != NULL && notice->text[0] != '\0') ? notice->text : "";
 }
 
 static const char *find_matching_bracket(const char *open_br) {

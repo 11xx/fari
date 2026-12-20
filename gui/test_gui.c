@@ -928,6 +928,29 @@ static void test_status_parser_and_job_layout_hits(void) {
     assert(strcmp(ev.error_class, "HttpRequestError") == 0);
     assert(strstr(ev.message, "HTTP 400") != NULL);
 
+    /* Notice with route fallback fields and unknown future fields ignored. */
+    assert(fari_status_parse_line(
+        "{\"schema\":\"fari/status-1\",\"event\":\"notice\","
+        "\"route\":\"gemini:gemini-3.8-flash-lite-tts\",\"from_route\":\"openai:gpt-4o-mini-tts\","
+        "\"reason\":\"rejected API key (HTTP 401)\","
+        "\"message\":\"Continuing on gemini:gemini-3.8-flash-lite-tts: rejected API key (HTTP 401)\","
+        "\"chunk_index\":2,\"future_flag\":true,\"future_obj\":{\"k\":\"v\"}}",
+        &ev));
+    assert(ev.kind == FARI_STATUS_NOTICE);
+    assert(strcmp(ev.route, "gemini:gemini-3.8-flash-lite-tts") == 0);
+    assert(strcmp(ev.from_route, "openai:gpt-4o-mini-tts") == 0);
+    assert(strcmp(ev.reason, "rejected API key (HTTP 401)") == 0);
+    assert(strstr(ev.message, "HTTP 401") != NULL);
+    assert(ev.chunk_index == 2);
+
+    /* Notice without route fields (e.g. promotion ended). */
+    assert(fari_status_parse_line(
+        "{\"schema\":\"fari/status-1\",\"event\":\"notice\",\"message\":\"Promotion ended on 2026-12-31\"}", &ev));
+    assert(ev.kind == FARI_STATUS_NOTICE);
+    assert(ev.route[0] == '\0' && ev.from_route[0] == '\0' && ev.reason[0] == '\0');
+    assert(strcmp(ev.message, "Promotion ended on 2026-12-31") == 0);
+    assert(ev.chunk_index == -1);
+
     /* Reject malformed or unknown events cleanly. */
     assert(!fari_status_parse_line("not json", &ev));
     assert(!fari_status_parse_line("{\"event\":\"unknown_stage\"}", &ev));
@@ -3348,6 +3371,346 @@ static void test_prep_choice_invokes_settings_cli_and_ignores_ui_state(void) {
     rmdir(root);
 }
 
+static void test_run_notice_format_replace_clear_and_expiry(void) {
+    fari_route_catalog cat = {0};
+    assert(fari_catalog_parse_json(
+        "{\"default_route\":\"local:kokoro\",\"default_prep\":\"none\",\"prep_on_backend\":\"\","
+        "\"items\":["
+        "{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro 82M\"},"
+        "{\"kind\":\"route\",\"id\":\"gemini:gemini-3.8-flash-lite-tts\","
+        "\"route\":\"gemini:gemini-3.8-flash-lite-tts\",\"name\":\"Gemini Flash Lite\"}"
+        "]}",
+        &cat));
+
+    /* Route present and in catalog -> display name + reason. */
+    fari_status_event ev = {0};
+    assert(fari_status_parse_line(
+        "{\"event\":\"notice\",\"route\":\"gemini:gemini-3.8-flash-lite-tts\","
+        "\"from_route\":\"openai:gpt-4o-mini-tts\",\"reason\":\"rejected API key (HTTP 401)\","
+        "\"message\":\"Continuing on gemini:gemini-3.8-flash-lite-tts: rejected API key (HTTP 401)\","
+        "\"chunk_index\":0}",
+        &ev));
+    assert(ev.chunk_index == 0);
+    char formatted[FARI_NOTICE_BYTES] = "";
+    assert(fari_notice_format(&cat, &ev, formatted, sizeof formatted));
+    assert(strcmp(formatted, "Continuing on Gemini Flash Lite: rejected API key (HTTP 401)") == 0);
+
+    /* Route present but missing from catalog -> fall back to route id. */
+    assert(fari_status_parse_line(
+        "{\"event\":\"notice\",\"route\":\"openai:unknown-tts\",\"reason\":\"quota exhausted\"}", &ev));
+    assert(fari_notice_format(&cat, &ev, formatted, sizeof formatted));
+    assert(strcmp(formatted, "Continuing on openai:unknown-tts: quota exhausted") == 0);
+
+    /* No route fields -> message as is. */
+    assert(fari_status_parse_line("{\"event\":\"notice\",\"message\":\"Promotion ended on 2026-12-31\"}", &ev));
+    assert(fari_notice_format(&cat, &ev, formatted, sizeof formatted));
+    assert(strcmp(formatted, "Promotion ended on 2026-12-31") == 0);
+
+    /* Active window expires after 6000 ms; latest text remains for expanded now-playing until cleared. */
+    fari_run_notice n = {0};
+    assert(!fari_notice_is_active(&n, 1000U));
+    assert(fari_notice_active_text(&n, 1000U)[0] == '\0');
+    assert(fari_notice_latest_text(&n)[0] == '\0');
+
+    fari_notice_set(&n, "Continuing on Gemini Flash Lite: rejected API key (HTTP 401)", 1000U);
+    assert(n.arrived_ms == 1000U && n.expires_ms == 7000U);
+    assert(fari_notice_is_active(&n, 1000U));
+    assert(fari_notice_is_active(&n, 6999U));
+    assert(strcmp(fari_notice_active_text(&n, 6999U),
+                  "Continuing on Gemini Flash Lite: rejected API key (HTTP 401)") == 0);
+    assert(!fari_notice_is_active(&n, 7000U));
+    assert(fari_notice_active_text(&n, 7000U)[0] == '\0');
+    assert(strcmp(fari_notice_latest_text(&n),
+                  "Continuing on Gemini Flash Lite: rejected API key (HTTP 401)") == 0);
+
+    /* Newer notice replaces older one and resets expiry. */
+    fari_notice_set(&n, "Promotion ended on 2026-12-31", 4000U);
+    assert(n.expires_ms == 10000U);
+    assert(strcmp(fari_notice_active_text(&n, 9999U), "Promotion ended on 2026-12-31") == 0);
+    assert(!fari_notice_is_active(&n, 10000U));
+
+    /* Clear removes both active and latest run notice. */
+    fari_notice_clear(&n);
+    assert(!fari_notice_is_active(&n, 4000U));
+    assert(fari_notice_active_text(&n, 4000U)[0] == '\0');
+    assert(fari_notice_latest_text(&n)[0] == '\0');
+}
+
+static void test_offscreen_run_notices_and_clear_on_new_run(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char dir[128];
+    snprintf(dir, sizeof dir, "/tmp/fari-ui-notice-%d", (int)getpid());
+    (void)mkdir(dir, 0700);
+
+    char sock_path[192];
+    char cat_path[192];
+    char pcm_path[192];
+    char before_png[192];
+    char after_png[192];
+    char np_png[192];
+    char fake_fari[192];
+    char sock2_path[192];
+    char load_png[192];
+    snprintf(sock_path, sizeof sock_path, "%s/play.sock", dir);
+    snprintf(cat_path, sizeof cat_path, "%s/cat.json", dir);
+    snprintf(pcm_path, sizeof pcm_path, "%s/audio.faripcm", dir);
+    snprintf(before_png, sizeof before_png, "%s/before.png", dir);
+    snprintf(after_png, sizeof after_png, "%s/after.png", dir);
+    snprintf(np_png, sizeof np_png, "%s/nowplaying.png", dir);
+    snprintf(fake_fari, sizeof fake_fari, "%s/fake-fari.sh", dir);
+    snprintf(sock2_path, sizeof sock2_path, "%s/compose.sock", dir);
+    snprintf(load_png, sizeof load_png, "%s/loading.png", dir);
+    unlink(sock_path);
+    unlink(sock2_path);
+
+    FILE *cf = fopen(cat_path, "w");
+    assert(cf != NULL);
+    fputs("{\"default_route\":\"local:kokoro\",\"default_prep\":\"none\",\"prep_on_backend\":\"\","
+          "\"items\":["
+          "{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro 82M\"},"
+          "{\"kind\":\"route\",\"id\":\"gemini:gemini-3.8-flash-lite-tts\","
+          "\"route\":\"gemini:gemini-3.8-flash-lite-tts\",\"name\":\"Gemini Flash Lite\",\"badge\":\"ZDR\"}"
+          "]}\n",
+          cf);
+    fclose(cf);
+
+    /* Write a 1.0 s 24 kHz mono s16le FARIPCM1 fixture file. */
+    FILE *pf = fopen(pcm_path, "wb");
+    assert(pf != NULL);
+    uint8_t hdr[20] = {0};
+    memcpy(hdr, FARI_PCM_MAGIC, 8U);
+    write_u32_le(hdr + 8, 24000U);
+    write_u16_le(hdr + 12, 1U);
+    write_u16_le(hdr + 14, 2U);
+    write_u32_le(hdr + 16, 0U);
+    assert(fwrite(hdr, 1U, sizeof hdr, pf) == sizeof hdr);
+    uint8_t flen[4];
+    size_t pcm_bytes = 24000U * 2U;
+    uint8_t *pcm = calloc(1U, pcm_bytes);
+    assert(pcm != NULL);
+    write_u32_le(flen, (uint32_t)pcm_bytes);
+    assert(fwrite(flen, 1U, 4U, pf) == 4U);
+    assert(fwrite(pcm, 1U, pcm_bytes, pf) == pcm_bytes);
+    free(pcm);
+    write_u32_le(flen, 0U);
+    assert(fwrite(flen, 1U, 4U, pf) == 4U);
+    fclose(pf);
+
+    /* Part A: driven offscreen playback fed notices over --status-fd. */
+    int statusfd[2] = {-1, -1};
+    assert(pipe(statusfd) == 0);
+    char sfd_str[16];
+    snprintf(sfd_str, sizeof sfd_str, "%d", statusfd[0]);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        setenv("WAYLAND_DISPLAY", "nonexistent-socket", 1);
+        int in_fd = open(pcm_path, O_RDONLY);
+        assert(in_fd >= 0);
+        dup2(in_fd, STDIN_FILENO);
+        if (in_fd > 2) {
+            close(in_fd);
+        }
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        close(statusfd[1]);
+        execl(bin, bin, "--offscreen", "640x480", "--mode", "playback", "--control-socket", sock_path,
+              "--catalog-json", cat_path, "--route", "local:kokoro", "--status-fd", sfd_str, (char *)NULL);
+        _exit(127);
+    }
+    close(statusfd[0]);
+
+    char resp[4096] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+    assert(strstr(resp, "\"notice\": \"\"") != NULL);
+    assert(strstr(resp, "\"route\": \"local:kokoro\"") != NULL);
+
+    char req[512];
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", before_png);
+    assert(send_ipc(sock_path, req, resp, sizeof resp));
+    assert(strstr(resp, "\"ok\":true") != NULL);
+
+    const char *notice1 =
+        "{\"schema\":\"fari/status-1\",\"event\":\"notice\","
+        "\"route\":\"gemini:gemini-3.8-flash-lite-tts\",\"from_route\":\"local:kokoro\","
+        "\"reason\":\"rejected API key (HTTP 401)\","
+        "\"message\":\"Continuing on gemini:gemini-3.8-flash-lite-tts: rejected API key (HTTP 401)\","
+        "\"chunk_index\":0}\n";
+    assert(write(statusfd[1], notice1, strlen(notice1)) == (ssize_t)strlen(notice1));
+
+    bool saw_notice1 = false;
+    for (int i = 0; i < 50; ++i) {
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"notice\": \"Continuing on Gemini Flash Lite: rejected API key (HTTP 401)\"") != NULL) {
+            saw_notice1 = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(saw_notice1);
+    assert(strstr(resp, "\"route\": \"local:kokoro\"") != NULL);
+
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", after_png);
+    assert(send_ipc(sock_path, req, resp, sizeof resp));
+    assert(strstr(resp, "\"ok\":true") != NULL);
+
+    /* A newer notice without route fields replaces the older one. */
+    const char *notice2 =
+        "{\"schema\":\"fari/status-1\",\"event\":\"notice\",\"message\":\"Promotion ended on 2026-12-31\"}\n";
+    assert(write(statusfd[1], notice2, strlen(notice2)) == (ssize_t)strlen(notice2));
+    close(statusfd[1]);
+
+    bool saw_notice2 = false;
+    for (int i = 0; i < 50; ++i) {
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"notice\": \"Promotion ended on 2026-12-31\"") != NULL) {
+            saw_notice2 = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(saw_notice2);
+
+    assert(send_ipc(sock_path, "{\"verb\":\"expand\"}\n", resp, sizeof resp));
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", np_png);
+    assert(send_ipc(sock_path, req, resp, sizeof resp));
+    assert(strstr(resp, "\"ok\":true") != NULL);
+
+    assert(send_ipc(sock_path, "{\"verb\":\"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    ush_image img_before = {0};
+    ush_image img_after = {0};
+    ush_image img_np = {0};
+    assert(ush_image_decode_file(before_png, NULL, &img_before) == USH_OK);
+    assert(ush_image_decode_file(after_png, NULL, &img_after) == USH_OK);
+    assert(ush_image_decode_file(np_png, NULL, &img_np) == USH_OK);
+    assert(images_differ(&img_before, &img_after));
+    ush_image_deinit(&img_before);
+    ush_image_deinit(&img_after);
+    ush_image_deinit(&img_np);
+
+    /* Part B: supervised run shows notice during loading and clears it when a new run starts. */
+    FILE *ff = fopen(fake_fari, "w");
+    assert(ff != NULL);
+    fputs("#!/bin/sh\n"
+          "SFD=\"\"\n"
+          "while [ $# -gt 0 ]; do\n"
+          "  if [ \"$1\" = \"--status-fd\" ]; then SFD=\"$2\"; shift 2; continue; fi\n"
+          "  shift\n"
+          "done\n"
+          "if [ -n \"$SFD\" ]; then\n"
+          "  printf '{\"event\":\"accepted\",\"route\":\"local:kokoro\"}\\n' >&$SFD\n"
+          "  printf '{\"event\":\"notice\",\"route\":\"gemini:gemini-3.8-flash-lite-tts\",\"from_route\":\"local:kokoro\",\"reason\":\"network error\",\"chunk_index\":0}\\n' >&$SFD\n"
+          "fi\n"
+          "sleep 5\n",
+          ff);
+    fclose(ff);
+    assert(chmod(fake_fari, 0755) == 0);
+
+    pid_t pid2 = fork();
+    assert(pid2 >= 0);
+    if (pid2 == 0) {
+        setenv("WAYLAND_DISPLAY", "nonexistent-socket", 1);
+        setenv("FARI_BIN", fake_fari, 1);
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--offscreen", "640x480", "--mode", "open", "--control-socket", sock2_path, "--catalog-json",
+              cat_path, "--route", "local:kokoro", (char *)NULL);
+        _exit(127);
+    }
+
+    ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock2_path, "{\"verb\":\"status\"}\n", resp, sizeof resp)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+    assert(send_ipc(sock2_path, "{\"verb\":\"speak\",\"text\":\"First notice run\"}\n", resp, sizeof resp));
+
+    bool saw_load_notice = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock2_path, "{\"verb\":\"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"notice\": \"Continuing on Gemini Flash Lite: network error\"") != NULL) {
+            saw_load_notice = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(saw_load_notice);
+    assert(strstr(resp, "\"job_state\": \"loading\"") != NULL);
+    assert(strstr(resp, "\"route\": \"local:kokoro\"") != NULL);
+
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", load_png);
+    assert(send_ipc(sock2_path, req, resp, sizeof resp));
+    assert(strstr(resp, "\"ok\":true") != NULL);
+
+    /* Rewrite fake fari without a notice; starting a new run clears the prior notice. */
+    ff = fopen(fake_fari, "w");
+    assert(ff != NULL);
+    fputs("#!/bin/sh\n"
+          "SFD=\"\"\n"
+          "while [ $# -gt 0 ]; do\n"
+          "  if [ \"$1\" = \"--status-fd\" ]; then SFD=\"$2\"; shift 2; continue; fi\n"
+          "  shift\n"
+          "done\n"
+          "if [ -n \"$SFD\" ]; then\n"
+          "  printf '{\"event\":\"accepted\",\"route\":\"local:kokoro\"}\\n' >&$SFD\n"
+          "fi\n"
+          "sleep 5\n",
+          ff);
+    fclose(ff);
+    assert(chmod(fake_fari, 0755) == 0);
+
+    assert(send_ipc(sock2_path, "{\"verb\":\"speak\",\"text\":\"Second clean run\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"notice\": \"\"") != NULL);
+
+    assert(send_ipc(sock2_path, "{\"verb\":\"stop\"}\n", resp, sizeof resp));
+    assert(waitpid(pid2, &wstatus, 0) == pid2);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    unlink(before_png);
+    unlink(after_png);
+    unlink(np_png);
+    unlink(load_png);
+    unlink(fake_fari);
+    unlink(pcm_path);
+    unlink(cat_path);
+    unlink(sock_path);
+    unlink(sock2_path);
+    rmdir(dir);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
@@ -3376,6 +3739,8 @@ int main(void) {
     test_widened_chip_gap_hit_testing();
     test_live_picker_bounds_catalog_shrink_and_reset();
     test_prep_choice_invokes_settings_cli_and_ignores_ui_state();
+    test_run_notice_format_replace_clear_and_expiry();
+    test_offscreen_run_notices_and_clear_on_new_run();
     puts("test_gui: OK");
     return 0;
 }

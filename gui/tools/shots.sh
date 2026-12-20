@@ -199,7 +199,7 @@ def wait_ready(sock_path, proc):
     raise RuntimeError(f"timed out waiting for control socket {sock_path}")
 
 
-def start_session(name, mode, canvas_size, stdin_path=None):
+def start_session(name, mode, canvas_size, stdin_path=None, status_fd=None):
     sock_path = os.path.join(work_dir, "runtime", f"{name}.sock")
     if os.path.exists(sock_path):
         os.unlink(sock_path)
@@ -216,11 +216,14 @@ def start_session(name, mode, canvas_size, stdin_path=None):
         "--catalog-json",
         cat_json,
     ]
+    if status_fd is not None:
+        cmd.extend(["--status-fd", str(status_fd)])
     if backdrop:
         cmd.extend(["--backdrop", backdrop])
     stdin_fh = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
+    pass_fds = (status_fd,) if status_fd is not None else ()
     try:
-        proc = subprocess.Popen(cmd, stdin=stdin_fh, env=base_env())
+        proc = subprocess.Popen(cmd, stdin=stdin_fh, env=base_env(), pass_fds=pass_fds)
     finally:
         if stdin_path:
             stdin_fh.close()
@@ -296,6 +299,39 @@ try:
             send_ipc(sock, {"verb": "dump", "arg": out_path})
             count += 1
 finally:
+    stop_session(proc, sock)
+
+# 5. Playback pill with a run notice across skins x themes.
+st_r, st_w = os.pipe()
+os.set_inheritable(st_r, True)
+proc, sock = start_session("notice", "playback", size, stdin_path=pcm_file, status_fd=st_r)
+os.close(st_r)
+try:
+    notice_ev = (
+        json.dumps(
+            {
+                "schema": "fari/status-1",
+                "event": "notice",
+                "route": "openrouter:gemini-3.8-flash-lite-tts",
+                "from_route": "openai:gpt-4o-mini-tts",
+                "reason": "rejected API key (HTTP 401)",
+                "message": "Continuing on openrouter:gemini-3.8-flash-lite-tts: rejected API key (HTTP 401)",
+                "chunk_index": 0,
+            }
+        )
+        + "\n"
+    ).encode("utf-8")
+    os.write(st_w, notice_ev)
+    send_ipc(sock, {"verb": "seek", "arg": "1.4"})
+    for skin in skins:
+        for theme in themes:
+            send_ipc(sock, {"verb": "skin", "arg": skin})
+            send_ipc(sock, {"verb": "theme", "arg": theme})
+            out_path = os.path.join(out_dir, f"notice-{skin}-{theme}.png")
+            send_ipc(sock, {"verb": "dump", "arg": out_path})
+            count += 1
+finally:
+    os.close(st_w)
     stop_session(proc, sock)
 
 print(f"shots: wrote {count} PNGs to {out_dir}")

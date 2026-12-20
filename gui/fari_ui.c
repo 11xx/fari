@@ -329,6 +329,7 @@ typedef struct player_app {
 
     /* Supervised `fari speak` child job */
     supervised_job job;
+    fari_run_notice notice;
     bool standalone_status;
     catalog_refresh refresh;
     settings_writer settings_writer;
@@ -395,6 +396,7 @@ typedef struct player_app {
     size_t last_drawn_peaks;
     bool last_drawn_paused;
     bool last_drawn_eof;
+    bool last_drawn_notice_active;
     spoken_text spoken;
     widget_state widget;
     bool hover_seek;
@@ -2497,6 +2499,14 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
     if (ev->route[0] != '\0') {
         snprintf(app->job.route_label, sizeof app->job.route_label, "%s", ev->route);
     }
+    if (ev->kind == FARI_STATUS_NOTICE) {
+        char text[FARI_NOTICE_BYTES] = "";
+        if (fari_notice_format(&app->catalog, ev, text, sizeof text)) {
+            fari_notice_set(&app->notice, text, mono_ms());
+            app->needs_redraw = true;
+        }
+        return;
+    }
     if (app->standalone_status) {
         if (ev->kind == FARI_STATUS_TEXT) {
             spoken_append(&app->spoken, ev->text, ev->start_seconds, ev->title);
@@ -2547,6 +2557,7 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
     case FARI_STATUS_TEXT:
         spoken_append(&app->spoken, ev->text, ev->start_seconds, ev->title);
         break;
+    case FARI_STATUS_NOTICE:
     case FARI_STATUS_UNKNOWN:
         break;
     }
@@ -2876,6 +2887,7 @@ static void submit_compose_speak(player_app *app) {
     stop_supervised_job(app);
     teardown_playback_pipeline(app);
     spoken_reset(&app->spoken);
+    fari_notice_clear(&app->notice);
 
     int tfd = stage_compose_text_fd(tv);
     if (tfd < 0) {
@@ -3068,6 +3080,9 @@ static void escape_json_str(const char *src, char *dst, size_t cap) {
 
 static void handle_job_back_to_compose(player_app *app) {
     stop_supervised_job(app);
+    if (!app->has_audio) {
+        fari_notice_clear(&app->notice);
+    }
     app->job.state = app->has_audio ? FARI_JOB_PLAYING : FARI_JOB_IDLE;
     app->job.error_class[0] = '\0';
     app->job.error_msg[0] = '\0';
@@ -3174,6 +3189,7 @@ static void handle_ipc_client(player_app *app, int fd) {
     }
     bool has_arg = extract_json_string(req, "arg", arg, sizeof arg);
 
+    drain_job_status(app);
     refresh_mpv_state(app);
     if (strcmp(verb, "pause") == 0) {
         if (app->mpv != NULL && app->mpv_lib.set_property != NULL) {
@@ -3218,6 +3234,7 @@ static void handle_ipc_client(player_app *app, int fd) {
     } else if (strcmp(verb, "stop_playback") == 0) {
         stop_supervised_job(app);
         teardown_playback_pipeline(app);
+        fari_notice_clear(&app->notice);
         app->standalone_status = false;
     app->job.state = FARI_JOB_IDLE;
         if (app->resident_mode && app->mapped &&
@@ -3370,6 +3387,7 @@ static void handle_ipc_client(player_app *app, int fd) {
     char esc_stage[128] = "";
     char esc_err_cls[128] = "";
     char esc_err_msg[512] = "";
+    char esc_notice[512] = "";
     char esc_route[160] = "";
     char esc_prep[64] = "";
     char raw_title[160] = "";
@@ -3380,6 +3398,7 @@ static void handle_ipc_client(player_app *app, int fd) {
     escape_json_str(app->job.stage, esc_stage, sizeof esc_stage);
     escape_json_str(app->job.error_class, esc_err_cls, sizeof esc_err_cls);
     escape_json_str(app->job.error_msg, esc_err_msg, sizeof esc_err_msg);
+    escape_json_str(fari_notice_active_text(&app->notice, mono_ms()), esc_notice, sizeof esc_notice);
     escape_json_str(active_route, esc_route, sizeof esc_route);
     escape_json_str((prep_be != NULL) ? prep_be : "", esc_prep, sizeof esc_prep);
     char esc_prep_model[200] = "";
@@ -3397,7 +3416,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "{\"ok\": true, \"mode\": \"%s\", \"skin\": \"%s\", \"picker_open\": %s, "
                      "\"last_skin_switch_ms\": %.3f, \"mapped\": %s, \"resident\": %s, \"has_audio\": %s, "
                      "\"job_state\": \"%s\", \"job_running\": %s, \"job_stage\": \"%s\", "
-                     "\"job_error_class\": \"%s\", \"job_error\": \"%s\", "
+                     "\"job_error_class\": \"%s\", \"job_error\": \"%s\", \"notice\": \"%s\", "
                      "\"route\": \"%s\", \"prep_enabled\": %s, \"prep_backend\": \"%s\", \"prep_model\": \"%s\", "
                      "\"picker_prep\": %s, \"prep_sub\": %d, "
                      "\"theme_mode\": \"%s\", \"dark_theme\": %s, \"scale_num\": %u, "
@@ -3413,7 +3432,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      fari_mode_name(app->mode), fari_skin_id_name(app->theme.skin), app->picker_open ? "true" : "false",
                      app->last_skin_switch_ms, app->mapped ? "true" : "false", app->resident_mode ? "true" : "false",
                      app->has_audio ? "true" : "false", fari_job_state_name(app->job.state),
-                     app->job.pid > 0 ? "true" : "false", esc_stage, esc_err_cls, esc_err_msg, esc_route,
+                     app->job.pid > 0 ? "true" : "false", esc_stage, esc_err_cls, esc_err_msg, esc_notice, esc_route,
                      app->prep_enabled ? "true" : "false", esc_prep, esc_prep_model,
                      app->picker_prep ? "true" : "false", (int)app->prep_sub, player_theme_mode_name(app->theme.theme_mode),
                      app->theme.dark_theme ? "true" : "false", scale_num, tpw, tph, app->geom.margin_left,
@@ -3423,7 +3442,8 @@ static void handle_ipc_client(player_app *app, int fd) {
                      lit_b, playhead, compose_len, app->time_pos, buffered, buffered, app->paused ? "true" : "false",
                      app->speed, app->eof_reached ? "true" : "false", buffered);
     if (m > 0) {
-        (void)write(fd, resp, (size_t)m);
+        size_t rlen = ((size_t)m < sizeof resp) ? (size_t)m : (sizeof resp - 1U);
+        (void)write(fd, resp, rlen);
     }
 }
 
@@ -5920,7 +5940,12 @@ static void draw_playback_loading(player_app *app, draw_ctx *d, float w, float h
     snprintf(line2, sizeof line2, "%.64s \xC2\xB7 %.1fs",
              app->job.route_label[0] != '\0' ? app->job.route_label : "fari", elapsed_s);
     push_text_font(app, d, L.message_area, line1, app->skin->type.pill_label, p->text, 0U, 0, true);
-    push_text_font(app, d, L.elapsed_label, line2, app->skin->type.pill_time, p->text2, 0U, 0, true);
+    const char *notice = fari_notice_active_text(&app->notice, mono_ms());
+    if (notice[0] != '\0') {
+        push_text_font(app, d, L.elapsed_label, notice, app->skin->type.pill_time, p->warning, 0U, 0, true);
+    } else {
+        push_text_font(app, d, L.elapsed_label, line2, app->skin->type.pill_time, p->text2, 0U, 0, true);
+    }
     draw_skin_button(app, d, L.btn_back, (m.pill_radius < 0.0f) ? -1.0f : m.btn_radius, m.lowercase ? "back" : "Back",
                      NULL, app->skin->type.pill_small, false, app->hover_hit.kind == FARI_HIT_BTN_BACK_COMPOSE, false,
                      0U);
@@ -6303,7 +6328,13 @@ static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h) {
                           s * 0.85f, true, p->text2, 0U);
     }
 
-    draw_seek_row(app, d, L.progress, L.time_label, progress, playhead, buffered);
+    const char *notice = fari_notice_active_text(&app->notice, mono_ms());
+    if (notice[0] != '\0') {
+        fari_rect notice_r = {L.label.x, L.progress.y - 1.0f * s, L.label.w, fmaxf(L.progress.h + 2.0f * s, 16.0f * s)};
+        push_text_font(app, d, notice_r, notice, app->skin->type.pill_time, p->warning, 0U, 0, true);
+    } else {
+        draw_seek_row(app, d, L.progress, L.time_label, progress, playhead, buffered);
+    }
     draw_speed_split(app, d, L.btn_speed, L.btn_speed_dec, L.btn_speed_mid, L.btn_speed_inc);
     draw_play_button(app, d, L.btn_play_pause);
     draw_close_glyph(app, d, L.btn_close);
@@ -6571,7 +6602,11 @@ static void draw_nowplaying_ui(player_app *app, draw_ctx *d, float w, float h) {
     } else {
         snprintf(sub, sizeof sub, "%s", model);
     }
-    push_text_font(app, d, L.subtitle, sub, app->skin->type.pill_time, p->text2, 0U, 0, true);
+    const char *active_notice = fari_notice_active_text(&app->notice, mono_ms());
+    const char *run_notice = fari_notice_latest_text(&app->notice);
+    const char *sub_text = (active_notice[0] != '\0') ? active_notice : ((run_notice[0] != '\0') ? run_notice : sub);
+    uint32_t sub_col = (active_notice[0] != '\0') ? p->warning : p->text2;
+    push_text_font(app, d, L.subtitle, sub_text, app->skin->type.pill_time, sub_col, 0U, 0, true);
 
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, s);
     draw_header_btn(app, d, L.btn_new, m.lowercase ? "new" : "New", false, false,
@@ -7335,6 +7370,7 @@ static void hide_overlay_surface(player_app *app) {
     stop_catalog_refresh(app);
     teardown_playback_pipeline(app);
     spoken_reset(&app->spoken);
+    fari_notice_clear(&app->notice);
     widget_release(&app->widget);
     unload_mpv(&app->mpv_lib);
     app->standalone_status = false;
@@ -7852,6 +7888,7 @@ static void draw_overlay_frame(player_app *app) {
     app->last_drawn_paused = app->paused;
     app->last_drawn_eof = playback_at_end(app);
     app->last_drawn_peaks = app->has_audio ? pcm_stream_peak_count(&app->stream) : 0U;
+    app->last_drawn_notice_active = fari_notice_is_active(&app->notice, now_ms);
 }
 
 static void close_overlay_ui(player_app *app) {
@@ -8926,6 +8963,19 @@ int main(int argc, char **argv) {
                 timeout_ms = rep_ms;
             }
         }
+        if (app.mapped) {
+            uint64_t now_n = mono_ms();
+            if (fari_notice_is_active(&app.notice, now_n)) {
+                uint64_t rem = app.notice.expires_ms - now_n + 1U;
+                int rem_ms = (rem > 60000U) ? 60000 : (int)rem;
+                if (timeout_ms < 0 || rem_ms < timeout_ms) {
+                    timeout_ms = rem_ms;
+                }
+            } else if (app.last_drawn_notice_active) {
+                app.needs_redraw = true;
+                timeout_ms = 0;
+            }
+        }
 
         int pr = (nfds > 0U) ? poll(pfds, nfds, timeout_ms) : 0;
         if (prepared) {
@@ -9017,6 +9067,9 @@ int main(int argc, char **argv) {
                 app.frame_req_ms = 0U;
                 frame_busy = false;
             }
+        }
+        if (app.mapped && app.last_drawn_notice_active && !fari_notice_is_active(&app.notice, mono_ms())) {
+            app.needs_redraw = true;
         }
         if (app.layer != NULL && app.mapped && !frame_busy &&
             (app.needs_redraw || overlay_is_animating(&app) || surface_needs_geometry_sync(&app) ||
