@@ -27,12 +27,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import credentials, telemetry
+from . import credentials, dialects, script, telemetry
 from .text import clean, unwrap
 
 INSTRUCTION = (
@@ -58,6 +59,150 @@ TEXT_SCHEMA = {
     "type": "object",
     "properties": {"text": {"type": "string"}},
     "required": ["text"],
+    "additionalProperties": False,
+}
+
+OPENING_EXCERPT_CHARS = 2000
+
+EXPRESSIVE_BASE_INSTRUCTION = (
+    "Prepare the text supplied for text-to-speech. Repair unambiguous "
+    "transcription damage (such as a standalone | where grammar requires the "
+    "pronoun I) and leave clean, natural spoken prose free of leftover markup. "
+    "Preserve every name, unusual word, archaic or nonstandard spelling, "
+    "number, capitalization choice, and punctuation mark. Never paraphrase, "
+    "summarize, add, remove, censor, or modernize content. Reproduce the "
+    "entire text; never omit or deduplicate repeated passages. Preserve "
+    "paragraph boundaries."
+)
+
+EXPRESSIVE_GEMINI_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "brief": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string"},
+                "register": {"type": "string"},
+                "narrator": {"type": "string"},
+                "cast": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "voice_hint": {"type": "string"},
+                        },
+                        "required": ["name"],
+                    },
+                },
+                "lexicon": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "word": {"type": "string"},
+                            "respelling": {"type": "string"},
+                        },
+                        "required": ["word", "respelling"],
+                    },
+                },
+            },
+        },
+        "segments": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "speaker": {"type": "string"},
+                    "delivery": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "text": {"type": "string"},
+                    "cues": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "at": {"type": "integer"},
+                                "cue": {"type": "string"},
+                            },
+                            "required": ["at", "cue"],
+                        },
+                    },
+                },
+                "required": ["speaker", "delivery", "kind", "text", "cues"],
+            },
+        },
+    },
+    "required": ["segments"],
+}
+
+EXPRESSIVE_CODEX_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "brief": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string"},
+                "register": {"type": "string"},
+                "narrator": {"type": "string"},
+                "cast": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "voice_hint": {"type": "string"},
+                        },
+                        "required": ["name", "voice_hint"],
+                        "additionalProperties": False,
+                    },
+                },
+                "lexicon": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "word": {"type": "string"},
+                            "respelling": {"type": "string"},
+                        },
+                        "required": ["word", "respelling"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["kind", "register", "narrator", "cast", "lexicon"],
+            "additionalProperties": False,
+        },
+        "segments": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "speaker": {"type": "string"},
+                    "delivery": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "text": {"type": "string"},
+                    "cues": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "at": {"type": "integer"},
+                                "cue": {"type": "string"},
+                            },
+                            "required": ["at", "cue"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["speaker", "delivery", "kind", "text", "cues"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["title", "brief", "segments"],
     "additionalProperties": False,
 }
 
@@ -194,6 +339,17 @@ class _PrepInvocationError(ValueError):
 
 
 @dataclass(frozen=True)
+class PreparedSegment:
+    """One prepared segment emitted by expressive preparation before casting."""
+
+    speaker: str
+    delivery: str
+    kind: str
+    text: str
+    cues: tuple[script.PointCue, ...] = ()
+
+
+@dataclass(frozen=True)
 class PrepOutput:
     """Raw output from a single preparation backend invocation."""
 
@@ -218,6 +374,9 @@ class Preparation:
     title: str | None = None
     prep_entry: str = ""
     prep_fallback_used: bool = False
+    segments: tuple[PreparedSegment, ...] = ()
+    brief: script.DocumentBrief | None = None
+    validation_notice: str | None = None
 
 
 EFFORTS: tuple[str, ...] = ("lowest", "low", "medium", "high")
@@ -1647,7 +1806,181 @@ _HTTP_EFFORT_MAP: dict[str, str] = {
 }
 
 
-def build_pi_argv(model: str, effort: str = "lowest") -> tuple[str, ...]:
+def build_expressive_instruction(
+    expression: str,
+    dialect: dialects.DialectProfile,
+    *,
+    is_first: bool = True,
+) -> str:
+    """Build the compact expressive prep prompt with verbatim rules, listening-bar rules, and dialect profile."""
+    parts = [
+        EXPRESSIVE_BASE_INSTRUCTION,
+        (
+            "Split CHUNK into ordered JSON segments. A first-person narrator who also speaks is "
+            'one speaker (use their canonical name, not narrator plus character); otherwise use '
+            '"narrator" for narration. Attribute every quoted speech to the right speaker. Put '
+            'songs or poetry in their own segment with kind "verse" and preserve line breaks. '
+            "When narration and quoted speech share one segment, keep their quotation marks. "
+            "Put only pure spoken text in text, never markup or stage directions."
+        ),
+    ]
+    if expression == "speakers":
+        parts.append('Leave delivery as "" and cues as [].')
+    else:
+        parts.append(
+            "Split a speaker's turn into consecutive segments when the mood or pace shifts. "
+            "Set delivery to 2 to 5 plain words of tone or pace, or empty string for ordinary "
+            'narration. Put allowed point cues only in cues as {"at": <char offset into text>, "cue": "<name>"}.'
+        )
+    parts.append(dialect.prompt_block(expression))
+    if is_first:
+        parts.append(
+            'Return JSON only: {"title": "<2-6 words>", '
+            '"brief": {"kind": "...", "register": "...", "narrator": "<narrator name>", '
+            '"cast": [{"name": "...", "voice_hint": "short phrase like female, warm"}], '
+            '"lexicon": {"word": "respelling"}}, '
+            '"segments": [{"speaker": "...", "delivery": "...", '
+            '"kind": "prose|dialogue|heading|verse|footnote|code", "text": "...", '
+            '"cues": [{"at": 0, "cue": "pause"}]}]}.'
+        )
+    else:
+        parts.append(
+            'Return JSON only: {"brief": {"cast": [{"name": "...", "voice_hint": "..."}], '
+            '"lexicon": {}}, "segments": [{"speaker": "...", "delivery": "...", '
+            '"kind": "prose|dialogue|heading|verse|footnote|code", "text": "...", '
+            '"cues": []}]}. Keep canonical speaker names from the document brief and include in '
+            "brief only newly introduced speakers or lexicon terms."
+        )
+    return "\n\n".join(parts)
+
+
+def build_expressive_user_text(
+    chunk: str,
+    *,
+    opening_excerpt: str | None = None,
+    brief_context: script.DocumentBrief | None = None,
+) -> str:
+    """Format the user message for an expressive prep chunk with optional excerpt or brief context."""
+    if opening_excerpt:
+        excerpt = opening_excerpt[:OPENING_EXCERPT_CHARS].strip()
+        return (
+            "OPENING EXCERPT (read-only context for the document brief; segment only CHUNK below):\n"
+            f"{excerpt}\n\n"
+            "CHUNK:\n"
+            f"{chunk}"
+        )
+    if brief_context is not None:
+        ctx_json = json.dumps(brief_context.prompt_context(), ensure_ascii=False)
+        return (
+            "DOCUMENT BRIEF (read-only context; keep canonical speaker names):\n"
+            f"{ctx_json}\n\n"
+            "CHUNK:\n"
+            f"{chunk}"
+        )
+    return f"CHUNK:\n{chunk}"
+
+
+def extract_first_json_object(raw: str) -> dict[str, Any]:
+    """Extract and parse the first JSON object from ``raw`` (handling prose or fences)."""
+    decoder = json.JSONDecoder()
+    idx = raw.find("{")
+    while idx != -1:
+        try:
+            obj, _ = decoder.raw_decode(raw, idx)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        idx = raw.find("{", idx + 1)
+    raise ValueError("preparation output did not contain a JSON object")
+
+
+def _parse_raw_cues(raw_cues: Any, text_len: int) -> tuple[script.PointCue, ...]:
+    if not isinstance(raw_cues, list):
+        return ()
+    parsed: list[script.PointCue] = []
+    for item in raw_cues:
+        if not isinstance(item, Mapping):
+            continue
+        raw_at = item.get("at")
+        raw_cue = item.get("cue")
+        if isinstance(raw_at, bool) or raw_at is None or not isinstance(raw_cue, str):
+            continue
+        try:
+            at = int(raw_at)
+        except (TypeError, ValueError):
+            continue
+        cue = raw_cue.strip().lower()
+        if not cue:
+            continue
+        at = max(0, min(text_len, at))
+        parsed.append(script.PointCue(at=at, cue=cue))
+    return script.normalize_cues(parsed)
+
+
+def parse_expressive_payload(
+    raw_or_obj: str | Mapping[str, Any],
+    *,
+    expression: str,
+) -> tuple[list[PreparedSegment], script.DocumentBrief | None, str | None]:
+    """Parse an expressive JSON payload into ordered segments, optional brief, and optional title."""
+    obj = extract_first_json_object(raw_or_obj) if isinstance(raw_or_obj, str) else raw_or_obj
+    if not isinstance(obj, Mapping):
+        raise ValueError("expressive preparation returned a non-object payload")
+    raw_segments = obj.get("segments")
+    if not isinstance(raw_segments, list) or not raw_segments:
+        raise ValueError("expressive preparation returned no segments")
+
+    segments: list[PreparedSegment] = []
+    for item in raw_segments:
+        if not isinstance(item, Mapping):
+            continue
+        raw_text = item.get("text")
+        if not isinstance(raw_text, str):
+            continue
+        seg_text = clean(raw_text).strip()
+        if not seg_text:
+            continue
+        speaker = " ".join(str(item.get("speaker") or "narrator").split()) or "narrator"
+        kind = script.effective_kind(str(item.get("kind") or script.DEFAULT_KIND).strip().lower())
+        if expression == "speakers":
+            delivery = ""
+            cues: tuple[script.PointCue, ...] = ()
+        else:
+            delivery = str(item.get("delivery") or "").strip()
+            cues = _parse_raw_cues(item.get("cues"), len(seg_text))
+        segments.append(
+            PreparedSegment(
+                speaker=speaker,
+                delivery=delivery,
+                kind=kind,
+                text=seg_text,
+                cues=cues,
+            )
+        )
+    if not segments:
+        raise ValueError("expressive preparation returned only empty segments")
+
+    brief_obj: script.DocumentBrief | None = None
+    raw_brief = obj.get("brief")
+    if isinstance(raw_brief, Mapping):
+        brief_obj = script.DocumentBrief.from_dict(raw_brief)
+
+    raw_title = obj.get("title")
+    title = (
+        " ".join(raw_title.split())[:120]
+        if isinstance(raw_title, str) and " ".join(raw_title.split())
+        else None
+    )
+    return segments, brief_obj, title
+
+
+def build_pi_argv(
+    model: str,
+    effort: str = "lowest",
+    *,
+    instruction: str | None = None,
+) -> tuple[str, ...]:
     """Build CLI argument vector for ``pi`` (excluding the executable name)."""
     thinking = _PI_THINKING_MAP[validate_effort(effort)]
     arguments: tuple[str, ...] = (
@@ -1657,14 +1990,36 @@ def build_pi_argv(model: str, effort: str = "lowest") -> tuple[str, ...]:
     )
     if model:
         arguments += ("--model", model)
-    return (*arguments, "--", INSTRUCTION)
+    return (*arguments, "--", INSTRUCTION if instruction is None else instruction)
 
 
-def pi(text: str, model: str, timeout: float, *, effort: str = "lowest") -> PrepOutput:
-    return PrepOutput(text=CLIProvider("pi", build_pi_argv(model, effort=effort)).prepare(text, timeout))
+def pi(
+    text: str,
+    model: str,
+    timeout: float,
+    *,
+    effort: str = "lowest",
+    instruction: str | None = None,
+) -> PrepOutput:
+    argv = build_pi_argv(model, effort=effort, instruction=instruction)
+    if instruction is None:
+        return PrepOutput(text=CLIProvider("pi", argv).prepare(text, timeout))
+    executable = shutil.which("pi")
+    if not executable:
+        raise FileNotFoundError("pi is required for preparation")
+    returncode, output = _run_process([executable, *argv], text, timeout)
+    if returncode:
+        raise ValueError(f"pi preparation exited with status {returncode}")
+    return PrepOutput(text=output)
 
 
-def build_claude_argv(executable: str, model: str, effort: str = "lowest") -> list[str]:
+def build_claude_argv(
+    executable: str,
+    model: str,
+    effort: str = "lowest",
+    *,
+    instruction: str | None = None,
+) -> list[str]:
     """Build CLI command list for ``claude``."""
     mapped = _CLAUDE_EFFORT_MAP[validate_effort(effort)]
     arguments = [
@@ -1682,15 +2037,22 @@ def build_claude_argv(executable: str, model: str, effort: str = "lowest") -> li
     ]
     if model:
         arguments.extend(["--model", model])
-    arguments.extend(["--", INSTRUCTION])
+    arguments.extend(["--", INSTRUCTION if instruction is None else instruction])
     return arguments
 
 
-def claude(text: str, model: str, timeout: float, *, effort: str = "lowest") -> PrepOutput:
+def claude(
+    text: str,
+    model: str,
+    timeout: float,
+    *,
+    effort: str = "lowest",
+    instruction: str | None = None,
+) -> PrepOutput:
     executable = shutil.which("claude")
     if not executable:
         raise FileNotFoundError("claude is required for preparation")
-    arguments = build_claude_argv(executable, model, effort=effort)
+    arguments = build_claude_argv(executable, model, effort=effort, instruction=instruction)
     with tempfile.TemporaryDirectory(prefix="fari-claude-") as directory:
         returncode, output = _run_process(arguments, text, timeout, cwd=directory)
     if returncode:
@@ -1699,7 +2061,7 @@ def claude(text: str, model: str, timeout: float, *, effort: str = "lowest") -> 
     try:
         parsed = json.loads(output)
     except json.JSONDecodeError:
-        return PrepOutput(text=clean(output))
+        return PrepOutput(text=output if instruction is not None else clean(output))
     if not isinstance(parsed, dict):
         raise ValueError("claude returned an unexpected response")
     sid = parsed.get("session_id")
@@ -1710,7 +2072,10 @@ def claude(text: str, model: str, timeout: float, *, effort: str = "lowest") -> 
     response = parsed.get("result")
     if not isinstance(response, str):
         raise _PrepInvocationError("claude returned an unexpected response", session_ref=session_ref)
-    return PrepOutput(text=clean(response), session_ref=session_ref)
+    return PrepOutput(
+        text=response if instruction is not None else clean(response),
+        session_ref=session_ref,
+    )
 
 
 def _antigravity_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -1786,14 +2151,22 @@ def build_antigravity_argv(executable: str, model: str, effort: str = "lowest") 
     return arguments
 
 
-def antigravity(text: str, model: str, timeout: float, *, effort: str = "lowest") -> PrepOutput:
+def antigravity(
+    text: str,
+    model: str,
+    timeout: float,
+    *,
+    effort: str = "lowest",
+    instruction: str | None = None,
+) -> PrepOutput:
     executable = shutil.which("agy")
     if not executable:
         raise FileNotFoundError("agy is required for preparation")
     arguments = build_antigravity_argv(executable, model, effort=effort)
+    active_instruction = INSTRUCTION if instruction is None else instruction
     prompt = (
         f"{HARNESS_SYSTEM_PROMPT}\n\n"
-        f"{INSTRUCTION}\n"
+        f"{active_instruction}\n"
         "Do not call any tools, read any files, or explain your work.\n\n"
         f"{text}"
     )
@@ -1836,7 +2209,10 @@ def antigravity(text: str, model: str, timeout: float, *, effort: str = "lowest"
             "agy returned an unexpected response",
             session_ref=conversation_id,
         )
-    return PrepOutput(text=clean(response), session_ref=conversation_id)
+    return PrepOutput(
+        text=response if instruction is not None else clean(response),
+        session_ref=conversation_id,
+    )
 
 
 def build_codex_argv(
@@ -1845,6 +2221,8 @@ def build_codex_argv(
     schema_path: Path | str,
     output_path: Path | str,
     effort: str = "lowest",
+    *,
+    instruction: str | None = None,
 ) -> list[str]:
     """Build CLI command list for ``codex exec``."""
     mapped = _CODEX_EFFORT_MAP[validate_effort(effort)]
@@ -1864,13 +2242,20 @@ def build_codex_argv(
             str(schema_path),
             "--output-last-message",
             str(output_path),
-            INSTRUCTION,
+            INSTRUCTION if instruction is None else instruction,
         ]
     )
     return command
 
 
-def codex(text: str, model: str, timeout: float, *, effort: str = "lowest") -> PrepOutput:
+def codex(
+    text: str,
+    model: str,
+    timeout: float,
+    *,
+    effort: str = "lowest",
+    instruction: str | None = None,
+) -> PrepOutput:
     executable = shutil.which("codex")
     if not executable:
         raise FileNotFoundError("codex is required for preparation")
@@ -1878,13 +2263,19 @@ def codex(text: str, model: str, timeout: float, *, effort: str = "lowest") -> P
         root = Path(directory)
         schema_path = root / "schema.json"
         output_path = root / "output.json"
-        schema_path.write_text(json.dumps(TEXT_SCHEMA), encoding="utf-8")
-        command = build_codex_argv(executable, model, schema_path, output_path, effort=effort)
+        schema_obj = TEXT_SCHEMA if instruction is None else EXPRESSIVE_CODEX_SCHEMA
+        schema_path.write_text(json.dumps(schema_obj), encoding="utf-8")
+        command = build_codex_argv(
+            executable, model, schema_path, output_path, effort=effort, instruction=instruction
+        )
         returncode, _ = _run_process(command, text, timeout)
         if returncode:
             raise ValueError(f"codex preparation exited with status {returncode}")
+        raw_out = output_path.read_text(encoding="utf-8")
+        if instruction is not None:
+            return PrepOutput(text=raw_out)
         try:
-            result = json.loads(output_path.read_text(encoding="utf-8"))
+            result = json.loads(raw_out)
             return PrepOutput(text=clean(result["text"]))
         except (KeyError, TypeError) as error:
             raise ValueError("Codex returned an unexpected response") from error
@@ -1955,21 +2346,28 @@ def _extract_json_text(content: str, label: str) -> str | PrepOutput:
     return text
 
 
-def build_groq_body(text: str, model: str, effort: str = "lowest") -> dict[str, object]:
+def build_groq_body(
+    text: str,
+    model: str,
+    effort: str = "lowest",
+    *,
+    instruction: str | None = None,
+) -> dict[str, object]:
     """Build JSON request body for Groq chat completions."""
+    max_toks = max(1024, len(text)) if instruction is None else max(2048, len(text) * 3)
     body: dict[str, object] = {
         "model": model,
         "temperature": 0,
         "response_format": {"type": "json_object"},
         # Headroom for a chunk that grows under correction, so a long
         # passage is never truncated mid-sentence.
-        "max_completion_tokens": max(1024, len(text)),
+        "max_completion_tokens": max_toks,
         "messages": [
             # Groq refuses a JSON response format unless the prompt itself
             # names JSON, so the instruction says the word literally.
             {
                 "role": "system",
-                "content": JSON_SHAPE,
+                "content": JSON_SHAPE if instruction is None else instruction,
             },
             {"role": "user", "content": text},
         ],
@@ -1988,11 +2386,12 @@ def groq(
     *,
     api_key: str | None = None,
     effort: str = "lowest",
+    instruction: str | None = None,
 ) -> str | PrepOutput:
     key = _resolve_http_key("groq", api_key)
     payload = _post(
         GROQ_ENDPOINT,
-        build_groq_body(text, model, effort=effort),
+        build_groq_body(text, model, effort=effort, instruction=instruction),
         {"Authorization": f"Bearer {key}"},
         timeout,
     )
@@ -2000,26 +2399,41 @@ def groq(
         content = payload["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as error:
         raise ValueError("Groq returned an unexpected response") from error
+    if instruction is not None:
+        return PrepOutput(text=str(content))
     return _extract_json_text(content, "Groq")
 
 
-def build_gemini_body(text: str, model: str, effort: str = "lowest") -> dict[str, object]:
+def build_gemini_body(
+    text: str,
+    model: str,
+    effort: str = "lowest",
+    *,
+    instruction: str | None = None,
+) -> dict[str, object]:
     """Build JSON request body for Gemini generateContent."""
+    response_schema: dict[str, object] = (
+        {
+            "type": "object",
+            "properties": {"text": {"type": "string"}, "title": {"type": "string"}},
+            "required": ["text"],
+        }
+        if instruction is None
+        else EXPRESSIVE_GEMINI_SCHEMA
+    )
     gen_cfg: dict[str, object] = {
         "temperature": 0,
         "responseMimeType": "application/json",
         # Gemini accepts the OpenAPI subset, which has no
         # additionalProperties, so it cannot reuse TEXT_SCHEMA verbatim.
-        "responseSchema": {
-            "type": "object",
-            "properties": {"text": {"type": "string"}, "title": {"type": "string"}},
-            "required": ["text"],
-        },
+        "responseSchema": response_schema,
     }
     if effort_supported("gemini", model):
         gen_cfg["thinkingConfig"] = {"thinkingLevel": _HTTP_EFFORT_MAP[validate_effort(effort)]}
     return {
-        "systemInstruction": {"parts": [{"text": INSTRUCTION + TITLE_INSTRUCTION}]},
+        "systemInstruction": {
+            "parts": [{"text": (INSTRUCTION + TITLE_INSTRUCTION) if instruction is None else instruction}]
+        },
         "contents": [{"role": "user", "parts": [{"text": text}]}],
         "generationConfig": gen_cfg,
     }
@@ -2032,11 +2446,12 @@ def gemini(
     *,
     api_key: str | None = None,
     effort: str = "lowest",
+    instruction: str | None = None,
 ) -> str | PrepOutput:
     key = _resolve_http_key("gemini", api_key)
     payload = _post(
         f"https://{GEMINI_HOST}/v1beta/models/{model}:generateContent?key={key}",
-        build_gemini_body(text, model, effort=effort),
+        build_gemini_body(text, model, effort=effort, instruction=instruction),
         {},
         timeout,
     )
@@ -2044,6 +2459,8 @@ def gemini(
         content = payload["candidates"][0]["content"]["parts"][0]["text"]
     except (KeyError, IndexError, TypeError) as error:
         raise ValueError("Gemini returned an unexpected response") from error
+    if instruction is not None:
+        return PrepOutput(text=str(content))
     return _extract_json_text(content, "Gemini")
 
 
@@ -2053,6 +2470,7 @@ def build_openrouter_body(
     effort: str = "lowest",
     *,
     pin: PrepPin | str | None = None,
+    instruction: str | None = None,
 ) -> dict[str, object]:
     """Build JSON request body for OpenRouter chat completions."""
     eff = validate_effort(effort)
@@ -2068,17 +2486,18 @@ def build_openrouter_body(
         provider["order"] = [pin_tag]
         provider["allow_fallbacks"] = True
 
+    max_toks = max(1024, len(text)) if instruction is None else max(2048, len(text) * 3)
     body: dict[str, object] = {
         "model": model,
         "temperature": 0,
         "response_format": {"type": "json_object"},
         # Zero-retention endpoints only, fastest first.
         "provider": provider,
-        "max_tokens": max(1024, len(text)),
+        "max_tokens": max_toks,
         "messages": [
             {
                 "role": "system",
-                "content": JSON_SHAPE,
+                "content": JSON_SHAPE if instruction is None else instruction,
             },
             {"role": "user", "content": text},
         ],
@@ -2100,9 +2519,10 @@ def openrouter(
     effort: str = "lowest",
     pin: PrepPin | str | None = None,
     on_response: Callable[[Mapping[str, Any]], Any] | None = None,
+    instruction: str | None = None,
 ) -> str | PrepOutput:
     key = _resolve_http_key("openrouter", api_key)
-    body = build_openrouter_body(text, model, effort=effort, pin=pin)
+    body = build_openrouter_body(text, model, effort=effort, pin=pin, instruction=instruction)
     payload = _post(OPENROUTER_ENDPOINT, body, {"Authorization": f"Bearer {key}", "X-Title": "fari"}, timeout)
     if on_response is not None and isinstance(payload, Mapping):
         on_response(payload)
@@ -2110,20 +2530,29 @@ def openrouter(
         content = payload["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as error:
         raise ValueError("OpenRouter returned an unexpected response") from error
+    if instruction is not None:
+        return PrepOutput(text=str(content))
     return _extract_json_text(content, "OpenRouter")
 
 
-def build_openai_body(text: str, model: str, effort: str = "lowest") -> dict[str, object]:
+def build_openai_body(
+    text: str,
+    model: str,
+    effort: str = "lowest",
+    *,
+    instruction: str | None = None,
+) -> dict[str, object]:
     """Build JSON request body for OpenAI chat completions."""
+    max_toks = max(1024, len(text)) if instruction is None else max(2048, len(text) * 3)
     body: dict[str, object] = {
         "model": model,
         "temperature": 0,
         "response_format": {"type": "json_object"},
-        "max_completion_tokens": max(1024, len(text)),
+        "max_completion_tokens": max_toks,
         "messages": [
             {
                 "role": "system",
-                "content": JSON_SHAPE,
+                "content": JSON_SHAPE if instruction is None else instruction,
             },
             {"role": "user", "content": text},
         ],
@@ -2140,11 +2569,12 @@ def openai(
     *,
     api_key: str | None = None,
     effort: str = "lowest",
+    instruction: str | None = None,
 ) -> str | PrepOutput:
     key = _resolve_http_key("openai", api_key)
     payload = _post(
         OPENAI_ENDPOINT,
-        build_openai_body(text, model, effort=effort),
+        build_openai_body(text, model, effort=effort, instruction=instruction),
         {"Authorization": f"Bearer {key}"},
         timeout,
     )
@@ -2152,6 +2582,8 @@ def openai(
         content = payload["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as error:
         raise ValueError("OpenAI returned an unexpected response") from error
+    if instruction is not None:
+        return PrepOutput(text=str(content))
     return _extract_json_text(content, "OpenAI")
 
 
@@ -2190,13 +2622,14 @@ def available(backend: str) -> bool:
 
 def _call_corrector(
     backend: str,
-    baseline: str,
+    text_input: str,
     resolved_model: str,
     timeout: float,
     api_key: str | None = None,
     effort: str = "lowest",
     pin: PrepPin | None = None,
     on_response: Callable[[Mapping[str, Any]], Any] | None = None,
+    instruction: str | None = None,
 ) -> PrepOutput:
     fn = CORRECTORS[backend]
     params = inspect.signature(fn).parameters
@@ -2209,10 +2642,38 @@ def _call_corrector(
         kwargs["pin"] = pin
     if on_response is not None and "on_response" in params:
         kwargs["on_response"] = on_response
-    raw = fn(baseline, resolved_model, timeout, **kwargs)
+    if instruction is not None and "instruction" in params:
+        kwargs["instruction"] = instruction
+    raw = fn(text_input, resolved_model, timeout, **kwargs)
     if isinstance(raw, PrepOutput):
         return raw
     return PrepOutput(text=str(raw))
+
+
+def _resolve_dialect(dialect: dialects.DialectProfile | str | None) -> dialects.DialectProfile:
+    if isinstance(dialect, dialects.DialectProfile):
+        return dialect
+    return dialects.load_dialect(dialect or "plain")
+
+
+def _ensure_brief_speakers(
+    brief: script.DocumentBrief,
+    segments: Sequence[PreparedSegment],
+) -> None:
+    """Record any segment speakers missing from ``brief.cast`` and resolve narrator."""
+    if not segments:
+        return
+    if not brief.narrator:
+        has_generic = any(seg.speaker.lower() == "narrator" for seg in segments)
+        if has_generic:
+            brief.narrator = "narrator"
+        else:
+            prose_seg = next((seg for seg in segments if seg.kind == "prose"), None)
+            if prose_seg is not None:
+                brief.narrator = brief.canonical_speaker(prose_seg.speaker)
+    for seg in segments:
+        is_narr = bool(brief.narrator) and seg.speaker.lower() == brief.narrator.lower()
+        brief.ensure_speaker(seg.speaker, is_narrator=is_narr)
 
 
 def _correct(
@@ -2227,6 +2688,11 @@ def _correct(
     declared_tier: str = "unknown",
     budget_hook: Callable[[str, int], Callable[[float], None]] | None = None,
     pin_guard: PinGuard | None = None,
+    expression: str = "clean",
+    dialect: dialects.DialectProfile | str | None = None,
+    opening_excerpt: str | None = None,
+    brief_context: script.DocumentBrief | None = None,
+    is_first: bool = True,
 ) -> Preparation:
     resolved_model = model or DEFAULT_MODELS.get(backend, "")
     resolved_entry = entry_id or (make_entry_id(backend, resolved_model, effort) if backend in BACKEND_SPECS else "")
@@ -2236,23 +2702,40 @@ def _correct(
         active_pin = pin_guard.active_pin(api_key=api_key)
         if active_pin is not None:
             on_response = pin_guard.check_response
+
+    is_expressive = expression in {"speakers", "directed"}
+    dialect_profile = _resolve_dialect(dialect) if is_expressive else None
+    instruction: str | None = None
+    text_input = baseline
+    if is_expressive:
+        assert dialect_profile is not None
+        instruction = build_expressive_instruction(
+            expression, dialect_profile, is_first=is_first
+        )
+        text_input = build_expressive_user_text(
+            baseline,
+            opening_excerpt=opening_excerpt if is_first else None,
+            brief_context=brief_context if not is_first else None,
+        )
+
     settle: Callable[[float], None] | None = None
     if budget_hook is not None:
-        settle = budget_hook(backend, len(baseline))
+        settle = budget_hook(backend, len(text_input))
     settled = False
     try:
         output = _call_corrector(
             backend,
-            baseline,
+            text_input,
             resolved_model,
             timeout,
             api_key=api_key,
             effort=effort,
             pin=active_pin,
             on_response=on_response,
+            instruction=instruction,
         )
         if settle is not None:
-            settle(estimate_prep_usd(backend, len(baseline), declared_tier=declared_tier))
+            settle(estimate_prep_usd(backend, len(text_input), declared_tier=declared_tier))
             settled = True
     finally:
         if settle is not None and not settled:
@@ -2263,18 +2746,44 @@ def _correct(
             f"{backend} returned empty text",
             session_ref=output.session_ref,
         )
-    units = {"input_chars": len(baseline), "output_chars": len(candidate), **output.usage_units}
+
+    if not is_expressive:
+        units = {"input_chars": len(baseline), "output_chars": len(candidate), **output.usage_units}
+        return Preparation(
+            text=candidate,
+            requested_backend=backend,
+            applied_backend=backend,
+            accepted=True,
+            model=resolved_model,
+            usage_units=units,
+            session_ref=output.session_ref,
+            title=output.title,
+            prep_entry=resolved_entry,
+            prep_fallback_used=False,
+        )
+
+    parsed_segments, parsed_brief, parsed_title = parse_expressive_payload(
+        candidate, expression=expression
+    )
+    joined_text = "\n\n".join(seg.text for seg in parsed_segments) + "\n"
+    units = {
+        "input_chars": len(text_input),
+        "output_chars": len(joined_text),
+        **output.usage_units,
+    }
     return Preparation(
-        text=candidate,
+        text=joined_text,
         requested_backend=backend,
         applied_backend=backend,
         accepted=True,
         model=resolved_model,
         usage_units=units,
         session_ref=output.session_ref,
-        title=output.title,
+        title=parsed_title or output.title,
         prep_entry=resolved_entry,
         prep_fallback_used=False,
+        segments=tuple(parsed_segments),
+        brief=parsed_brief,
     )
 
 
@@ -2288,6 +2797,21 @@ def _as_pin_guard(
     if isinstance(pin, PrepPin) and pin.active:
         return PinGuard(entry_id=entry_id, model=model, pin=pin)
     return None
+
+
+def _plain_fallback_segments(baseline: str) -> tuple[PreparedSegment, ...]:
+    cleaned = baseline.strip()
+    if not cleaned:
+        return ()
+    return (
+        PreparedSegment(
+            speaker="narrator",
+            delivery="",
+            kind=script.DEFAULT_KIND,
+            text=cleaned,
+            cues=(),
+        ),
+    )
 
 
 def prepare(
@@ -2306,6 +2830,11 @@ def prepare(
     budget_hook: Callable[[str, int], Callable[[float], None]] | None = None,
     pin: PrepPin | PinGuard | None = None,
     fallback_pin: PrepPin | PinGuard | None = None,
+    expression: str = "clean",
+    dialect: dialects.DialectProfile | str | None = None,
+    opening_excerpt: str | None = None,
+    brief_context: script.DocumentBrief | None = None,
+    is_first: bool = True,
 ) -> Preparation:
     """Prepare one chunk, trying an optional fallback entry once before deterministic text."""
     canonical = resolve_backend(backend)
@@ -2320,6 +2849,7 @@ def prepare(
     resolved_model = model or DEFAULT_MODELS.get(canonical, "")
     primary_id = entry_id or make_entry_id(canonical, resolved_model, eff)
     primary_guard = _as_pin_guard(pin, primary_id, resolved_model) if canonical == "openrouter" else None
+    is_expressive = expression in {"speakers", "directed"}
 
     primary_error: str
     primary_session_ref: str | None = None
@@ -2338,6 +2868,11 @@ def prepare(
                 declared_tier=tiers.get(canonical, "unknown"),
                 budget_hook=budget_hook,
                 pin_guard=primary_guard,
+                expression=expression,
+                dialect=dialect,
+                opening_excerpt=opening_excerpt,
+                brief_context=brief_context,
+                is_first=is_first,
             )
         except RETRIABLE as error:
             primary_error = str(error)
@@ -2376,6 +2911,11 @@ def prepare(
                     declared_tier=tiers.get(fb_backend, "unknown"),
                     budget_hook=budget_hook,
                     pin_guard=fb_guard,
+                    expression=expression,
+                    dialect=dialect,
+                    opening_excerpt=opening_excerpt,
+                    brief_context=brief_context,
+                    is_first=is_first,
                 )
                 return Preparation(
                     text=fb_result.text,
@@ -2389,6 +2929,9 @@ def prepare(
                     title=fb_result.title,
                     prep_entry=fb_id,
                     prep_fallback_used=True,
+                    segments=fb_result.segments,
+                    brief=fb_result.brief,
+                    validation_notice=fb_result.validation_notice,
                 )
             except RETRIABLE as fb_error:
                 fb_ref = getattr(fb_error, "session_ref", None)
@@ -2402,6 +2945,7 @@ def prepare(
                     session_ref=fb_ref if isinstance(fb_ref, str) else primary_session_ref,
                     prep_entry="",
                     prep_fallback_used=False,
+                    segments=_plain_fallback_segments(baseline) if is_expressive else (),
                 )
 
     return Preparation(
@@ -2414,6 +2958,7 @@ def prepare(
         session_ref=primary_session_ref,
         prep_entry="",
         prep_fallback_used=False,
+        segments=_plain_fallback_segments(baseline) if is_expressive else (),
     )
 
 
@@ -2431,6 +2976,11 @@ def prepare_stream(
     Bounding the in-flight window stops a long document from queueing every
     chunk up front: if the listener stops playback, unsubmitted chunks are
     never sent to a paid or rate-limited preparation backend.
+
+    In expressive modes (``speakers`` and ``directed``), chunks after the first
+    wait for the first chunk's document brief before being submitted, receive
+    the brief as context, and merge newly introduced speakers and lexicon terms
+    back into the shared brief.
     """
     source = iter(chunks)
     canonical = resolve_backend(backend)
@@ -2454,14 +3004,25 @@ def prepare_stream(
         fb_resolved = fb_obj.model or DEFAULT_MODELS.get("openrouter", "")
         fb_id = getattr(fb_obj, "entry_id", "") or getattr(fb_obj, "id", "") or make_entry_id("openrouter", fb_resolved, fb_obj.effort)
         stream_options["fallback_pin"] = _as_pin_guard(fb_obj.pin, fb_id, fb_resolved)
+
+    expression = str(stream_options.get("expression", "clean") or "clean").strip().lower()
+    is_expressive = expression in {"speakers", "directed"}
+    opening_excerpt = stream_options.pop("opening_excerpt", None)
+    stream_options.pop("brief_context", None)
+    stream_options.pop("is_first", None)
+
     window = max(1, concurrency if max_in_flight is None else min(concurrency, max_in_flight))
     pool = concurrent.futures.ThreadPoolExecutor(window, "fari-prep")
     slots = threading.Semaphore(window)
     stop = threading.Event()
     ready: queue.Queue[tuple[str, object]] = queue.Queue()
+    brief_ready = threading.Event()
+    brief_lock = threading.Lock()
+    shared_brief = script.DocumentBrief()
 
     def produce() -> None:
         try:
+            chunk_idx = 0
             while True:
                 slots.acquire()
                 if stop.is_set():
@@ -2473,14 +3034,34 @@ def prepare_stream(
                     return
                 if stop.is_set():
                     return
-                future = pool.submit(prepare, chunk, canonical, model, **stream_options)  # type: ignore[arg-type]
+                call_opts = dict(stream_options)
+                if is_expressive:
+                    if chunk_idx == 0:
+                        call_opts["is_first"] = True
+                        call_opts["opening_excerpt"] = opening_excerpt
+                        call_opts["brief_context"] = None
+                    else:
+                        brief_ready.wait()
+                        if stop.is_set():
+                            return
+                        call_opts["is_first"] = False
+                        call_opts["opening_excerpt"] = None
+                        with brief_lock:
+                            call_opts["brief_context"] = deepcopy(shared_brief)
+                future = pool.submit(prepare, chunk, canonical, model, **call_opts)  # type: ignore[arg-type]
                 ready.put(("future", future))
+                if is_expressive and chunk_idx == 0:
+                    brief_ready.wait()
+                    if stop.is_set():
+                        return
+                chunk_idx += 1
         except BaseException as exc:  # noqa: BLE001
             ready.put(("error", exc))
 
     producer = threading.Thread(target=produce, name="fari-prep-feed", daemon=True)
     producer.start()
     try:
+        chunk_seen = 0
         while True:
             kind, payload = ready.get()
             if kind == "done":
@@ -2490,11 +3071,37 @@ def prepare_stream(
                 raise payload
             assert isinstance(payload, concurrent.futures.Future)
             result = payload.result()
+            if is_expressive:
+                with brief_lock:
+                    if result.brief is not None:
+                        shared_brief.merge(result.brief)
+                    _ensure_brief_speakers(shared_brief, result.segments)
+                    merged_snapshot = deepcopy(shared_brief)
+                if chunk_seen == 0:
+                    brief_ready.set()
+                result = Preparation(
+                    text=result.text,
+                    requested_backend=result.requested_backend,
+                    applied_backend=result.applied_backend,
+                    accepted=result.accepted,
+                    error=result.error,
+                    model=result.model,
+                    usage_units=result.usage_units,
+                    session_ref=result.session_ref,
+                    title=result.title,
+                    prep_entry=result.prep_entry,
+                    prep_fallback_used=result.prep_fallback_used,
+                    segments=result.segments,
+                    brief=merged_snapshot,
+                    validation_notice=result.validation_notice,
+                )
+            chunk_seen += 1
             yield result
             slots.release()
     finally:
         # A listener who stops the speech wants nothing more prepared, so
         # chunks not yet sent to a model are dropped rather than waited for.
         stop.set()
+        brief_ready.set()
         slots.release()
         pool.shutdown(wait=False, cancel_futures=True)

@@ -1,0 +1,9 @@
+id = "plain"
+label = "Plain"
+max_speakers = 8
+honors_delivery = false
+cues = []
+examples = [
+  '{"speaker": "narrator", "delivery": "", "kind": "prose", "text": "The harbour was still.", "cues": []}',
+  '{"speaker": "Mara", "delivery": "quiet, tense", "kind": "dialogue", "text": "Listen. Did you hear that?", "cues": []}',
+]
