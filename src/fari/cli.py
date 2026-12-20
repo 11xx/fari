@@ -1112,12 +1112,17 @@ def sfx_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
 def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     prep_config = configured["prep"]
     prep_enabled = bool(prep_config.get("enabled", False))
+    prep_entry_errors = prep.prep_config_errors(configured)
     backend = prep.resolve_backend(str(prep_config.get("backend", ""))) or "none"
     configured_entry = str(prep_config.get("entry", "")).strip()
+    unknown_selected_entry = False
     if configured_entry:
         by_id = {e.id: e for e in prep.list_entries(configured)}
         entry_obj = by_id.get(configured_entry)
-        if entry_obj is not None and entry_obj.enabled and prep.available(entry_obj.backend):
+        if entry_obj is None:
+            unknown_selected_entry = True
+            backend = "none"
+        elif entry_obj.enabled and prep.available(entry_obj.backend):
             backend = entry_obj.backend
     interpreter = synth.interpreter(str(configured["daemon"]["python"]))
     cover = _cover(str(configured["speech"]["cover"]))
@@ -1138,7 +1143,10 @@ def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         str(configured["speech"].get("player", "auto"))
     )
     prep_required = prep_enabled
-    prep_ok = prep.available(backend) if backend != "none" else (not prep_enabled)
+    prep_ok = (
+        (not unknown_selected_entry)
+        and (prep.available(backend) if backend != "none" else (not prep_enabled))
+    )
     checks = [
         ("synthesis interpreter", interpreter is not None, True),
         ("synthesis runtime and Kokoro assets", "error" not in report, True),
@@ -1154,6 +1162,7 @@ def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
             False,
         ),
         (f"prep backend: {backend}", prep_ok, prep_required),
+        ("prep entries valid", not prep_entry_errors, True),
         ("catalog pricing fresh", not stale_prices, False),
         ("catalog privacy claims fresh", not stale_privacy, False),
         ("configured key-tier fingerprints match", not key_warnings, False),
@@ -1190,6 +1199,8 @@ def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
             print(" ".join(parts))
     if expired_promos:
         print("expired promotions (standard rate applies): " + ", ".join(expired_promos))
+    for err in prep_entry_errors:
+        print(f"error: {err}")
     for notice in key_notices:
         print(f"notice: {notice}")
     for warning in key_warnings:

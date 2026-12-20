@@ -384,6 +384,7 @@ typedef struct fari_settings_prep_layout {
     fari_rect sw_reset;
     fari_rect group_hdr;
     fari_rect entry_reset;
+    fari_rect error_banner;
     fari_rect list;
     fari_rect btn_add;
     fari_rect btn_hidden;
@@ -772,6 +773,7 @@ typedef struct fari_route_catalog {
     char prep_default_model[96];
     char prep_entry[160];
     char prep_fallback_entry[160];
+    char prep_error[320];
     fari_prep_item prep_items[FARI_MAX_PREP_ITEMS];
     size_t prep_count;
     fari_prep_entry prep_entries[FARI_MAX_PREP_ENTRIES];

@@ -83,12 +83,12 @@ cat >"$CAT_JSON" <<'EOF'
       "pin": null
     },
     {
-      "id": "groq:openai/gpt-oss-20b",
+      "id": "groq:qwen/qwen3.8-27b",
       "backend": "groq",
-      "model": "openai/gpt-oss-20b",
+      "model": "qwen/qwen3.8-27b",
       "effort": "lowest",
-      "label": "GPT OSS 20B",
-      "short": "GPT-OSS",
+      "label": "Qwen 3.8 27B",
+      "short": "Qwen 3.8",
       "provider": "Groq",
       "group": "API",
       "origin": "curated",
@@ -96,7 +96,7 @@ cat >"$CAT_JSON" <<'EOF'
       "hidden": false,
       "available": true,
       "badge": "ZDR",
-      "effort_supported": false,
+      "effort_supported": true,
       "pin": null
     },
     {
@@ -315,20 +315,20 @@ cat >"$CAT_JSON" <<'EOF'
       "model": "deepseek/deepseek-v4.1-flash-1214",
       "models": [
         {"id": "deepseek/deepseek-v4.1-flash-1214", "name": "DeepSeek V4.1 Flash", "short": "DeepSeek Flash"},
-        {"id": "openai/gpt-oss-20b", "name": "GPT-OSS 20B", "short": "GPT-OSS"}
+        {"id": "anthropic/claude-haiku-5.5", "name": "Claude Haiku 5.5", "short": "Haiku 5.5"}
       ]
     },
     {
       "backend": "groq",
-      "name": "GPT-OSS 20B",
-      "short": "Groq",
+      "name": "Qwen 3.8 27B",
+      "short": "Qwen 3.8",
       "provider": "Groq",
       "group": "API",
       "badge": "Free",
       "available": true,
-      "model": "openai/gpt-oss-20b",
+      "model": "qwen/qwen3.8-27b",
       "models": [
-        {"id": "openai/gpt-oss-20b", "name": "GPT-OSS 20B", "short": "GPT-OSS"}
+        {"id": "qwen/qwen3.8-27b", "name": "Qwen 3.8 27B", "short": "Qwen 3.8"}
       ]
     }
   ],

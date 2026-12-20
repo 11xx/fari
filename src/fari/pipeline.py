@@ -433,6 +433,8 @@ def _check_prep_policies(
     primary, fallback, primary_unavail = (
         prep.resolve_prep_targets(configuration) if prep_targets is None else prep_targets
     )
+    if (not primary.backend or primary.backend == "none") and primary_unavail:
+        return {}
     if not primary.backend or primary.backend == "none":
         raise ValueError(
             "preparation is enabled, but no prep.backend is configured; "
@@ -901,6 +903,16 @@ def speak(
         prep_policies = _check_prep_policies(
             resolved_cfg, priv_policy, opening, now_date, prep_targets=prep_targets
         )
+        prep_preflight_notices: list[str] = []
+        if bool(resolved_cfg.get("prep", {}).get("enabled", False)):
+            if prep_targets[0].backend == "none" and prep_targets[2]:
+                prep_preflight_notices.append(
+                    f"{prep_targets[2]}; falling back to deterministic cleanup"
+                )
+            for err in prep.prep_config_errors(resolved_cfg):
+                if prep_targets[2] and err == prep_targets[2]:
+                    continue
+                prep_preflight_notices.append(err)
 
         daemon = resolved_cfg["daemon"]
         use_explicit_catalog = route_catalog is not None
@@ -923,7 +935,7 @@ def speak(
             primary_route, resolved_cfg["speech"], loaded_catalog
         )
         preflight_switches: list[tuple[str, str, str]] = []
-        preflight_notices: list[str] = []
+        preflight_notices: list[str] = list(prep_preflight_notices)
         try:
             active_state, route_notices = _prepare_route_state(
                 primary_route,
@@ -1015,6 +1027,13 @@ def speak(
             prep_backend=requested_prep,
             surface=resolved_surface,
         )
+        for prep_notice in prep_preflight_notices:
+            status.emit(
+                "notice",
+                route=active_state.route,
+                prep_backend=requested_prep,
+                message=prep_notice,
+            )
 
     caller_cancel = cancel or CancelToken()
     preconnect_cancel = CancelToken()
@@ -1334,7 +1353,14 @@ def _speak(
         parts_iter = textlib.iter_ramp(unit_stream, first_limit, chunk_limit)
 
     expression = str(speech_config.get("expression", "directed") or "directed").strip().lower()
-    expressive_mode = bool(prep_config.get("enabled", False)) and expression in {"speakers", "directed"}
+    active_prep_backend = (
+        (prep_targets[0].backend or "none") if prep_targets is not None else prep_backend
+    )
+    expressive_mode = (
+        bool(prep_config.get("enabled", False))
+        and active_prep_backend not in {"", "none"}
+        and expression in {"speakers", "directed"}
+    )
     opening_excerpt = (
         stream_source[: prep.OPENING_EXCERPT_CHARS]
         if (expressive_mode and not is_streaming and isinstance(stream_source, str))

@@ -369,32 +369,32 @@ def test_prep_entry_selection_precedence_and_fallback_telemetry(setup, tmp_path,
         enabled=True,
         backend="openrouter",
         model="deepseek/deepseek-v4.1-flash-1214",
-        entry="groq:openai/gpt-oss-20b#medium",
+        entry="groq:qwen/qwen3.8-27b#medium",
     )
     cfg1["prep_entries"] = {
-        "groq:openai/gpt-oss-20b#medium": {
+        "groq:qwen/qwen3.8-27b#medium": {
             "backend": "groq",
-            "model": "openai/gpt-oss-20b",
+            "model": "qwen/qwen3.8-27b",
             "effort": "medium",
-            "label": "GPT-OSS 20B Med",
-            "short": "GPT-OSS",
+            "label": "Qwen 3.8 27B Med",
+            "short": "Qwen 3.8",
             "enabled": True,
             "hidden": False,
         }
     }
     res1 = pipeline.speak("Hello entry.", cfg1)
-    assert seen == [("groq", "openai/gpt-oss-20b", "medium")]
+    assert seen == [("groq", "qwen/qwen3.8-27b", "medium")]
     assert "GROQ:Hello entry." in res1.speech
     manifest1 = json.loads((res1.run_path / "manifest.json").read_text())
-    assert manifest1["prep_entry"] == "groq:openai/gpt-oss-20b#medium"
+    assert manifest1["prep_entry"] == "groq:qwen/qwen3.8-27b#medium"
     assert manifest1["prep_fallback_used"] is False
-    assert manifest1["preparation"][0]["prep_entry"] == "groq:openai/gpt-oss-20b#medium"
+    assert manifest1["preparation"][0]["prep_entry"] == "groq:qwen/qwen3.8-27b#medium"
     assert manifest1["preparation"][0]["prep_fallback_used"] is False
 
     # 2. Disabled prep.entry falls back to prep.backend/prep.model.
     seen.clear()
     cfg2 = copy.deepcopy(cfg1)
-    cfg2["prep_entries"]["groq:openai/gpt-oss-20b#medium"]["enabled"] = False
+    cfg2["prep_entries"]["groq:qwen/qwen3.8-27b#medium"]["enabled"] = False
     res2 = pipeline.speak("Hello disabled.", cfg2)
     assert seen == [("openrouter", "deepseek/deepseek-v4.1-flash-1214", "lowest")]
     assert "OR:Hello disabled." in res2.speech
@@ -420,7 +420,7 @@ def test_prep_entry_selection_precedence_and_fallback_telemetry(setup, tmp_path,
     cfg4["prep"]["fallback_entry"] = "openrouter:deepseek/deepseek-v4.1-flash-1214"
     res4 = pipeline.speak("Hello fallback.", cfg4)
     assert seen == [
-        ("groq", "openai/gpt-oss-20b", "medium"),
+        ("groq", "qwen/qwen3.8-27b", "medium"),
         ("openrouter", "deepseek/deepseek-v4.1-flash-1214", "lowest"),
     ]
     assert "OR:Hello fallback." in res4.speech
@@ -444,7 +444,7 @@ def test_prep_entry_selection_precedence_and_fallback_telemetry(setup, tmp_path,
     cfg5["speech"]["expression"] = "clean"
     cfg5["prep"].update(
         enabled=True,
-        entry="groq:openai/gpt-oss-20b",
+        entry="groq:qwen/qwen3.8-27b",
         fallback_entry="openrouter:deepseek/deepseek-v4.1-flash-1214",
     )
     res5 = pipeline.speak("Hello unavailable primary.", cfg5)
@@ -467,3 +467,57 @@ def test_prep_entry_selection_precedence_and_fallback_telemetry(setup, tmp_path,
     manifest6 = json.loads((res6.run_path / "manifest.json").read_text())
     assert manifest6["preparation"][0]["applied_backend"] == "deterministic"
     assert manifest6["prep_fallback_used"] is False
+
+
+def test_unknown_prep_entry_emits_run_notice_and_falls_back_to_deterministic(setup, tmp_path, monkeypatch):
+    from fari import status as status_mod
+
+    configured, _ = setup
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
+
+    called: list[str] = []
+
+    def fail_if_called(backend_name: str):
+        def _fn(text, model, timeout, api_key=None, *, effort="lowest"):
+            called.append(f"{backend_name}:{model}")
+            return text
+
+        return _fn
+
+    for name in ("openrouter", "groq", "gemini", "openai"):
+        monkeypatch.setitem(prep.CORRECTORS, name, fail_if_called(name))
+
+    cfg = copy.deepcopy(configured)
+    cfg["prep"].update(
+        enabled=True,
+        backend="openrouter",
+        entry="groq:openai/gpt-oss-20b",
+        fallback_entry="openrouter:mistralai/mistral-small-3.2-24b-instruct",
+    )
+
+    events: list[dict[str, object]] = []
+
+    class _CaptureStatus(status_mod.StatusEmitter):
+        def __init__(self) -> None:
+            super().__init__()
+
+        def emit(self, event: str, **fields: object) -> None:
+            events.append({"event": event, **fields})
+
+    result = pipeline.speak("Hello **world**.", cfg, status=_CaptureStatus())
+    assert called == []
+    assert result.speech.strip() == "Hello world."
+    assert any(
+        "groq:openai/gpt-oss-20b" in notice and "deterministic cleanup" in notice
+        for notice in result.notices
+    )
+    assert any(
+        "openrouter:mistralai/mistral-small-3.2-24b-instruct" in notice
+        for notice in result.notices
+    )
+    notice_events = [e for e in events if e.get("event") == "notice"]
+    assert any("groq:openai/gpt-oss-20b" in str(e.get("message", "")) for e in notice_events)
+    manifest = json.loads((result.run_path / "manifest.json").read_text())
+    assert manifest["preparation"][0]["applied_backend"] == "deterministic"
+

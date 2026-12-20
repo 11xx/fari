@@ -289,10 +289,10 @@ def effective_backend(enabled: bool, backend: str) -> str:
 
 
 DEFAULT_MODELS: dict[str, str] = {
-    "groq": "openai/gpt-oss-20b",
+    "groq": "qwen/qwen3.8-27b",
     "gemini": "gemini-3.5-flash-lite",
     "openrouter": "deepseek/deepseek-v4.1-flash-1214",
-    "openai": "gpt-4o-mini",
+    "openai": "gpt-6-luna",
     "codex": "gpt-6-luna",
     "antigravity": "gemini-helium-low",
     "claude": "claude-haiku-5-5",
@@ -670,6 +670,7 @@ class CuratedModel:
     short: str
     # "off" disables reasoning; "low" asks for the least a model that cannot turn it off allows.
     reasoning: str = "off"
+    effort: str = "lowest"
 
 
 @dataclass(frozen=True)
@@ -683,28 +684,24 @@ class CuratedBackend:
 
 
 # Fast, cheap models that clean text well, best first. Every id was checked against the
-# provider's model list. Prep always runs at the lowest effort a backend supports.
+# provider's model list. Most curated entries run at the lowest effort a backend supports;
+# large reasoning models specify an explicit low effort.
 PREP_CATALOG: tuple[CuratedBackend, ...] = (
     CuratedBackend("openrouter", "OpenRouter", "API", (
         CuratedModel("deepseek/deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash", "DeepSeek Flash"),
-        CuratedModel("openai/gpt-oss-120b", "GPT-OSS 120B", "GPT-OSS 120B", reasoning="low"),
-        CuratedModel("openai/gpt-oss-20b", "GPT-OSS 20B", "GPT-OSS 20B", reasoning="low"),
-        CuratedModel("mistralai/mistral-small-3.2-24b-instruct", "Mistral Small 3.2", "Mistral Small"),
+        CuratedModel("~deepseek/deepseek-flash-latest", "DeepSeek Flash Latest", "DeepSeek Latest"),
+        CuratedModel("anthropic/claude-haiku-5.5", "Claude Haiku 5.5", "Haiku 5.5"),
         CuratedModel("google/gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite", "Flash Lite", reasoning="low"),
     )),
     CuratedBackend("groq", "Groq", "API", (
-        CuratedModel("openai/gpt-oss-20b", "GPT-OSS 20B", "GPT-OSS 20B"),
-        CuratedModel("openai/gpt-oss-120b", "GPT-OSS 120B", "GPT-OSS 120B"),
         CuratedModel("qwen/qwen3.8-27b", "Qwen 3.8 27B", "Qwen 3.8"),
     )),
     CuratedBackend("gemini", "Gemini API", "API", (
         CuratedModel("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite", "Flash Lite"),
         CuratedModel("gemini-3.8-flash", "Gemini 3.8 Flash", "Gemini Flash"),
-        CuratedModel("gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite", "Flash Lite 3.1"),
     )),
     CuratedBackend("openai", "OpenAI", "API", (
-        CuratedModel("gpt-4o-mini", "GPT-4o mini", "GPT-4o mini"),
-        CuratedModel("gpt-4.1-mini", "GPT-4.1 mini", "GPT-4.1 mini"),
+        CuratedModel("gpt-6-luna", "GPT-6 Luna", "Luna"),
     )),
     CuratedBackend("antigravity", "Antigravity", "Subscription CLI", (
         CuratedModel("gemini-helium-low", "Gemini Helium", "Helium"),
@@ -712,6 +709,7 @@ PREP_CATALOG: tuple[CuratedBackend, ...] = (
     )),
     CuratedBackend("codex", "Codex", "Subscription CLI", (
         CuratedModel("gpt-6-luna", "GPT-6 Luna", "Luna"),
+        CuratedModel("gpt-6.3-astra", "GPT-6.3 Astra, low effort", "Astra (low)", effort="low"),
     )),
     CuratedBackend("claude", "Claude Code", "Subscription CLI", (
         CuratedModel("claude-haiku-5-5", "Claude Haiku 5.5", "Haiku 5.5"),
@@ -794,7 +792,8 @@ def make_entry_id(backend: str, model: str, effort: str = "lowest") -> str:
         raise ValueError(f"unknown preparation backend: {backend}")
     eff = validate_effort(effort)
     base = f"{canonical}:{model.strip()}"
-    if eff != "lowest" and base in _CURATED_ENTRY_MAP:
+    curated = _CURATED_ENTRY_MAP.get(base)
+    if curated is not None and eff != curated[1].effort:
         return f"{base}#{eff}"
     return base
 
@@ -885,7 +884,7 @@ def effort_supported(backend: str, model: str = "") -> bool:
     if canonical == "antigravity":
         return _antigravity_stem(resolved) is not None
     if canonical == "groq":
-        return resolved.startswith(("openai/gpt-oss-", "qwen/qwen3"))
+        return resolved.startswith("qwen/qwen3")
     if canonical == "gemini":
         return resolved.startswith(("gemini-2.5-", "gemini-3", "gemini-4"))
     if canonical == "openai":
@@ -916,6 +915,16 @@ def _pin_from_table(table: Mapping[str, Any] | None) -> PrepPin | None:
     )
 
 
+_CUSTOM_ENTRY_DEF_FIELDS: frozenset[str] = frozenset(
+    {"backend", "model", "effort", "label", "short"}
+)
+
+
+def _is_custom_entry_definition(table: Mapping[str, Any]) -> bool:
+    """Report whether a ``[prep_entries.<id>]`` table defines a custom entry rather than a curated override or pin."""
+    return any(key in table for key in _CUSTOM_ENTRY_DEF_FIELDS)
+
+
 def list_entries(configured: Mapping[str, Any] | None = None) -> list[PrepEntry]:
     """Merge curated catalog entries with custom entries and flag overrides from config/settings."""
     raw_entries = configured.get("prep_entries") if isinstance(configured, Mapping) else None
@@ -934,7 +943,7 @@ def list_entries(configured: Mapping[str, Any] | None = None) -> list[PrepEntry]
                     id=eid,
                     backend=cb.backend,
                     model=cm.id,
-                    effort="lowest",
+                    effort=cm.effort,
                     label=cm.name,
                     short=cm.short,
                     enabled=enabled,
@@ -948,7 +957,7 @@ def list_entries(configured: Mapping[str, Any] | None = None) -> list[PrepEntry]
         if eid in _CURATED_ENTRY_MAP:
             continue
         table = overrides[eid]
-        if not isinstance(table, Mapping):
+        if not isinstance(table, Mapping) or not _is_custom_entry_definition(table):
             continue
         try:
             defaults = default_custom_entry_fields(eid)
@@ -993,6 +1002,45 @@ def list_entries(configured: Mapping[str, Any] | None = None) -> list[PrepEntry]
         )
 
     return entries
+
+
+def prep_config_errors(configured: Mapping[str, Any] | None) -> list[str]:
+    """Return clear errors for any configured prep entry reference that no longer exists.
+
+    Checks ``prep.entry``, ``prep.fallback_entry``, provider pins, and ``prep_entries``
+    overrides against the active curated and valid custom entries.
+    """
+    if not isinstance(configured, Mapping):
+        return []
+    known_ids = {entry.id for entry in list_entries(configured)}
+    errors: list[str] = []
+    prep_cfg = configured.get("prep", {})
+    if isinstance(prep_cfg, Mapping):
+        entry_id = str(prep_cfg.get("entry", "")).strip()
+        if entry_id and entry_id not in known_ids:
+            errors.append(f"prep.entry references unknown prep entry '{entry_id}'")
+        fb_id = str(prep_cfg.get("fallback_entry", "")).strip()
+        if fb_id and fb_id not in known_ids:
+            errors.append(f"prep.fallback_entry references unknown prep entry '{fb_id}'")
+
+    raw_entries = configured.get("prep_entries")
+    if isinstance(raw_entries, Mapping):
+        for eid in sorted(raw_entries):
+            if eid in known_ids:
+                continue
+            table = raw_entries[eid]
+            if not isinstance(table, Mapping):
+                continue
+            if str(table.get("pin_tag", "") or "").strip():
+                errors.append(f"provider pin references unknown prep entry '{eid}'")
+            else:
+                errors.append(f"prep_entries override references unknown prep entry '{eid}'")
+    return errors
+
+
+def prep_config_error(configured: Mapping[str, Any] | None) -> str:
+    """Return a single human-readable error string for unknown prep entry references, or empty."""
+    return "; ".join(prep_config_errors(configured))
 
 
 def prep_badge(backend: str) -> str:
@@ -1056,7 +1104,13 @@ def resolve_prep_targets(
     entry_id = str(prep_cfg.get("entry", "")).strip()
     if entry_id:
         entry = entries.get(entry_id)
-        if entry is not None and entry.enabled:
+        if entry is None:
+            return (
+                PrepTarget(entry_id=entry_id, backend="none", model="", effort="lowest"),
+                None,
+                f"prep.entry references unknown prep entry '{entry_id}'",
+            )
+        if entry.enabled:
             reason = get_reason(entry.backend)
             fb = _resolve_fallback(entry.backend, entry.model, entry.effort, entry.id)
             if not reason:
@@ -1126,7 +1180,9 @@ def describe_entries(
         return reason_cache[backend]
 
     selected_obj = by_id.get(configured_entry) if configured_entry else None
-    if selected_obj is not None and selected_obj.enabled and not _reason(selected_obj.backend):
+    if configured_entry and selected_obj is None:
+        effective_entry_id = ""
+    elif selected_obj is not None and selected_obj.enabled and not _reason(selected_obj.backend):
         effective_entry_id = selected_obj.id
     else:
         configured_prep = resolve_backend(str(prep_cfg.get("backend", "")))
@@ -1398,6 +1454,27 @@ def parse_openrouter_endpoints(
     return results
 
 
+def _extract_openrouter_alias_target(
+    alias_model: str,
+    models_payload: Mapping[str, Any],
+) -> str:
+    """Resolve an OpenRouter ``~`` alias model id to its ``alias_target.slug`` from ``/models``."""
+    raw_items = models_payload.get("data", []) if isinstance(models_payload, Mapping) else []
+    if not isinstance(raw_items, list):
+        return ""
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        if str(item.get("id") or "").strip() != alias_model:
+            continue
+        target = item.get("alias_target")
+        if isinstance(target, Mapping):
+            slug = str(target.get("slug") or "").strip()
+            if slug:
+                return slug
+    return ""
+
+
 def _get_json(url: str, headers: Mapping[str, str], timeout: float) -> dict[str, Any]:
     parsed = _http_request_json(
         "GET",
@@ -1449,6 +1526,34 @@ def fetch_openrouter_endpoints(
     endpoints_payload = do_get(endpoints_url, headers, timeout)
     zdr_payload = do_get(zdr_url, headers, timeout)
     parsed = parse_openrouter_endpoints(target_model, endpoints_payload, zdr_payload)
+    if not parsed and target_model.startswith("~"):
+        models_payload = do_get(f"{OPENROUTER_API_BASE}/models", headers, timeout)
+        alias_slug = _extract_openrouter_alias_target(target_model, models_payload)
+        if alias_slug and alias_slug != target_model:
+            quoted_alias = "/".join(
+                urllib.parse.quote(part, safe="") for part in alias_slug.split("/")
+            )
+            alias_endpoints_url = f"{OPENROUTER_API_BASE}/models/{quoted_alias}/endpoints"
+            alias_payload = do_get(alias_endpoints_url, headers, timeout)
+            alias_parsed = parse_openrouter_endpoints(alias_slug, alias_payload, zdr_payload)
+            parsed = [
+                OpenRouterEndpoint(
+                    model=target_model,
+                    tag=ep.tag,
+                    provider_name=ep.provider_name,
+                    prompt_usd_per_mtok=ep.prompt_usd_per_mtok,
+                    completion_usd_per_mtok=ep.completion_usd_per_mtok,
+                    discount=ep.discount,
+                    overrides=ep.overrides,
+                    p50_latency_ms=ep.p50_latency_ms,
+                    throughput_tps=ep.throughput_tps,
+                    uptime_pct=ep.uptime_pct,
+                    estimated_seconds=ep.estimated_seconds,
+                    estimated_cost_usd=ep.estimated_cost_usd,
+                    zdr=ep.zdr,
+                )
+                for ep in alias_parsed
+            ]
     if write_cache:
         try:
             write_cached_endpoints(target_model, parsed, fetched_at=now, environ=environ)

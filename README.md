@@ -102,8 +102,8 @@ credential source:
   conversation record; the run manifest records the session reference.
 - **HTTP APIs** (metered, or `free-tier` at `$0` when the key is declared
   `tier = "free"`): `gemini` (default `gemini-3.5-flash-lite`), `groq` (default
-  `openai/gpt-oss-20b`), `openrouter` (default
-  `deepseek/deepseek-v4.1-flash-1214`, ZDR enforced), and `openai` (default `gpt-4o-mini`).
+  `qwen/qwen3.8-27b`), `openrouter` (default
+  `deepseek/deepseek-v4.1-flash-1214`, ZDR enforced), and `openai` (default `gpt-6-luna`).
 
 The per-chunk timeout terminates any harness CLI and its child processes.
 `fari doctor` checks the configured backend's command or credential without
@@ -224,7 +224,7 @@ with its default; a short file looks like this:
 [prep]
 enabled = true
 entry = "openrouter:deepseek/deepseek-v4.1-flash-1214"
-fallback_entry = "groq:openai/gpt-oss-20b"
+fallback_entry = "groq:qwen/qwen3.8-27b"
 first_chunk_chars = 600
 chunk_chars = 2400
 

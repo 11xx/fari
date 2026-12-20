@@ -98,7 +98,7 @@ def test_groq_request_names_json_and_caps_reasoning(monkeypatch):
 
     monkeypatch.setattr(prep, "_post", capture)
     monkeypatch.setattr(prep, "credential", lambda host: "key")
-    assert prep.groq("some text", "openai/gpt-oss-20b", 10.0) == "ok\n"
+    assert prep.groq("some text", "qwen/qwen3.8-27b", 10.0) == "ok\n"
     assert "json" in sent["messages"][0]["content"].lower()
     assert sent["reasoning_effort"] == "low"
     assert sent["max_completion_tokens"] >= len("some text")
@@ -474,13 +474,13 @@ def test_claude_openrouter_openai_backends_and_unified_contract(tmp_path, monkey
     monkeypatch.setattr(prep, "_post", fake_post)
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-env-key")
     monkeypatch.setenv("OPENAI_API_KEY", "oa-env-key")
-    assert prep.openrouter("raw", "openai/gpt-oss-20b", 10.0) == "Clean text.\n"
+    assert prep.openrouter("raw", "google/gemini-3.5-flash-lite", 10.0) == "Clean text.\n"
     assert seen[-1][0] == prep.OPENROUTER_ENDPOINT
     assert seen[-1][1]["provider"] == {"zdr": True, "data_collection": "deny", "sort": "latency"}
     assert seen[-1][1]["reasoning"] == prep.openrouter_reasoning(seen[-1][1]["model"])
     assert seen[-1][2]["Authorization"] == "Bearer or-env-key"
 
-    assert prep.openai("raw", "gpt-4o-mini", 10.0) == "Clean text.\n"
+    assert prep.openai("raw", "gpt-6-luna", 10.0) == "Clean text.\n"
     assert seen[-1][0] == prep.OPENAI_ENDPOINT
     assert seen[-1][2]["Authorization"] == "Bearer oa-env-key"
 
@@ -558,7 +558,7 @@ def test_json_backends_ask_for_a_title_and_return_it(monkeypatch):
 
     monkeypatch.setattr(prep, "_post", capture)
     monkeypatch.setattr(prep, "credential", lambda host: "key")
-    out = prep.groq("some text", "openai/gpt-oss-20b", 10.0)
+    out = prep.groq("some text", "qwen/qwen3.8-27b", 10.0)
     assert out == prep.PrepOutput(text="ok\n", title="The quiet harbour")
     assert '"title"' in sent["messages"][0]["content"]
 
@@ -664,8 +664,10 @@ def test_effort_mapping_builders_across_all_backends():
     # OpenRouter: lowest preserves per-model openrouter_reasoning; custom sets reasoning.effort
     or_low_ds = prep.build_openrouter_body("hi", "deepseek/deepseek-v4.1-flash-1214", effort="lowest")
     assert or_low_ds["reasoning"] == {"enabled": False}
-    or_low_oss = prep.build_openrouter_body("hi", "openai/gpt-oss-120b", effort="lowest")
-    assert or_low_oss["reasoning"] == {"effort": "low"}
+    or_low_alias = prep.build_openrouter_body("hi", "~deepseek/deepseek-flash-latest", effort="lowest")
+    assert or_low_alias["reasoning"] == {"enabled": False}
+    or_low_gem = prep.build_openrouter_body("hi", "google/gemini-3.5-flash-lite", effort="lowest")
+    assert or_low_gem["reasoning"] == {"effort": "low"}
     or_low_custom = prep.build_openrouter_body("hi", "acme/custom-model", effort="lowest")
     assert "reasoning" not in or_low_custom
     or_med = prep.build_openrouter_body("hi", "deepseek/deepseek-v4.1-flash-1214", effort="medium")
@@ -684,9 +686,9 @@ def test_effort_mapping_builders_across_all_backends():
     assert agy_orch[agy_orch.index("--model") + 1] == "gemini-pro-orchestrator"
 
     # Groq: reasoning_effort only on reasoning-capable models
-    assert prep.effort_supported("groq", "openai/gpt-oss-20b") is True
+    assert prep.effort_supported("groq", "qwen/qwen3.8-27b") is True
     assert prep.effort_supported("groq", "llama-3.3-70b-versatile") is False
-    groq_med = prep.build_groq_body("hi", "openai/gpt-oss-20b", effort="medium")
+    groq_med = prep.build_groq_body("hi", "qwen/qwen3.8-27b", effort="medium")
     assert groq_med["reasoning_effort"] == "medium"
     groq_llama = prep.build_groq_body("hi", "llama-3.3-70b-versatile", effort="high")
     assert "reasoning_effort" not in groq_llama
@@ -736,8 +738,8 @@ def test_prepare_fallback_runs_once_and_degrades_when_both_fail(monkeypatch):
     res = prep.prepare(
         SAMPLE,
         "groq",
-        "openai/gpt-oss-20b",
-        entry_id="groq:openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+        entry_id="groq:qwen/qwen3.8-27b",
         fallback=fb,
     )
     assert res.accepted is True
@@ -749,7 +751,7 @@ def test_prepare_fallback_runs_once_and_degrades_when_both_fail(monkeypatch):
     assert res.text == "Cleaned by fallback.\n"
     assert res.title == "Fallback Title"
     assert calls == [
-        ("groq", "openai/gpt-oss-20b", "lowest"),
+        ("groq", "qwen/qwen3.8-27b", "lowest"),
         ("openrouter", "deepseek/deepseek-v4.1-flash-1214", "lowest"),
     ]
 
@@ -762,8 +764,8 @@ def test_prepare_fallback_runs_once_and_degrades_when_both_fail(monkeypatch):
     both_fail = prep.prepare(
         SAMPLE,
         "groq",
-        "openai/gpt-oss-20b",
-        entry_id="groq:openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+        entry_id="groq:qwen/qwen3.8-27b",
         fallback=fb,
     )
     assert both_fail.accepted is False
@@ -777,17 +779,119 @@ def test_prepare_fallback_runs_once_and_degrades_when_both_fail(monkeypatch):
     # Same fallback as primary is not retried.
     calls.clear()
     same_fb = prep.PrepTarget(
-        entry_id="groq:openai/gpt-oss-20b",
+        entry_id="groq:qwen/qwen3.8-27b",
         backend="groq",
-        model="openai/gpt-oss-20b",
+        model="qwen/qwen3.8-27b",
         effort="lowest",
     )
     same_res = prep.prepare(
         SAMPLE,
         "groq",
-        "openai/gpt-oss-20b",
-        entry_id="groq:openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+        entry_id="groq:qwen/qwen3.8-27b",
         fallback=same_fb,
     )
     assert same_res.accepted is False
     assert len(calls) == 1
+
+
+def test_curated_catalog_cleanup_codex_astra_and_flash_latest_alias(tmp_path):
+    entries = {e.id: e for e in prep.list_entries({})}
+
+    # Favour current fast models and the flash-latest alias.
+    assert "antigravity:gemini-helium-low" in entries
+    assert "openrouter:deepseek/deepseek-v4.1-flash-1214" in entries
+    assert "openrouter:~deepseek/deepseek-flash-latest" in entries
+    assert "openrouter:anthropic/claude-haiku-5.5" in entries
+    assert "claude:claude-haiku-5-5" in entries
+    assert "groq:qwen/qwen3.8-27b" in entries
+    assert "openai:gpt-6-luna" in entries
+
+    # Large model at low effort on codex: build arguments only, never invoke codex.
+    astra = entries["codex:gpt-6.3-astra"]
+    assert astra.origin == "curated"
+    assert astra.effort == "low"
+    assert astra.label == "GPT-6.3 Astra, low effort"
+    assert prep.make_entry_id("codex", "gpt-6.3-astra", "low") == "codex:gpt-6.3-astra"
+    assert prep.make_entry_id("codex", "gpt-6.3-astra", "medium") == "codex:gpt-6.3-astra#medium"
+    argv = prep.build_codex_argv(
+        "/usr/bin/codex", astra.model, tmp_path / "schema.json", tmp_path / "out.json", effort=astra.effort
+    )
+    assert argv[argv.index("-m") + 1] == "gpt-6.3-astra"
+    assert 'model_reasoning_effort="low"' in argv
+
+    # Pruned models are absent from curated entries and defaults.
+    for removed in (
+        "openrouter:mistralai/mistral-small-3.2-24b-instruct",
+        "gemini:gemini-3.1-flash-lite",
+        "openai:gpt-4o-mini",
+        "openai:gpt-4.1-mini",
+    ):
+        assert removed not in entries
+
+    # OpenRouter ~deepseek/deepseek-flash-latest resolves ZDR endpoints through alias_target.
+    alias_model = "~deepseek/deepseek-flash-latest"
+    target_model = "deepseek/deepseek-v4.1-flash-1214"
+
+    def fake_get(url: str, headers: dict[str, str], timeout: float) -> dict[str, object]:
+        if url.endswith("/models/~deepseek/deepseek-flash-latest/endpoints"):
+            return {"data": {"id": alias_model, "endpoints": []}}
+        if url.endswith("/models"):
+            return {
+                "data": [
+                    {
+                        "id": alias_model,
+                        "alias_target": {"slug": target_model, "name": "DeepSeek V4.1 Flash 1214"},
+                    }
+                ]
+            }
+        if url.endswith(f"/models/{target_model}/endpoints"):
+            return {
+                "data": {
+                    "endpoints": [
+                        {
+                            "tag": "modal/fast",
+                            "provider_name": "Modal",
+                            "pricing": {"prompt": "0.00000025", "completion": "0.000001"},
+                            "latency_last_30m": {"p50": 320.0},
+                            "throughput_last_30m": {"p50": 410.0},
+                            "uptime_last_30m": 100.0,
+                        }
+                    ]
+                }
+            }
+        if url.endswith("/endpoints/zdr"):
+            return {"data": [{"model_id": target_model, "tag": "modal/fast"}]}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    endpoints = prep.fetch_openrouter_endpoints(
+        alias_model,
+        api_key="test-key",
+        fetcher=fake_get,
+        write_cache=True,
+        environ={"XDG_CACHE_HOME": str(tmp_path / "cache")},
+    )
+    assert len(endpoints) == 1
+    assert endpoints[0].model == alias_model
+    assert endpoints[0].tag == "modal/fast"
+    assert endpoints[0].zdr is True
+
+    pin = prep.PrepPin(
+        tag="modal/fast",
+        prompt_usd_per_mtok=0.25,
+        completion_usd_per_mtok=1.0,
+        discount=0.0,
+        set_at="2026-12-20",
+        state="active",
+    )
+    body = prep.build_openrouter_body("Hello.", alias_model, pin=pin)
+    assert body["model"] == alias_model
+    assert body["provider"] == {
+        "zdr": True,
+        "data_collection": "deny",
+        "sort": "latency",
+        "order": ["modal/fast"],
+        "allow_fallbacks": True,
+    }
+    assert body["reasoning"] == {"enabled": False}
+    assert body["usage"] == {"include": True}

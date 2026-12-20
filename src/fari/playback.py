@@ -1087,10 +1087,18 @@ def build_ui_snapshot(
     prep_cfg = configured.get("prep", {})
     prep_enabled = bool(prep_cfg.get("enabled", False))
     prep_entries, effective_prep_entry, fallback_prep_entry = prep.describe_entries(configured)
+    prep_errors = prep.prep_config_errors(configured)
+    prep_error = "; ".join(prep_errors)
     by_id = {row["id"]: row for row in prep_entries}
     configured_entry_id = str(prep_cfg.get("entry", "")).strip()
     selected_entry = by_id.get(configured_entry_id) if configured_entry_id else None
-    if selected_entry is not None and selected_entry["enabled"] and selected_entry["available"]:
+    if configured_entry_id and selected_entry is None:
+        default_prep = "none"
+        prep_on = ""
+        default_backend = str(configlib.DEFAULTS["prep"]["backend"])
+        default_entry = prep.curated_backend(default_backend)
+        default_model = default_entry.models[0].id if default_entry is not None else ""
+    elif selected_entry is not None and selected_entry["enabled"] and selected_entry["available"]:
         default_backend = str(selected_entry["backend"])
         default_model = str(selected_entry["model"])
         prep_on = default_backend
@@ -1119,6 +1127,10 @@ def build_ui_snapshot(
         "prep_fallback_entry": fallback_prep_entry,
         "prep_entries": prep_entries,
         "prep_items": prep_snapshot_items(default_backend),
+        "prep": {
+            "error": prep_error,
+            "errors": prep_errors,
+        },
         "keys": credentials.snapshot_keys(configured, route_catalog=loaded),
         "settings": _build_snapshot_settings(
             configured,

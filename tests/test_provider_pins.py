@@ -200,7 +200,7 @@ def test_pin_and_unpin_roundtrip_settings_snapshot_and_validation(
         bad_tag.handler(bad_tag, cfg)
 
     # Non-OpenRouter entry is refused.
-    bad_backend = parser.parse_args(["prep", "pin", "groq:openai/gpt-oss-20b", "modal/fast"])
+    bad_backend = parser.parse_args(["prep", "pin", "groq:qwen/qwen3.8-27b", "modal/fast"])
     with pytest.raises(ValueError, match="only supported for openrouter"):
         bad_backend.handler(bad_backend, cfg)
 
@@ -245,7 +245,7 @@ def test_pin_and_unpin_roundtrip_settings_snapshot_and_validation(
     assert entries_json.handler(entries_json, reloaded) == 0
     rows = {r["id"]: r for r in json.loads(capsys.readouterr().out)}
     assert rows[ENTRY_ID]["pin"]["tag"] == "modal/fast"
-    assert rows["groq:openai/gpt-oss-20b"]["pin"] is None
+    assert rows["groq:qwen/qwen3.8-27b"]["pin"] is None
 
     # Unpin removes pin fields while preserving hidden=true, still never touching config.toml.
     unpin_args = parser.parse_args(["prep", "unpin", ENTRY_ID, "--json"])

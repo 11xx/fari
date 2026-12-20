@@ -386,10 +386,10 @@ def test_snapshot_lists_curated_prep_backends_default_first(monkeypatch):
 def test_snapshot_prep_default_follows_configured_backend_and_model():
     cfg = api.default_config()
     cfg["prep"]["backend"] = "groq"
-    cfg["prep"]["model"] = "openai/gpt-oss-120b"
+    cfg["prep"]["model"] = "qwen/qwen3.8-27b"
     snap = playback.build_ui_snapshot(cfg)
     assert snap["prep_default_backend"] == "groq"
-    assert snap["prep_default_model"] == "openai/gpt-oss-120b"
+    assert snap["prep_default_model"] == "qwen/qwen3.8-27b"
     assert snap["prep_items"][0]["backend"] == "groq"
 
 
@@ -406,7 +406,7 @@ def test_curated_prep_catalog_matches_backend_defaults():
 def test_region_prep_model_flag_reaches_speech_config(tmp_path, monkeypatch):
     cfg = api.default_config()
     p = cli.build_parser(tmp_path / "config.toml", cfg)
-    args = p.parse_args(["region", "single", "--prep", "openrouter", "--prep-model", "openai/gpt-oss-20b"])
+    args = p.parse_args(["region", "single", "--prep", "openrouter", "--prep-model", "anthropic/claude-haiku-5.5"])
     captured: list[dict[str, object]] = []
     monkeypatch.setattr(
         cli.region,
@@ -415,11 +415,13 @@ def test_region_prep_model_flag_reaches_speech_config(tmp_path, monkeypatch):
     )
     assert cli.region_cmd(args, cfg) == 0
     assert captured[0]["prep"]["backend"] == "openrouter"
-    assert captured[0]["prep"]["model"] == "openai/gpt-oss-20b"
+    assert captured[0]["prep"]["model"] == "anthropic/claude-haiku-5.5"
     assert captured[0]["prep"]["enabled"] is True
 
 
 def test_openrouter_reasoning_is_off_where_allowed_and_low_where_required():
     assert prep.openrouter_reasoning("deepseek/deepseek-v4.1-flash-1214") == {"enabled": False}
-    assert prep.openrouter_reasoning("openai/gpt-oss-20b") == {"effort": "low"}
+    assert prep.openrouter_reasoning("~deepseek/deepseek-flash-latest") == {"enabled": False}
+    assert prep.openrouter_reasoning("anthropic/claude-haiku-5.5") == {"enabled": False}
+    assert prep.openrouter_reasoning("google/gemini-3.5-flash-lite") == {"effort": "low"}
     assert prep.openrouter_reasoning("some/uncurated-model") is None

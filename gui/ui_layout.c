@@ -1059,6 +1059,12 @@ fari_settings_prep_layout fari_layout_settings_prep(const fari_skin *skin, float
     }
     y += L.group_hdr.h + 6.0f * s;
 
+    if (cat != NULL && cat->prep_error[0] != '\0') {
+        float err_h = 34.0f * s;
+        L.error_banner = (fari_rect){body.x, y, body.w, err_h};
+        y += err_h + 6.0f * s;
+    }
+
     float foot_h = 32.0f * s;
     float foot_y = body.y + body.h - foot_h;
     L.list = (fari_rect){body.x, y, body.w, fmaxf(44.0f * s, foot_y - 10.0f * s - y)};
@@ -4901,6 +4907,17 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
         (void)extract_direct_string(start, root_end, "prep_entry", parsed->prep_entry, sizeof parsed->prep_entry);
         (void)extract_direct_string(start, root_end, "prep_fallback_entry", parsed->prep_fallback_entry,
                                     sizeof parsed->prep_fallback_entry);
+        const char *prep_obj = find_obj_field(start, root_end, "prep");
+        if (prep_obj != NULL && *prep_obj == '{') {
+            const char *prep_end = find_matching_brace(prep_obj);
+            if (prep_end != NULL && prep_end <= root_end) {
+                (void)extract_direct_string(prep_obj, prep_end, "error", parsed->prep_error,
+                                            sizeof parsed->prep_error);
+            }
+        }
+        if (parsed->prep_error[0] == '\0') {
+            (void)extract_direct_string(start, root_end, "prep_error", parsed->prep_error, sizeof parsed->prep_error);
+        }
         parse_prep_items(start, root_end, parsed);
         parse_prep_entries(start, root_end, parsed);
         parse_settings_snapshot(start, root_end, &parsed->settings);

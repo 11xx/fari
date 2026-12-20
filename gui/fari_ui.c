@@ -8837,6 +8837,13 @@ static void draw_settings_prep(const player_app *app, draw_ctx *d, fari_rect bod
                        m_note, app->skin->type.group_note, p->group_note, 0U, 0, true);
     }
 
+    if (P.error_banner.h > 0.0f && app->catalog.prep_error[0] != '\0') {
+        push_fill(d, P.error_banner, m.row_radius, blend_alpha(p->error, 26U), 0U);
+        fari_rect eb = {P.error_banner.x + 8.0f * s, P.error_banner.y + 4.0f * s,
+                        fmaxf(20.0f, P.error_banner.w - 16.0f * s), fmaxf(12.0f, P.error_banner.h - 8.0f * s)};
+        draw_wrapped_hint(app, d, eb, app->catalog.prep_error, app->skin->type.group_note, p->error, 0U);
+    }
+
     /* Scrollable entry list */
     if (sheet) {
         uint32_t bg = ((p->field_fill >> 24U) > 0U) ? p->field_fill : p->chip_fill;
@@ -9096,9 +9103,6 @@ static void draw_settings_entry_detail(const player_app *app, draw_ctx *d, fari_
         eff_idx = 1;
     } else if (strcmp(e->effort, "medium") == 0 || strcmp(e->effort, "high") == 0) {
         eff_idx = 2;
-    }
-    if (!E.is_custom) {
-        eff_idx = 0;
     }
     draw_settings_segmented(app, d, E.effort_segs, m.lowercase ? eff_low : eff_cap, eff_idx, !E.is_custom,
                             FARI_HIT_SETTINGS_EFFORT, 0U);

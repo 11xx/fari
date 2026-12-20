@@ -110,8 +110,8 @@ def test_clean_mode_preserves_request_bodies_byte_for_byte():
         ],
         "reasoning": {"enabled": False},
     }
-    assert prep.build_groq_body(chunk, "openai/gpt-oss-20b")["messages"][0]["content"] == prep.JSON_SHAPE
-    assert prep.build_openai_body(chunk, "gpt-4o-mini")["messages"][0]["content"] == prep.JSON_SHAPE
+    assert prep.build_groq_body(chunk, "qwen/qwen3.8-27b")["messages"][0]["content"] == prep.JSON_SHAPE
+    assert prep.build_openai_body(chunk, "gpt-6-luna")["messages"][0]["content"] == prep.JSON_SHAPE
     gm = prep.build_gemini_body(chunk, "gemini-3.5-flash-lite")
     assert gm["systemInstruction"]["parts"][0]["text"] == prep.INSTRUCTION + prep.TITLE_INSTRUCTION
     assert prep.build_pi_argv("")[-1] == prep.INSTRUCTION

@@ -343,7 +343,7 @@ def test_atomic_write_and_concurrent_writers_serialize(tmp_path, monkeypatch):
     updates = [
         ("prep.enabled", "true"),
         ("prep.backend", "groq"),
-        ("prep.model", "openai/gpt-oss-20b"),
+        ("prep.model", "qwen/qwen3.8-27b"),
         ("prep.chunk_chars", "1500"),
         ("prep.first_chunk_chars", "450"),
         ("speech.speed", "1.6"),
@@ -362,7 +362,7 @@ def test_atomic_write_and_concurrent_writers_serialize(tmp_path, monkeypatch):
     assert raw["prep"] == {
         "enabled": True,
         "backend": "groq",
-        "model": "openai/gpt-oss-20b",
+        "model": "qwen/qwen3.8-27b",
         "chunk_chars": 1500,
         "first_chunk_chars": 450,
     }
@@ -385,7 +385,7 @@ def test_migration_from_ui_state_runs_once_and_preserves_ui_state(tmp_path):
         '  "choice_route": "local:kokoro",\n'
         '  "choice_prep_enabled": true,\n'
         '  "choice_prep_backend": "groq",\n'
-        '  "choice_prep_model": "openai/gpt-oss-20b",\n'
+        '  "choice_prep_model": "qwen/qwen3.8-27b",\n'
         '  "outputs": []\n'
         '}\n'
     ).encode("utf-8")
@@ -399,14 +399,14 @@ def test_migration_from_ui_state_runs_once_and_preserves_ui_state(tmp_path):
     loaded, _ = config.load(cfg_path, env)
     assert loaded["prep"]["enabled"] is True
     assert loaded["prep"]["backend"] == "groq"
-    assert loaded["prep"]["model"] == "openai/gpt-oss-20b"
+    assert loaded["prep"]["model"] == "qwen/qwen3.8-27b"
     assert settings_file.exists()
 
     raw = tomllib.loads(settings_file.read_text(encoding="utf-8"))
     assert raw["prep"] == {
         "enabled": True,
         "backend": "groq",
-        "model": "openai/gpt-oss-20b",
+        "model": "qwen/qwen3.8-27b",
     }
     assert raw["meta"] == {"migrated_ui_state": True}
 
@@ -436,14 +436,14 @@ def test_snapshot_reflects_settings_toml_non_default_model(tmp_path):
     settings_file = tmp_path / "settings.toml"
     config.set_setting("prep.enabled", "true", path=settings_file, environ={})
     config.set_setting("prep.backend", "openrouter", path=settings_file, environ={})
-    config.set_setting("prep.model", "openai/gpt-oss-20b", path=settings_file, environ={})
+    config.set_setting("prep.model", "anthropic/claude-haiku-5.5", path=settings_file, environ={})
 
     loaded, _ = config.load(cfg_path, {"FARI_SETTINGS": str(settings_file)})
     snap = playback.build_ui_snapshot(loaded)
     assert snap["default_prep"] == "openrouter"
     assert snap["prep_on_backend"] == "openrouter"
     assert snap["prep_default_backend"] == "openrouter"
-    assert snap["prep_default_model"] == "openai/gpt-oss-20b"
+    assert snap["prep_default_model"] == "anthropic/claude-haiku-5.5"
 
 
 def test_prep_entries_roundtrip_cli_verbs_and_fari_prep_entries_json(tmp_path):
@@ -491,9 +491,9 @@ def test_prep_entries_roundtrip_cli_verbs_and_fari_prep_entries_json(tmp_path):
     assert r5.returncode == 0, r5.stderr
     r6 = _run_fari(["settings", "set", f"prep_entries.{custom_id}.short", "Opus 5.5"], env=env)
     assert r6.returncode == 0, r6.stderr
-    r7 = _run_fari(["settings", "set", "prep.entry", "groq:openai/gpt-oss-20b"], env=env)
+    r7 = _run_fari(["settings", "set", "prep.entry", "groq:qwen/qwen3.8-27b"], env=env)
     assert r7.returncode == 0, r7.stderr
-    r8 = _run_fari(["settings", "set", "prep.fallback_entry", "openrouter:openai/gpt-oss-20b"], env=env)
+    r8 = _run_fari(["settings", "set", "prep.fallback_entry", "openrouter:anthropic/claude-haiku-5.5"], env=env)
     assert r8.returncode == 0, r8.stderr
 
     raw2 = tomllib.loads(settings_file.read_text(encoding="utf-8"))
@@ -521,18 +521,19 @@ def test_prep_entries_roundtrip_cli_verbs_and_fari_prep_entries_json(tmp_path):
     assert rows[custom_id]["label"] == "Claude Opus 5.5"
     assert rows["claude:claude-sonnet-5-5"]["origin"] == "custom"
     assert rows["claude:claude-sonnet-5-5"]["effort"] == "medium"
-    assert rows["groq:openai/gpt-oss-20b"]["selected"] is True
-    assert rows["openrouter:openai/gpt-oss-20b"]["fallback"] is True
-    assert rows["openai:gpt-4o-mini"]["effort_supported"] is False
-    assert rows["groq:openai/gpt-oss-20b"]["effort_supported"] is True
+    assert rows["groq:qwen/qwen3.8-27b"]["selected"] is True
+    assert rows["openrouter:anthropic/claude-haiku-5.5"]["fallback"] is True
+    assert rows["openai:gpt-6-luna"]["effort_supported"] is True
+    assert rows["groq:qwen/qwen3.8-27b"]["effort_supported"] is True
 
     # Snapshot publishes prep_entries, prep_entry, prep_fallback_entry and compatible prep_items.
     snap_path = tmp_path / "cache" / "fari" / "ui-catalog.json"
     snap = json.loads(snap_path.read_text(encoding="utf-8"))
-    assert snap["prep_entry"] == "groq:openai/gpt-oss-20b"
-    assert snap["prep_fallback_entry"] == "openrouter:openai/gpt-oss-20b"
+    assert snap["prep_entry"] == "groq:qwen/qwen3.8-27b"
+    assert snap["prep_fallback_entry"] == "openrouter:anthropic/claude-haiku-5.5"
     assert snap["prep_default_backend"] == "groq"
-    assert snap["prep_default_model"] == "openai/gpt-oss-20b"
+    assert snap["prep_default_model"] == "qwen/qwen3.8-27b"
+    assert snap["prep"]["error"] == ""
     assert any(e["id"] == custom_id and e["origin"] == "custom" for e in snap["prep_entries"])
     assert any(e["id"] == curated_id and e["hidden"] is True for e in snap["prep_entries"])
     assert len(snap["prep_items"]) > 0
@@ -554,21 +555,24 @@ def test_prep_entries_roundtrip_cli_verbs_and_fari_prep_entries_json(tmp_path):
     # Plain-text `fari prep entries` succeeds and prints rows.
     plain = _run_fari(["prep", "entries"], env=env)
     assert plain.returncode == 0, plain.stderr
-    assert "groq:openai/gpt-oss-20b" in plain.stdout
+    assert "groq:qwen/qwen3.8-27b" in plain.stdout
 
 
 def test_snapshot_falls_back_to_backend_model_when_prep_entry_disabled_or_unavailable(tmp_path):
     cfg_path = tmp_path / "config.toml"
     settings_file = tmp_path / "settings.toml"
-    cfg_path.write_text('[prep]\nenabled = true\nbackend = "openrouter"\nmodel = "openai/gpt-oss-20b"\n', encoding="utf-8")
+    cfg_path.write_text(
+        '[prep]\nenabled = true\nbackend = "openrouter"\nmodel = "anthropic/claude-haiku-5.5"\n',
+        encoding="utf-8",
+    )
     env = _isolated_env(tmp_path, FARI_SETTINGS=str(settings_file), OPENROUTER_API_KEY="or-key")
     # groq has no key -> unavailable; prep.entry must fall back to prep.backend/prep.model.
-    config.set_setting("prep.entry", "groq:openai/gpt-oss-20b", path=settings_file, environ=env)
+    config.set_setting("prep.entry", "groq:qwen/qwen3.8-27b", path=settings_file, environ=env)
     loaded, _ = config.load(cfg_path, env)
     snap = playback.build_ui_snapshot(loaded)
     assert snap["prep_default_backend"] == "openrouter"
-    assert snap["prep_default_model"] == "openai/gpt-oss-20b"
-    assert snap["prep_entry"] == "openrouter:openai/gpt-oss-20b"
+    assert snap["prep_default_model"] == "anthropic/claude-haiku-5.5"
+    assert snap["prep_entry"] == "openrouter:anthropic/claude-haiku-5.5"
 
     # Disabled entry also falls back even when its backend is available.
     config.set_setting("prep.entry", "openrouter:deepseek/deepseek-v4.1-flash-1214", path=settings_file, environ=env)
@@ -581,7 +585,7 @@ def test_snapshot_falls_back_to_backend_model_when_prep_entry_disabled_or_unavai
     loaded2, _ = config.load(cfg_path, env)
     snap2 = playback.build_ui_snapshot(loaded2)
     assert snap2["prep_default_backend"] == "openrouter"
-    assert snap2["prep_default_model"] == "openai/gpt-oss-20b"
+    assert snap2["prep_default_model"] == "anthropic/claude-haiku-5.5"
 
 
 def test_snapshot_settings_object_reports_values_origins_and_config_values(tmp_path):
@@ -590,7 +594,7 @@ def test_snapshot_settings_object_reports_values_origins_and_config_values(tmp_p
     cfg_path.write_text(
         '[prep]\n'
         'enabled = false\n'
-        'entry = "groq:openai/gpt-oss-20b"\n'
+        'entry = "groq:qwen/qwen3.8-27b"\n'
         '[speech]\n'
         'fallback_route = "gemini:gemini-3.8-flash-lite-tts"\n'
         'local_fallback = true\n'
@@ -646,9 +650,9 @@ def test_snapshot_settings_object_reports_values_origins_and_config_values(tmp_p
 
     # Direct config.toml values
     assert settings["prep.entry"] == {
-        "value": "groq:openai/gpt-oss-20b",
+        "value": "groq:qwen/qwen3.8-27b",
         "origin": "config",
-        "config_value": "groq:openai/gpt-oss-20b",
+        "config_value": "groq:qwen/qwen3.8-27b",
     }
     assert settings["speech.fallback_route"] == {
         "value": "gemini:gemini-3.8-flash-lite-tts",
@@ -811,6 +815,84 @@ def test_old_single_route_cast_shape_is_rejected(tmp_path):
     cfg_path.write_text('[cast.alice]\nroute = "local:kokoro"\nvoice = "bf_emma"\n', encoding="utf-8")
     with pytest.raises(ValueError, match="unknown cast.alice"):
         config.load(cfg_path, environ={})
+
+
+def test_unknown_prep_entry_errors_in_doctor_and_snapshot(tmp_path, monkeypatch, capsys):
+    from fari import cli, prep
+
+    # The removed Groq reasoning special case is no longer active.
+    assert prep.effort_supported("groq", "openai/gpt-oss-20b") is False
+
+    cfg_path = tmp_path / "config" / "fari" / "config.toml"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text("", encoding="utf-8")
+
+    settings_file = tmp_path / "state" / "fari" / "settings.toml"
+    settings_file.parent.mkdir(parents=True)
+    settings_file.write_text(
+        '[prep]\n'
+        'enabled = true\n'
+        'entry = "groq:openai/gpt-oss-20b"\n'
+        'fallback_entry = "openrouter:mistralai/mistral-small-3.2-24b-instruct"\n'
+        '\n'
+        '[prep_entries."openrouter:openai/gpt-oss-120b"]\n'
+        'pin_tag = "modal/fast"\n'
+        'pin_state = "active"\n'
+        '\n'
+        '[prep_entries."gemini:gemini-3.1-flash-lite"]\n'
+        'hidden = true\n',
+        encoding="utf-8",
+    )
+
+    env = _isolated_env(
+        tmp_path,
+        FARI_CONFIG=str(cfg_path),
+        FARI_SETTINGS=str(settings_file),
+        OPENROUTER_API_KEY="or-key",
+    )
+    loaded, _ = config.load(cfg_path, env)
+
+    # Orphaned overrides and pins are never promoted to fake custom entries.
+    entry_ids = {e.id for e in prep.list_entries(loaded)}
+    assert "groq:openai/gpt-oss-20b" not in entry_ids
+    assert "openrouter:openai/gpt-oss-120b" not in entry_ids
+    assert "gemini:gemini-3.1-flash-lite" not in entry_ids
+
+    errors = prep.prep_config_errors(loaded)
+    assert len(errors) == 4
+    assert any("prep.entry" in e and "groq:openai/gpt-oss-20b" in e for e in errors)
+    assert any(
+        "prep.fallback_entry" in e and "openrouter:mistralai/mistral-small-3.2-24b-instruct" in e
+        for e in errors
+    )
+    assert any("provider pin" in e and "openrouter:openai/gpt-oss-120b" in e for e in errors)
+    assert any("prep_entries override" in e and "gemini:gemini-3.1-flash-lite" in e for e in errors)
+
+    # Snapshot exposes the error on the Prep tab data with no silent remapping.
+    snap = playback.build_ui_snapshot(loaded, config_path=cfg_path, settings_path=settings_file, environ=env)
+    assert snap["default_prep"] == "none"
+    assert snap["prep_entry"] == ""
+    assert "groq:openai/gpt-oss-20b" in snap["prep"]["error"]
+    assert len(snap["prep"]["errors"]) == 4
+
+    # Doctor prints every unknown entry error and exits non-zero.
+    monkeypatch.setattr(cli.synth, "interpreter", lambda _py: "/usr/bin/python3")
+    monkeypatch.setattr(cli.runtime, "inspect", lambda _interp, _speech: {"runtime": "ok"})
+    monkeypatch.setattr(cli.playback_mod, "active_player_status", lambda _p: ("mpv", True, "ok"))
+    monkeypatch.setattr(cli, "_cover", lambda _c: tmp_path / "cover.png")
+    monkeypatch.setattr(cli.credentials, "inspect_configured_keys", lambda *_a, **_kw: ([], [], []))
+
+    parser = cli.build_parser(cfg_path, loaded)
+    args = parser.parse_args(["doctor"])
+    rc = cli.doctor(args, loaded)
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "error: prep.entry references unknown prep entry 'groq:openai/gpt-oss-20b'" in out
+    assert "error: prep.fallback_entry references unknown prep entry 'openrouter:mistralai/mistral-small-3.2-24b-instruct'" in out
+    assert "error: provider pin references unknown prep entry 'openrouter:openai/gpt-oss-120b'" in out
+    assert "error: prep_entries override references unknown prep entry 'gemini:gemini-3.1-flash-lite'" in out
+    assert "missing  prep entries valid" in out
+
 
 
 

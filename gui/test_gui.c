@@ -685,7 +685,7 @@ static void test_mode_state_catalog_and_persistence(void) {
           "  \"choice_is_setup\": true,\n"
           "  \"choice_prep_enabled\": true,\n"
           "  \"choice_prep_backend\": \"openrouter\",\n"
-          "  \"choice_prep_model\": \"openai/gpt-oss-20b\",\n"
+          "  \"choice_prep_model\": \"qwen/qwen3.8-27b\",\n"
           "  \"outputs\": [\n"
           "    {\"output\": \"DP-1\", \"margin_left\": 3200, \"margin_top\": 2400, \"compose_w\": 900, \"compose_h\": 700}\n"
           "  ]\n"
@@ -2861,7 +2861,7 @@ static void test_prep_picker_catalog_rows_and_hits(void) {
         "\"prep_default_backend\":\"openrouter\",\"prep_default_model\":\"deepseek/flash\","
         "\"prep_items\":["
         "{\"models\":[{\"id\":\"deepseek/flash\",\"name\":\"DeepSeek Flash\",\"short\":\"DS Flash\"},"
-        "{\"id\":\"openai/gpt-oss-20b\",\"name\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\"}],"
+        "{\"id\":\"qwen/qwen3.8-27b\",\"name\":\"Qwen 3.8 27B\",\"short\":\"Qwen 3.8\"}],"
         "\"backend\":\"openrouter\",\"name\":\"DeepSeek V4.1 Flash\",\"short\":\"DeepSeek Flash\","
         "\"provider\":\"OpenRouter\",\"group\":\"API\",\"badge\":\"ZDR\",\"available\":true,\"reason\":\"\","
         "\"model\":\"deepseek/flash\"},"
@@ -2884,8 +2884,8 @@ static void test_prep_picker_catalog_rows_and_hits(void) {
     assert(strcmp(orr->name, "DeepSeek V4.1 Flash") == 0);
     assert(strcmp(orr->short_name, "DeepSeek Flash") == 0);
     assert(strcmp(orr->badge, "ZDR") == 0 && orr->available);
-    assert(orr->model_count == 2U && strcmp(orr->models[1].id, "openai/gpt-oss-20b") == 0);
-    assert(strcmp(orr->models[1].short_name, "GPT-OSS") == 0);
+    assert(orr->model_count == 2U && strcmp(orr->models[1].id, "qwen/qwen3.8-27b") == 0);
+    assert(strcmp(orr->models[1].short_name, "Qwen 3.8") == 0);
     assert(!cat.prep_items[1].available && strcmp(cat.prep_items[1].reason, "needs a Gemini API key") == 0);
     assert(fari_prep_find(&cat, "antigravity") == 2 && fari_prep_find(&cat, "codex") == -1);
 
@@ -3200,7 +3200,7 @@ static void test_live_picker_bounds_catalog_shrink_and_reset(void) {
           "{\"backend\":\"openrouter\",\"name\":\"DeepSeek Flash\",\"short\":\"DS Flash\",\"provider\":\"OpenRouter\","
           "\"group\":\"API\",\"available\":true,\"model\":\"deepseek/flash\","
           "\"models\":[{\"id\":\"deepseek/flash\",\"name\":\"DeepSeek Flash\",\"short\":\"DS Flash\"},"
-          "{\"id\":\"openai/gpt-oss-20b\",\"name\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\"}]},"
+          "{\"id\":\"qwen/qwen3.8-27b\",\"name\":\"Qwen 3.8 27B\",\"short\":\"Qwen 3.8\"}]},"
           "{\"backend\":\"groq\",\"name\":\"Llama 3.3\",\"short\":\"Llama\",\"provider\":\"Groq\","
           "\"group\":\"API\",\"available\":true,\"model\":\"llama-3.3\","
           "\"models\":[{\"id\":\"llama-3.3\",\"name\":\"Llama 3.3\",\"short\":\"Llama\"},"
@@ -3323,14 +3323,14 @@ static void test_prep_choice_invokes_settings_cli_and_ignores_ui_state(void) {
         "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
         "\"default_prep\":\"none\",\"prep_on_backend\":\"openrouter\","
         "\"prep_default_backend\":\"openrouter\",\"prep_default_model\":\"deepseek/flash\","
-        "\"prep_entry\":\"openrouter:deepseek/flash\",\"prep_fallback_entry\":\"groq:openai/gpt-oss-20b\","
+        "\"prep_entry\":\"openrouter:deepseek/flash\",\"prep_fallback_entry\":\"groq:qwen/qwen3.8-27b\","
         "\"prep_entries\":["
         "{\"id\":\"openrouter:deepseek/flash\",\"backend\":\"openrouter\",\"model\":\"deepseek/flash\","
         "\"effort\":\"lowest\",\"label\":\"DeepSeek Flash\",\"short\":\"DeepSeek\",\"provider\":\"OpenRouter\","
         "\"group\":\"API\",\"origin\":\"curated\",\"enabled\":true,\"hidden\":false,\"available\":true,"
         "\"reason\":\"\",\"badge\":\"ZDR\",\"effort_supported\":true},"
-        "{\"id\":\"groq:openai/gpt-oss-20b\",\"backend\":\"groq\",\"model\":\"openai/gpt-oss-20b\","
-        "\"effort\":\"lowest\",\"label\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\",\"provider\":\"Groq\","
+        "{\"id\":\"groq:qwen/qwen3.8-27b\",\"backend\":\"groq\",\"model\":\"qwen/qwen3.8-27b\","
+        "\"effort\":\"lowest\",\"label\":\"Qwen 3.8 27B\",\"short\":\"Qwen 3.8\",\"provider\":\"Groq\","
         "\"group\":\"API\",\"origin\":\"curated\",\"enabled\":true,\"hidden\":false,\"available\":true,"
         "\"reason\":\"\",\"badge\":\"\",\"effort_supported\":true}],"
         "\"prep_items\":["
@@ -3338,17 +3338,17 @@ static void test_prep_choice_invokes_settings_cli_and_ignores_ui_state(void) {
         "\"provider\":\"OpenRouter\",\"group\":\"API\",\"badge\":\"ZDR\",\"available\":true,"
         "\"reason\":\"\",\"model\":\"deepseek/flash\",\"models\":["
         "{\"id\":\"deepseek/flash\",\"name\":\"DeepSeek Flash\",\"short\":\"DeepSeek\"},"
-        "{\"id\":\"openai/gpt-oss-20b\",\"name\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\"}]},"
-        "{\"backend\":\"groq\",\"name\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\","
+        "{\"id\":\"qwen/qwen3.8-27b\",\"name\":\"Qwen 3.8 27B\",\"short\":\"Qwen 3.8\"}]},"
+        "{\"backend\":\"groq\",\"name\":\"Qwen 3.8 27B\",\"short\":\"Qwen 3.8\","
         "\"provider\":\"Groq\",\"group\":\"API\",\"badge\":\"ZDR\",\"available\":true,"
-        "\"reason\":\"\",\"model\":\"openai/gpt-oss-20b\",\"models\":["
-        "{\"id\":\"openai/gpt-oss-20b\",\"name\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\"}]}],"
+        "\"reason\":\"\",\"model\":\"qwen/qwen3.8-27b\",\"models\":["
+        "{\"id\":\"qwen/qwen3.8-27b\",\"name\":\"Qwen 3.8 27B\",\"short\":\"Qwen 3.8\"}]}],"
         "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"label\":\"local:kokoro\","
         "\"route\":\"local:kokoro\",\"badge\":\"local\",\"price_per_1k\":0.0}]}\n";
     fari_route_catalog parsed_snap = {0};
     assert(fari_catalog_parse_json(snap_json, &parsed_snap));
     assert(strcmp(parsed_snap.prep_entry, "openrouter:deepseek/flash") == 0);
-    assert(strcmp(parsed_snap.prep_fallback_entry, "groq:openai/gpt-oss-20b") == 0);
+    assert(strcmp(parsed_snap.prep_fallback_entry, "groq:qwen/qwen3.8-27b") == 0);
     assert(parsed_snap.prep_count == 2U);
     assert(parsed_snap.count == 1U);
     FILE *cf = fopen(cache_file, "w");
@@ -3425,13 +3425,13 @@ static void test_prep_choice_invokes_settings_cli_and_ignores_ui_state(void) {
 
     /* Choose groq entry and enable prep through the Settings IPC verbs. */
     assert(send_ipc(sock_path,
-                    "{\"verb\": \"settings_set\", \"arg\": \"prep.entry\", \"value\": \"groq:openai/gpt-oss-20b\"}\n",
+                    "{\"verb\": \"settings_set\", \"arg\": \"prep.entry\", \"value\": \"groq:qwen/qwen3.8-27b\"}\n",
                     resp, sizeof resp));
     assert(send_ipc(sock_path, "{\"verb\": \"settings_set\", \"arg\": \"prep.enabled\", \"value\": \"true\"}\n", resp,
                     sizeof resp));
     assert(strstr(resp, "\"prep_enabled\": true") != NULL);
     assert(strstr(resp, "\"prep_backend\": \"groq\"") != NULL);
-    assert(strstr(resp, "\"prep_model\": \"openai/gpt-oss-20b\"") != NULL);
+    assert(strstr(resp, "\"prep_model\": \"qwen/qwen3.8-27b\"") != NULL);
 
     /* Wait for the async settings writes and the follow-up snapshot refresh to run. */
     bool saw_refresh = false;
@@ -3463,7 +3463,7 @@ static void test_prep_choice_invokes_settings_cli_and_ignores_ui_state(void) {
     size_t got = fread(log_buf, 1U, sizeof log_buf - 1U, lf);
     fclose(lf);
     log_buf[got] = '\0';
-    const char *p_ent = strstr(log_buf, "settings set prep.entry groq:openai/gpt-oss-20b\n");
+    const char *p_ent = strstr(log_buf, "settings set prep.entry groq:qwen/qwen3.8-27b\n");
     const char *p_en = strstr(log_buf, "settings set prep.enabled true\n");
     const char *p_sn = strstr(log_buf, "open --snapshot\n");
     assert(p_ent != NULL && p_en != NULL && p_sn != NULL);
@@ -3878,7 +3878,7 @@ static void test_settings_snapshot_prep_entries_providers_and_cost_step(void) {
         "\"default_route\":\"local:kokoro\","
         "\"default_prep\":\"openrouter\","
         "\"prep_entry\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\","
-        "\"prep_fallback_entry\":\"groq:openai/gpt-oss-20b\","
+        "\"prep_fallback_entry\":\"groq:qwen/qwen3.8-27b\","
         "\"prep_entries\":["
         "  {\"id\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\",\"backend\":\"openrouter\","
         "   \"model\":\"deepseek/deepseek-v4.1-flash-1214\",\"effort\":\"lowest\","
@@ -3896,7 +3896,7 @@ static void test_settings_snapshot_prep_entries_providers_and_cost_step(void) {
         "  \"prep.enabled\":{\"value\":true,\"origin\":\"settings\",\"config_value\":false},"
         "  \"prep.entry\":{\"value\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\",\"origin\":\"config\","
         "                  \"config_value\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\"},"
-        "  \"prep.fallback_entry\":{\"value\":\"groq:openai/gpt-oss-20b\",\"origin\":\"settings\","
+        "  \"prep.fallback_entry\":{\"value\":\"groq:qwen/qwen3.8-27b\",\"origin\":\"settings\","
         "                           \"config_value\":\"\"},"
         "  \"speech.fallback_route\":{\"value\":\"gemini:gemini-3.8-flash-lite-tts\",\"origin\":\"config\","
         "                             \"config_value\":\"gemini:gemini-3.8-flash-lite-tts\"},"
@@ -3977,7 +3977,7 @@ static void test_settings_view_layouts_and_hit_testing(void) {
         "\"default_route\":\"local:kokoro\","
         "\"default_prep\":\"openrouter\","
         "\"prep_entry\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\","
-        "\"prep_fallback_entry\":\"groq:openai/gpt-oss-20b\","
+        "\"prep_fallback_entry\":\"groq:qwen/qwen3.8-27b\","
         "\"prep_items\":["
         "  {\"backend\":\"openrouter\",\"name\":\"DeepSeek V4.1 Flash\",\"short\":\"DeepSeek Flash\","
         "   \"provider\":\"OpenRouter\",\"group\":\"API\",\"badge\":\"ZDR\",\"available\":true,"
@@ -3995,16 +3995,16 @@ static void test_settings_view_layouts_and_hit_testing(void) {
         "   \"group\":\"API\",\"origin\":\"curated\",\"enabled\":true,\"hidden\":false,\"available\":true,"
         "   \"badge\":\"ZDR\",\"effort_supported\":true,"
         "   \"pin\":{\"tag\":\"modal/fast\",\"discount\":0.5,\"state\":\"active\"}},"
-        "  {\"id\":\"groq:openai/gpt-oss-20b\",\"backend\":\"groq\",\"model\":\"openai/gpt-oss-20b\","
-        "   \"effort\":\"lowest\",\"label\":\"GPT OSS 20B\",\"short\":\"GPT-OSS\",\"provider\":\"Groq\","
+        "  {\"id\":\"groq:qwen/qwen3.8-27b\",\"backend\":\"groq\",\"model\":\"qwen/qwen3.8-27b\","
+        "   \"effort\":\"lowest\",\"label\":\"Qwen 3.8 27B\",\"short\":\"Qwen 3.8\",\"provider\":\"Groq\","
         "   \"group\":\"API\",\"origin\":\"curated\",\"enabled\":true,\"hidden\":true,\"available\":true,"
         "   \"badge\":\"ZDR\",\"effort_supported\":false,\"pin\":null}"
         "],"
         "\"settings\":{"
         "  \"prep.enabled\":{\"value\":true,\"origin\":\"settings\",\"config_value\":false},"
         "  \"prep.entry\":{\"value\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\",\"origin\":\"settings\","
-        "                  \"config_value\":\"groq:openai/gpt-oss-20b\"},"
-        "  \"prep.fallback_entry\":{\"value\":\"groq:openai/gpt-oss-20b\",\"origin\":\"settings\",\"config_value\":\"\"},"
+        "                  \"config_value\":\"groq:qwen/qwen3.8-27b\"},"
+        "  \"prep.fallback_entry\":{\"value\":\"groq:qwen/qwen3.8-27b\",\"origin\":\"settings\",\"config_value\":\"\"},"
         "  \"speech.fallback_route\":{\"value\":\"gemini:gemini-3.8-flash-lite-tts\",\"origin\":\"settings\",\"config_value\":\"\"},"
         "  \"speech.local_fallback\":{\"value\":false,\"origin\":\"settings\",\"config_value\":true},"
         "  \"routing.zdr\":{\"value\":false,\"origin\":\"settings\",\"config_value\":true},"
@@ -4160,15 +4160,15 @@ static void test_offscreen_settings_ipc_writes_resets_and_provider_pins(void) {
         "\"prep_default_backend\":\"openrouter\","
         "\"prep_default_model\":\"deepseek/deepseek-v4.1-flash-1214\","
         "\"prep_entry\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\","
-        "\"prep_fallback_entry\":\"groq:openai/gpt-oss-20b\","
+        "\"prep_fallback_entry\":\"groq:qwen/qwen3.8-27b\","
         "\"prep_entries\":["
         "  {\"id\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\",\"backend\":\"openrouter\","
         "   \"model\":\"deepseek/deepseek-v4.1-flash-1214\",\"effort\":\"lowest\","
         "   \"label\":\"DeepSeek V4.1 Flash\",\"short\":\"DeepSeek Flash\",\"provider\":\"OpenRouter\","
         "   \"group\":\"API\",\"origin\":\"curated\",\"enabled\":true,\"hidden\":false,\"available\":true,"
         "   \"badge\":\"ZDR\",\"effort_supported\":true,\"pin\":null},"
-        "  {\"id\":\"groq:openai/gpt-oss-20b\",\"backend\":\"groq\",\"model\":\"openai/gpt-oss-20b\","
-        "   \"effort\":\"lowest\",\"label\":\"GPT OSS 20B\",\"short\":\"GPT-OSS\",\"provider\":\"Groq\","
+        "  {\"id\":\"groq:qwen/qwen3.8-27b\",\"backend\":\"groq\",\"model\":\"qwen/qwen3.8-27b\","
+        "   \"effort\":\"lowest\",\"label\":\"Qwen 3.8 27B\",\"short\":\"Qwen 3.8\",\"provider\":\"Groq\","
         "   \"group\":\"API\",\"origin\":\"curated\",\"enabled\":true,\"hidden\":false,\"available\":true,"
         "   \"badge\":\"ZDR\",\"effort_supported\":false,\"pin\":null}"
         "],"
@@ -4176,7 +4176,7 @@ static void test_offscreen_settings_ipc_writes_resets_and_provider_pins(void) {
         "  \"prep.enabled\":{\"value\":false,\"origin\":\"config\",\"config_value\":false},"
         "  \"prep.entry\":{\"value\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\",\"origin\":\"config\","
         "                  \"config_value\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\"},"
-        "  \"prep.fallback_entry\":{\"value\":\"groq:openai/gpt-oss-20b\",\"origin\":\"default\",\"config_value\":\"\"},"
+        "  \"prep.fallback_entry\":{\"value\":\"groq:qwen/qwen3.8-27b\",\"origin\":\"default\",\"config_value\":\"\"},"
         "  \"speech.fallback_route\":{\"value\":\"gemini:gemini-3.8-flash-lite-tts\",\"origin\":\"config\","
         "                             \"config_value\":\"gemini:gemini-3.8-flash-lite-tts\"},"
         "  \"speech.local_fallback\":{\"value\":false,\"origin\":\"settings\",\"config_value\":true},"
@@ -4268,7 +4268,7 @@ static void test_offscreen_settings_ipc_writes_resets_and_provider_pins(void) {
                     sizeof resp));
     assert(send_ipc(sock_path, "{\"verb\":\"settings_unset\",\"arg\":\"speech.local_fallback\"}\n", resp, sizeof resp));
     assert(send_ipc(sock_path,
-                    "{\"verb\":\"settings_set\",\"arg\":\"prep.entry\",\"value\":\"groq:openai/gpt-oss-20b\"}\n", resp,
+                    "{\"verb\":\"settings_set\",\"arg\":\"prep.entry\",\"value\":\"groq:qwen/qwen3.8-27b\"}\n", resp,
                     sizeof resp));
 
     /* Open entry detail for an OpenRouter model; wait for async providers fetch, then pin and unpin. */
@@ -4335,7 +4335,7 @@ static void test_offscreen_settings_ipc_writes_resets_and_provider_pins(void) {
     log_buf[got] = '\0';
     assert(strstr(log_buf, "settings set prep.enabled true\n") != NULL);
     assert(strstr(log_buf, "settings unset speech.local_fallback\n") != NULL);
-    assert(strstr(log_buf, "settings set prep.entry groq:openai/gpt-oss-20b\n") != NULL);
+    assert(strstr(log_buf, "settings set prep.entry groq:qwen/qwen3.8-27b\n") != NULL);
     assert(strstr(log_buf, "prep providers deepseek/deepseek-v4.1-flash-1214 --json\n") != NULL);
     assert(strstr(log_buf, "prep pin openrouter:deepseek/deepseek-v4.1-flash-1214 modal/fast\n") != NULL);
     assert(strstr(log_buf, "prep unpin openrouter:deepseek/deepseek-v4.1-flash-1214\n") != NULL);
@@ -4414,9 +4414,9 @@ static void test_ipc_open_prep_override_survives_refresh_and_does_not_persist(vo
         "{\"backend\":\"openrouter\",\"name\":\"DeepSeek Flash\",\"short\":\"DS Flash\","
         "\"provider\":\"OpenRouter\",\"group\":\"API\",\"badge\":\"ZDR\",\"available\":true,"
         "\"model\":\"deepseek/flash\",\"models\":[{\"id\":\"deepseek/flash\",\"name\":\"DeepSeek Flash\",\"short\":\"DS Flash\"}]},"
-        "{\"backend\":\"groq\",\"name\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\","
+        "{\"backend\":\"groq\",\"name\":\"Qwen 3.8 27B\",\"short\":\"Qwen 3.8\","
         "\"provider\":\"Groq\",\"group\":\"API\",\"badge\":\"\",\"available\":false,"
-        "\"reason\":\"needs GROQ_API_KEY\",\"model\":\"openai/gpt-oss-20b\",\"models\":[]}"
+        "\"reason\":\"needs GROQ_API_KEY\",\"model\":\"qwen/qwen3.8-27b\",\"models\":[]}"
         "],"
         "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]}\n";
     FILE *cf = fopen(cache_file, "w");
@@ -5575,6 +5575,42 @@ static void test_offscreen_cast_ipc_and_cli_argv(void) {
     rmdir(dir);
 }
 
+static void test_settings_prep_inline_error_banner(void) {
+    const char *snap_err =
+        "{"
+        "\"default_route\":\"local:kokoro\","
+        "\"default_prep\":\"none\","
+        "\"prep_entry\":\"\","
+        "\"prep_fallback_entry\":\"\","
+        "\"prep\":{\"error\":\"prep.entry references unknown prep entry 'groq:openai/gpt-oss-20b'\"},"
+        "\"prep_entries\":["
+        "  {\"id\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\",\"backend\":\"openrouter\","
+        "   \"model\":\"deepseek/deepseek-v4.1-flash-1214\",\"effort\":\"lowest\","
+        "   \"label\":\"DeepSeek V4.1 Flash\",\"short\":\"DeepSeek Flash\",\"provider\":\"OpenRouter\","
+        "   \"group\":\"API\",\"origin\":\"curated\",\"enabled\":true,\"hidden\":false,\"available\":true,"
+        "   \"badge\":\"ZDR\",\"effort_supported\":true,\"pin\":null}"
+        "],"
+        "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]"
+        "}";
+    fari_route_catalog cat_err = {0};
+    assert(fari_catalog_parse_json(snap_err, &cat_err));
+    assert(strstr(cat_err.prep_error, "unknown prep entry") != NULL);
+
+    fari_route_catalog cat_ok = cat_err;
+    cat_ok.prep_error[0] = '\0';
+
+    const fari_skin *skin = fari_skin_get(FARI_SKIN_LIQUID);
+    fari_rect body = {16.0f, 56.0f, 428.0f, 320.0f};
+    fari_settings_prep_layout L_ok = fari_layout_settings_prep(skin, 1.0f, body, &cat_ok, false);
+    fari_settings_prep_layout L_err = fari_layout_settings_prep(skin, 1.0f, body, &cat_err, false);
+
+    assert(L_ok.error_banner.h == 0.0f);
+    assert(L_err.error_banner.h > 20.0f);
+    assert(L_err.error_banner.y >= L_err.group_hdr.y + L_err.group_hdr.h);
+    assert(L_err.list.y >= L_err.error_banner.y + L_err.error_banner.h);
+    assert(L_err.list.y > L_ok.list.y);
+}
+
 int main(void) {
     atexit(cleanup_tracked_child);
     signal(SIGABRT, on_test_fatal_signal);
@@ -5611,6 +5647,7 @@ int main(void) {
     test_run_notice_format_replace_clear_and_expiry();
     test_offscreen_run_notices_and_clear_on_new_run();
     test_settings_snapshot_prep_entries_providers_and_cost_step();
+    test_settings_prep_inline_error_banner();
     test_settings_view_layouts_and_hit_testing();
     test_settings_privacy_keys_parsing_and_layout();
     test_offscreen_speech_sound_effects_row_and_ipc();
