@@ -36,6 +36,7 @@ from . import (
     contract,
     credentials,
     errors,
+    estimate as estimate_mod,
     export as export_mod,
     ids,
     jobs,
@@ -46,6 +47,7 @@ from . import (
     policy,
     prep,
     protocol,
+    provenance as provenance_mod,
     region,
     runtime,
     script,
@@ -120,6 +122,8 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
             "clip": args.clip,
             "style": args.style,
             "gen_voice": args.gen_voice,
+            "voice_variety": getattr(args, "voice_variety", None),
+            "accent": getattr(args, "accent", None),
             "gen_speed": args.gen_speed,
             "gen_lang": args.gen_lang,
             "gen_device": args.gen_device,
@@ -229,6 +233,8 @@ def _request_conflicts(args: argparse.Namespace) -> list[str]:
         ("style", "--style", False),
         ("clip", "--clip", False),
         ("gen_voice", "--voice/--gen-voice", False),
+        ("voice_variety", "--voice-variety", False),
+        ("accent", "--accent", False),
         ("gen_speed", "--gen-speed", False),
         ("gen_lang", "--lang/--gen-lang", False),
         ("gen_device", "--device/--gen-device", False),
@@ -795,6 +801,7 @@ def export_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         chapters_out=args.chapters_out,
         split=args.split,
         strict_cuts=bool(args.strict_cuts),
+        embed_provenance=bool(getattr(args, "embed_provenance", False)),
     )
     if args.json:
         cli_output.emit_success(payload)
@@ -931,6 +938,290 @@ def subtitles_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]
         sys.stdout.flush()
     for message in doc["notices"]:
         print(f"fari: {message}", file=sys.stderr)
+    return 0
+
+
+def cast_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Manage project-level ``cast.toml`` pins, accents, styles, and browse catalog voices."""
+    action = args.cast_action
+    if action == "voices":
+        route_id = (
+            str(args.route).strip()
+            if getattr(args, "route", None)
+            else str(configured.get("speech", {}).get("route", "local:kokoro") or "local:kokoro").strip()
+        )
+        spec = catalog.get_route(route_id)
+        family = casting.route_family(spec)
+        accent_filter = casting.normalize_accent(str(getattr(args, "accent", "") or ""))
+        infos = casting.list_voices_for_route(
+            spec,
+            accent=accent_filter,
+            daemon_python=str(configured.get("daemon", {}).get("python", "")),
+        )
+        payload = {
+            "route": spec.route,
+            "family": family,
+            "accent_filter": accent_filter or None,
+            "voices": [info.to_catalog_dict(family) for info in infos],
+        }
+        if args.json:
+            cli_output.emit_success(payload)
+            return 0
+        print(f"route: {spec.route} (family: {family})")
+        if not infos:
+            print("no matching voices")
+            return 0
+        for info in infos:
+            meta_parts = [p for p in (info.gender, info.accent, info.lang) if p]
+            meta_str = f" [{', '.join(meta_parts)}]" if meta_parts else ""
+            desc_str = f"  {info.description}" if info.description else ""
+            print(f"  {info.id:<16} {info.label:<16}{meta_str}{desc_str}")
+        return 0
+
+    resolved = library.resolve_root(getattr(args, "root", None))
+    project_cast = library.load_project_cast(resolved.path)
+    cast_file = library.cast_path(resolved.path)
+
+    if action == "list":
+        effective = library.merge_cast_pins(configured.get("cast"), project_cast)
+        payload = {
+            "root": str(resolved.path),
+            "cast_file": str(cast_file),
+            "project": project_cast,
+            "effective": effective,
+        }
+        if args.json:
+            cli_output.emit_success(payload)
+            return 0
+        if not effective:
+            print(f"no cast entries configured (project file: {cast_file})")
+            return 0
+        print(f"root: {resolved.path} ({cast_file})")
+        for speaker in sorted(effective, key=lambda s: s.lower()):
+            entry = effective[speaker]
+            parts: list[str] = []
+            voices_map = entry.get("voices")
+            if isinstance(voices_map, dict) and voices_map:
+                v_str = ", ".join(f"{fam}={vid}" for fam, vid in sorted(voices_map.items()))
+                parts.append(f"voices: {v_str}")
+            for field_name in ("accent", "style", "route"):
+                if entry.get(field_name):
+                    parts.append(f"{field_name}={entry[field_name]}")
+            src = "project" if speaker in project_cast else "settings"
+            print(f"  {speaker} ({src}): {'; '.join(parts)}")
+        return 0
+
+    if action == "set":
+        speaker = " ".join(str(args.speaker).split()).strip()
+        if not speaker:
+            raise ValueError("speaker name must not be empty")
+        family = str(getattr(args, "family", None) or "").strip().lower()
+        voice = str(getattr(args, "voice", None) or "").strip()
+        accent_raw = getattr(args, "accent", None)
+        accent = casting.normalize_accent(str(accent_raw)) if accent_raw is not None else None
+        style_raw = getattr(args, "style", None)
+        style = str(style_raw).strip() if style_raw is not None else None
+        route_raw = getattr(args, "route", None)
+        route_val = str(route_raw).strip() if route_raw is not None else None
+
+        if not any((voice, accent is not None and accent != "", style is not None and style != "", route_val is not None and route_val != "")):
+            raise ValueError("pass at least one of --voice, --accent, --style, or --route")
+
+        loaded_catalog = catalog.load_catalog()
+        if route_val:
+            route_spec = catalog.get_route(route_val, catalog=loaded_catalog)
+            if not family and voice:
+                family = casting.route_family(route_spec)
+
+        if voice:
+            if not family:
+                active_route = str(configured.get("speech", {}).get("route", "local:kokoro") or "local:kokoro").strip()
+                if active_route in loaded_catalog:
+                    family = casting.route_family(loaded_catalog[active_route])
+                else:
+                    raise ValueError("pass --family when setting --voice")
+            matching_specs = [
+                spec for spec in loaded_catalog.values() if casting.route_family(spec) == family
+            ]
+            if matching_specs:
+                canonical_voice: str | None = None
+                for cand in matching_specs:
+                    if not cand.voices:
+                        canonical_voice = voice
+                        break
+                    matched = catalog._canonical_voice_name(cand, voice)
+                    if matched is not None:
+                        canonical_voice = matched
+                        break
+                if canonical_voice is None:
+                    valid_set = sorted({v for cand in matching_specs for v in cand.voices})
+                    valid_str = ", ".join(valid_set)
+                    raise ValueError(
+                        f"voice {voice!r} is not valid for family {family!r}; valid voices: {valid_str}"
+                    )
+                voice = canonical_voice
+
+        existing_key = next(
+            (k for k in project_cast if k.lower() == speaker.lower()),
+            speaker,
+        )
+        entry = dict(project_cast.get(existing_key, {}))
+        if voice:
+            voices_map = dict(entry.get("voices") or {})
+            voices_map[family] = voice
+            entry["voices"] = voices_map
+        if accent:
+            entry["accent"] = accent
+        if style:
+            entry["style"] = style
+        if route_val:
+            entry["route"] = route_val
+        project_cast[existing_key] = entry
+        saved_path = library.save_project_cast(resolved.path, project_cast)
+        payload = {
+            "root": str(resolved.path),
+            "cast_file": str(saved_path),
+            "speaker": existing_key,
+            "entry": entry,
+        }
+        if args.json:
+            cli_output.emit_success(payload)
+            return 0
+        print(f"updated {existing_key} in {saved_path}")
+        return 0
+
+    if action == "unset":
+        speaker = " ".join(str(args.speaker).split()).strip()
+        family = str(getattr(args, "family", None) or "").strip().lower()
+        target_key = next((k for k in project_cast if k.lower() == speaker.lower()), None)
+        removed = False
+        if target_key is not None:
+            if family:
+                entry = dict(project_cast[target_key])
+                voices_map = dict(entry.get("voices") or {})
+                if family in voices_map:
+                    del voices_map[family]
+                    removed = True
+                if voices_map:
+                    entry["voices"] = voices_map
+                else:
+                    entry.pop("voices", None)
+                if entry:
+                    project_cast[target_key] = entry
+                else:
+                    del project_cast[target_key]
+            else:
+                del project_cast[target_key]
+                removed = True
+            if removed:
+                library.save_project_cast(resolved.path, project_cast)
+        payload = {
+            "root": str(resolved.path),
+            "cast_file": str(cast_file),
+            "speaker": target_key or speaker,
+            "family": family or None,
+            "removed": removed,
+        }
+        if args.json:
+            cli_output.emit_success(payload)
+            return 0
+        if removed:
+            label = f"{target_key or speaker} ({family})" if family else (target_key or speaker)
+            print(f"removed {label} from {cast_file}")
+        else:
+            print(f"no matching entry for {speaker} in {cast_file}")
+        return 0
+
+    raise ValueError(f"unknown cast action: {action}")
+
+
+def estimate_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Estimate synthesis duration, wall time, cost, budget fit, and policy warnings."""
+    ref = getattr(args, "ref", None)
+    words = list(getattr(args, "words", ()) or ())
+    input_path = getattr(args, "input", None)
+    if ref and (words or input_path is not None):
+        raise ValueError("--ref cannot be combined with positional text or -i/--input")
+    prep_override = getattr(args, "prep_backend", None)
+    route_override = getattr(args, "route", None)
+    batch_mode = bool(getattr(args, "batch", False))
+    if ref:
+        resolved = library.resolve_root(getattr(args, "root", None))
+        payload = estimate_mod.estimate_ref(
+            resolved.path,
+            ref,
+            configured,
+            route=route_override,
+            prep_override=prep_override,
+            batch=batch_mode,
+        )
+    else:
+        if words:
+            source_text = " ".join(words)
+        elif input_path is not None:
+            source_text = read_input(input_path)
+        else:
+            source_text = read_input("-")
+        payload = estimate_mod.estimate_text(
+            source_text,
+            configured,
+            route=route_override,
+            prep_override=prep_override,
+            batch=batch_mode,
+        )
+    if args.json:
+        cli_output.emit_success(payload)
+        return 0
+    print(f"route: {payload['route']} (cost basis: {payload['cost_basis']})")
+    print(
+        f"prep: {payload['prep_backend']} ({'enabled' if payload['prep_enabled'] else 'disabled'})"
+    )
+    print(
+        f"size: {payload['chars']} chars, {payload['words']} words, "
+        f"{payload['segments']} segments, {payload['chunks']} chunks"
+    )
+    print(
+        f"time: ~{payload['estimated_audio_seconds']:.2f}s audio, "
+        f"~{payload['estimated_wall_seconds']:.2f}s wall"
+    )
+    budget_state = "within budget" if payload["within_budget"] else "OVER BUDGET"
+    print(
+        f"cost: ${payload['estimated_total_usd']:.6f} total "
+        f"(synth ${payload['estimated_synth_usd']:.6f} + prep ${payload['estimated_prep_usd']:.6f}; "
+        f"ceiling ${payload['max_cost_usd']:.4f}, {budget_state})"
+    )
+    for warning in payload["warnings"]:
+        print(f"warning: {warning}", file=sys.stderr)
+    return 0
+
+
+def provenance_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Inspect or write the ``fari.provenance/1`` record for a take."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    take = library.find_take_for_ref(resolved.path, args.ref)
+    include_text = bool(getattr(args, "include_text", False))
+    if getattr(args, "write", False):
+        out_path, doc = provenance_mod.write_take_provenance(take, include_text=include_text)
+    else:
+        out_path = take.path / provenance_mod.PROVENANCE_FILENAME
+        doc = provenance_mod.build_take_provenance(take, include_text=include_text)
+    if args.json:
+        cli_output.emit_success(doc)
+        return 0
+    synth = doc["synthesizer"]
+    print(f"take: {doc['take_id']} ({doc['schema']})")
+    print(f"disclosure: {doc['disclosure']}")
+    print(
+        f"synthesizer: {synth['route']} ({synth['provider']}/{synth['model']} "
+        f"voice={synth['voice']} {synth['sample_rate']} Hz)"
+    )
+    print(f"routes_used: {', '.join(synth['routes_used'])}")
+    print(f"source_sha256: {doc['source']['source_sha256']} ({doc['source']['source_chars']} chars)")
+    print(f"privacy: zdr={doc['privacy']['zdr']} retention={doc['privacy']['retention_claim']} training={doc['privacy']['training_claim']}")
+    print(f"usage: ${doc['usage']['total_usd']:.6f} ({doc['usage']['cost_basis']})")
+    print(f"usage_rights: {doc['usage_rights']['note']}")
+    if getattr(args, "write", False):
+        print(f"wrote: {out_path}")
     return 0
 
 
@@ -1714,6 +2005,8 @@ def _collect_cli_overrides(
             "clip": args.clip,
             "style": args.style,
             "gen_voice": args.gen_voice,
+            "voice_variety": getattr(args, "voice_variety", None),
+            "accent": getattr(args, "accent", None),
             "gen_speed": args.gen_speed,
             "gen_lang": args.gen_lang,
             "gen_device": args.gen_device,
@@ -2556,6 +2849,27 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
         help=about("speech", "gen_voice", "voice name for the active route"),
     )
     generation.add_argument(
+        "--voice-variety",
+        dest="voice_variety",
+        choices=config.VOICE_VARIETY_MODES,
+        metavar="MODE",
+        help=about(
+            "speech",
+            "voice_variety",
+            "automatic voice variety for quick readings (off, rotate, random)",
+        ),
+    )
+    generation.add_argument(
+        "--accent",
+        dest="accent",
+        metavar="ACCENT",
+        help=about(
+            "speech",
+            "accent",
+            "preferred scene accent (for example american, british, australian)",
+        ),
+    )
+    generation.add_argument(
         "--gen-speed",
         type=float,
         metavar="RATE",
@@ -3058,6 +3372,12 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         help="fail instead of warning when --split lines encounters unaligned estimated packed segments",
     )
     export_parser.add_argument(
+        "--embed-provenance",
+        action="store_true",
+        default=False,
+        help="embed AI disclosure and provenance tags into exported audio metadata",
+    )
+    export_parser.add_argument(
         "--force",
         action="store_true",
         default=False,
@@ -3302,6 +3622,113 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         help="emit subtitle export result in a fari.result/1 envelope",
     )
     subtitles_parser.set_defaults(handler=subtitles_cmd, **_speech_defaults())
+
+    cast_parser = subcommands.add_parser(
+        "cast",
+        help="manage project cast.toml voice pins, accents, and browse route voices",
+        description=(
+            "List, set, or unset speaker voice pins, accents, styles, and routes "
+            "in project-level cast.toml, or browse the active route's voice roster."
+        ),
+        formatter_class=Help,
+    )
+    cast_sub = cast_parser.add_subparsers(dest="cast_action", required=True)
+
+    cast_list = cast_sub.add_parser(
+        "list",
+        help="show project cast.toml and effective merged cast pins",
+        formatter_class=Help,
+    )
+    cast_list.add_argument("--root", dest="root", default=argparse.SUPPRESS, metavar="DIR", help="project root directory")
+    cast_list.add_argument("--json", action="store_true", help="emit cast entries as JSON")
+    cast_list.set_defaults(handler=cast_cmd, **_speech_defaults())
+
+    cast_set = cast_sub.add_parser(
+        "set",
+        help="atomically update a speaker in project cast.toml",
+        formatter_class=Help,
+    )
+    cast_set.add_argument("speaker", metavar="SPEAKER", help="character or speaker name")
+    cast_set.add_argument("--family", metavar="FAM", help="voice family (kokoro, gemini, openai, elevenlabs, openrouter-qwen3)")
+    cast_set.add_argument("--voice", metavar="VOICE", help="voice id for --family")
+    cast_set.add_argument("--accent", metavar="ACCENT", help="preferred accent for this speaker")
+    cast_set.add_argument("--style", metavar="STYLE", help="default delivery style for this speaker")
+    cast_set.add_argument("--route", metavar="ROUTE", help="default route for this speaker")
+    cast_set.add_argument("--root", dest="root", default=argparse.SUPPRESS, metavar="DIR", help="project root directory")
+    cast_set.add_argument("--json", action="store_true", help="emit updated entry as JSON")
+    cast_set.set_defaults(handler=cast_cmd, **_speech_defaults())
+
+    cast_unset = cast_sub.add_parser(
+        "unset",
+        help="remove a speaker or one family pin from project cast.toml",
+        formatter_class=Help,
+    )
+    cast_unset.add_argument("speaker", metavar="SPEAKER", help="character or speaker name")
+    cast_unset.add_argument("--family", metavar="FAM", help="remove only this voice family pin")
+    cast_unset.add_argument("--root", dest="root", default=argparse.SUPPRESS, metavar="DIR", help="project root directory")
+    cast_unset.add_argument("--json", action="store_true", help="emit removal status as JSON")
+    cast_unset.set_defaults(handler=cast_cmd, **_speech_defaults())
+
+    cast_voices = cast_sub.add_parser(
+        "voices",
+        help="list catalog voices with family, gender, language, and accent metadata",
+        formatter_class=Help,
+    )
+    cast_voices.add_argument("--route", metavar="ROUTE", help="catalog route id")
+    cast_voices.add_argument("--accent", metavar="ACCENT", help="filter voices by accent")
+    cast_voices.add_argument("--json", action="store_true", help="emit voice catalog as JSON")
+    cast_voices.set_defaults(handler=cast_cmd, **_speech_defaults())
+
+    estimate_parser = subcommands.add_parser(
+        "estimate",
+        help="estimate duration, wall time, cost, and policy fit before rendering",
+        description=(
+            "Dry-run estimator returning fari.estimate/1 for inline text, a file, "
+            "stdin (-), or an existing reading/take (--ref REF)."
+        ),
+        formatter_class=Help,
+    )
+    estimate_parser.add_argument("words", nargs="*", help="text to estimate")
+    estimate_parser.add_argument("-i", "--input", default=None, metavar="FILE", help="input text file, or - for stdin")
+    estimate_parser.add_argument("--ref", default=None, metavar="REF", help="existing take or reading reference")
+    estimate_parser.add_argument("--route", default=None, metavar="ROUTE", help="synthesis route to estimate")
+    estimate_parser.add_argument(
+        "--prep",
+        dest="prep_backend",
+        type=prep.resolve_backend,
+        choices=prep.BACKENDS,
+        default=None,
+        metavar="BACKEND",
+        help="preparation backend override (or none)",
+    )
+    estimate_parser.add_argument("--max-cost", type=float, default=None, metavar="USD", help="budget ceiling override")
+    estimate_parser.add_argument("--zdr", action=argparse.BooleanOptionalAction, default=None, help="require zero data retention")
+    estimate_parser.add_argument("--batch", action="store_true", default=False, help="estimate using batch pricing")
+    estimate_parser.add_argument("--root", dest="root", default=argparse.SUPPRESS, metavar="DIR", help="project root directory")
+    estimate_parser.add_argument("--json", action="store_true", help="emit fari.estimate/1 envelope as JSON")
+    estimate_parser.set_defaults(handler=estimate_cmd, **_speech_defaults())
+
+    prov_parser = subcommands.add_parser(
+        "provenance",
+        help="inspect or write a take's fari.provenance/1 record",
+        description=(
+            "Build, display, or write provenance.json for a take, including AI "
+            "disclosure, routes used, privacy claims, usage rights, and timing sources."
+        ),
+        formatter_class=Help,
+    )
+    prov_parser.add_argument(
+        "ref",
+        nargs="?",
+        default="latest",
+        metavar="REF",
+        help="latest, a reading or take TypeID, prefix, or path [latest]",
+    )
+    prov_parser.add_argument("--write", action="store_true", default=False, help="write provenance.json into the take directory")
+    prov_parser.add_argument("--include-text", action="store_true", default=False, help="include source text inside source summary")
+    prov_parser.add_argument("--root", dest="root", default=argparse.SUPPRESS, metavar="DIR", help="project root directory")
+    prov_parser.add_argument("--json", action="store_true", help="emit fari.provenance/1 envelope as JSON")
+    prov_parser.set_defaults(handler=provenance_cmd, **_speech_defaults())
 
     script_parser = subcommands.add_parser(
         "script",
@@ -3809,6 +4236,7 @@ def _speech_defaults() -> dict[str, Any]:
         "prep_enabled": None, "prep_backend": None, "prep_model": None, "unwrap": None,
         "chunk_chars": None, "first_chunk_chars": None, "prep_max_in_flight": None,
         "setup": None, "route": None, "fallback_route": None, "local_fallback": None, "expression": None, "style": None, "clip": None, "gen_voice": None,
+        "voice_variety": None, "accent": None,
         "gen_speed": None, "gen_lang": None, "gen_device": None,
         "speed": None, "player": None, "linger": None, "window": None, "cover": None,
         "max_cost": None, "zdr": None, "allow_training": False,
@@ -3915,6 +4343,9 @@ def main() -> None:
                 "timing",
                 "lipsync",
                 "subtitles",
+                "cast",
+                "estimate",
+                "provenance",
             }
             and not (
                 getattr(arguments, "command", None) == "script"

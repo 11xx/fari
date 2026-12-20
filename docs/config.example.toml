@@ -98,6 +98,14 @@
 # gen_voice = "af_heart"
 # gen_lang = "a"
 
+# Automatic voice variety for quick readings: "off" (default), "rotate", or
+# "random". Avoids repeating the previous voice on the same route when active.
+# voice_variety = "off"
+
+# Optional global/scene accent preference (for example "american", "british",
+# "australian", "irish", "scottish", "indian", or "neutral").
+# accent = ""
+
 # Kokoro's own speaking rate. Prefer `speed` below: generating faster speech
 # changes pronunciation and the saved recording keeps it.
 # gen_speed = 1.0

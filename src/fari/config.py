@@ -27,6 +27,7 @@ from . import prep
 
 DEFAULT_IDLE_TIMEOUT = 120.0
 EXPRESSION_LEVELS: tuple[str, ...] = ("clean", "speakers", "directed")
+VOICE_VARIETY_MODES: tuple[str, ...] = ("off", "rotate", "random")
 KEEP_LEVELS: tuple[str, ...] = ("everything", "text", "nothing")
 
 DEFAULTS: dict[str, dict[str, Any]] = {
@@ -67,9 +68,14 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         # which exists for a voice that needs correcting rather than for how
         # fast one wants to listen — generating faster speech changes how words
         # are pronounced, and the retained recording inherits it.
+        # Kokoro voice and language:
         "gen_voice": "af_heart",
         # Per-route voice overrides: [speech.voices] "<route>" = "<voice>".
         "voices": {},
+        # Automatic voice variety for quick readings: off, rotate, or random.
+        "voice_variety": "off",
+        # Optional scene-wide accent preference (normalized case-insensitively).
+        "accent": "",
         "gen_speed": 1.0,
         "gen_lang": "a",
         "gen_device": "cpu",
@@ -166,6 +172,9 @@ NESTED_SECTIONS: dict[str, dict[str, Any]] = {
     },
     "cast": {
         "voices": {},
+        "accent": "",
+        "style": "",
+        "route": "",
     },
     "keys": {
         "tier": "unknown",
@@ -316,6 +325,14 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
             allowed = ", ".join(EXPRESSION_LEVELS)
             raise ValueError(f"{name} must be one of {allowed}, not {value!r}")
         return norm
+    if section == "speech" and key == "voice_variety":
+        norm = text_val.strip().lower()
+        if norm not in VOICE_VARIETY_MODES:
+            allowed = ", ".join(VOICE_VARIETY_MODES)
+            raise ValueError(f"{name} must be one of {allowed}, not {value!r}")
+        return norm
+    if section == "speech" and key == "accent":
+        return text_val.strip().lower()
     if section == "library" and key == "keep":
         norm = text_val.strip().lower()
         if norm not in KEEP_LEVELS:

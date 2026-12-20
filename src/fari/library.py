@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import stat
@@ -619,9 +620,62 @@ def effective_lossless(
     return not is_default_root(root, environ=environ)
 
 
-def load_project_cast(root: Path) -> dict[str, dict[str, dict[str, str]]]:
-    """Load optional project-level ``cast.toml`` (same ``[cast."<Speaker>".voices]`` shape)."""
-    path = root / CAST_FILE
+_CAST_BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
+_CAST_ALLOWED_FIELDS = frozenset({"voices", "accent", "style", "route"})
+
+
+def _format_toml_key(key: str) -> str:
+    if _CAST_BARE_KEY.match(key):
+        return key
+    return json.dumps(key, ensure_ascii=False)
+
+
+def cast_path(root: Path) -> Path:
+    """Return the path to optional project-level ``cast.toml``."""
+    return root / CAST_FILE
+
+
+def _normalize_cast_entry(
+    speaker: str,
+    entry: Mapping[str, Any],
+    *,
+    source_label: str,
+) -> dict[str, Any]:
+    unknown_fields = set(entry) - _CAST_ALLOWED_FIELDS
+    if unknown_fields:
+        names = ", ".join(sorted(unknown_fields))
+        raise LibraryError(f"{source_label}: unknown field(s) in cast.{speaker}: {names}")
+    normalized: dict[str, Any] = {}
+    raw_voices = entry.get("voices")
+    if raw_voices is not None:
+        if not isinstance(raw_voices, Mapping):
+            raise LibraryError(f"{source_label}: cast.{speaker}.voices must be a table")
+        voices: dict[str, str] = {}
+        for fam, voice in raw_voices.items():
+            if not isinstance(voice, str):
+                raise LibraryError(f"{source_label}: cast.{speaker}.voices.{fam} must be text")
+            fam_s, voice_s = str(fam).strip(), voice.strip()
+            if fam_s and voice_s:
+                voices[fam_s] = voice_s
+        if voices:
+            normalized["voices"] = voices
+    for field_name in ("accent", "style", "route"):
+        raw_val = entry.get(field_name)
+        if raw_val is None:
+            continue
+        if not isinstance(raw_val, str):
+            raise LibraryError(f"{source_label}: cast.{speaker}.{field_name} must be text")
+        cleaned = raw_val.strip()
+        if field_name == "accent":
+            cleaned = cleaned.lower()
+        if cleaned:
+            normalized[field_name] = cleaned
+    return normalized
+
+
+def load_project_cast(root: Path) -> dict[str, dict[str, Any]]:
+    """Load optional project-level ``cast.toml`` (``voices``, ``accent``, ``style``, ``route``)."""
+    path = cast_path(root)
     if not path.is_file():
         return {}
     try:
@@ -637,35 +691,86 @@ def load_project_cast(root: Path) -> dict[str, dict[str, dict[str, str]]]:
     raw_cast = parsed.get("cast", {})
     if not isinstance(raw_cast, dict):
         raise LibraryError(f"{path}: [cast] must be a table")
-    out: dict[str, dict[str, dict[str, str]]] = {}
+    out: dict[str, dict[str, Any]] = {}
     for speaker, entry in raw_cast.items():
         if not isinstance(entry, dict):
             raise LibraryError(f"{path}: cast.{speaker} must be a table")
-        unknown_fields = set(entry) - {"voices"}
-        if unknown_fields:
-            names = ", ".join(sorted(unknown_fields))
-            raise LibraryError(f"{path}: unknown field(s) in cast.{speaker}: {names}")
-        raw_voices = entry.get("voices", {})
-        if not isinstance(raw_voices, dict):
-            raise LibraryError(f"{path}: cast.{speaker}.voices must be a table")
-        voices: dict[str, str] = {}
-        for fam, voice in raw_voices.items():
-            if not isinstance(voice, str):
-                raise LibraryError(f"{path}: cast.{speaker}.voices.{fam} must be text")
-            fam_s, voice_s = str(fam).strip(), voice.strip()
-            if fam_s and voice_s:
-                voices[fam_s] = voice_s
-        if voices:
-            out[str(speaker).strip()] = {"voices": voices}
+        speaker_s = str(speaker).strip()
+        if not speaker_s:
+            continue
+        normalized = _normalize_cast_entry(speaker_s, entry, source_label=str(path))
+        if normalized:
+            out[speaker_s] = normalized
     return out
+
+
+def format_cast_toml(cast_data: Mapping[str, Any]) -> str:
+    """Serialize validated cast entries to canonical TOML."""
+    blocks: list[str] = []
+    for speaker in sorted(cast_data, key=lambda s: str(s).lower()):
+        entry = cast_data[speaker]
+        if not isinstance(entry, Mapping):
+            continue
+        speaker_s = str(speaker).strip()
+        if not speaker_s:
+            continue
+        norm = _normalize_cast_entry(speaker_s, entry, source_label="cast.toml")
+        if not norm:
+            continue
+        key_toml = _format_toml_key(speaker_s)
+        scalar_lines = [
+            f"{field_name} = {json.dumps(norm[field_name], ensure_ascii=False)}"
+            for field_name in ("accent", "style", "route")
+            if field_name in norm
+        ]
+        if scalar_lines:
+            blocks.append("\n".join([f"[cast.{key_toml}]", *scalar_lines]))
+        voices = norm.get("voices")
+        if isinstance(voices, dict) and voices:
+            voice_lines = [
+                f"{_format_toml_key(fam)} = {json.dumps(voices[fam], ensure_ascii=False)}"
+                for fam in sorted(voices)
+            ]
+            blocks.append("\n".join([f"[cast.{key_toml}.voices]", *voice_lines]))
+    return ("\n\n".join(blocks) + "\n") if blocks else ""
+
+
+def save_project_cast(root: Path, cast_data: Mapping[str, Any]) -> Path:
+    """Atomically write (or remove when empty) project-level ``cast.toml`` under ``root_lock``."""
+    path = cast_path(root)
+    text = format_cast_toml(cast_data)
+    with root_lock(root):
+        if not text:
+            path.unlink(missing_ok=True)
+            return path
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=root,
+                prefix=f".{CAST_FILE}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+    return path
 
 
 def merge_cast_pins(
     user_cast: Mapping[str, Any] | None,
     project_cast: Mapping[str, Any] | None,
-) -> dict[str, dict[str, dict[str, str]]]:
-    """Merge user settings cast pins with project ``cast.toml`` pins (project wins per speaker)."""
-    merged: dict[str, dict[str, dict[str, str]]] = {}
+) -> dict[str, dict[str, Any]]:
+    """Merge user settings cast pins with project ``cast.toml`` (project wins per speaker)."""
+    merged: dict[str, dict[str, Any]] = {}
     lower_to_key: dict[str, str] = {}
     for source in (user_cast or {}, project_cast or {}):
         if not isinstance(source, Mapping):
@@ -673,25 +778,43 @@ def merge_cast_pins(
         for speaker, entry in source.items():
             if not isinstance(entry, Mapping):
                 continue
-            raw_voices = entry.get("voices")
-            if not isinstance(raw_voices, Mapping):
-                continue
             cleaned_speaker = str(speaker).strip()
             if not cleaned_speaker:
+                continue
+            raw_voices = entry.get("voices")
+            has_voices = isinstance(raw_voices, Mapping) and any(
+                str(f).strip() and str(v).strip() for f, v in raw_voices.items()
+            )
+            has_scalars = any(
+                isinstance(entry.get(fn), str) and entry[fn].strip()
+                for fn in ("accent", "style", "route")
+            )
+            if not has_voices and not has_scalars:
                 continue
             key_lower = cleaned_speaker.lower()
             existing_key = lower_to_key.get(key_lower)
             if existing_key is None:
-                merged[cleaned_speaker] = {"voices": {}}
+                merged[cleaned_speaker] = {}
                 lower_to_key[key_lower] = cleaned_speaker
-                target_voices = merged[cleaned_speaker]["voices"]
+                target = merged[cleaned_speaker]
             else:
-                target_voices = merged[existing_key]["voices"]
-            for fam, voice in raw_voices.items():
-                fam_s = str(fam).strip()
-                voice_s = str(voice).strip()
-                if fam_s and voice_s:
-                    target_voices[fam_s] = voice_s
+                target = merged[existing_key]
+            if has_voices:
+                assert isinstance(raw_voices, Mapping)
+                target_voices = target.setdefault("voices", {})
+                for fam, voice in raw_voices.items():
+                    fam_s = str(fam).strip()
+                    voice_s = str(voice).strip()
+                    if fam_s and voice_s:
+                        target_voices[fam_s] = voice_s
+            for field_name in ("accent", "style", "route"):
+                raw_val = entry.get(field_name)
+                if isinstance(raw_val, str):
+                    cleaned = raw_val.strip()
+                    if field_name == "accent":
+                        cleaned = cleaned.lower()
+                    if cleaned:
+                        target[field_name] = cleaned
     return merged
 
 

@@ -288,6 +288,11 @@ def submit_job(
         configlib.apply_setup(resolved_cfg, setup_name)
 
     lib_root = library.resolve_root(root).path
+    project_cast = library.load_project_cast(lib_root)
+    if project_cast:
+        resolved_cfg["cast"] = library.merge_cast_pins(
+            resolved_cfg.get("cast"), project_cast
+        )
     resolved_keep = library.effective_keep(
         lib_root,
         str(resolved_cfg.get("library", {}).get("keep", "everything")),
@@ -335,8 +340,27 @@ def submit_job(
     reserved_ceiling = round(est_usd * guard.retry_headroom, 6)
 
     speech_cfg = resolved_cfg["speech"]
-    voice = catalog.resolve_route_voice(spec, speech_cfg)
-    style = str(speech_cfg.get("style", ""))
+    family = casting.route_family(spec)
+    cast_cfg = resolved_cfg.get("cast")
+    narr_pin = casting.cast_pin_for(cast_cfg, "narrator", family)
+    explicit_route_voice = ""
+    voices_map = speech_cfg.get("voices")
+    if isinstance(voices_map, dict):
+        explicit_route_voice = str(voices_map.get(spec.route, "") or "").strip()
+    if explicit_route_voice:
+        voice = catalog.resolve_route_voice(spec, speech_cfg)
+    elif narr_pin:
+        matched_pin = catalog._canonical_voice_name(spec, narr_pin)
+        voice = matched_pin if matched_pin is not None else catalog.resolve_route_voice(spec, speech_cfg)
+    else:
+        voice = catalog.resolve_route_voice(spec, speech_cfg)
+    narr_accent = casting.cast_accent_for(cast_cfg, "narrator") or casting.normalize_accent(
+        str(speech_cfg.get("accent", "") or "")
+    )
+    narr_cast_style = casting.cast_style_for(cast_cfg, "narrator")
+    style = str(speech_cfg.get("style", "") or "").strip() or narr_cast_style
+    if narr_accent and "style" in spec.capabilities:
+        style = casting.compose_accent_style(style, narr_accent)
     lang = str(speech_cfg.get("gen_lang", "a"))
     model_str = f"{spec.model}@{spec.model_revision}" if spec.model_revision else spec.model
 
@@ -356,6 +380,9 @@ def submit_job(
     audio_meta: dict[str, Any] = {"format": audio_format}
     if audio_format == "opus":
         audio_meta["bitrate"] = opus_bitrate
+    narr_cast_entry: dict[str, str] = {"family": family, "voice": voice}
+    if narr_accent:
+        narr_cast_entry["accent"] = narr_accent
     take = library.create_take(
         reading,
         script_id=script_id,
@@ -379,7 +406,7 @@ def submit_job(
         audio_meta=audio_meta,
         source=source,
         title_text=library.title(source_text),
-        cast={"narrator": {"family": casting.route_family(spec), "voice": voice}},
+        cast={"narrator": narr_cast_entry},
         lexicon=proj_lexicon,
     )
     take.artifact("source", "../../source.txt")

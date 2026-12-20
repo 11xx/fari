@@ -931,6 +931,40 @@ def _prepare_route_state(
 ) -> tuple[_RouteState, list[str]]:
     """Resolve, privacy-check, and cost-preflight one synthesis route."""
     cand_cfg = _route_cfg(configuration, route_id)
+    route_notices: list[str] = []
+    if existing_adapter is None and route_id in loaded_catalog:
+        cand_spec = loaded_catalog[route_id]
+        cand_speech = cand_cfg["speech"]
+        variety_mode = str(cand_speech.get("voice_variety", "off") or "off").strip().lower()
+        scene_accent = casting.normalize_accent(str(cand_speech.get("accent", "") or ""))
+        voices_map = cand_speech.get("voices")
+        explicit_voice = (
+            str(voices_map.get(route_id, "") or "").strip()
+            if isinstance(voices_map, dict)
+            else ""
+        )
+        if variety_mode != "off" or scene_accent or casting.cast_pin_for(
+            cand_cfg.get("cast"), "narrator", casting.route_family(cand_spec)
+        ):
+            picked_voice, pick_notices = casting.select_narrator_voice(
+                cand_spec,
+                variety_mode=variety_mode,
+                accent=scene_accent,
+                explicit_voice=explicit_voice,
+                configured_voice=str(cand_speech.get("gen_voice", "") or ""),
+                cast_cfg=cand_cfg.get("cast"),
+                daemon_python=str(cand_cfg.get("daemon", {}).get("python", "")),
+            )
+            route_notices.extend(pick_notices)
+            if picked_voice:
+                updated_voices = dict(voices_map) if isinstance(voices_map, dict) else {}
+                updated_voices[route_id] = picked_voice
+                cand_speech["voices"] = updated_voices
+                cand_speech["gen_voice"] = picked_voice
+                if cand_spec.route == adapters.LOCAL_ROUTE:
+                    cand_speech["gen_lang"] = casting.kokoro_lang_for_voice(
+                        picked_voice, str(cand_speech.get("gen_lang", "a"))
+                    )
     if existing_adapter is not None:
         adapter = existing_adapter
     elif use_explicit_catalog:
@@ -1004,7 +1038,6 @@ def _prepare_route_state(
             gen_speed=float(identity.get("gen_speed", speech_cfg["gen_speed"])),
             render_params=adapter.render_params(),
         )
-        route_notices: list[str] = []
         if spec.promo_expired(now_date) and spec.promotion is not None:
             route_notices.append(
                 f"promotion for {spec.route} ended {spec.promotion.last_day.isoformat()}; "
@@ -2090,6 +2123,7 @@ def _speak(
     clip_hit = False
     gen_device = str(speech_config["gen_device"])
     style_text = str(speech_config.get("style", ""))
+    scene_accent = casting.normalize_accent(str(speech_config.get("accent", "") or ""))
     outcome = "complete"
     telemetry_error: BaseException | None = None
     configured_max_in_flight = max(1, min(4, int(speech_config.get("max_in_flight", 3))))
@@ -2663,6 +2697,7 @@ def _speak(
                         roster=roster,
                         pins=effective_pins,
                         spec=st.spec,
+                        accent=scene_accent,
                     )
                     # Reserve prior voices for unchanged active speakers so a newly
                     # added speaker in an earlier group does not displace them.
@@ -2708,6 +2743,19 @@ def _speak(
             ) -> tuple[script.Segment, str, str]:
                 if item.prep_seg is None:
                     line_id, line_alias = _resolve_line_identity(item, "narrator")
+                    narr_accent = (
+                        casting.cast_accent_for(configuration.get("cast"), "narrator")
+                        or scene_accent
+                    )
+                    narr_style = (
+                        style_text.strip()
+                        or casting.cast_style_for(configuration.get("cast"), "narrator")
+                    )
+                    seg_style = (
+                        casting.compose_accent_style(narr_style, narr_accent)
+                        if route_dialect.honors_delivery
+                        else narr_style
+                    )
                     seg = script.Segment(
                         id=f"seg-{item.seq_index:04d}",
                         render_key=script.render_key(
@@ -2718,7 +2766,7 @@ def _speak(
                             lang=st.lang_code,
                             voice_spec=st.voice_name,
                             render_params=st.render_params,
-                            style=style_text,
+                            style=seg_style,
                             cues=(),
                             text=item.text,
                             lexicon=lexicon,
@@ -2726,7 +2774,7 @@ def _speak(
                         text=item.text,
                         speaker="narrator",
                         lang=st.lang_code,
-                        style=style_text,
+                        style=seg_style,
                         cues=(),
                         kind=script.DEFAULT_KIND,
                         source_span=item.source_span,
@@ -2736,13 +2784,17 @@ def _speak(
                         alias=line_alias,
                         group_title=item.group_title,
                     )
-                    frozen_cast["narrator"] = {
+                    narr_entry: dict[str, str] = {
                         "family": casting.route_family(st.spec),
                         "voice": st.voice_name,
                     }
+                    if narr_accent:
+                        narr_entry["accent"] = narr_accent
+                    frozen_cast["narrator"] = narr_entry
                     return seg, st.voice_name, st.lang_code
 
                 family, caster = _caster_for_state(st)
+                prev_notice_count = len(caster.notices)
                 canonical_speaker = run_brief.canonical_speaker(item.speaker)
                 is_narr = (
                     bool(run_brief.narrator)
@@ -2754,10 +2806,17 @@ def _speak(
                     is_narrator=is_narr,
                     brief=run_brief,
                 )
-                frozen_cast[canonical_speaker] = {
+                for cast_notice in caster.notices[prev_notice_count:]:
+                    if cast_notice not in notices:
+                        notices.append(cast_notice)
+                seg_accent = caster.accent_for(canonical_speaker)
+                speaker_entry: dict[str, str] = {
                     "family": family,
                     "voice": seg_voice,
                 }
+                if seg_accent:
+                    speaker_entry["accent"] = seg_accent
+                frozen_cast[canonical_speaker] = speaker_entry
                 if brief_path is not None:
                     script.write_brief(brief_path, run_brief)
                 seg_lang = (
@@ -2769,12 +2828,15 @@ def _speak(
                 effective_cues = tuple(
                     c for c in item.cues if c.cue in allowed_cues
                 )
+                seg_speaker = run_brief.canonical_speaker(item.speaker)
                 seg_delivery = validate.lint_delivery(
-                    item.delivery,
+                    item.delivery or casting.cast_style_for(configuration.get("cast"), seg_speaker),
                     expression=expression,
                     dialect=route_dialect,
                 )
                 line_id, line_alias = _resolve_line_identity(item, canonical_speaker)
+                if seg_accent and route_dialect.honors_delivery:
+                    seg_delivery = casting.compose_accent_style(seg_delivery, seg_accent)
                 seg = script.Segment(
                     id=f"seg-{item.seq_index:04d}",
                     render_key=script.render_key(
@@ -2860,11 +2922,15 @@ def _speak(
             ) -> int:
                 allowed_cues = route_dialect.allowed_cues(expression)
                 effective_cues = tuple(c for c in item.cues if c.cue in allowed_cues)
+                seg_speaker = run_brief.canonical_speaker(item.speaker)
                 seg_delivery = validate.lint_delivery(
-                    item.delivery,
+                    item.delivery or casting.cast_style_for(configuration.get("cast"), seg_speaker),
                     expression=expression,
                     dialect=route_dialect,
                 )
+                item_accent = casting.cast_accent_for(configuration.get("cast"), seg_speaker) or scene_accent
+                if item_accent and route_dialect.honors_delivery:
+                    seg_delivery = casting.compose_accent_style(seg_delivery, item_accent)
                 probe = script.Segment(
                     id="",
                     render_key="",
@@ -4794,6 +4860,13 @@ def _speak(
         receipt=speak_receipt,
         **manifest_extra,
     )
+    if isinstance(run, library.Take) and resolved_keep != "nothing":
+        try:
+            from . import provenance as provenance_mod
+
+            provenance_mod.write_take_provenance(run, route_catalog=loaded_catalog)
+        except Exception as prov_err:
+            notices.append(f"could not write provenance record: {prov_err}")
     result = Result(
         speech=speech,
         run_path=directory,

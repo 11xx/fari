@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import audio, cache, errors, library, playback, script
+from . import audio, cache, errors, library, playback, provenance, script
 from .protocol import CHANNELS, SAMPLE_RATE, SAMPLE_WIDTH
 
 EXPORT_FORMATS: tuple[str, ...] = ("flac", "wav", "opus")
@@ -676,6 +676,53 @@ def _copy_file_atomic(src: Path, target: Path) -> None:
             tmp_path.unlink(missing_ok=True)
 
 
+def _metadata_args(metadata: Mapping[str, str] | None) -> list[str]:
+    if not metadata:
+        return []
+    args: list[str] = []
+    for key, value in metadata.items():
+        if key and value is not None:
+            args.extend(["-metadata", f"{key}={value}"])
+    return args
+
+
+def _remux_opus_with_metadata(
+    src: Path,
+    target: Path,
+    metadata: Mapping[str, str],
+) -> None:
+    ffmpeg = _require_ffmpeg("to embed provenance metadata in Opus audio")
+    tmp_path = _temp_file_in(target.parent, target.name)
+    try:
+        cmd = [
+            ffmpeg,
+            "-v",
+            "error",
+            "-i",
+            str(src),
+            "-c",
+            "copy",
+            "-map_metadata",
+            "0",
+            *_metadata_args(metadata),
+            "-f",
+            "opus",
+            "-y",
+            str(tmp_path),
+        ]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        if proc.returncode != 0:
+            detail = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise subprocess.CalledProcessError(
+                proc.returncode, cmd, output=proc.stdout, stderr=detail
+            )
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def _write_wav(
     target: Path,
     pcm: bytes,
@@ -684,11 +731,12 @@ def _write_wav(
     output_sample_rate: int | None = None,
     bit_depth: int = 16,
     audio_filter: str | None = None,
+    metadata: Mapping[str, str] | None = None,
 ) -> int:
     out_rate = source_sample_rate if output_sample_rate is None else output_sample_rate
     tmp_path = _temp_file_in(target.parent, target.name)
     try:
-        if audio_filter is None and out_rate == source_sample_rate:
+        if audio_filter is None and out_rate == source_sample_rate and not metadata:
             frames = _pack_s16_to_s24(pcm) if bit_depth == 24 else pcm
             sampwidth = 3 if bit_depth == 24 else SAMPLE_WIDTH
             with tmp_path.open("wb") as handle:
@@ -700,7 +748,7 @@ def _write_wav(
                 handle.flush()
             sample_count = len(pcm) // SAMPLE_WIDTH
         else:
-            ffmpeg = _require_ffmpeg("to master or resample WAV audio")
+            ffmpeg = _require_ffmpeg("to master, resample, or tag WAV audio")
             codec = "pcm_s24le" if bit_depth == 24 else "pcm_s16le"
             cmd = [
                 ffmpeg,
@@ -719,6 +767,7 @@ def _write_wav(
                 cmd.extend(["-af", audio_filter])
             if out_rate != source_sample_rate:
                 cmd.extend(["-ar", str(out_rate)])
+            cmd.extend(_metadata_args(metadata))
             cmd.extend(["-c:a", codec, "-f", "wav", "-y", str(tmp_path)])
             proc = subprocess.run(
                 cmd,
@@ -751,6 +800,7 @@ def _write_flac(
     bit_depth: int = 16,
     audio_filter: str | None = None,
     chapters_meta_path: Path | None = None,
+    metadata: Mapping[str, str] | None = None,
 ) -> int:
     ffmpeg = _require_ffmpeg("to export FLAC audio")
     out_rate = source_sample_rate if output_sample_rate is None else output_sample_rate
@@ -783,6 +833,7 @@ def _write_flac(
             encode_cmd.extend(["-ar", str(out_rate)])
         if bit_depth == 24:
             encode_cmd.extend(["-sample_fmt", "s32", "-bits_per_raw_sample", "24"])
+        encode_cmd.extend(_metadata_args(metadata))
         encode_cmd.extend(["-c:a", "flac", "-f", "flac", "-y", str(tmp_path)])
         enc = subprocess.run(
             encode_cmd,
@@ -847,6 +898,7 @@ def _write_opus(
     output_sample_rate: int | None = None,
     audio_filter: str | None = None,
     chapters_meta_path: Path | None = None,
+    metadata: Mapping[str, str] | None = None,
 ) -> int:
     _require_ffmpeg("to export Opus audio")
     target_rate = (
@@ -879,6 +931,10 @@ def _write_opus(
         if target_rate != source_sample_rate:
             source_args.extend(["-ar", str(target_rate)])
         cmd = audio.opus_command(source_args, tmp_path, bitrate)
+        if metadata:
+            # Place tags after codec args (before output -f opus), not before input -f s16le.
+            fmt_idx = cmd.index("-f", cmd.index("-c:a"))
+            cmd[fmt_idx:fmt_idx] = _metadata_args(metadata)
         proc = subprocess.run(
             cmd,
             input=pcm,
@@ -910,6 +966,7 @@ def _write_pcm(
     opus_bitrate: int,
     audio_filter: str | None = None,
     chapters_meta_path: Path | None = None,
+    metadata: Mapping[str, str] | None = None,
 ) -> int:
     if fmt == "wav":
         return _write_wav(
@@ -919,6 +976,7 @@ def _write_pcm(
             output_sample_rate=output_sample_rate,
             bit_depth=16 if bit_depth is None else bit_depth,
             audio_filter=audio_filter,
+            metadata=metadata,
         )
     if fmt == "flac":
         return _write_flac(
@@ -929,6 +987,7 @@ def _write_pcm(
             bit_depth=16 if bit_depth is None else bit_depth,
             audio_filter=audio_filter,
             chapters_meta_path=chapters_meta_path,
+            metadata=metadata,
         )
     if fmt == "opus":
         return _write_opus(
@@ -939,6 +998,7 @@ def _write_pcm(
             output_sample_rate=output_sample_rate,
             audio_filter=audio_filter,
             chapters_meta_path=chapters_meta_path,
+            metadata=metadata,
         )
     raise errors.FariError(errors.INVALID_REQUEST, f"unsupported export format: {fmt}")
 
@@ -1378,6 +1438,7 @@ def export_take(
     chapters_out: str | Path | None = None,
     split: str | None = None,
     strict_cuts: bool = False,
+    embed_provenance: bool = False,
     cwd: Path | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -1594,6 +1655,12 @@ def export_take(
         else 0
     )
 
+    provenance_doc: dict[str, Any] | None = None
+    metadata_tags: dict[str, str] | None = None
+    if embed_provenance:
+        provenance_doc = provenance.build_take_provenance(take)
+        metadata_tags = provenance.export_metadata_tags(provenance_doc)
+
     chapters_doc: dict[str, Any] | None = None
     ffmetadata_path: Path | None = None
     if want_chapters:
@@ -1617,7 +1684,10 @@ def export_take(
     try:
         if copy_opus:
             assert audio_file is not None
-            _copy_file_atomic(audio_file, target_path)
+            if metadata_tags:
+                _remux_opus_with_metadata(audio_file, target_path, metadata_tags)
+            else:
+                _copy_file_atomic(audio_file, target_path)
         else:
             assert master_pcm is not None
             output_samples = _write_pcm(
@@ -1630,6 +1700,7 @@ def export_take(
                 opus_bitrate=effective_bitrate,
                 audio_filter=audio_filter,
                 chapters_meta_path=ffmetadata_path,
+                metadata=metadata_tags,
             )
     finally:
         if ffmetadata_path is not None:
@@ -1731,6 +1802,7 @@ def export_take(
                 bit_depth=effective_bit_depth,
                 opus_bitrate=effective_bitrate,
                 audio_filter=audio_filter,
+                metadata=metadata_tags,
             )
             if stem_total_samples is None:
                 stem_total_samples = written_samples
@@ -1800,6 +1872,7 @@ def export_take(
                     bit_depth=effective_bit_depth,
                     opus_bitrate=effective_bitrate,
                     audio_filter=audio_filter,
+                    metadata=metadata_tags,
                 )
                 tl_start_out = _scale_sample(sec.start_sample, source_sample_rate, output_sample_rate)
                 tl_end_out = _scale_sample(sec.end_sample, source_sample_rate, output_sample_rate)
@@ -1853,6 +1926,7 @@ def export_take(
                     bit_depth=effective_bit_depth,
                     opus_bitrate=effective_bitrate,
                     audio_filter=audio_filter,
+                    metadata=metadata_tags,
                 )
                 tl_start_out = _scale_sample(lc.start_sample, source_sample_rate, output_sample_rate)
                 tl_end_out = _scale_sample(lc.end_sample, source_sample_rate, output_sample_rate)
@@ -1929,4 +2003,7 @@ def export_take(
         payload["chapters"] = chapters_result
     if clips_result is not None:
         payload["clips"] = clips_result
+    if embed_provenance and provenance_doc is not None:
+        payload["provenance_embedded"] = True
+        payload["provenance_sha256"] = provenance.provenance_digest(provenance_doc)
     return payload

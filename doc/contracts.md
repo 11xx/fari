@@ -215,7 +215,7 @@ conflict.
 
 ## Export Result
 
-`fari export [REF] [--format opus|wav|flac] [--out PATH] [--stems] [--bitrate KBPS] [--loudness PRESET|LUFS] [--true-peak DBTP] [--sample-rate HZ] [--bit-depth 16|24] [--trim-silence] [--pad-ms MS] [--fade-ms MS] [--chapters] [--chapters-out PATH] [--split sections|lines] [--strict-cuts] [--force] [--json]`
+`fari export [REF] [--format opus|wav|flac] [--out PATH] [--stems] [--bitrate KBPS] [--loudness PRESET|LUFS] [--true-peak DBTP] [--sample-rate HZ] [--bit-depth 16|24] [--trim-silence] [--pad-ms MS] [--fade-ms MS] [--chapters] [--chapters-out PATH] [--split sections|lines] [--strict-cuts] [--embed-provenance] [--force] [--json]`
 returns the following object inside the `fari.result/1` envelope `result`:
 
 - `take_id`: exported take TypeID.
@@ -244,6 +244,16 @@ returns the following object inside the `fari.result/1` envelope `result`:
 - `stems` (present only when `--stems` is requested): the `fari.stems/1` manifest object described below plus `directory` (absolute path to `<out stem>.stems`).
 - `chapters` (present only when `--chapters`, `--chapters-out`, or `--split sections` is requested): the `fari.chapters/1` marker sidecar object described below plus `path` (absolute path to the written JSON sidecar) and `embedded` (boolean indicating whether chapter metadata was embedded in the audio container).
 - `clips` (present only when `--split sections|lines` is requested): the `fari.clips/1` manifest object described below plus `directory` (absolute path to `<out stem>.sections` or `<out stem>.lines`).
+- `provenance_embedded` (present only when `--embed-provenance` is requested): `true`.
+- `provenance_sha256` (present only when `--embed-provenance` is requested): canonical SHA-256 digest (`"sha256:<hex>"`) of the take's `fari.provenance/1` record.
+
+When `--embed-provenance` is set, export writes flat metadata tags (`comment`,
+`copyright`, `encoder`, `ai_generated`, `fari_take_id`, `fari_provider`,
+`fari_model`, `fari_voice`, `fari_usage_rights`, `fari_provenance_sha256`)
+via `ffmpeg -metadata` (remuxing copied Opus without re-encoding). FLAC stores
+these tags in Vorbis format tags, Opus stores them in the OggOpus audio stream
+tags, and WAV RIFF INFO retains the standard INFO subset (`comment`,
+`copyright`, `encoder`).
 
 Named `--loudness` presets (case-insensitive) are `streaming` / `video`
 (`-14.0` LUFS), `podcast` (`-16.0` LUFS), and `broadcast` (`-23.0` LUFS), each
@@ -600,3 +610,43 @@ The default library root keeps `settings.lossless: false` (24 kbps `audio.opus`
 plus the LRU audio cache). Project roots can override settings with
 `fari init --no-lossless` or `fari project set <key> <value>` (for example
 `lossless false` or `no_pack true`).
+
+## Cost and Time Estimate (`fari.estimate/1`)
+
+`fari estimate [TEXT | -i FILE | --ref REF] [--route ROUTE] [--prep BACKEND] [--max-cost USD] [--zdr|--no-zdr] [--batch] [--root DIR] [--json]`
+performs a dry-run estimate without contacting synthesis providers or spending
+funds, returning inside the `fari.result/1` envelope:
+
+- `schema`: `"fari.estimate/1"`.
+- `route`: resolved synthesis route identifier.
+- `prep_backend`: canonical preparation backend name or `"none"`.
+- `prep_enabled`: boolean indicating whether preparation is active in the estimate.
+- `chars`, `words`, `segments`, `chunks`: input size counts.
+- `estimated_audio_seconds`: estimated spoken duration derived from `chars` and the route's `chars_per_second`.
+- `estimated_wall_seconds`: rough wall-clock estimate accounting for local vs cloud throughput, chunk concurrency, and preparation when enabled.
+- `estimated_synth_usd`, `estimated_prep_usd`, `estimated_total_usd`: estimated USD spend components and sum.
+- `cost_basis`: `"local"`, `"free"`, `"metered"`, or `"subscription"`.
+- `max_cost_usd`: effective spend ceiling.
+- `within_budget`: boolean (`false` when retry-inclusive preflight spend exceeds `max_cost_usd` or known prepay balance).
+- `warnings`: list of warning strings (over budget, privacy/ZDR refusal preview, stale claims/pricing, expired promotions, missing credentials, or unsupported batch routes).
+
+## Take Provenance (`fari.provenance/1`)
+
+`fari provenance [REF] [--write] [--include-text] [--root DIR] [--json]`
+builds (and with `--write` persists atomically as `provenance.json` inside the
+take directory) a full provenance record modeled after immutable run records:
+
+- `schema`: `"fari.provenance/1"`.
+- `take_id`, `reading_id`, `script_id`: TypeIDs identifying the take and its parents.
+- `created_at`, `recorded_at`: UTC ISO timestamps (`recorded_at` prefers `completed_at` when present).
+- `fari_version`: package version string.
+- `ai_generated`: `true` (explicit AI-generated speech disclosure flag).
+- `disclosure`: human-readable AI-generated speech disclosure string.
+- `synthesizer`: `route`, `provider`, `engine`, `model`, `revision`, `voice`, `sample_rate`, `routes_used` (all primary, timeline, and fallback routes), and `fallbacks`.
+- `preparation`: `enabled`, `backend`, `model`, `entry`, `expression`, and `fallback_used`.
+- `cast`: resolved per-speaker map (`speaker -> {family, voice[, accent]}`).
+- `source`: `source_kind`, `source_sha256`, `source_chars`, `segment_count`, and `audio_seconds` (private source text is omitted unless `--include-text` is requested).
+- `privacy`: `zdr`, `training_policy`, `retention_claim`, and `training_claim`.
+- `usage`: `synth_usd`, `prep_usd`, `total_usd`, `cost_basis`, `chars_rendered`, and `chars_cached`.
+- `usage_rights`: provider license/terms URL, attribution flag, and usage-rights note.
+- `timing`: `timing_sources` (counts per timing source from `timing.jsonl`), `cue_count`, and `estimated_count`.
