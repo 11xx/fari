@@ -20,6 +20,59 @@ from ..policy import PrepayExhaustedError
 from .contract import CancelToken
 
 
+DEFAULT_MAX_RETRIES = 2
+DEFAULT_RETRY_BACKOFF_SECONDS = 0.4
+
+_NON_TRANSIENT_OS_ERRORS = (
+    FileNotFoundError,
+    PermissionError,
+    IsADirectoryError,
+    NotADirectoryError,
+)
+
+
+def is_transient_transport_error(error: BaseException) -> bool:
+    """Return True for transient network, TLS, timeout, or HTTP framing errors."""
+    if isinstance(error, (KeyboardInterrupt, InterruptedError, ssl.SSLCertVerificationError)):
+        return False
+    if isinstance(
+        error,
+        (
+            http.client.HTTPException,
+            ConnectionError,
+            TimeoutError,
+            ssl.SSLError,
+            socket.gaierror,
+            socket.herror,
+        ),
+    ):
+        return True
+    if isinstance(error, OSError) and not isinstance(error, _NON_TRANSIENT_OS_ERRORS):
+        return True
+    return False
+
+
+def retry_backoff_seconds(attempt: int) -> float:
+    """Return bounded linear backoff delay in seconds for a 1-based retry attempt."""
+    return DEFAULT_RETRY_BACKOFF_SECONDS * max(1, int(attempt))
+
+
+def raise_if_truncated_response(resp: Any, partial: bytes = b"") -> None:
+    """Raise IncompleteRead when a Content-Length response ended before all bytes arrived."""
+    remaining = getattr(resp, "length", None)
+    if isinstance(remaining, int) and remaining > 0:
+        raise http.client.IncompleteRead(partial, expected=remaining)
+
+
+def _notify_retry(hook: Callable[[BaseException], None] | None, err: BaseException) -> None:
+    if hook is None:
+        return
+    try:
+        hook(err)
+    except Exception:
+        pass
+
+
 class RateLimitError(RuntimeError):
     """HTTP 429 that may succeed after a short backoff."""
 
@@ -528,7 +581,7 @@ class PersistentHttpsClient:
         headers: dict[str, str],
         body: bytes | None = None,
         cancel: CancelToken | None = None,
-        max_retries: int = 1,
+        max_retries: int = DEFAULT_MAX_RETRIES,
         on_retry: Callable[[BaseException], None] | None = None,
         timeout: float | None = None,
         raise_for_status: bool = True,
@@ -559,7 +612,20 @@ class PersistentHttpsClient:
                 response = conn.getresponse()
                 resp_headers = {k.lower(): v for k, v in response.getheaders()}
                 if raise_for_status and response.status >= 400:
-                    err_body = response.read()
+                    try:
+                        err_body = response.read()
+                    except http.client.IncompleteRead as read_err:
+                        if cancel is not None and cancel.is_cancelled:
+                            cancel.unregister_closer(closer)
+                            self._pool.release(conn, reusable=False)
+                            raise InterruptedError("HTTP request cancelled") from None
+                        err_body = read_err.partial
+                    except OSError:
+                        if cancel is not None and cancel.is_cancelled:
+                            cancel.unregister_closer(closer)
+                            self._pool.release(conn, reusable=False)
+                            raise InterruptedError("HTTP request cancelled") from None
+                        err_body = b""
                     err = classify_error(response.status, err_body, resp_headers)
                     if cancel is not None:
                         cancel.unregister_closer(closer)
@@ -571,26 +637,24 @@ class PersistentHttpsClient:
                         isinstance(err, RateLimitError)
                         or (isinstance(err, HttpRequestError) and err.retriable)
                     ):
-                        if retry_hook is not None:
-                            try:
-                                retry_hook(err)
-                            except Exception:
-                                pass
+                        _notify_retry(retry_hook, err)
                         delay = (
                             err.retry_after
                             if isinstance(err, RateLimitError) and err.retry_after
-                            else 0.5 * attempt
+                            else retry_backoff_seconds(attempt)
                         )
                         _sleep_cancellable(delay, cancel)
                         continue
                     raise err
                 break
-            except (
-                http.client.RemoteDisconnected,
-                http.client.BadStatusLine,
-                ConnectionResetError,
-                BrokenPipeError,
-            ) as err:
+            except InterruptedError:
+                if cancel is not None and closer is not None:
+                    cancel.unregister_closer(closer)
+                if conn is not None:
+                    self._pool.release(conn, reusable=False)
+                    conn = None
+                raise
+            except (http.client.HTTPException, OSError) as err:
                 if cancel is not None and closer is not None:
                     cancel.unregister_closer(closer)
                 if conn is not None:
@@ -598,26 +662,26 @@ class PersistentHttpsClient:
                     conn = None
                 if cancel is not None and cancel.is_cancelled:
                     raise InterruptedError("HTTP request cancelled") from None
-                if was_idle and stale_retries == 0:
+                if (
+                    was_idle
+                    and stale_retries == 0
+                    and isinstance(
+                        err,
+                        (
+                            http.client.RemoteDisconnected,
+                            http.client.BadStatusLine,
+                            ConnectionResetError,
+                            BrokenPipeError,
+                        ),
+                    )
+                ):
                     stale_retries += 1
                     attempt -= 1
                     continue
-                if attempt <= max_retries:
-                    if retry_hook is not None:
-                        try:
-                            retry_hook(err)
-                        except Exception:
-                            pass
+                if attempt <= max_retries and is_transient_transport_error(err):
+                    _notify_retry(retry_hook, err)
+                    _sleep_cancellable(retry_backoff_seconds(attempt), cancel)
                     continue
-                raise
-            except OSError:
-                if cancel is not None and closer is not None:
-                    cancel.unregister_closer(closer)
-                if conn is not None:
-                    self._pool.release(conn, reusable=False)
-                    conn = None
-                if cancel is not None and cancel.is_cancelled:
-                    raise InterruptedError("HTTP request cancelled") from None
                 raise
 
         assert conn is not None and response is not None

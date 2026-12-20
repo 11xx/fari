@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import contextvars
+import io
 import json
 import math
 import os
@@ -12,6 +13,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import textwrap
@@ -73,8 +75,16 @@ def _iter_stdin() -> Iterator[str]:
         yield line
 
 
+def _stdin_is_regular_file() -> bool:
+    try:
+        mode = os.fstat(sys.stdin.fileno()).st_mode
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return False
+    return stat.S_ISREG(mode)
+
+
 def stream_input(source: str) -> str | Iterator[str]:
-    if source == "-" and not sys.stdin.isatty():
+    if source == "-" and not sys.stdin.isatty() and not _stdin_is_regular_file():
         return _iter_stdin()
     return read_input(source)
 

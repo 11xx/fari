@@ -457,7 +457,7 @@ def test_gemini_sse_early_exit_closes_socket_without_pooling():
         server.server_close()
 
 
-def test_gemini_sse_errors_map_as_before():
+def test_gemini_sse_errors_map_as_before(monkeypatch):
     mode: dict[str, Any] = {"kind": "400"}
     attempts: dict[str, int] = {"count": 0}
     pcm = struct.pack("<h", 99) * 480
@@ -597,7 +597,8 @@ def test_gemini_sse_errors_map_as_before():
         assert attempts["count"] == 2
         assert len(retried) == 1 and isinstance(retried[0], RateLimitError)
 
-        # 503: retries once then raises retriable HttpRequestError with route attached.
+        # 503: retries twice then raises retriable HttpRequestError with route attached.
+        monkeypatch.setattr("fari.adapters.http_transport._sleep_cancellable", lambda *a, **k: None)
         attempts["count"] = 0
         mode["kind"] = "503"
         with pytest.raises(HttpRequestError) as exc_503:
@@ -606,7 +607,7 @@ def test_gemini_sse_errors_map_as_before():
         assert exc_503.value.status == 503
         assert exc_503.value.retriable is True
         assert exc_503.value.route == "gemini:gemini-3.8-flash-lite-tts"
-        assert attempts["count"] == 2
+        assert attempts["count"] == 3
 
         # In-stream SSE JSON error maps through classify_error with route attached.
         attempts["count"] = 0

@@ -14,13 +14,18 @@ from .. import casting, dialects
 from ..catalog import RouteSpec
 from ..credentials import ResolvedCredential
 from ..protocol import SAMPLE_WIDTH
+from . import http_transport
 from .contract import CancelToken, SynthesisRequest
 from .http_transport import (
+    DEFAULT_MAX_RETRIES,
     HttpRequestError,
     PersistentHttpsClient,
     QuotaExhaustedError,
     RateLimitError,
+    _notify_retry,
     classify_error,
+    is_transient_transport_error,
+    retry_backoff_seconds,
 )
 
 
@@ -234,107 +239,129 @@ class GeminiTTSAdapter:
         self.last_cost_usd = None
 
         def _stream() -> Iterator[bytes]:
-            in_tokens = 0
-            out_tokens = 0
-            total_bytes = 0
-            carry = b""
+            retry_attempt = 0
             self._client.on_retry = self.on_retry
-            try:
-                with self._client.request_stream(
-                    "POST",
-                    path,
-                    headers=headers,
-                    body=body,
-                    cancel=cancel,
-                    max_retries=1,
-                ) as (head, resp):
-                    resp_headers = head.headers if head is not None else {}
-                    content_type = (
-                        resp_headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                    )
-                    if content_type == "text/event-stream":
-                        events: Iterator[dict[str, Any]] = _iter_sse_json(resp, cancel)
-                    else:
-                        raw = resp.read()
-                        parsed = json.loads(raw.decode("utf-8"))
-                        if isinstance(parsed, list):
-                            events = iter(item for item in parsed if isinstance(item, dict))
-                        elif isinstance(parsed, dict):
-                            events = iter((parsed,))
+            while True:
+                in_body = False
+                emitted_audio = False
+                in_tokens = 0
+                out_tokens = 0
+                total_bytes = 0
+                carry = b""
+                try:
+                    with self._client.request_stream(
+                        "POST",
+                        path,
+                        headers=headers,
+                        body=body,
+                        cancel=cancel,
+                        max_retries=max(0, DEFAULT_MAX_RETRIES - retry_attempt),
+                    ) as (head, resp):
+                        in_body = True
+                        resp_headers = head.headers if head is not None else {}
+                        content_type = (
+                            resp_headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                        )
+                        if content_type == "text/event-stream":
+                            events: Iterator[dict[str, Any]] = _iter_sse_json(resp, cancel)
                         else:
-                            events = iter(())
+                            raw = resp.read()
+                            parsed = json.loads(raw.decode("utf-8"))
+                            if isinstance(parsed, list):
+                                events = iter(item for item in parsed if isinstance(item, dict))
+                            elif isinstance(parsed, dict):
+                                events = iter((parsed,))
+                            else:
+                                events = iter(())
 
-                    for event in events:
-                        if cancel is not None and cancel.is_cancelled:
-                            break
-                        if isinstance(event.get("error"), dict):
-                            err_obj = event["error"]
-                            status = int(err_obj.get("code") or 500)
-                            err = classify_error(
-                                status,
-                                json.dumps(event).encode("utf-8"),
-                                resp_headers,
-                            )
-                            if hasattr(err, "route") and not getattr(err, "route", None):
-                                setattr(err, "route", self.route)
-                            raise err
-
-                        usage_meta = event.get("usageMetadata")
-                        if isinstance(usage_meta, dict):
-                            if usage_meta.get("promptTokenCount") is not None:
-                                in_tokens = int(usage_meta["promptTokenCount"] or 0)
-                            if usage_meta.get("candidatesTokenCount") is not None:
-                                out_tokens = int(usage_meta["candidatesTokenCount"] or 0)
-
-                        candidates = event.get("candidates")
-                        if not isinstance(candidates, list):
-                            continue
-                        for candidate in candidates:
+                        for event in events:
                             if cancel is not None and cancel.is_cancelled:
                                 break
-                            content = (
-                                candidate.get("content", {})
-                                if isinstance(candidate, dict)
-                                else {}
-                            )
-                            parts = content.get("parts") if isinstance(content, dict) else None
-                            if not isinstance(parts, list):
+                            if isinstance(event.get("error"), dict):
+                                err_obj = event["error"]
+                                status = int(err_obj.get("code") or 500)
+                                err = classify_error(
+                                    status,
+                                    json.dumps(event).encode("utf-8"),
+                                    resp_headers,
+                                )
+                                if hasattr(err, "route") and not getattr(err, "route", None):
+                                    setattr(err, "route", self.route)
+                                raise err
+
+                            usage_meta = event.get("usageMetadata")
+                            if isinstance(usage_meta, dict):
+                                if usage_meta.get("promptTokenCount") is not None:
+                                    in_tokens = int(usage_meta["promptTokenCount"] or 0)
+                                if usage_meta.get("candidatesTokenCount") is not None:
+                                    out_tokens = int(usage_meta["candidatesTokenCount"] or 0)
+
+                            candidates = event.get("candidates")
+                            if not isinstance(candidates, list):
                                 continue
-                            for part in parts:
+                            for candidate in candidates:
                                 if cancel is not None and cancel.is_cancelled:
                                     break
-                                if not isinstance(part, dict):
-                                    continue
-                                inline = part.get("inlineData") or part.get("inline_data")
-                                if not isinstance(inline, dict):
-                                    continue
-                                encoded = inline.get("data")
-                                if not isinstance(encoded, str) or not encoded:
-                                    continue
-                                mime_type = str(
-                                    inline.get("mimeType") or inline.get("mime_type") or ""
+                                content = (
+                                    candidate.get("content", {})
+                                    if isinstance(candidate, dict)
+                                    else {}
                                 )
-                                pcm = inline_pcm(base64.b64decode(encoded), mime_type)
-                                if not pcm:
+                                parts = content.get("parts") if isinstance(content, dict) else None
+                                if not isinstance(parts, list):
                                     continue
-                                data = carry + pcm
-                                rem = len(data) % SAMPLE_WIDTH
-                                if rem:
-                                    carry = data[-rem:]
-                                    data = data[:-rem]
-                                else:
-                                    carry = b""
-                                if data:
-                                    for offset in range(0, len(data), 4096):
-                                        if cancel is not None and cancel.is_cancelled:
-                                            break
-                                        frame = data[offset : offset + 4096]
-                                        total_bytes += len(frame)
-                                        yield frame
-            except (HttpRequestError, RateLimitError, QuotaExhaustedError) as err:
-                if not err.route:
-                    err.route = self.route
-                raise
+                                for part in parts:
+                                    if cancel is not None and cancel.is_cancelled:
+                                        break
+                                    if not isinstance(part, dict):
+                                        continue
+                                    inline = part.get("inlineData") or part.get("inline_data")
+                                    if not isinstance(inline, dict):
+                                        continue
+                                    encoded = inline.get("data")
+                                    if not isinstance(encoded, str) or not encoded:
+                                        continue
+                                    mime_type = str(
+                                        inline.get("mimeType") or inline.get("mime_type") or ""
+                                    )
+                                    pcm = inline_pcm(base64.b64decode(encoded), mime_type)
+                                    if not pcm:
+                                        continue
+                                    data = carry + pcm
+                                    rem = len(data) % SAMPLE_WIDTH
+                                    if rem:
+                                        carry = data[-rem:]
+                                        data = data[:-rem]
+                                    else:
+                                        carry = b""
+                                    if data:
+                                        for offset in range(0, len(data), 4096):
+                                            if cancel is not None and cancel.is_cancelled:
+                                                break
+                                            frame = data[offset : offset + 4096]
+                                            emitted_audio = True
+                                            total_bytes += len(frame)
+                                            yield frame
+                    break
+                except InterruptedError:
+                    raise
+                except (HttpRequestError, RateLimitError, QuotaExhaustedError) as err:
+                    if not err.route:
+                        err.route = self.route
+                    raise
+                except (http.client.HTTPException, OSError) as err:
+                    if cancel is not None and cancel.is_cancelled:
+                        raise InterruptedError("HTTP stream cancelled") from None
+                    if (
+                        not in_body
+                        or emitted_audio
+                        or retry_attempt >= DEFAULT_MAX_RETRIES
+                        or not is_transient_transport_error(err)
+                    ):
+                        raise
+                    retry_attempt += 1
+                    _notify_retry(self.on_retry, err)
+                    http_transport._sleep_cancellable(retry_backoff_seconds(retry_attempt), cancel)
 
             audio_seconds = total_bytes / (self.sample_rate * SAMPLE_WIDTH)
             self.last_usage = {
@@ -376,6 +403,8 @@ def _iter_sse_json(
                 raise InterruptedError("HTTP stream cancelled") from None
             raise
         if not raw_line:
+            if cancel is None or not cancel.is_cancelled:
+                http_transport.raise_if_truncated_response(resp)
             if data_lines and (cancel is None or not cancel.is_cancelled):
                 payload_text = "\n".join(data_lines).strip()
                 data_lines.clear()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import threading
 import time
@@ -14,13 +15,18 @@ from ..catalog import RouteSpec
 from ..credentials import ResolvedCredential
 from ..policy import PolicyError
 from ..protocol import SAMPLE_WIDTH
+from . import http_transport
 from .contract import CancelToken, SynthesisRequest
 from .http_transport import (
+    DEFAULT_MAX_RETRIES,
     HttpRequestError,
     PersistentHttpsClient,
     QuotaExhaustedError,
     RateLimitError,
+    _notify_retry,
     fetch_json,
+    is_transient_transport_error,
+    retry_backoff_seconds,
 )
 
 _ZDR_CACHE: dict[str, tuple[float, set[str]]] = {}
@@ -245,45 +251,69 @@ class OpenAISpeechAdapter:
         self.last_cost_usd = None
 
         def _stream() -> Iterator[bytes]:
-            total_bytes = 0
-            carry = b""
-            stream_cost: float | None = None
+            retry_attempt = 0
             self._client.on_retry = self.on_retry
-            try:
-                with self._client.request_stream(
-                    "POST",
-                    "/audio/speech",
-                    headers=headers,
-                    body=body,
-                    cancel=cancel,
-                    max_retries=1,
-                ) as (head, resp):
-                    cost_hdr = head.headers.get("x-openrouter-cost") or head.headers.get("x-usage-cost")
-                    if cost_hdr:
-                        try:
-                            stream_cost = float(cost_hdr)
-                        except ValueError:
-                            pass
-                    while True:
-                        if cancel is not None and cancel.is_cancelled:
-                            break
-                        chunk = resp.read(4096)
-                        if not chunk:
-                            break
-                        data = carry + chunk
-                        rem = len(data) % SAMPLE_WIDTH
-                        if rem:
-                            carry = data[-rem:]
-                            data = data[:-rem]
-                        else:
-                            carry = b""
-                        if data:
-                            total_bytes += len(data)
-                            yield data
-            except (HttpRequestError, RateLimitError, QuotaExhaustedError) as err:
-                if not err.route:
-                    err.route = self.route
-                raise
+            while True:
+                in_body = False
+                emitted_audio = False
+                total_bytes = 0
+                carry = b""
+                stream_cost: float | None = None
+                try:
+                    with self._client.request_stream(
+                        "POST",
+                        "/audio/speech",
+                        headers=headers,
+                        body=body,
+                        cancel=cancel,
+                        max_retries=max(0, DEFAULT_MAX_RETRIES - retry_attempt),
+                    ) as (head, resp):
+                        in_body = True
+                        cost_hdr = head.headers.get("x-openrouter-cost") or head.headers.get("x-usage-cost")
+                        if cost_hdr:
+                            try:
+                                stream_cost = float(cost_hdr)
+                            except ValueError:
+                                pass
+                        while True:
+                            if cancel is not None and cancel.is_cancelled:
+                                break
+                            chunk = resp.read(4096)
+                            if not chunk:
+                                if cancel is None or not cancel.is_cancelled:
+                                    http_transport.raise_if_truncated_response(resp)
+                                break
+                            data = carry + chunk
+                            rem = len(data) % SAMPLE_WIDTH
+                            if rem:
+                                carry = data[-rem:]
+                                data = data[:-rem]
+                            else:
+                                carry = b""
+                            if data:
+                                emitted_audio = True
+                                total_bytes += len(data)
+                                yield data
+                    break
+                except InterruptedError:
+                    raise
+                except (HttpRequestError, RateLimitError, QuotaExhaustedError) as err:
+                    if not err.route:
+                        err.route = self.route
+                    raise
+                except (http.client.HTTPException, OSError) as err:
+                    if cancel is not None and cancel.is_cancelled:
+                        raise InterruptedError("HTTP stream cancelled") from None
+                    if (
+                        not in_body
+                        or emitted_audio
+                        or retry_attempt >= DEFAULT_MAX_RETRIES
+                        or not is_transient_transport_error(err)
+                    ):
+                        raise
+                    retry_attempt += 1
+                    _notify_retry(self.on_retry, err)
+                    http_transport._sleep_cancellable(retry_backoff_seconds(retry_attempt), cancel)
             audio_seconds = total_bytes / (self.sample_rate * SAMPLE_WIDTH)
             self.last_usage = {
                 "chars": len(request.text),
