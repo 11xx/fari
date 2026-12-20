@@ -174,12 +174,88 @@ cat >"$CAT_JSON" <<'EOF'
     "prep.fallback_entry": {"value": "gemini:gemini-3.5-flash-lite", "origin": "default", "config_value": ""},
     "speech.fallback_route": {"value": "openrouter:gemini-3.8-flash-lite-tts", "origin": "config", "config_value": "openrouter:gemini-3.8-flash-lite-tts"},
     "speech.local_fallback": {"value": true, "origin": "settings", "config_value": false},
+    "speech.expression": {"value": "directed", "origin": "default", "config_value": "directed"},
     "speech.sound_effects": {"value": false, "origin": "default", "config_value": false},
     "speech.horizon_seconds": {"value": 60.0, "origin": "settings", "config_value": 90.0},
     "speech.max_in_flight": {"value": 3, "origin": "config", "config_value": 3},
     "routing.zdr": {"value": true, "origin": "default", "config_value": true},
     "routing.training": {"value": "forbid", "origin": "config", "config_value": "forbid"},
     "routing.max_cost_usd": {"value": 0.05, "origin": "settings", "config_value": 0.25}
+  },
+  "cast": {
+    "families": [
+      {
+        "id": "kokoro",
+        "label": "Kokoro",
+        "active": true,
+        "voices": [
+          {"id": "af_heart", "label": "Heart", "description": "warm"},
+          {"id": "af_bella", "label": "Bella", "description": "clear"},
+          {"id": "am_fenrir", "label": "Fenrir", "description": "deep"},
+          {"id": "bf_emma", "label": "Emma", "description": "crisp"}
+        ]
+      },
+      {
+        "id": "gemini",
+        "label": "Gemini",
+        "active": true,
+        "voices": [
+          {"id": "Aoede", "label": "Aoede", "description": "breezy"},
+          {"id": "Leda", "label": "Leda", "description": "youthful"},
+          {"id": "Callirrhoe", "label": "Callirrhoe", "description": "easy-going"},
+          {"id": "Despina", "label": "Despina", "description": "smooth"},
+          {"id": "Kore", "label": "Kore", "description": "firm"},
+          {"id": "Laomedeia", "label": "Laomedeia", "description": "upbeat"},
+          {"id": "Sulafat", "label": "Sulafat", "description": "warm"},
+          {"id": "Puck", "label": "Puck", "description": "spirited"}
+        ]
+      },
+      {
+        "id": "elevenlabs",
+        "label": "ElevenLabs",
+        "active": false,
+        "voices": [
+          {"id": "rachel", "label": "Rachel", "description": "calm"}
+        ]
+      }
+    ],
+    "pins": {
+      "Pneuma": {"gemini": "Aoede"},
+      "Host": {"gemini": "Puck"}
+    },
+    "last_reading": {
+      "run_id": "run-s7-fixture",
+      "speakers": [
+        {
+          "name": "Narrator",
+          "is_narrator": true,
+          "voices": {"kokoro": "af_heart", "gemini": "Kore"},
+          "pinned_families": []
+        },
+        {
+          "name": "Pneuma",
+          "is_narrator": false,
+          "voices": {"kokoro": "af_bella", "gemini": "Aoede"},
+          "pinned_families": ["gemini"]
+        },
+        {
+          "name": "Xyris",
+          "is_narrator": false,
+          "voices": {"kokoro": "am_fenrir", "gemini": "Leda"},
+          "pinned_families": []
+        }
+      ]
+    },
+    "summary": {
+      "kokoro": "Narrator Heart, others chosen per reading",
+      "gemini": "Narrator Kore, 2 pinned, others chosen per reading",
+      "elevenlabs": "Narrator Rachel, others chosen per reading"
+    },
+    "expression_hints": {
+      "clean": "One narrator voice reads the whole text cleanly, without character changes or mood acting.",
+      "speakers": "Each speaker gets a voice. Both Gemini and Kokoro keep the voices and read each line plainly.",
+      "directed": "Each speaker gets a voice, and Gemini plays the mood of each line. Kokoro keeps the voices and reads the mood plainly."
+    }
   },
   "keys": [
     {
@@ -495,6 +571,19 @@ try:
                 if tab == "appearance":
                     legacy_path = os.path.join(out_dir, f"customize-{skin}-{theme}.png")
                     send_ipc(sock, {"verb": "dump", "arg": legacy_path})
+                    count += 1
+                if tab == "speech":
+                    send_ipc(sock, {"verb": "settings_scroll", "arg": "bottom"})
+                    scrolled_path = os.path.join(out_dir, f"settings-speech-scrolled-{skin}-{theme}.png")
+                    send_ipc(sock, {"verb": "dump", "arg": scrolled_path})
+                    count += 1
+                    send_ipc(sock, {"verb": "settings_cast", "arg": "gemini"})
+                    cast_path = os.path.join(out_dir, f"settings-cast-{skin}-{theme}.png")
+                    send_ipc(sock, {"verb": "dump", "arg": cast_path})
+                    count += 1
+                    send_ipc(sock, {"verb": "settings_cast_speaker", "arg": "Pneuma"})
+                    voice_path = os.path.join(out_dir, f"settings-voice-{skin}-{theme}.png")
+                    send_ipc(sock, {"verb": "dump", "arg": voice_path})
                     count += 1
             send_ipc(sock, {"verb": "settings_open_entry", "arg": "openrouter:deepseek/deepseek-v4.1-flash-1214"})
             deadline = time.monotonic() + 3.0

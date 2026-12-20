@@ -128,6 +128,8 @@ const char *fari_setting_key_name(fari_setting_key_id key) {
         return "speech.fallback_route";
     case FARI_SETKEY_SPEECH_LOCAL_FALLBACK:
         return "speech.local_fallback";
+    case FARI_SETKEY_SPEECH_EXPRESSION:
+        return "speech.expression";
     case FARI_SETKEY_SPEECH_SOUND_EFFECTS:
         return "speech.sound_effects";
     case FARI_SETKEY_SPEECH_HORIZON_SECONDS:
@@ -1243,26 +1245,62 @@ static void layout_stepper_controls(fari_rect row, const fari_skin_metrics *m, b
     *out_dec = (fari_rect){out_val->x - 4.0f * s - step_w, sy, step_w, sh};
 }
 
-fari_settings_speech_layout fari_layout_settings_speech(const fari_skin *skin, float s, fari_rect body,
-                                                        const fari_route_catalog *cat) {
-    skin = skin_or_default(skin);
+static float estimate_wrapped_hint_h(const fari_skin *skin, float s, float width, const char *text) {
+    if (text == NULL || text[0] == '\0' || width <= 8.0f) {
+        return 0.0f;
+    }
+    float lh = skin->type.group_note.size * s * 1.32f;
+    float em = (skin->metrics.header == FARI_HEADER_PROMPT) ? 0.64f : 0.54f;
+    float char_w = fmaxf(4.0f, skin->type.group_note.size * s * em);
+    size_t cpl = (size_t)fmaxf(12.0f, floorf(width / char_w));
+    size_t lines = 1U;
+    size_t col = 0U;
+    const char *p = text;
+    while (*p != '\0') {
+        while (*p == ' ') {
+            ++p;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        size_t wlen = 0U;
+        while (p[wlen] != '\0' && p[wlen] != ' ') {
+            ++wlen;
+        }
+        if (col > 0U && col + 1U + wlen > cpl) {
+            ++lines;
+            col = wlen;
+        } else {
+            col += (col > 0U ? 1U : 0U) + wlen;
+        }
+        p += wlen;
+    }
+    if (lines > 4U) {
+        lines = 4U;
+    }
+    return (float)lines * lh + 2.0f * s;
+}
+
+static fari_settings_speech_layout layout_settings_speech_inner(const fari_skin *skin, float s, fari_rect body,
+                                                                fari_rect full_body, const fari_route_catalog *cat) {
     fari_skin_metrics m = metrics_for(skin, s);
     fari_settings_speech_layout L = {0};
     bool sheet = settings_uses_sheet_header(skin);
     float y = body.y + 2.0f * s;
     L.group_hdr = (fari_rect){body.x, y, body.w, 18.0f * s};
-    y += L.group_hdr.h + 4.0f * s;
-    L.then_try_lbl = (fari_rect){body.x, y, body.w, 16.0f * s};
-    y += L.then_try_lbl.h + 4.0f * s;
-    L.route_chip = (fari_rect){body.x, y, body.w, 44.0f * s};
+    L.then_try_lbl = (fari_rect){body.x + fminf(150.0f * s, body.w * 0.5f), y,
+                                 fmaxf(20.0f, body.w - fminf(150.0f * s, body.w * 0.5f)), 18.0f * s};
+    y += L.group_hdr.h + 5.0f * s;
+    L.route_chip = (fari_rect){body.x, y, body.w, 42.0f * s};
     if (cat != NULL && fari_setting_str_can_reset(&cat->settings.speech_fallback_route)) {
         float rsz = 20.0f * s;
         L.route_reset = (fari_rect){L.route_chip.x + L.route_chip.w - 26.0f * s - rsz,
                                     L.route_chip.y + (L.route_chip.h - rsz) * 0.5f, rsz, rsz};
     }
-    y += L.route_chip.h + 10.0f * s;
+    y += L.route_chip.h + 8.0f * s;
 
-    L.kokoro_row = (fari_rect){body.x, y, body.w, sheet ? 56.0f * s : 52.0f * s};
+    float kokoro_h = fmaxf(sheet ? 56.0f * s : 52.0f * s, 25.0f * s + 2.0f * skin->type.group_note.size * s * 1.32f);
+    L.kokoro_row = (fari_rect){body.x, y, body.w, kokoro_h};
     if (cat != NULL && fari_setting_bool_can_reset(&cat->settings.speech_local_fallback)) {
         float rsz = 20.0f * s;
         float rx = settings_switch_reset_x(skin, m, L.kokoro_row, rsz, s);
@@ -1270,10 +1308,47 @@ fari_settings_speech_layout fari_layout_settings_speech(const fari_skin *skin, f
     }
     y = L.kokoro_row.y + L.kokoro_row.h;
 
+    /* 2. Expression group: segmented Clean / Voices / Directed + wrapped hint. */
+    y += 12.0f * s;
+    L.expr_group = (fari_rect){body.x, y, body.w, 18.0f * s};
+    if (cat != NULL && fari_setting_str_can_reset(&cat->settings.speech_expression)) {
+        float rsz = 20.0f * s;
+        L.expr_reset = (fari_rect){L.expr_group.x + L.expr_group.w - rsz,
+                                   L.expr_group.y + (L.expr_group.h - rsz) * 0.5f, rsz, rsz};
+    }
+    y += L.expr_group.h + 5.0f * s;
+
+    float seg_h = 28.0f * s;
+    float seg_inset = sheet ? 2.0f * s : 0.0f;
+    float seg_gap = sheet ? 2.0f * s : 6.0f * s;
+    float seg_avail = fmaxf(60.0f, body.w - 2.0f * seg_inset);
+    float seg_w = (seg_avail - 2.0f * seg_gap) / 3.0f;
+    for (int i = 0; i < 3; ++i) {
+        L.expr_segs[i] = (fari_rect){body.x + seg_inset + (float)i * (seg_w + seg_gap), y, seg_w, seg_h};
+    }
+    y += seg_h;
+
+    const char *expr_val = (cat != NULL && cat->settings.speech_expression.value[0] != '\0')
+                               ? cat->settings.speech_expression.value
+                               : "directed";
+    const char *ehint = fari_cast_expression_hint(cat, expr_val);
+    float ehint_h = estimate_wrapped_hint_h(skin, s, fmaxf(40.0f, body.w - 6.0f * s), ehint);
+    if (ehint_h > 0.0f) {
+        y += 6.0f * s;
+        L.expr_hint = (fari_rect){body.x + 2.0f * s, y, fmaxf(40.0f, body.w - 4.0f * s), ehint_h};
+        y += ehint_h;
+    }
+
+    /* 3. Cast drill-in row. */
+    y += 8.0f * s;
+    L.cast_row = (fari_rect){body.x, y, body.w, sheet ? 46.0f * s : 42.0f * s};
+    y = L.cast_row.y + L.cast_row.h;
+
+    /* 4. Sound effects (conditional on an sfx-capable key). */
     const fari_key_record *sfx_key = fari_catalog_find_key_with_capability(cat, "sfx");
     L.has_sfx_key = (sfx_key != NULL);
     if (L.has_sfx_key) {
-        y += 10.0f * s;
+        y += 8.0f * s;
         L.sfx_row = (fari_rect){body.x, y, body.w, sheet ? 50.0f * s : 46.0f * s};
         if (cat != NULL && fari_setting_bool_can_reset(&cat->settings.speech_sound_effects)) {
             float rsz = 20.0f * s;
@@ -1283,6 +1358,7 @@ fari_settings_speech_layout fari_layout_settings_speech(const fari_skin *skin, f
         y = L.sfx_row.y + L.sfx_row.h;
     }
 
+    /* 5. Rendering group (cloud parallel render window controls). */
     y += 12.0f * s;
     L.render_group = (fari_rect){body.x, y, body.w, 18.0f * s};
     y += L.render_group.h + 6.0f * s;
@@ -1302,7 +1378,7 @@ fari_settings_speech_layout fari_layout_settings_speech(const fari_skin *skin, f
                             cat != NULL && fari_setting_int_can_reset(&cat->settings.speech_max_in_flight),
                             cat != NULL ? cat->settings.speech_max_in_flight.origin : FARI_ORIGIN_DEFAULT,
                             &L.in_flight_dec, &L.in_flight_val, &L.in_flight_inc, &L.in_flight_reset);
-    y += step_row_h;
+    y += step_row_h + 4.0f * s;
     L.content_h = fmaxf(0.0f, y - body.y);
 
     if (cat != NULL) {
@@ -1317,14 +1393,221 @@ fari_settings_speech_layout fari_layout_settings_speech(const fari_skin *skin, f
     L.picker_row_h = fminf(m.row_h, 44.0f * s);
     L.picker_content_h = (float)(L.cloud_count + 1U) * L.picker_row_h; /* "None" + cloud routes */
     float py = L.route_chip.y + L.route_chip.h + 4.0f * s;
-    float max_ph = fmaxf(L.picker_row_h + 2.0f * m.menu_pad, (body.y + body.h) - py);
+    float max_ph = fmaxf(L.picker_row_h + 2.0f * m.menu_pad, (full_body.y + full_body.h) - py);
     float desired_ph = L.picker_content_h + 2.0f * m.menu_pad;
     float ph = fminf(desired_ph, max_ph);
-    L.picker_panel = (fari_rect){body.x, py, body.w, ph};
+    L.picker_panel = (fari_rect){full_body.x, py, full_body.w, ph};
     L.picker_list = (fari_rect){L.picker_panel.x + m.menu_pad, L.picker_panel.y + m.menu_pad,
                                 fmaxf(20.0f, L.picker_panel.w - 2.0f * m.menu_pad),
                                 fmaxf(20.0f, L.picker_panel.h - 2.0f * m.menu_pad)};
     return L;
+}
+
+fari_settings_speech_layout fari_layout_settings_speech(const fari_skin *skin, float s, fari_rect body,
+                                                        const fari_route_catalog *cat) {
+    skin = skin_or_default(skin);
+    fari_settings_speech_layout L = layout_settings_speech_inner(skin, s, body, body, cat);
+    if (L.content_h > body.h + 1.0f && body.w > 120.0f * s) {
+        fari_rect inset = {body.x, body.y, body.w - 8.0f * s, body.h};
+        L = layout_settings_speech_inner(skin, s, inset, body, cat);
+    }
+    return L;
+}
+
+static bool cast_last_reading_has_speaker(const fari_cast_snapshot *cast, const char *speaker) {
+    if (cast == NULL || !cast->has_last_reading || speaker == NULL) {
+        return false;
+    }
+    for (size_t i = 0U; i < cast->last_speaker_count; ++i) {
+        if (strcmp(cast->last_speakers[i].name, speaker) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fari_settings_cast_layout fari_layout_settings_cast(const fari_skin *skin, float s, fari_rect body,
+                                                    const fari_route_catalog *cat, int32_t active_fam_idx) {
+    skin = skin_or_default(skin);
+    fari_settings_cast_layout L = {0};
+    L.selected_family_idx = -1;
+    L.selected_catalog_family = -1;
+    bool sheet = settings_uses_sheet_header(skin);
+
+    if (cat != NULL) {
+        for (size_t i = 0U; i < cat->cast.family_count && L.active_family_count < (size_t)FARI_MAX_CAST_FAMILIES; ++i) {
+            if (cat->cast.families[i].active) {
+                L.active_families[L.active_family_count++] = (int32_t)i;
+            }
+        }
+        if (L.active_family_count == 0U) {
+            for (size_t i = 0U; i < cat->cast.family_count && L.active_family_count < (size_t)FARI_MAX_CAST_FAMILIES;
+                 ++i) {
+                L.active_families[L.active_family_count++] = (int32_t)i;
+            }
+        }
+    }
+
+    if (L.active_family_count > 0U) {
+        if (active_fam_idx < 0 || (size_t)active_fam_idx >= L.active_family_count) {
+            active_fam_idx = 0;
+        }
+        L.selected_family_idx = active_fam_idx;
+        L.selected_catalog_family = L.active_families[active_fam_idx];
+    }
+
+    float y = body.y + 2.0f * s;
+    if (L.active_family_count > 0U) {
+        float seg_h = 28.0f * s;
+        float seg_inset = sheet ? 2.0f * s : 0.0f;
+        float seg_gap = sheet ? 2.0f * s : 6.0f * s;
+        L.fam_bar = (fari_rect){body.x, y, body.w, seg_h};
+        float avail = fmaxf(40.0f, body.w - 2.0f * seg_inset);
+        float sw = (avail - seg_gap * (float)(L.active_family_count - 1U)) / (float)L.active_family_count;
+        for (size_t i = 0U; i < L.active_family_count; ++i) {
+            L.fam_segs[i] = (fari_rect){body.x + seg_inset + (float)i * (sw + seg_gap), y, sw, seg_h};
+        }
+        y += seg_h + 12.0f * s;
+    }
+
+    L.list = (fari_rect){body.x, y, body.w, fmaxf(40.0f * s, (body.y + body.h) - y)};
+    L.row_h = sheet ? 46.0f * s : 42.0f * s;
+
+    const char *fam_id = (cat != NULL && L.selected_catalog_family >= 0)
+                             ? cat->cast.families[L.selected_catalog_family].id
+                             : "";
+
+    float cy = 0.0f;
+    float hint_pad = sheet ? 4.0f * s : 2.0f * s;
+    float hint_w = fmaxf(40.0f, L.list.w - 2.0f * hint_pad);
+    if (cat != NULL && cat->cast.has_last_reading && cat->cast.last_speaker_count > 0U) {
+        L.has_last_reading = true;
+        L.last_group = (fari_rect){0.0f, cy, L.list.w, 18.0f * s};
+        cy += L.last_group.h + 6.0f * s;
+        L.last_count = cat->cast.last_speaker_count;
+        L.last_panel = (fari_rect){0.0f, cy, L.list.w, (float)L.last_count * L.row_h};
+        for (size_t i = 0U; i < L.last_count; ++i) {
+            L.last_rows[i] = (fari_rect){0.0f, cy, L.list.w, L.row_h};
+            cy += L.row_h;
+        }
+        cy += 8.0f * s;
+        const char *hint =
+            "Pin a speaker to give them the same voice in every reading. "
+            "The others get a voice per reading, never one another's.";
+        float hh = estimate_wrapped_hint_h(skin, s, hint_w, hint);
+        L.hint_rect = (fari_rect){hint_pad, cy, hint_w, hh};
+        cy += hh + 12.0f * s;
+    } else {
+        L.has_last_reading = false;
+        const char *hint = "Speakers appear here after a reading with Voices or Directed.";
+        float hh = estimate_wrapped_hint_h(skin, s, hint_w, hint);
+        L.hint_rect = (fari_rect){hint_pad, cy, hint_w, hh};
+        cy += hh + 12.0f * s;
+    }
+
+    if (cat != NULL && fam_id[0] != '\0') {
+        for (size_t i = 0U; i < cat->cast.pin_count && L.pinned_count < (size_t)FARI_MAX_CAST_PINS; ++i) {
+            const fari_cast_pin *pin = &cat->cast.pins[i];
+            if (cast_last_reading_has_speaker(&cat->cast, pin->speaker)) {
+                continue;
+            }
+            const char *v = fari_cast_pin_find(cat, pin->speaker, fam_id);
+            if (v == NULL || v[0] == '\0') {
+                continue;
+            }
+            L.pinned_indices[L.pinned_count++] = (int32_t)i;
+        }
+    }
+
+    if (L.pinned_count > 0U) {
+        L.pinned_group = (fari_rect){0.0f, cy, L.list.w, 18.0f * s};
+        cy += L.pinned_group.h + 6.0f * s;
+        L.pinned_panel = (fari_rect){0.0f, cy, L.list.w, (float)L.pinned_count * L.row_h};
+        for (size_t i = 0U; i < L.pinned_count; ++i) {
+            L.pinned_rows[i] = (fari_rect){0.0f, cy, L.list.w, L.row_h};
+            cy += L.row_h;
+        }
+    }
+    L.content_h = cy + 4.0f * s;
+    return L;
+}
+
+fari_settings_voice_layout fari_layout_settings_voice(const fari_skin *skin, float s, fari_rect body,
+                                                      const fari_route_catalog *cat, int32_t active_fam_idx,
+                                                      const char *speaker_name) {
+    skin = skin_or_default(skin);
+    fari_skin_metrics m = metrics_for(skin, s);
+    fari_settings_voice_layout L = {0};
+    L.catalog_family = -1;
+    L.pinned_voice_idx = -1;
+    L.narrator_voice_idx = -1;
+    bool sheet = settings_uses_sheet_header(skin);
+    bool prompt = (m.header == FARI_HEADER_PROMPT);
+
+    const fari_cast_family *fam = fari_cast_active_family(cat, active_fam_idx);
+    if (fam != NULL && cat != NULL) {
+        L.catalog_family = (int32_t)(fam - cat->cast.families);
+        L.voice_count = fam->voice_count;
+        L.is_narrator_speaker = fari_cast_speaker_is_narrator(cat, speaker_name);
+        const char *pinned = fari_cast_pin_find(cat, speaker_name, fam->id);
+        for (size_t i = 0U; i < fam->voice_count; ++i) {
+            if (pinned != NULL && pinned[0] != '\0' &&
+                (strcmp(fam->voices[i].id, pinned) == 0 || strcmp(fam->voices[i].label, pinned) == 0)) {
+                L.pinned_voice_idx = (int32_t)i;
+            }
+            if (!L.is_narrator_speaker &&
+                fari_cast_is_narrator_voice_for_speaker(cat, fam->id, speaker_name, fam->voices[i].id)) {
+                L.narrator_voice_idx = (int32_t)i;
+            }
+        }
+    }
+
+    float y = body.y + 2.0f * s;
+    L.group_hdr = (fari_rect){body.x, y, body.w, 18.0f * s};
+    y += L.group_hdr.h + 6.0f * s;
+
+    float bottom = body.y + body.h;
+    if (m.kbd_hints) {
+        float kh = 18.0f * s;
+        L.kbd_hint = (fari_rect){body.x, bottom - kh, body.w, kh};
+        L.kbd_divider_y = L.kbd_hint.y - 6.0f * s;
+        bottom = L.kbd_divider_y - 6.0f * s;
+    }
+
+    const char *hint = "A preview plays one short line, one request on cloud voices";
+    float hpad = sheet ? 4.0f * s : 2.0f * s;
+    float hw = fmaxf(40.0f, body.w - 2.0f * hpad);
+    float hh = estimate_wrapped_hint_h(skin, s, hw, hint);
+    L.hint_rect = (fari_rect){body.x + hpad, bottom - hh, hw, hh};
+    float list_bottom = L.hint_rect.y - 8.0f * s;
+
+    L.list = (fari_rect){body.x, y, body.w, fmaxf(44.0f * s, list_bottom - y)};
+    L.row_h = prompt ? 30.0f * s : (sheet ? 42.0f * s : 38.0f * s);
+    L.content_h = (float)(L.voice_count + 1U) * L.row_h;
+    L.preview_w = 76.0f * s;
+    return L;
+}
+
+fari_rect fari_settings_voice_preview_rect(const fari_settings_voice_layout *L, const fari_skin *skin, float s,
+                                           size_t voice_idx, float scroll) {
+    if (L == NULL || voice_idx >= L->voice_count || (int32_t)voice_idx == L->narrator_voice_idx) {
+        return (fari_rect){0};
+    }
+    skin = skin_or_default(skin);
+    fari_skin_metrics m = metrics_for(skin, s);
+    bool needs_scroll = L->content_h > L->list.h + 1.0f;
+    float right_inset = needs_scroll ? 8.0f * s : 0.0f;
+    float ry = L->list.y + (float)(voice_idx + 1U) * L->row_h - scroll;
+    float right = L->list.x + L->list.w - right_inset - m.row_pad_x;
+    if ((int32_t)voice_idx == L->pinned_voice_idx) {
+        float tag_reserve = (m.tag == FARI_TAG_BRACKET) ? 74.0f * s : 64.0f * s;
+        right -= tag_reserve;
+    }
+    float px = right - L->preview_w;
+    if (px < L->list.x + 80.0f * s) {
+        return (fari_rect){0};
+    }
+    return (fari_rect){px, ry + 2.0f * s, L->preview_w, fmaxf(14.0f, L->row_h - 4.0f * s)};
 }
 
 fari_settings_privacy_layout fari_layout_settings_privacy(const fari_skin *skin, float s, fari_rect body,
@@ -1787,6 +2070,60 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
         }
 
         if (c->settings_tab == FARI_SETTINGS_TAB_SPEECH) {
+            if (c->settings_sub == FARI_SETTINGS_SUB_CAST) {
+                fari_settings_cast_layout C =
+                    fari_layout_settings_cast(c->skin, c->scale, H.body, c->catalog, c->settings_cast_family);
+                for (size_t i = 0U; i < C.active_family_count; ++i) {
+                    if (fari_rect_contains(C.fam_segs[i], px, py)) {
+                        return hit(FARI_HIT_SETTINGS_CAST_FAMILY, (int32_t)i);
+                    }
+                }
+                if (fari_rect_contains(C.list, px, py)) {
+                    float max_s = fmaxf(0.0f, C.content_h - C.list.h);
+                    float scroll = fmaxf(0.0f, fminf(max_s, c->settings_scroll));
+                    float lx = px - C.list.x;
+                    float ly = py - C.list.y + scroll;
+                    if (C.has_last_reading) {
+                        for (size_t i = 0U; i < C.last_count; ++i) {
+                            if (fari_rect_contains(C.last_rows[i], lx, ly)) {
+                                return hit(FARI_HIT_SETTINGS_CAST_SPEAKER, (int32_t)i);
+                            }
+                        }
+                    }
+                    for (size_t i = 0U; i < C.pinned_count; ++i) {
+                        if (fari_rect_contains(C.pinned_rows[i], lx, ly)) {
+                            return hit(FARI_HIT_SETTINGS_CAST_PINNED_SPEAKER, C.pinned_indices[i]);
+                        }
+                    }
+                }
+                return hit(FARI_HIT_DRAG, -1);
+            }
+            if (c->settings_sub == FARI_SETTINGS_SUB_VOICE) {
+                fari_settings_voice_layout VL = fari_layout_settings_voice(
+                    c->skin, c->scale, H.body, c->catalog, c->settings_cast_family, c->settings_cast_speaker);
+                if (fari_rect_contains(VL.list, px, py) && VL.row_h > 0.0f) {
+                    float max_s = fmaxf(0.0f, VL.content_h - VL.list.h);
+                    float scroll = fmaxf(0.0f, fminf(max_s, c->settings_scroll));
+                    float ly = py - VL.list.y + scroll;
+                    int32_t row = (int32_t)floorf(ly / VL.row_h);
+                    if (row == 0) {
+                        return hit(FARI_HIT_SETTINGS_VOICE_PICK, -1);
+                    }
+                    if (row > 0 && (size_t)(row - 1) < VL.voice_count) {
+                        int32_t vi = row - 1;
+                        if (vi == VL.narrator_voice_idx) {
+                            return hit(FARI_HIT_DRAG, -1);
+                        }
+                        fari_rect prev_r =
+                            fari_settings_voice_preview_rect(&VL, c->skin, c->scale, (size_t)vi, scroll);
+                        if (prev_r.w > 0.0f && fari_rect_contains(prev_r, px, py)) {
+                            return hit(FARI_HIT_SETTINGS_VOICE_PREVIEW, vi);
+                        }
+                        return hit(FARI_HIT_SETTINGS_VOICE_PICK, vi);
+                    }
+                }
+                return hit(FARI_HIT_DRAG, -1);
+            }
             fari_settings_speech_layout S = fari_layout_settings_speech(c->skin, c->scale, H.body, c->catalog);
             if (c->settings_fallback_open && fari_rect_contains(S.picker_panel, px, py)) {
                 if (fari_rect_contains(S.picker_list, px, py) && S.picker_row_h > 0.0f) {
@@ -1821,6 +2158,17 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
             }
             if (fari_rect_contains(S.kokoro_row, px, sy)) {
                 return hit(FARI_HIT_SETTINGS_LOCAL_FALLBACK, -1);
+            }
+            if (fari_rect_contains(S.expr_reset, px, sy)) {
+                return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_SPEECH_EXPRESSION);
+            }
+            for (int32_t i = 0; i < 3; ++i) {
+                if (fari_rect_contains(S.expr_segs[i], px, sy)) {
+                    return hit(FARI_HIT_SETTINGS_EXPRESSION, i);
+                }
+            }
+            if (fari_rect_contains(S.cast_row, px, sy)) {
+                return hit(FARI_HIT_SETTINGS_CAST_OPEN, -1);
             }
             if (S.has_sfx_key) {
                 if (fari_rect_contains(S.sfx_reset, px, sy)) {
@@ -2927,6 +3275,9 @@ void fari_settings_init_defaults(fari_settings_snapshot *out) {
     out->speech_local_fallback.value = true;
     out->speech_local_fallback.config_value = true;
     out->speech_local_fallback.origin = FARI_ORIGIN_DEFAULT;
+    snprintf(out->speech_expression.value, sizeof out->speech_expression.value, "directed");
+    snprintf(out->speech_expression.config_value, sizeof out->speech_expression.config_value, "directed");
+    out->speech_expression.origin = FARI_ORIGIN_DEFAULT;
     out->speech_sound_effects.value = false;
     out->speech_sound_effects.config_value = false;
     out->speech_sound_effects.origin = FARI_ORIGIN_DEFAULT;
@@ -3450,6 +3801,7 @@ static void parse_settings_snapshot(const char *root, const char *root_end, fari
     parse_setting_str_entry(sval, send, "prep.fallback_entry", &out->prep_fallback_entry);
     parse_setting_str_entry(sval, send, "speech.fallback_route", &out->speech_fallback_route);
     parse_setting_bool_entry(sval, send, "speech.local_fallback", &out->speech_local_fallback);
+    parse_setting_str_entry(sval, send, "speech.expression", &out->speech_expression);
     parse_setting_bool_entry(sval, send, "speech.sound_effects", &out->speech_sound_effects);
     parse_setting_double_entry(sval, send, "speech.horizon_seconds", &out->speech_horizon_seconds);
     parse_setting_int_entry(sval, send, "speech.max_in_flight", &out->speech_max_in_flight);
@@ -3937,14 +4289,588 @@ void fari_key_format_note(const fari_key_record *key, bool lowercase, char *out,
     }
 }
 
+static void parse_cast_family_voice_map(const char *obj, const char *obj_end, fari_cast_family_voice *out, size_t cap,
+                                        size_t *out_count) {
+    *out_count = 0U;
+    if (obj == NULL || obj_end == NULL || *obj != '{') {
+        return;
+    }
+    const char *p = obj + 1;
+    while (p < obj_end && *out_count < cap) {
+        p = skip_ws(p);
+        if (p >= obj_end || *p == '}') {
+            break;
+        }
+        if (*p == ',') {
+            ++p;
+            continue;
+        }
+        if (*p != '"') {
+            break;
+        }
+        char fam[32] = "";
+        if (!parse_json_str(&p, fam, sizeof fam)) {
+            break;
+        }
+        p = skip_ws(p);
+        if (p >= obj_end || *p != ':') {
+            break;
+        }
+        p = skip_ws(p + 1);
+        if (p < obj_end && *p == '"') {
+            char voice[40] = "";
+            if (parse_json_str(&p, voice, sizeof voice) && fam[0] != '\0' && voice[0] != '\0') {
+                fari_cast_family_voice *slot = &out[(*out_count)++];
+                copy_text(slot->family, sizeof slot->family, fam);
+                copy_text(slot->voice, sizeof slot->voice, voice);
+            }
+        } else {
+            p = skip_json_value(p, obj_end);
+        }
+    }
+}
+
+static void parse_cast_snapshot(const char *root, const char *root_end, fari_cast_snapshot *out) {
+    const char *cval = find_obj_field(root, root_end, "cast");
+    if (cval == NULL || *cval != '{') {
+        return;
+    }
+    const char *cend = find_matching_brace(cval);
+    if (cend == NULL || cend > root_end) {
+        return;
+    }
+    out->present = true;
+
+    /* 1. families */
+    const char *fams = find_obj_field(cval, cend, "families");
+    if (fams != NULL && *fams == '[') {
+        const char *fend = find_matching_bracket(fams);
+        if (fend != NULL && fend <= cend) {
+            const char *p = fams + 1;
+            while (p < fend && out->family_count < (size_t)FARI_MAX_CAST_FAMILIES) {
+                p = skip_ws(p);
+                if (p >= fend || *p == ']') {
+                    break;
+                }
+                if (*p == ',') {
+                    ++p;
+                    continue;
+                }
+                if (*p != '{') {
+                    break;
+                }
+                const char *oe = find_matching_brace(p);
+                if (oe == NULL || oe > fend) {
+                    break;
+                }
+                fari_cast_family fam = {0};
+                (void)extract_direct_string(p, oe, "id", fam.id, sizeof fam.id);
+                (void)extract_direct_string(p, oe, "label", fam.label, sizeof fam.label);
+                (void)extract_direct_bool(p, oe, "active", &fam.active);
+                if (fam.label[0] == '\0') {
+                    copy_text(fam.label, sizeof fam.label, fam.id);
+                }
+                const char *varr = find_obj_field(p, oe, "voices");
+                if (varr != NULL && *varr == '[') {
+                    const char *vend = find_matching_bracket(varr);
+                    if (vend != NULL && vend <= oe) {
+                        const char *q = varr + 1;
+                        while (q < vend && fam.voice_count < (size_t)FARI_MAX_CAST_VOICES) {
+                            q = skip_ws(q);
+                            if (q >= vend || *q == ']') {
+                                break;
+                            }
+                            if (*q == ',') {
+                                ++q;
+                                continue;
+                            }
+                            if (*q != '{') {
+                                break;
+                            }
+                            const char *voe = find_matching_brace(q);
+                            if (voe == NULL || voe > vend) {
+                                break;
+                            }
+                            fari_cast_voice v = {0};
+                            (void)extract_direct_string(q, voe, "id", v.id, sizeof v.id);
+                            (void)extract_direct_string(q, voe, "label", v.label, sizeof v.label);
+                            (void)extract_direct_string(q, voe, "description", v.description, sizeof v.description);
+                            if (v.id[0] != '\0') {
+                                if (v.label[0] == '\0') {
+                                    copy_text(v.label, sizeof v.label, v.id);
+                                }
+                                fam.voices[fam.voice_count++] = v;
+                            }
+                            q = voe + 1;
+                        }
+                    }
+                }
+                if (fam.id[0] != '\0') {
+                    out->families[out->family_count++] = fam;
+                }
+                p = oe + 1;
+            }
+        }
+    }
+
+    /* 2. summary: {family: "<one line>"} */
+    const char *sum = find_obj_field(cval, cend, "summary");
+    if (sum != NULL && *sum == '{') {
+        const char *send = find_matching_brace(sum);
+        if (send != NULL && send <= cend) {
+            const char *p = sum + 1;
+            while (p < send) {
+                p = skip_ws(p);
+                if (p >= send || *p == '}') {
+                    break;
+                }
+                if (*p == ',') {
+                    ++p;
+                    continue;
+                }
+                if (*p != '"') {
+                    break;
+                }
+                char fam_id[32] = "";
+                if (!parse_json_str(&p, fam_id, sizeof fam_id)) {
+                    break;
+                }
+                p = skip_ws(p);
+                if (p >= send || *p != ':') {
+                    break;
+                }
+                p = skip_ws(p + 1);
+                if (p < send && *p == '"') {
+                    char line[160] = "";
+                    if (parse_json_str(&p, line, sizeof line) && line[0] != '\0') {
+                        if (out->fallback_summary[0] == '\0') {
+                            copy_text(out->fallback_summary, sizeof out->fallback_summary, line);
+                        }
+                        for (size_t i = 0U; i < out->family_count; ++i) {
+                            if (strcmp(out->families[i].id, fam_id) == 0) {
+                                copy_text(out->families[i].summary, sizeof out->families[i].summary, line);
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    p = skip_json_value(p, send);
+                }
+            }
+        }
+    }
+
+    /* 3. pins: {"<Speaker>": {"<family>": "<voice id>"}} */
+    const char *pins = find_obj_field(cval, cend, "pins");
+    if (pins != NULL && *pins == '{') {
+        const char *pend = find_matching_brace(pins);
+        if (pend != NULL && pend <= cend) {
+            const char *p = pins + 1;
+            while (p < pend && out->pin_count < (size_t)FARI_MAX_CAST_PINS) {
+                p = skip_ws(p);
+                if (p >= pend || *p == '}') {
+                    break;
+                }
+                if (*p == ',') {
+                    ++p;
+                    continue;
+                }
+                if (*p != '"') {
+                    break;
+                }
+                char spk[64] = "";
+                if (!parse_json_str(&p, spk, sizeof spk)) {
+                    break;
+                }
+                p = skip_ws(p);
+                if (p >= pend || *p != ':') {
+                    break;
+                }
+                p = skip_ws(p + 1);
+                if (p < pend && *p == '{') {
+                    const char *oe = find_matching_brace(p);
+                    if (oe == NULL || oe > pend) {
+                        break;
+                    }
+                    fari_cast_pin pin = {0};
+                    copy_text(pin.speaker, sizeof pin.speaker, spk);
+                    parse_cast_family_voice_map(p, oe, pin.voices, (size_t)FARI_MAX_CAST_FAMILIES, &pin.voice_count);
+                    if (pin.speaker[0] != '\0' && pin.voice_count > 0U) {
+                        out->pins[out->pin_count++] = pin;
+                    }
+                    p = oe + 1;
+                } else {
+                    p = skip_json_value(p, pend);
+                }
+            }
+        }
+    }
+
+    /* 4. last_reading: {run_id, speakers: [{name, is_narrator, voices, pinned_families}]} or null */
+    const char *lr = find_obj_field(cval, cend, "last_reading");
+    if (lr != NULL && *lr == '{') {
+        const char *lrend = find_matching_brace(lr);
+        if (lrend != NULL && lrend <= cend) {
+            out->has_last_reading = true;
+            (void)extract_direct_string(lr, lrend, "run_id", out->last_reading_run_id,
+                                        sizeof out->last_reading_run_id);
+            const char *sarr = find_obj_field(lr, lrend, "speakers");
+            if (sarr != NULL && *sarr == '[') {
+                const char *send = find_matching_bracket(sarr);
+                if (send != NULL && send <= lrend) {
+                    const char *p = sarr + 1;
+                    while (p < send && out->last_speaker_count < (size_t)FARI_MAX_CAST_SPEAKERS) {
+                        p = skip_ws(p);
+                        if (p >= send || *p == ']') {
+                            break;
+                        }
+                        if (*p == ',') {
+                            ++p;
+                            continue;
+                        }
+                        if (*p != '{') {
+                            break;
+                        }
+                        const char *oe = find_matching_brace(p);
+                        if (oe == NULL || oe > send) {
+                            break;
+                        }
+                        fari_cast_speaker sp = {0};
+                        (void)extract_direct_string(p, oe, "name", sp.name, sizeof sp.name);
+                        (void)extract_direct_bool(p, oe, "is_narrator", &sp.is_narrator);
+                        const char *vmap = find_obj_field(p, oe, "voices");
+                        if (vmap != NULL && *vmap == '{') {
+                            const char *vmend = find_matching_brace(vmap);
+                            if (vmend != NULL && vmend <= oe) {
+                                parse_cast_family_voice_map(vmap, vmend, sp.voices, (size_t)FARI_MAX_CAST_FAMILIES,
+                                                            &sp.voice_count);
+                            }
+                        }
+                        const char *pf = find_obj_field(p, oe, "pinned_families");
+                        if (pf != NULL && *pf == '[') {
+                            const char *pfend = find_matching_bracket(pf);
+                            if (pfend != NULL && pfend <= oe) {
+                                const char *q = pf + 1;
+                                while (q < pfend && sp.pinned_count < (size_t)FARI_MAX_CAST_FAMILIES) {
+                                    q = skip_ws(q);
+                                    if (q >= pfend || *q == ']') {
+                                        break;
+                                    }
+                                    if (*q == ',') {
+                                        ++q;
+                                        continue;
+                                    }
+                                    if (*q == '"') {
+                                        char fb[32] = "";
+                                        if (parse_json_str(&q, fb, sizeof fb) && fb[0] != '\0') {
+                                            copy_text(sp.pinned_families[sp.pinned_count++], 32U, fb);
+                                        }
+                                    } else {
+                                        q = skip_json_value(q, pfend);
+                                    }
+                                }
+                            }
+                        }
+                        if (sp.name[0] != '\0') {
+                            out->last_speakers[out->last_speaker_count++] = sp;
+                        }
+                        p = oe + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 5. expression_hints: {clean, speakers, directed} */
+    const char *eh = find_obj_field(cval, cend, "expression_hints");
+    if (eh != NULL && *eh == '{') {
+        const char *ehend = find_matching_brace(eh);
+        if (ehend != NULL && ehend <= cend) {
+            (void)extract_direct_string(eh, ehend, "clean", out->hint_clean, sizeof out->hint_clean);
+            (void)extract_direct_string(eh, ehend, "speakers", out->hint_speakers, sizeof out->hint_speakers);
+            (void)extract_direct_string(eh, ehend, "directed", out->hint_directed, sizeof out->hint_directed);
+        }
+    }
+}
+
+bool fari_cast_pin_key(const char *speaker, const char *family, char *out, size_t cap) {
+    if (speaker == NULL || speaker[0] == '\0' || family == NULL || family[0] == '\0' || out == NULL || cap < 16U) {
+        return false;
+    }
+    int n = snprintf(out, cap, "cast.\"");
+    if (n < 0 || (size_t)n >= cap) {
+        return false;
+    }
+    size_t pos = (size_t)n;
+    for (const char *p = speaker; *p != '\0'; ++p) {
+        if (*p == '"' || *p == '\\') {
+            if (pos + 2U >= cap) {
+                return false;
+            }
+            out[pos++] = '\\';
+            out[pos++] = *p;
+        } else {
+            if (pos + 1U >= cap) {
+                return false;
+            }
+            out[pos++] = *p;
+        }
+    }
+    int m = snprintf(out + pos, cap - pos, "\".voices.%s", family);
+    return (m > 0 && pos + (size_t)m < cap);
+}
+
+int32_t fari_cast_expression_index(const char *val) {
+    if (val == NULL || val[0] == '\0') {
+        return 2;
+    }
+    if (strcmp(val, "clean") == 0) {
+        return 0;
+    }
+    if (strcmp(val, "speakers") == 0) {
+        return 1;
+    }
+    return 2;
+}
+
+const char *fari_cast_expression_hint(const fari_route_catalog *cat, const char *val) {
+    if (cat == NULL) {
+        return "";
+    }
+    int32_t idx = fari_cast_expression_index(val);
+    if (idx == 0) {
+        return cat->cast.hint_clean;
+    }
+    if (idx == 1) {
+        return cat->cast.hint_speakers;
+    }
+    return cat->cast.hint_directed;
+}
+
+const fari_cast_family *fari_cast_first_active_family(const fari_route_catalog *cat) {
+    if (cat == NULL || cat->cast.family_count == 0U) {
+        return NULL;
+    }
+    for (size_t i = 0U; i < cat->cast.family_count; ++i) {
+        if (cat->cast.families[i].active) {
+            return &cat->cast.families[i];
+        }
+    }
+    return &cat->cast.families[0];
+}
+
+const char *fari_cast_summary_line(const fari_route_catalog *cat) {
+    if (cat == NULL) {
+        return "";
+    }
+    const fari_cast_family *first = fari_cast_first_active_family(cat);
+    if (first != NULL && first->summary[0] != '\0') {
+        return first->summary;
+    }
+    for (size_t i = 0U; i < cat->cast.family_count; ++i) {
+        if (cat->cast.families[i].summary[0] != '\0') {
+            return cat->cast.families[i].summary;
+        }
+    }
+    return cat->cast.fallback_summary;
+}
+
+size_t fari_cast_active_family_count(const fari_route_catalog *cat) {
+    if (cat == NULL) {
+        return 0U;
+    }
+    size_t n = 0U;
+    for (size_t i = 0U; i < cat->cast.family_count; ++i) {
+        if (cat->cast.families[i].active) {
+            ++n;
+        }
+    }
+    return (n > 0U) ? n : cat->cast.family_count;
+}
+
+const fari_cast_family *fari_cast_active_family(const fari_route_catalog *cat, int32_t active_idx) {
+    if (cat == NULL || cat->cast.family_count == 0U) {
+        return NULL;
+    }
+    size_t active_n = 0U;
+    for (size_t i = 0U; i < cat->cast.family_count; ++i) {
+        if (cat->cast.families[i].active) {
+            ++active_n;
+        }
+    }
+    if (active_n > 0U) {
+        if (active_idx < 0 || (size_t)active_idx >= active_n) {
+            active_idx = 0;
+        }
+        int32_t seen = 0;
+        for (size_t i = 0U; i < cat->cast.family_count; ++i) {
+            if (!cat->cast.families[i].active) {
+                continue;
+            }
+            if (seen == active_idx) {
+                return &cat->cast.families[i];
+            }
+            ++seen;
+        }
+        return NULL;
+    }
+    if (active_idx < 0 || (size_t)active_idx >= cat->cast.family_count) {
+        active_idx = 0;
+    }
+    return &cat->cast.families[active_idx];
+}
+
+int32_t fari_cast_find_active_family(const fari_route_catalog *cat, const char *query) {
+    if (cat == NULL || query == NULL || query[0] == '\0') {
+        return -1;
+    }
+    size_t n = fari_cast_active_family_count(cat);
+    for (size_t i = 0U; i < n; ++i) {
+        const fari_cast_family *fam = fari_cast_active_family(cat, (int32_t)i);
+        if (fam != NULL && (strcasecmp(fam->id, query) == 0 || strcasecmp(fam->label, query) == 0)) {
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+const char *fari_cast_pin_find(const fari_route_catalog *cat, const char *speaker, const char *family) {
+    if (cat == NULL || speaker == NULL || speaker[0] == '\0' || family == NULL || family[0] == '\0') {
+        return NULL;
+    }
+    for (size_t i = 0U; i < cat->cast.pin_count; ++i) {
+        const fari_cast_pin *pin = &cat->cast.pins[i];
+        if (strcmp(pin->speaker, speaker) != 0) {
+            continue;
+        }
+        for (size_t j = 0U; j < pin->voice_count; ++j) {
+            if (strcmp(pin->voices[j].family, family) == 0 && pin->voices[j].voice[0] != '\0') {
+                return pin->voices[j].voice;
+            }
+        }
+    }
+    return NULL;
+}
+
+const char *fari_cast_speaker_voice_id(const fari_route_catalog *cat, const fari_cast_speaker *sp, const char *family) {
+    if (sp == NULL || family == NULL || family[0] == '\0') {
+        return NULL;
+    }
+    const char *pinned = fari_cast_pin_find(cat, sp->name, family);
+    if (pinned != NULL && pinned[0] != '\0') {
+        return pinned;
+    }
+    for (size_t i = 0U; i < sp->voice_count; ++i) {
+        if (strcmp(sp->voices[i].family, family) == 0 && sp->voices[i].voice[0] != '\0') {
+            return sp->voices[i].voice;
+        }
+    }
+    return NULL;
+}
+
+const char *fari_cast_voice_label(const fari_cast_family *fam, const char *voice_id) {
+    if (voice_id == NULL || voice_id[0] == '\0') {
+        return "";
+    }
+    if (fam != NULL) {
+        for (size_t i = 0U; i < fam->voice_count; ++i) {
+            if (strcmp(fam->voices[i].id, voice_id) == 0 || strcmp(fam->voices[i].label, voice_id) == 0) {
+                return fam->voices[i].label[0] != '\0' ? fam->voices[i].label : fam->voices[i].id;
+            }
+        }
+    }
+    return voice_id;
+}
+
+bool fari_cast_speaker_is_narrator(const fari_route_catalog *cat, const char *speaker) {
+    if (cat == NULL || speaker == NULL || speaker[0] == '\0') {
+        return false;
+    }
+    if (cat->cast.has_last_reading) {
+        for (size_t i = 0U; i < cat->cast.last_speaker_count; ++i) {
+            if (cat->cast.last_speakers[i].is_narrator && strcmp(cat->cast.last_speakers[i].name, speaker) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+const char *fari_cast_narrator_voice_id(const fari_route_catalog *cat, const char *family) {
+    if (cat == NULL || family == NULL || family[0] == '\0') {
+        return NULL;
+    }
+    if (cat->cast.has_last_reading) {
+        for (size_t i = 0U; i < cat->cast.last_speaker_count; ++i) {
+            if (cat->cast.last_speakers[i].is_narrator) {
+                return fari_cast_speaker_voice_id(cat, &cat->cast.last_speakers[i], family);
+            }
+        }
+    }
+    return fari_cast_pin_find(cat, "Narrator", family);
+}
+
+bool fari_cast_is_narrator_voice_for_speaker(const fari_route_catalog *cat, const char *family, const char *speaker,
+                                             const char *voice_id) {
+    if (cat == NULL || family == NULL || voice_id == NULL || voice_id[0] == '\0') {
+        return false;
+    }
+    if (fari_cast_speaker_is_narrator(cat, speaker)) {
+        return false;
+    }
+    const char *nv = fari_cast_narrator_voice_id(cat, family);
+    if (nv == NULL || nv[0] == '\0') {
+        return false;
+    }
+    if (strcmp(nv, voice_id) == 0) {
+        return true;
+    }
+    for (size_t i = 0U; i < cat->cast.family_count; ++i) {
+        if (strcmp(cat->cast.families[i].id, family) != 0) {
+            continue;
+        }
+        const fari_cast_family *fam = &cat->cast.families[i];
+        const char *nv_lbl = fari_cast_voice_label(fam, nv);
+        const char *v_lbl = fari_cast_voice_label(fam, voice_id);
+        return (nv_lbl[0] != '\0' && strcmp(nv_lbl, v_lbl) == 0);
+    }
+    return false;
+}
+
+bool fari_cast_speaker_is_pinned(const fari_route_catalog *cat, const char *speaker, const char *family) {
+    if (cat == NULL || speaker == NULL || speaker[0] == '\0' || family == NULL || family[0] == '\0') {
+        return false;
+    }
+    if (fari_cast_pin_find(cat, speaker, family) != NULL) {
+        return true;
+    }
+    if (cat->cast.has_last_reading) {
+        for (size_t i = 0U; i < cat->cast.last_speaker_count; ++i) {
+            const fari_cast_speaker *sp = &cat->cast.last_speakers[i];
+            if (strcmp(sp->name, speaker) != 0) {
+                continue;
+            }
+            for (size_t j = 0U; j < sp->pinned_count; ++j) {
+                if (strcmp(sp->pinned_families[j], family) == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
     if (json == NULL || out == NULL) {
         return false;
     }
-    fari_route_catalog parsed = {0};
-    fari_settings_init_defaults(&parsed.settings);
-    snprintf(parsed.default_route, sizeof parsed.default_route, "local:kokoro");
-    snprintf(parsed.default_prep, sizeof parsed.default_prep, "none");
+    fari_route_catalog *parsed = calloc(1U, sizeof *parsed);
+    if (parsed == NULL) {
+        return false;
+    }
+    fari_settings_init_defaults(&parsed->settings);
+    snprintf(parsed->default_route, sizeof parsed->default_route, "local:kokoro");
+    snprintf(parsed->default_prep, sizeof parsed->default_prep, "none");
 
     const char *start = skip_ws(json);
     const char *arr_start = NULL;
@@ -3953,34 +4879,38 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
     if (*start == '{') {
         const char *root_end = find_matching_brace(start);
         if (root_end == NULL) {
+            free(parsed);
             return false;
         }
-        (void)extract_direct_string(start, root_end, "default_route", parsed.default_route, sizeof parsed.default_route);
-        (void)extract_direct_string(start, root_end, "default_setup", parsed.default_setup, sizeof parsed.default_setup);
-        (void)extract_direct_string(start, root_end, "default_prep", parsed.default_prep, sizeof parsed.default_prep);
-        if (extract_direct_string(start, root_end, "prep_on_backend", parsed.prep_on_backend,
-                                  sizeof parsed.prep_on_backend) &&
-            strcmp(parsed.prep_on_backend, "none") == 0) {
-            parsed.prep_on_backend[0] = '\0';
+        (void)extract_direct_string(start, root_end, "default_route", parsed->default_route,
+                                    sizeof parsed->default_route);
+        (void)extract_direct_string(start, root_end, "default_setup", parsed->default_setup,
+                                    sizeof parsed->default_setup);
+        (void)extract_direct_string(start, root_end, "default_prep", parsed->default_prep, sizeof parsed->default_prep);
+        if (extract_direct_string(start, root_end, "prep_on_backend", parsed->prep_on_backend,
+                                  sizeof parsed->prep_on_backend) &&
+            strcmp(parsed->prep_on_backend, "none") == 0) {
+            parsed->prep_on_backend[0] = '\0';
         }
-        (void)extract_direct_string(start, root_end, "prep_default_backend", parsed.prep_default_backend,
-                                    sizeof parsed.prep_default_backend);
-        (void)extract_direct_string(start, root_end, "prep_default_model", parsed.prep_default_model,
-                                    sizeof parsed.prep_default_model);
-        (void)extract_direct_string(start, root_end, "prep_entry", parsed.prep_entry, sizeof parsed.prep_entry);
-        (void)extract_direct_string(start, root_end, "prep_fallback_entry", parsed.prep_fallback_entry,
-                                    sizeof parsed.prep_fallback_entry);
-        parse_prep_items(start, root_end, &parsed);
-        parse_prep_entries(start, root_end, &parsed);
-        parse_settings_snapshot(start, root_end, &parsed.settings);
-        parse_keys_snapshot(start, root_end, &parsed);
+        (void)extract_direct_string(start, root_end, "prep_default_backend", parsed->prep_default_backend,
+                                    sizeof parsed->prep_default_backend);
+        (void)extract_direct_string(start, root_end, "prep_default_model", parsed->prep_default_model,
+                                    sizeof parsed->prep_default_model);
+        (void)extract_direct_string(start, root_end, "prep_entry", parsed->prep_entry, sizeof parsed->prep_entry);
+        (void)extract_direct_string(start, root_end, "prep_fallback_entry", parsed->prep_fallback_entry,
+                                    sizeof parsed->prep_fallback_entry);
+        parse_prep_items(start, root_end, parsed);
+        parse_prep_entries(start, root_end, parsed);
+        parse_settings_snapshot(start, root_end, &parsed->settings);
+        parse_keys_snapshot(start, root_end, parsed);
+        parse_cast_snapshot(start, root_end, &parsed->cast);
         /* Fallback when an older snapshot omits prep_entries: synthesize from prep_items. */
-        if (parsed.prep_entry_count == 0U && parsed.prep_count > 0U) {
-            for (size_t i = 0U; i < parsed.prep_count && parsed.prep_entry_count < (size_t)FARI_MAX_PREP_ENTRIES;
+        if (parsed->prep_entry_count == 0U && parsed->prep_count > 0U) {
+            for (size_t i = 0U; i < parsed->prep_count && parsed->prep_entry_count < (size_t)FARI_MAX_PREP_ENTRIES;
                  ++i) {
-                const fari_prep_item *pi = &parsed.prep_items[i];
+                const fari_prep_item *pi = &parsed->prep_items[i];
                 size_t mcount = (pi->model_count > 0U) ? pi->model_count : 1U;
-                for (size_t m = 0U; m < mcount && parsed.prep_entry_count < (size_t)FARI_MAX_PREP_ENTRIES; ++m) {
+                for (size_t m = 0U; m < mcount && parsed->prep_entry_count < (size_t)FARI_MAX_PREP_ENTRIES; ++m) {
                     const char *mid = (pi->model_count > 0U) ? pi->models[m].id : pi->model;
                     const char *mname = (pi->model_count > 0U) ? pi->models[m].name : pi->name;
                     const char *mshort = (pi->model_count > 0U) ? pi->models[m].short_name : pi->short_name;
@@ -3996,7 +4926,7 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
                     copy_text(e.origin, sizeof e.origin, "curated");
                     copy_text(e.badge, sizeof e.badge, pi->badge);
                     copy_text(e.reason, sizeof e.reason, pi->reason);
-                    parsed.prep_entries[parsed.prep_entry_count++] = e;
+                    parsed->prep_entries[parsed->prep_entry_count++] = e;
                 }
             }
         }
@@ -4013,11 +4943,12 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
     }
 
     if (arr_start == NULL || arr_end == NULL) {
+        free(parsed);
         return false;
     }
 
     const char *p = arr_start + 1;
-    while (p < arr_end && parsed.count < (size_t)FARI_MAX_CATALOG_ITEMS) {
+    while (p < arr_end && parsed->count < (size_t)FARI_MAX_CATALOG_ITEMS) {
         p = skip_ws(p);
         if (p >= arr_end || *p == ']') {
             break;
@@ -4074,15 +5005,17 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
                                   : -1;
         fari_catalog_fill_display(&item);
         if (item.id[0] != '\0') {
-            parsed.items[parsed.count++] = item;
+            parsed->items[parsed->count++] = item;
         }
         p = obj_end + 1;
     }
 
-    if (parsed.count == 0U) {
+    if (parsed->count == 0U) {
+        free(parsed);
         return false;
     }
-    *out = parsed;
+    *out = *parsed;
+    free(parsed);
     return true;
 }
 

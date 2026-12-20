@@ -21,6 +21,10 @@ enum {
     FARI_MAX_OPENROUTER_PROVIDERS = 24,
     FARI_MAX_KEYS = 16,
     FARI_MAX_KEY_ITEMS = 8,
+    FARI_MAX_CAST_FAMILIES = 6,
+    FARI_MAX_CAST_VOICES = 36,
+    FARI_MAX_CAST_PINS = 24,
+    FARI_MAX_CAST_SPEAKERS = 24,
     FARI_PICKER_FILTER_BYTES = 64,
     FARI_SHADOW_GUTTER = 12,
     FARI_LEGEND_KEYS = 5,
@@ -48,6 +52,8 @@ typedef enum fari_settings_sub {
     FARI_SETTINGS_SUB_NONE = 0,
     FARI_SETTINGS_SUB_ENTRY,
     FARI_SETTINGS_SUB_ADD,
+    FARI_SETTINGS_SUB_CAST,
+    FARI_SETTINGS_SUB_VOICE,
 } fari_settings_sub;
 
 typedef enum fari_setting_key_id {
@@ -57,13 +63,14 @@ typedef enum fari_setting_key_id {
     FARI_SETKEY_PREP_FALLBACK = 2,
     FARI_SETKEY_SPEECH_FALLBACK_ROUTE = 3,
     FARI_SETKEY_SPEECH_LOCAL_FALLBACK = 4,
-    FARI_SETKEY_SPEECH_SOUND_EFFECTS = 5,
-    FARI_SETKEY_SPEECH_HORIZON_SECONDS = 6,
-    FARI_SETKEY_SPEECH_MAX_IN_FLIGHT = 7,
-    FARI_SETKEY_ROUTING_ZDR = 8,
-    FARI_SETKEY_ROUTING_TRAINING = 9,
-    FARI_SETKEY_ROUTING_MAX_COST = 10,
-    FARI_SETKEY_COUNT = 11,
+    FARI_SETKEY_SPEECH_EXPRESSION = 5,
+    FARI_SETKEY_SPEECH_SOUND_EFFECTS = 6,
+    FARI_SETKEY_SPEECH_HORIZON_SECONDS = 7,
+    FARI_SETKEY_SPEECH_MAX_IN_FLIGHT = 8,
+    FARI_SETKEY_ROUTING_ZDR = 9,
+    FARI_SETKEY_ROUTING_TRAINING = 10,
+    FARI_SETKEY_ROUTING_MAX_COST = 11,
+    FARI_SETKEY_COUNT = 12,
 } fari_setting_key_id;
 
 typedef enum fari_job_state {
@@ -183,6 +190,13 @@ typedef enum fari_hit_kind {
     FARI_HIT_SETTINGS_FALLBACK_ITEM,
     FARI_HIT_SETTINGS_FALLBACK_PANEL,
     FARI_HIT_SETTINGS_LOCAL_FALLBACK,
+    FARI_HIT_SETTINGS_EXPRESSION,
+    FARI_HIT_SETTINGS_CAST_OPEN,
+    FARI_HIT_SETTINGS_CAST_FAMILY,
+    FARI_HIT_SETTINGS_CAST_SPEAKER,
+    FARI_HIT_SETTINGS_CAST_PINNED_SPEAKER,
+    FARI_HIT_SETTINGS_VOICE_PICK,
+    FARI_HIT_SETTINGS_VOICE_PREVIEW,
     FARI_HIT_SETTINGS_SOUND_EFFECTS,
     FARI_HIT_SETTINGS_HORIZON_DEC,
     FARI_HIT_SETTINGS_HORIZON_INC,
@@ -430,6 +444,11 @@ typedef struct fari_settings_speech_layout {
     float picker_content_h;
     fari_rect kokoro_row;
     fari_rect kokoro_reset;
+    fari_rect expr_group;
+    fari_rect expr_reset;
+    fari_rect expr_segs[3];
+    fari_rect expr_hint;
+    fari_rect cast_row;
     bool has_sfx_key;
     fari_rect sfx_row;
     fari_rect sfx_reset;
@@ -446,6 +465,45 @@ typedef struct fari_settings_speech_layout {
     fari_rect in_flight_reset;
     float content_h;
 } fari_settings_speech_layout;
+
+typedef struct fari_settings_cast_layout {
+    int32_t active_families[FARI_MAX_CAST_FAMILIES];
+    size_t active_family_count;
+    int32_t selected_family_idx;
+    int32_t selected_catalog_family;
+    fari_rect fam_bar;
+    fari_rect fam_segs[FARI_MAX_CAST_FAMILIES];
+    fari_rect list;
+    bool has_last_reading;
+    fari_rect last_group;
+    fari_rect last_panel;
+    fari_rect last_rows[FARI_MAX_CAST_SPEAKERS];
+    size_t last_count;
+    fari_rect hint_rect;
+    int32_t pinned_indices[FARI_MAX_CAST_PINS];
+    size_t pinned_count;
+    fari_rect pinned_group;
+    fari_rect pinned_panel;
+    fari_rect pinned_rows[FARI_MAX_CAST_PINS];
+    float row_h;
+    float content_h;
+} fari_settings_cast_layout;
+
+typedef struct fari_settings_voice_layout {
+    int32_t catalog_family;
+    size_t voice_count;
+    bool is_narrator_speaker;
+    int32_t pinned_voice_idx;
+    int32_t narrator_voice_idx;
+    fari_rect group_hdr;
+    fari_rect list;
+    fari_rect hint_rect;
+    fari_rect kbd_hint;
+    float kbd_divider_y;
+    float row_h;
+    float content_h;
+    float preview_w;
+} fari_settings_voice_layout;
 
 typedef struct fari_settings_privacy_layout {
     fari_rect zdr_row;
@@ -499,6 +557,8 @@ typedef struct fari_hit_ctx {
     int32_t settings_entry_idx;
     int32_t settings_add_backend;
     size_t settings_prov_count;
+    int32_t settings_cast_family;
+    const char *settings_cast_speaker;
     const struct fari_route_catalog *catalog;
 } fari_hit_ctx;
 
@@ -581,6 +641,7 @@ typedef struct fari_settings_snapshot {
     fari_setting_str prep_fallback_entry;
     fari_setting_str speech_fallback_route;
     fari_setting_bool speech_local_fallback;
+    fari_setting_str speech_expression;
     fari_setting_bool speech_sound_effects;
     fari_setting_double speech_horizon_seconds;
     fari_setting_int speech_max_in_flight;
@@ -649,6 +710,57 @@ typedef struct fari_key_record {
     int64_t allowance_count;
 } fari_key_record;
 
+typedef struct fari_cast_voice {
+    char id[40];
+    char label[40];
+    char description[64];
+} fari_cast_voice;
+
+typedef struct fari_cast_family {
+    char id[32];
+    char label[40];
+    bool active;
+    fari_cast_voice voices[FARI_MAX_CAST_VOICES];
+    size_t voice_count;
+    char summary[160];
+} fari_cast_family;
+
+typedef struct fari_cast_family_voice {
+    char family[32];
+    char voice[40];
+} fari_cast_family_voice;
+
+typedef struct fari_cast_pin {
+    char speaker[64];
+    fari_cast_family_voice voices[FARI_MAX_CAST_FAMILIES];
+    size_t voice_count;
+} fari_cast_pin;
+
+typedef struct fari_cast_speaker {
+    char name[64];
+    bool is_narrator;
+    fari_cast_family_voice voices[FARI_MAX_CAST_FAMILIES];
+    size_t voice_count;
+    char pinned_families[FARI_MAX_CAST_FAMILIES][32];
+    size_t pinned_count;
+} fari_cast_speaker;
+
+typedef struct fari_cast_snapshot {
+    bool present;
+    fari_cast_family families[FARI_MAX_CAST_FAMILIES];
+    size_t family_count;
+    fari_cast_pin pins[FARI_MAX_CAST_PINS];
+    size_t pin_count;
+    bool has_last_reading;
+    char last_reading_run_id[64];
+    fari_cast_speaker last_speakers[FARI_MAX_CAST_SPEAKERS];
+    size_t last_speaker_count;
+    char fallback_summary[160];
+    char hint_clean[256];
+    char hint_speakers[256];
+    char hint_directed[256];
+} fari_cast_snapshot;
+
 typedef struct fari_route_catalog {
     fari_route_item items[FARI_MAX_CATALOG_ITEMS];
     size_t count;
@@ -667,6 +779,7 @@ typedef struct fari_route_catalog {
     fari_key_record keys[FARI_MAX_KEYS];
     size_t key_count;
     fari_settings_snapshot settings;
+    fari_cast_snapshot cast;
 } fari_route_catalog;
 
 typedef struct fari_output_state {
@@ -748,6 +861,13 @@ fari_settings_add_layout fari_layout_settings_add(const fari_skin *skin, float s
                                                   const fari_route_catalog *cat, int32_t selected_backend);
 fari_settings_speech_layout fari_layout_settings_speech(const fari_skin *skin, float s, fari_rect body,
                                                         const fari_route_catalog *cat);
+fari_settings_cast_layout fari_layout_settings_cast(const fari_skin *skin, float s, fari_rect body,
+                                                    const fari_route_catalog *cat, int32_t active_fam_idx);
+fari_settings_voice_layout fari_layout_settings_voice(const fari_skin *skin, float s, fari_rect body,
+                                                      const fari_route_catalog *cat, int32_t active_fam_idx,
+                                                      const char *speaker_name);
+fari_rect fari_settings_voice_preview_rect(const fari_settings_voice_layout *L, const fari_skin *skin, float s,
+                                           size_t voice_idx, float scroll);
 fari_settings_privacy_layout fari_layout_settings_privacy(const fari_skin *skin, float s, fari_rect body,
                                                           const fari_route_catalog *cat);
 /* Preferred playback pill size for SKIN at scale S. */
@@ -847,6 +967,24 @@ bool fari_key_may_train(const fari_key_record *key);
 void fari_key_format_can_do(const fari_route_catalog *cat, const fari_key_record *key, char *out, size_t cap);
 void fari_key_format_allowance(const fari_key_record *key, char *out, size_t cap);
 void fari_key_format_note(const fari_key_record *key, bool lowercase, char *out, size_t cap);
+
+/* Cast settings helpers */
+bool fari_cast_pin_key(const char *speaker, const char *family, char *out, size_t cap);
+int32_t fari_cast_expression_index(const char *val);
+const char *fari_cast_expression_hint(const fari_route_catalog *cat, const char *val);
+const fari_cast_family *fari_cast_first_active_family(const fari_route_catalog *cat);
+const char *fari_cast_summary_line(const fari_route_catalog *cat);
+size_t fari_cast_active_family_count(const fari_route_catalog *cat);
+const fari_cast_family *fari_cast_active_family(const fari_route_catalog *cat, int32_t active_idx);
+int32_t fari_cast_find_active_family(const fari_route_catalog *cat, const char *query);
+const char *fari_cast_pin_find(const fari_route_catalog *cat, const char *speaker, const char *family);
+const char *fari_cast_speaker_voice_id(const fari_route_catalog *cat, const fari_cast_speaker *sp, const char *family);
+const char *fari_cast_voice_label(const fari_cast_family *fam, const char *voice_id);
+bool fari_cast_speaker_is_narrator(const fari_route_catalog *cat, const char *speaker);
+const char *fari_cast_narrator_voice_id(const fari_route_catalog *cat, const char *family);
+bool fari_cast_is_narrator_voice_for_speaker(const fari_route_catalog *cat, const char *family, const char *speaker,
+                                             const char *voice_id);
+bool fari_cast_speaker_is_pinned(const fari_route_catalog *cat, const char *speaker, const char *family);
 
 /* Per-output UI state and overlay choices ($XDG_STATE_HOME/fari/ui-state.json) */
 void fari_ui_state_load(fari_ui_state_store *store);

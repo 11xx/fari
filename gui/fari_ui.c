@@ -211,7 +211,7 @@ typedef enum settings_write_op {
 
 typedef struct settings_write_item {
     settings_write_op op;
-    char key[192];
+    char key[256];
     char value[160];
 } settings_write_item;
 
@@ -225,6 +225,14 @@ typedef struct settings_writer {
     size_t count;
     bool need_refresh;
 } settings_writer;
+
+typedef struct voice_preview_proc {
+    pid_t pid;
+    int stderr_fd;
+    char stderr_buf[256];
+    size_t stderr_len;
+    char voice_id[48];
+} voice_preview_proc;
 
 typedef enum providers_state {
     PROVIDERS_IDLE = 0,
@@ -367,6 +375,7 @@ typedef struct player_app {
     bool standalone_status;
     catalog_refresh refresh;
     settings_writer settings_writer;
+    voice_preview_proc voice_preview;
 
     /* IPC server */
     int ipc_fd;
@@ -479,8 +488,11 @@ typedef struct player_app {
     int32_t settings_add_backend;
     int32_t settings_add_suggestion;
     int32_t settings_add_effort;
+    int32_t settings_cast_family;
+    char settings_cast_speaker[64];
+    int32_t settings_voice_cursor;
     provider_fetch providers;
-    char settings_err_key[192];
+    char settings_err_key[256];
     char settings_err_msg[256];
     pointer_action active_action;
     fari_hit_result pending_click_hit;
@@ -1386,6 +1398,170 @@ static void drain_settings_writer(player_app *app) {
     app->settings_writer.need_refresh = false;
 }
 
+static void drain_preview_stderr(player_app *app) {
+    if (app->voice_preview.stderr_fd < 0) {
+        return;
+    }
+    for (;;) {
+        size_t rem = sizeof app->voice_preview.stderr_buf - 1U - app->voice_preview.stderr_len;
+        if (rem == 0U) {
+            char discard[128];
+            ssize_t r = read(app->voice_preview.stderr_fd, discard, sizeof discard);
+            if (r <= 0) {
+                if (r == 0) {
+                    close(app->voice_preview.stderr_fd);
+                    app->voice_preview.stderr_fd = -1;
+                }
+                break;
+            }
+            continue;
+        }
+        ssize_t r = read(app->voice_preview.stderr_fd,
+                         app->voice_preview.stderr_buf + app->voice_preview.stderr_len, rem);
+        if (r > 0) {
+            app->voice_preview.stderr_len += (size_t)r;
+            app->voice_preview.stderr_buf[app->voice_preview.stderr_len] = '\0';
+            continue;
+        }
+        if (r == 0) {
+            close(app->voice_preview.stderr_fd);
+            app->voice_preview.stderr_fd = -1;
+        }
+        break;
+    }
+}
+
+static void stop_voice_preview(player_app *app) {
+    if (app->voice_preview.pid > 0) {
+        (void)kill(app->voice_preview.pid, SIGTERM);
+        int st = 0;
+        while (waitpid(app->voice_preview.pid, &st, 0) < 0 && errno == EINTR) {
+        }
+        app->voice_preview.pid = -1;
+    }
+    if (app->voice_preview.stderr_fd >= 0) {
+        close(app->voice_preview.stderr_fd);
+        app->voice_preview.stderr_fd = -1;
+    }
+    app->voice_preview.stderr_len = 0U;
+    app->voice_preview.stderr_buf[0] = '\0';
+    app->voice_preview.voice_id[0] = '\0';
+}
+
+static void start_voice_preview(player_app *app, const char *family_id, const char *voice_id) {
+    if (family_id == NULL || family_id[0] == '\0' || voice_id == NULL || voice_id[0] == '\0') {
+        return;
+    }
+    stop_voice_preview(app);
+
+    int errpipe[2] = {-1, -1};
+    bool has_pipe = (pipe2(errpipe, O_CLOEXEC) == 0);
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (has_pipe) {
+            close(errpipe[0]);
+            close(errpipe[1]);
+        }
+        return;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            (void)dup2(devnull, STDOUT_FILENO);
+            if (!has_pipe) {
+                (void)dup2(devnull, STDERR_FILENO);
+            }
+            if (devnull > 2) {
+                close(devnull);
+            }
+        }
+        if (has_pipe) {
+            close(errpipe[0]);
+            (void)dup2(errpipe[1], STDERR_FILENO);
+            if (errpipe[1] > 2) {
+                close(errpipe[1]);
+            }
+        }
+        char bin_buf[256];
+        char fam_buf[48];
+        char vox_buf[64];
+        snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
+        snprintf(fam_buf, sizeof fam_buf, "%s", family_id);
+        snprintf(vox_buf, sizeof vox_buf, "%s", voice_id);
+        char arg_voices[] = "voices";
+        char arg_preview[] = "preview";
+        char *argv[] = {bin_buf, arg_voices, arg_preview, fam_buf, vox_buf, NULL};
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    if (has_pipe) {
+        close(errpipe[1]);
+        set_fd_nonblock(errpipe[0]);
+        app->voice_preview.stderr_fd = errpipe[0];
+    }
+    app->voice_preview.pid = pid;
+    snprintf(app->voice_preview.voice_id, sizeof app->voice_preview.voice_id, "%s", voice_id);
+    app->needs_redraw = true;
+}
+
+static void poll_voice_preview(player_app *app) {
+    drain_preview_stderr(app);
+    if (app->voice_preview.pid <= 0) {
+        return;
+    }
+    int st = 0;
+    pid_t r = waitpid(app->voice_preview.pid, &st, WNOHANG);
+    if (r == app->voice_preview.pid || (r < 0 && errno != EINTR)) {
+        drain_preview_stderr(app);
+        if (app->voice_preview.stderr_fd >= 0) {
+            close(app->voice_preview.stderr_fd);
+            app->voice_preview.stderr_fd = -1;
+        }
+        if (r == app->voice_preview.pid && (!WIFEXITED(st) || WEXITSTATUS(st) != 0)) {
+            snprintf(app->settings_err_key, sizeof app->settings_err_key, "cast.preview");
+            trim_error_line(app->settings_err_msg, sizeof app->settings_err_msg, app->voice_preview.stderr_buf,
+                            app->voice_preview.stderr_len);
+            if (app->settings_err_msg[0] == '\0') {
+                snprintf(app->settings_err_msg, sizeof app->settings_err_msg, "Could not preview voice");
+            }
+        } else if (strcmp(app->settings_err_key, "cast.preview") == 0) {
+            app->settings_err_key[0] = '\0';
+            app->settings_err_msg[0] = '\0';
+        }
+        app->voice_preview.pid = -1;
+        app->voice_preview.voice_id[0] = '\0';
+        app->needs_redraw = true;
+    }
+}
+
+static void drain_voice_preview(player_app *app) {
+    uint64_t deadline = mono_ms() + 1000U;
+    while (app->voice_preview.pid > 0) {
+        drain_preview_stderr(app);
+        int st = 0;
+        pid_t r = waitpid(app->voice_preview.pid, &st, WNOHANG);
+        if (r == app->voice_preview.pid || (r < 0 && errno != EINTR)) {
+            app->voice_preview.pid = -1;
+            break;
+        }
+        if (mono_ms() >= deadline) {
+            (void)kill(app->voice_preview.pid, SIGTERM);
+            while (waitpid(app->voice_preview.pid, &st, 0) < 0 && errno == EINTR) {
+            }
+            app->voice_preview.pid = -1;
+            break;
+        }
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 10000000L};
+        nanosleep(&ts, NULL);
+    }
+    if (app->voice_preview.stderr_fd >= 0) {
+        close(app->voice_preview.stderr_fd);
+        app->voice_preview.stderr_fd = -1;
+    }
+    app->voice_preview.voice_id[0] = '\0';
+}
+
 static void stop_provider_fetch(player_app *app) {
     if (app->providers.pid > 0) {
         (void)kill(app->providers.pid, SIGTERM);
@@ -1625,16 +1801,324 @@ static void settings_switch_tab(player_app *app, fari_settings_tab tab) {
     app->settings_tab = tab;
     app->settings_sub = FARI_SETTINGS_SUB_NONE;
     app->settings_entry_id[0] = '\0';
+    app->settings_cast_speaker[0] = '\0';
+    app->settings_voice_cursor = 0;
     app->settings_fallback_open = false;
     app->settings_scroll = 0.0f;
     app->settings_prov_scroll = 0.0f;
     stop_provider_fetch(app);
+    stop_voice_preview(app);
     app->providers.state = PROVIDERS_IDLE;
     app->providers.count = 0U;
     if (app->add_model_editor != NULL) {
         ush_text_area_set_focused(app->add_model_editor, false, mono_ms());
     }
     app->needs_redraw = true;
+}
+
+static void settings_open_cast(player_app *app, const char *family_arg) {
+    app->settings_tab = FARI_SETTINGS_TAB_SPEECH;
+    app->settings_sub = FARI_SETTINGS_SUB_CAST;
+    app->settings_fallback_open = false;
+    app->settings_cast_speaker[0] = '\0';
+    app->settings_voice_cursor = 0;
+    app->settings_scroll = 0.0f;
+    stop_voice_preview(app);
+    int32_t fam_idx = 0;
+    if (family_arg != NULL && family_arg[0] != '\0') {
+        int32_t found = fari_cast_find_active_family(&app->catalog, family_arg);
+        if (found >= 0) {
+            fam_idx = found;
+        } else if (isdigit((unsigned char)family_arg[0])) {
+            char *ep = NULL;
+            long v = strtol(family_arg, &ep, 10);
+            size_t n = fari_cast_active_family_count(&app->catalog);
+            if (ep != family_arg && v >= 0 && (size_t)v < n) {
+                fam_idx = (int32_t)v;
+            }
+        }
+    }
+    app->settings_cast_family = fam_idx;
+    app->needs_redraw = true;
+}
+
+static void settings_set_cast_family(player_app *app, const char *arg) {
+    size_t n = fari_cast_active_family_count(&app->catalog);
+    if (n == 0U || arg == NULL || arg[0] == '\0') {
+        return;
+    }
+    int32_t target = -1;
+    if (isdigit((unsigned char)arg[0])) {
+        char *ep = NULL;
+        long v = strtol(arg, &ep, 10);
+        if (ep != arg && *ep == '\0' && v >= 0 && (size_t)v < n) {
+            target = (int32_t)v;
+        }
+    }
+    if (target < 0) {
+        target = fari_cast_find_active_family(&app->catalog, arg);
+    }
+    if (target < 0 || (size_t)target >= n) {
+        return;
+    }
+    app->settings_cast_family = target;
+    app->settings_scroll = 0.0f;
+    stop_voice_preview(app);
+    app->needs_redraw = true;
+}
+
+static void settings_open_cast_speaker(player_app *app, const char *speaker_name) {
+    if (speaker_name == NULL || speaker_name[0] == '\0') {
+        return;
+    }
+    size_t n = fari_cast_active_family_count(&app->catalog);
+    if (app->settings_cast_family < 0 || (n > 0U && (size_t)app->settings_cast_family >= n)) {
+        app->settings_cast_family = 0;
+    }
+    app->settings_tab = FARI_SETTINGS_TAB_SPEECH;
+    app->settings_sub = FARI_SETTINGS_SUB_VOICE;
+    app->settings_fallback_open = false;
+    snprintf(app->settings_cast_speaker, sizeof app->settings_cast_speaker, "%s", speaker_name);
+    app->settings_scroll = 0.0f;
+    stop_voice_preview(app);
+
+    /* Position keyboard cursor on the current pin, or on "auto" (0) when unpinned. */
+    int32_t cursor = 0;
+    const fari_cast_family *fam = fari_cast_active_family(&app->catalog, app->settings_cast_family);
+    if (fam != NULL) {
+        const char *pinned = fari_cast_pin_find(&app->catalog, speaker_name, fam->id);
+        if (pinned != NULL && pinned[0] != '\0') {
+            for (size_t i = 0U; i < fam->voice_count; ++i) {
+                if (strcmp(fam->voices[i].id, pinned) == 0 || strcmp(fam->voices[i].label, pinned) == 0) {
+                    cursor = (int32_t)i + 1;
+                    break;
+                }
+            }
+        }
+    }
+    app->settings_voice_cursor = cursor;
+    app->needs_redraw = true;
+}
+
+static void settings_cast_apply_local_pin(fari_cast_snapshot *cast, const char *speaker, const char *family,
+                                          const char *voice_id) {
+    if (cast == NULL || speaker == NULL || speaker[0] == '\0' || family == NULL || family[0] == '\0') {
+        return;
+    }
+    bool unpin = (voice_id == NULL || voice_id[0] == '\0');
+    /* Update pins table. */
+    size_t pi = cast->pin_count;
+    for (size_t i = 0U; i < cast->pin_count; ++i) {
+        if (strcmp(cast->pins[i].speaker, speaker) == 0) {
+            pi = i;
+            break;
+        }
+    }
+    if (unpin) {
+        if (pi < cast->pin_count) {
+            fari_cast_pin *pin = &cast->pins[pi];
+            for (size_t j = 0U; j < pin->voice_count; ++j) {
+                if (strcmp(pin->voices[j].family, family) == 0) {
+                    if (j + 1U < pin->voice_count) {
+                        memmove(&pin->voices[j], &pin->voices[j + 1U],
+                                (pin->voice_count - j - 1U) * sizeof pin->voices[0]);
+                    }
+                    pin->voice_count--;
+                    break;
+                }
+            }
+            if (pin->voice_count == 0U) {
+                if (pi + 1U < cast->pin_count) {
+                    memmove(&cast->pins[pi], &cast->pins[pi + 1U],
+                            (cast->pin_count - pi - 1U) * sizeof cast->pins[0]);
+                }
+                cast->pin_count--;
+            }
+        }
+    } else {
+        if (pi == cast->pin_count && cast->pin_count < (size_t)FARI_MAX_CAST_PINS) {
+            cast->pins[pi] = (fari_cast_pin){0};
+            snprintf(cast->pins[pi].speaker, sizeof cast->pins[pi].speaker, "%s", speaker);
+            cast->pin_count++;
+        }
+        if (pi < cast->pin_count) {
+            fari_cast_pin *pin = &cast->pins[pi];
+            bool updated = false;
+            for (size_t j = 0U; j < pin->voice_count; ++j) {
+                if (strcmp(pin->voices[j].family, family) == 0) {
+                    snprintf(pin->voices[j].voice, sizeof pin->voices[j].voice, "%s", voice_id);
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated && pin->voice_count < (size_t)FARI_MAX_CAST_FAMILIES) {
+                fari_cast_family_voice *slot = &pin->voices[pin->voice_count++];
+                snprintf(slot->family, sizeof slot->family, "%s", family);
+                snprintf(slot->voice, sizeof slot->voice, "%s", voice_id);
+            }
+        }
+    }
+
+    /* Keep last_reading speaker metadata synchronized until snapshot refresh completes. */
+    if (cast->has_last_reading) {
+        for (size_t i = 0U; i < cast->last_speaker_count; ++i) {
+            fari_cast_speaker *sp = &cast->last_speakers[i];
+            if (strcmp(sp->name, speaker) != 0) {
+                continue;
+            }
+            if (unpin) {
+                for (size_t j = 0U; j < sp->pinned_count; ++j) {
+                    if (strcmp(sp->pinned_families[j], family) == 0) {
+                        if (j + 1U < sp->pinned_count) {
+                            memmove(sp->pinned_families[j], sp->pinned_families[j + 1U],
+                                    (sp->pinned_count - j - 1U) * sizeof sp->pinned_families[0]);
+                        }
+                        sp->pinned_count--;
+                        break;
+                    }
+                }
+            } else {
+                bool has_pf = false;
+                for (size_t j = 0U; j < sp->pinned_count; ++j) {
+                    if (strcmp(sp->pinned_families[j], family) == 0) {
+                        has_pf = true;
+                        break;
+                    }
+                }
+                if (!has_pf && sp->pinned_count < (size_t)FARI_MAX_CAST_FAMILIES) {
+                    snprintf(sp->pinned_families[sp->pinned_count++], 32U, "%s", family);
+                }
+                bool has_v = false;
+                for (size_t j = 0U; j < sp->voice_count; ++j) {
+                    if (strcmp(sp->voices[j].family, family) == 0) {
+                        snprintf(sp->voices[j].voice, sizeof sp->voices[j].voice, "%s", voice_id);
+                        has_v = true;
+                        break;
+                    }
+                }
+                if (!has_v && sp->voice_count < (size_t)FARI_MAX_CAST_FAMILIES) {
+                    fari_cast_family_voice *slot = &sp->voices[sp->voice_count++];
+                    snprintf(slot->family, sizeof slot->family, "%s", family);
+                    snprintf(slot->voice, sizeof slot->voice, "%s", voice_id);
+                }
+            }
+            break;
+        }
+    }
+}
+
+static void settings_cast_pick_voice(player_app *app, const char *voice_arg) {
+    if (app->settings_cast_speaker[0] == '\0') {
+        return;
+    }
+    const fari_cast_family *fam = fari_cast_active_family(&app->catalog, app->settings_cast_family);
+    if (fam == NULL || fam->id[0] == '\0') {
+        return;
+    }
+    char key[256];
+    if (!fari_cast_pin_key(app->settings_cast_speaker, fam->id, key, sizeof key)) {
+        return;
+    }
+    bool is_auto = (voice_arg == NULL || voice_arg[0] == '\0' || strcmp(voice_arg, "auto") == 0);
+    if (is_auto) {
+        settings_cast_apply_local_pin(&app->catalog.cast, app->settings_cast_speaker, fam->id, NULL);
+        queue_settings_unset(app, key);
+    } else {
+        /* Resolve label or id against the family roster when present. */
+        const char *resolved_id = voice_arg;
+        for (size_t i = 0U; i < fam->voice_count; ++i) {
+            if (strcmp(fam->voices[i].id, voice_arg) == 0 || strcmp(fam->voices[i].label, voice_arg) == 0) {
+                resolved_id = fam->voices[i].id;
+                break;
+            }
+        }
+        if (fari_cast_is_narrator_voice_for_speaker(&app->catalog, fam->id, app->settings_cast_speaker, resolved_id)) {
+            return;
+        }
+        settings_cast_apply_local_pin(&app->catalog.cast, app->settings_cast_speaker, fam->id, resolved_id);
+        queue_settings_set(app, key, resolved_id);
+    }
+    stop_voice_preview(app);
+    app->settings_sub = FARI_SETTINGS_SUB_CAST;
+    app->settings_cast_speaker[0] = '\0';
+    app->settings_voice_cursor = 0;
+    app->settings_scroll = 0.0f;
+    app->needs_redraw = true;
+}
+
+static void settings_cast_preview_voice(player_app *app, const char *voice_arg) {
+    if (voice_arg == NULL || voice_arg[0] == '\0' || strcmp(voice_arg, "auto") == 0) {
+        return;
+    }
+    const fari_cast_family *fam = fari_cast_active_family(&app->catalog, app->settings_cast_family);
+    if (fam == NULL || fam->id[0] == '\0') {
+        return;
+    }
+    const char *resolved_id = voice_arg;
+    for (size_t i = 0U; i < fam->voice_count; ++i) {
+        if (strcmp(fam->voices[i].id, voice_arg) == 0 || strcmp(fam->voices[i].label, voice_arg) == 0) {
+            resolved_id = fam->voices[i].id;
+            break;
+        }
+    }
+    start_voice_preview(app, fam->id, resolved_id);
+}
+
+static void settings_go_back_drill(player_app *app) {
+    if (app->settings_sub == FARI_SETTINGS_SUB_VOICE) {
+        stop_voice_preview(app);
+        app->settings_sub = FARI_SETTINGS_SUB_CAST;
+        app->settings_cast_speaker[0] = '\0';
+        app->settings_voice_cursor = 0;
+        app->settings_scroll = 0.0f;
+        app->needs_redraw = true;
+    } else if (app->settings_sub == FARI_SETTINGS_SUB_CAST) {
+        settings_switch_tab(app, FARI_SETTINGS_TAB_SPEECH);
+    } else {
+        settings_switch_tab(app, FARI_SETTINGS_TAB_PREP);
+    }
+}
+
+static void sync_skin_state(player_app *app);
+
+static void settings_cast_move_voice_cursor(player_app *app, int dir) {
+    if (app->settings_tab != FARI_SETTINGS_TAB_SPEECH || app->settings_sub != FARI_SETTINGS_SUB_VOICE) {
+        return;
+    }
+    sync_skin_state(app);
+    fari_settings_header_layout H = fari_layout_settings_header(
+        app->skin, app->ui_scale, (float)app->geom.width, (float)app->geom.height, app->settings_tab,
+        app->has_prev_mode, true);
+    fari_settings_voice_layout VL = fari_layout_settings_voice(
+        app->skin, app->ui_scale, H.body, &app->catalog, app->settings_cast_family, app->settings_cast_speaker);
+    int32_t total = (int32_t)VL.voice_count + 1;
+    if (total <= 1) {
+        app->settings_voice_cursor = 0;
+        return;
+    }
+    int32_t cur = app->settings_voice_cursor;
+    for (int32_t step = 0; step < total; ++step) {
+        cur += (dir > 0) ? 1 : -1;
+        if (cur < 0) {
+            cur = total - 1;
+        } else if (cur >= total) {
+            cur = 0;
+        }
+        if (cur == 0 || (cur - 1) != VL.narrator_voice_idx) {
+            app->settings_voice_cursor = cur;
+            float row_top = (float)cur * VL.row_h;
+            float row_bot = row_top + VL.row_h;
+            if (row_top < app->settings_scroll) {
+                app->settings_scroll = row_top;
+            } else if (row_bot > app->settings_scroll + VL.list.h) {
+                app->settings_scroll = row_bot - VL.list.h;
+            }
+            float max_s = fmaxf(0.0f, VL.content_h - VL.list.h);
+            app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll));
+            app->needs_redraw = true;
+            return;
+        }
+    }
 }
 
 static void settings_open_entry_detail(player_app *app, const char *entry_id) {
@@ -1760,6 +2244,14 @@ static void settings_do_set(player_app *app, const char *key, const char *value)
         app->catalog.settings.speech_local_fallback.value = parse_bool_str(value);
         app->catalog.settings.speech_local_fallback.origin = FARI_ORIGIN_SETTINGS;
         app->catalog.settings.speech_local_fallback.present = true;
+    } else if (strcmp(key, "speech.expression") == 0) {
+        if (fari_setting_origin_readonly(app->catalog.settings.speech_expression.origin)) {
+            return;
+        }
+        snprintf(app->catalog.settings.speech_expression.value,
+                 sizeof app->catalog.settings.speech_expression.value, "%s", value);
+        app->catalog.settings.speech_expression.origin = FARI_ORIGIN_SETTINGS;
+        app->catalog.settings.speech_expression.present = true;
     } else if (strcmp(key, "speech.sound_effects") == 0) {
         if (fari_setting_origin_readonly(app->catalog.settings.speech_sound_effects.origin)) {
             return;
@@ -1869,6 +2361,11 @@ static void settings_do_unset(player_app *app, const char *key) {
     } else if (strcmp(key, "speech.local_fallback") == 0) {
         app->catalog.settings.speech_local_fallback.value = app->catalog.settings.speech_local_fallback.config_value;
         app->catalog.settings.speech_local_fallback.origin = FARI_ORIGIN_DEFAULT;
+    } else if (strcmp(key, "speech.expression") == 0) {
+        snprintf(app->catalog.settings.speech_expression.value,
+                 sizeof app->catalog.settings.speech_expression.value, "%s",
+                 app->catalog.settings.speech_expression.config_value);
+        app->catalog.settings.speech_expression.origin = FARI_ORIGIN_DEFAULT;
     } else if (strcmp(key, "speech.sound_effects") == 0) {
         app->catalog.settings.speech_sound_effects.value = app->catalog.settings.speech_sound_effects.config_value;
         app->catalog.settings.speech_sound_effects.origin = FARI_ORIGIN_DEFAULT;
@@ -3728,6 +4225,45 @@ static void trigger_capture_handoff(player_app *app, bool scroll_mode) {
 
 /* --- IPC server (8 playback verbs + open/customize mode morph) --- */
 
+static int json_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
+
+static void json_put_utf8(char *out, size_t cap, size_t *io_len, unsigned cp) {
+    if (cp < 0x80U) {
+        if (*io_len + 1U < cap) {
+            out[(*io_len)++] = (char)(cp < 0x20U ? ' ' : (char)cp);
+        }
+    } else if (cp < 0x800U) {
+        if (*io_len + 2U < cap) {
+            out[(*io_len)++] = (char)(0xC0U | (cp >> 6U));
+            out[(*io_len)++] = (char)(0x80U | (cp & 0x3FU));
+        }
+    } else if (cp < 0x10000U) {
+        if (*io_len + 3U < cap) {
+            out[(*io_len)++] = (char)(0xE0U | (cp >> 12U));
+            out[(*io_len)++] = (char)(0x80U | ((cp >> 6U) & 0x3FU));
+            out[(*io_len)++] = (char)(0x80U | (cp & 0x3FU));
+        }
+    } else {
+        if (*io_len + 4U < cap) {
+            out[(*io_len)++] = (char)(0xF0U | (cp >> 18U));
+            out[(*io_len)++] = (char)(0x80U | ((cp >> 12U) & 0x3FU));
+            out[(*io_len)++] = (char)(0x80U | ((cp >> 6U) & 0x3FU));
+            out[(*io_len)++] = (char)(0x80U | (cp & 0x3FU));
+        }
+    }
+}
+
 static bool extract_json_string(const char *json, const char *key, char *out, size_t cap) {
     char pat[64];
     snprintf(pat, sizeof pat, "\"%s\"", key);
@@ -3749,6 +4285,44 @@ static bool extract_json_string(const char *json, const char *key, char *out, si
         while (*p != '\0' && *p != '"' && i + 1U < cap) {
             if (*p == '\\' && p[1] != '\0') {
                 ++p;
+                if (*p == 'u') {
+                    ++p;
+                    unsigned cp = 0U;
+                    bool ok = true;
+                    for (int k = 0; k < 4; ++k) {
+                        int hv = json_hex_nibble(*p);
+                        if (hv < 0) {
+                            ok = false;
+                            break;
+                        }
+                        cp = cp * 16U + (unsigned)hv;
+                        ++p;
+                    }
+                    if (!ok) {
+                        continue;
+                    }
+                    if (cp >= 0xD800U && cp < 0xDC00U && p[0] == '\\' && p[1] == 'u') {
+                        unsigned lo = 0U;
+                        bool lo_ok = true;
+                        for (int k = 0; k < 4; ++k) {
+                            int hv = json_hex_nibble(p[2 + k]);
+                            if (hv < 0) {
+                                lo_ok = false;
+                                break;
+                            }
+                            lo = lo * 16U + (unsigned)hv;
+                        }
+                        if (lo_ok && lo >= 0xDC00U && lo < 0xE000U) {
+                            p += 6;
+                            cp = 0x10000U + ((cp - 0xD800U) << 10U) + (lo - 0xDC00U);
+                        }
+                    }
+                    if (cp >= 0xD800U && cp < 0xE000U) {
+                        cp = 0xFFFDU;
+                    }
+                    json_put_utf8(out, cap, &i, cp);
+                    continue;
+                }
                 if (*p == 'n') {
                     out[i++] = '\n';
                 } else if (*p == 't') {
@@ -4024,6 +4598,42 @@ static void handle_ipc_client(player_app *app, int fd) {
         settings_do_pin(app, arg, tag);
     } else if (strcmp(verb, "settings_unpin") == 0 && has_arg) {
         settings_do_pin(app, arg, "");
+    } else if (strcmp(verb, "settings_cast") == 0) {
+        if (app->mode != FARI_MODE_SETTINGS) {
+            morph_to_mode(app, FARI_MODE_SETTINGS);
+        }
+        settings_open_cast(app, has_arg ? arg : "");
+    } else if (strcmp(verb, "settings_cast_family") == 0 && has_arg) {
+        if (app->mode != FARI_MODE_SETTINGS) {
+            morph_to_mode(app, FARI_MODE_SETTINGS);
+        }
+        if (app->settings_tab != FARI_SETTINGS_TAB_SPEECH ||
+            (app->settings_sub != FARI_SETTINGS_SUB_CAST && app->settings_sub != FARI_SETTINGS_SUB_VOICE)) {
+            settings_open_cast(app, "");
+        }
+        settings_set_cast_family(app, arg);
+    } else if (strcmp(verb, "settings_cast_speaker") == 0 && has_arg) {
+        if (app->mode != FARI_MODE_SETTINGS) {
+            morph_to_mode(app, FARI_MODE_SETTINGS);
+        }
+        settings_open_cast_speaker(app, arg);
+    } else if (strcmp(verb, "settings_cast_pick") == 0 && has_arg) {
+        settings_cast_pick_voice(app, arg);
+    } else if (strcmp(verb, "settings_cast_preview") == 0 && has_arg) {
+        settings_cast_preview_voice(app, arg);
+    } else if (strcmp(verb, "settings_scroll") == 0 && has_arg) {
+        if (strcmp(arg, "top") == 0) {
+            app->settings_scroll = 0.0f;
+        } else if (strcmp(arg, "bottom") == 0 || strcmp(arg, "end") == 0) {
+            app->settings_scroll = 100000.0f;
+        } else {
+            char *ep = NULL;
+            float sv = strtof(arg, &ep);
+            if (ep != arg) {
+                app->settings_scroll = fmaxf(0.0f, sv);
+            }
+        }
+        app->needs_redraw = true;
     } else if (strcmp(verb, "theme") == 0 && has_arg) {
         fari_theme_mode tm = FARI_THEME_SYSTEM;
         if (player_theme_mode_from_name(arg, &tm) && player_appearance_set_theme_mode(&app->theme, tm)) {
@@ -4151,10 +4761,22 @@ static void handle_ipc_client(player_app *app, int fd) {
     const char *prep_model = active_prep_model(app);
     escape_json_str((prep_model != NULL) ? prep_model : "", esc_prep_model, sizeof esc_prep_model);
     char esc_settings_sub[200] = "";
-    const char *raw_sub = (app->settings_sub == FARI_SETTINGS_SUB_ENTRY)
-                              ? app->settings_entry_id
-                              : ((app->settings_sub == FARI_SETTINGS_SUB_ADD) ? "add" : "");
+    const char *raw_sub = "";
+    if (app->settings_sub == FARI_SETTINGS_SUB_ENTRY) {
+        raw_sub = app->settings_entry_id;
+    } else if (app->settings_sub == FARI_SETTINGS_SUB_ADD) {
+        raw_sub = "add";
+    } else if (app->settings_sub == FARI_SETTINGS_SUB_CAST) {
+        raw_sub = "cast";
+    } else if (app->settings_sub == FARI_SETTINGS_SUB_VOICE) {
+        raw_sub = "voice";
+    }
     escape_json_str(raw_sub, esc_settings_sub, sizeof esc_settings_sub);
+    const fari_cast_family *cast_fam = fari_cast_active_family(&app->catalog, app->settings_cast_family);
+    char esc_cast_fam[64] = "";
+    char esc_cast_spk[160] = "";
+    escape_json_str((cast_fam != NULL) ? cast_fam->id : "", esc_cast_fam, sizeof esc_cast_fam);
+    escape_json_str(app->settings_cast_speaker, esc_cast_spk, sizeof esc_cast_spk);
     char esc_settings_err[320] = "";
     escape_json_str(app->settings_err_msg, esc_settings_err, sizeof esc_settings_err);
     escape_json_str(raw_title, esc_title, sizeof esc_title);
@@ -4168,6 +4790,7 @@ static void handle_ipc_client(player_app *app, int fd) {
     int m = snprintf(resp, sizeof resp,
                      "{\"ok\": true, \"mode\": \"%s\", \"skin\": \"%s\", \"picker_open\": %s, "
                      "\"settings_tab\": \"%s\", \"settings_sub\": \"%s\", "
+                     "\"settings_cast_family\": \"%s\", \"settings_cast_speaker\": \"%s\", "
                      "\"settings_providers_state\": \"%s\", \"settings_providers_count\": %zu, "
                      "\"settings_error\": \"%s\", "
                      "\"last_skin_switch_ms\": %.3f, \"mapped\": %s, \"resident\": %s, \"has_audio\": %s, "
@@ -4186,6 +4809,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"seekable_ranges\": [{\"start\": 0.0, \"end\": %.3f}]}\n",
                      fari_mode_name(app->mode), fari_skin_id_name(app->theme.skin), app->picker_open ? "true" : "false",
                      fari_settings_tab_name(app->settings_tab), esc_settings_sub,
+                     esc_cast_fam, esc_cast_spk,
                      providers_state_name(app->providers.state), app->providers.count, esc_settings_err,
                      app->last_skin_switch_ms, app->mapped ? "true" : "false", app->resident_mode ? "true" : "false",
                      app->has_audio ? "true" : "false", fari_job_state_name(app->job.state),
@@ -4597,6 +5221,8 @@ static fari_hit_result hit_test_app(const player_app *app, float w, float h, flo
         .settings_entry_idx = entry_idx,
         .settings_add_backend = app->settings_add_backend,
         .settings_prov_count = app->providers.count,
+        .settings_cast_family = app->settings_cast_family,
+        .settings_cast_speaker = app->settings_cast_speaker,
         .catalog = &app->catalog,
     };
     return fari_hit_test(&ctx, px, py);
@@ -4716,18 +5342,37 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                     app->needs_redraw = true;
                 }
             } else if (app->settings_tab == FARI_SETTINGS_TAB_SPEECH) {
-                fari_settings_speech_layout S =
-                    fari_layout_settings_speech(app->skin, app->ui_scale, H.body, &app->catalog);
-                if (app->settings_fallback_open) {
-                    if (fari_rect_contains(S.picker_panel, px, py)) {
-                        float max_s = fmaxf(0.0f, S.picker_content_h - S.picker_list.h);
+                if (app->settings_sub == FARI_SETTINGS_SUB_CAST) {
+                    fari_settings_cast_layout C = fari_layout_settings_cast(
+                        app->skin, app->ui_scale, H.body, &app->catalog, app->settings_cast_family);
+                    if (fari_rect_contains(C.list, px, py) && C.content_h > C.list.h + 1.0f) {
+                        float max_s = fmaxf(0.0f, C.content_h - C.list.h);
                         app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll + delta));
                         app->needs_redraw = true;
                     }
-                } else if (fari_rect_contains(H.body, px, py) && S.content_h > H.body.h + 1.0f) {
-                    float max_s = fmaxf(0.0f, S.content_h - H.body.h);
-                    app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll + delta));
-                    app->needs_redraw = true;
+                } else if (app->settings_sub == FARI_SETTINGS_SUB_VOICE) {
+                    fari_settings_voice_layout VL = fari_layout_settings_voice(
+                        app->skin, app->ui_scale, H.body, &app->catalog, app->settings_cast_family,
+                        app->settings_cast_speaker);
+                    if (fari_rect_contains(VL.list, px, py) && VL.content_h > VL.list.h + 1.0f) {
+                        float max_s = fmaxf(0.0f, VL.content_h - VL.list.h);
+                        app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll + delta));
+                        app->needs_redraw = true;
+                    }
+                } else {
+                    fari_settings_speech_layout S =
+                        fari_layout_settings_speech(app->skin, app->ui_scale, H.body, &app->catalog);
+                    if (app->settings_fallback_open) {
+                        if (fari_rect_contains(S.picker_panel, px, py)) {
+                            float max_s = fmaxf(0.0f, S.picker_content_h - S.picker_list.h);
+                            app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll + delta));
+                            app->needs_redraw = true;
+                        }
+                    } else if (fari_rect_contains(H.body, px, py) && S.content_h > H.body.h + 1.0f) {
+                        float max_s = fmaxf(0.0f, S.content_h - H.body.h);
+                        app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll + delta));
+                        app->needs_redraw = true;
+                    }
                 }
             } else if (app->settings_tab == FARI_SETTINGS_TAB_PRIVACY) {
                 fari_settings_privacy_layout V =
@@ -5106,7 +5751,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             break;
         case FARI_HIT_BTN_BACK:
             if (app->mode == FARI_MODE_SETTINGS && app->settings_sub != FARI_SETTINGS_SUB_NONE) {
-                settings_switch_tab(app, FARI_SETTINGS_TAB_PREP);
+                settings_go_back_drill(app);
             } else if (app->has_prev_mode) {
                 morph_to_mode(app, app->prev_mode);
             } else {
@@ -5281,6 +5926,49 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 settings_do_set(app, "speech.local_fallback", next ? "true" : "false");
             }
             break;
+        case FARI_HIT_SETTINGS_EXPRESSION:
+            if (!fari_setting_origin_readonly(app->catalog.settings.speech_expression.origin) &&
+                hit.item_index >= 0 && hit.item_index < 3) {
+                static const char *const expr_vals[3] = {"clean", "speakers", "directed"};
+                settings_do_set(app, "speech.expression", expr_vals[hit.item_index]);
+            }
+            break;
+        case FARI_HIT_SETTINGS_CAST_OPEN:
+            settings_open_cast(app, "");
+            break;
+        case FARI_HIT_SETTINGS_CAST_FAMILY:
+            if (hit.item_index >= 0) {
+                char fbuf[16];
+                snprintf(fbuf, sizeof fbuf, "%d", (int)hit.item_index);
+                settings_set_cast_family(app, fbuf);
+            }
+            break;
+        case FARI_HIT_SETTINGS_CAST_SPEAKER:
+            if (hit.item_index >= 0 && (size_t)hit.item_index < app->catalog.cast.last_speaker_count) {
+                settings_open_cast_speaker(app, app->catalog.cast.last_speakers[hit.item_index].name);
+            }
+            break;
+        case FARI_HIT_SETTINGS_CAST_PINNED_SPEAKER:
+            if (hit.item_index >= 0 && (size_t)hit.item_index < app->catalog.cast.pin_count) {
+                settings_open_cast_speaker(app, app->catalog.cast.pins[hit.item_index].speaker);
+            }
+            break;
+        case FARI_HIT_SETTINGS_VOICE_PICK: {
+            const fari_cast_family *fam = fari_cast_active_family(&app->catalog, app->settings_cast_family);
+            if (hit.item_index < 0) {
+                settings_cast_pick_voice(app, "auto");
+            } else if (fam != NULL && (size_t)hit.item_index < fam->voice_count) {
+                settings_cast_pick_voice(app, fam->voices[hit.item_index].id);
+            }
+            break;
+        }
+        case FARI_HIT_SETTINGS_VOICE_PREVIEW: {
+            const fari_cast_family *fam = fari_cast_active_family(&app->catalog, app->settings_cast_family);
+            if (fam != NULL && hit.item_index >= 0 && (size_t)hit.item_index < fam->voice_count) {
+                settings_cast_preview_voice(app, fam->voices[hit.item_index].id);
+            }
+            break;
+        }
         case FARI_HIT_SETTINGS_SOUND_EFFECTS:
             if (!fari_setting_origin_readonly(app->catalog.settings.speech_sound_effects.origin)) {
                 bool next = !app->catalog.settings.speech_sound_effects.value;
@@ -5375,7 +6063,7 @@ static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
                 app->settings_fallback_open = false;
                 app->needs_redraw = true;
             } else if (app->settings_sub != FARI_SETTINGS_SUB_NONE) {
-                settings_switch_tab(app, FARI_SETTINGS_TAB_PREP);
+                settings_go_back_drill(app);
             } else if (app->has_prev_mode) {
                 morph_to_mode(app, app->prev_mode);
             } else {
@@ -5390,6 +6078,38 @@ static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
     if (app->mode == FARI_MODE_SETTINGS) {
         if ((ev->mods & USH_MOD_CTRL) != 0U && ev->utf8_len == 1U && ev->utf8[0] >= '1' && ev->utf8[0] <= '4') {
             settings_switch_tab(app, (fari_settings_tab)(ev->utf8[0] - '1'));
+            return;
+        }
+        if (app->settings_tab == FARI_SETTINGS_TAB_SPEECH && app->settings_sub == FARI_SETTINGS_SUB_VOICE) {
+            const fari_cast_family *fam = fari_cast_active_family(&app->catalog, app->settings_cast_family);
+            if (ev->key == USH_KEY_UP) {
+                settings_cast_move_voice_cursor(app, -1);
+                return;
+            }
+            if (ev->key == USH_KEY_DOWN) {
+                settings_cast_move_voice_cursor(app, 1);
+                return;
+            }
+            if (ev->key == USH_KEY_ENTER) {
+                if (app->settings_voice_cursor <= 0) {
+                    settings_cast_pick_voice(app, "auto");
+                } else if (fam != NULL && (size_t)(app->settings_voice_cursor - 1) < fam->voice_count) {
+                    settings_cast_pick_voice(app, fam->voices[app->settings_voice_cursor - 1].id);
+                }
+                return;
+            }
+            if (ev->key == USH_KEY_SPACE) {
+                if (fam != NULL && app->settings_voice_cursor > 0 &&
+                    (size_t)(app->settings_voice_cursor - 1) < fam->voice_count) {
+                    settings_cast_preview_voice(app, fam->voices[app->settings_voice_cursor - 1].id);
+                }
+                return;
+            }
+            if ((ev->mods & (USH_MOD_CTRL | USH_MOD_ALT | USH_MOD_SUPER)) == 0U && ev->utf8_len == 1U &&
+                (ev->utf8[0] == 'u' || ev->utf8[0] == 'U')) {
+                settings_cast_pick_voice(app, "auto");
+                return;
+            }
             return;
         }
         if (app->settings_tab == FARI_SETTINGS_TAB_PREP && app->settings_sub == FARI_SETTINGS_SUB_ADD &&
@@ -7630,7 +8350,7 @@ static float draw_settings_origin(const player_app *app, draw_ctx *d, float righ
 }
 
 static void draw_settings_header(const player_app *app, draw_ctx *d, const fari_settings_header_layout *H,
-                                 const char *drill_title, const char *drill_sub) {
+                                 const char *drill_title, const char *drill_sub, const char *prompt_prefix) {
     const fari_palette *p = &app->pal;
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     float s = app->ui_scale;
@@ -7672,11 +8392,17 @@ static void draw_settings_header(const player_app *app, draw_ctx *d, const fari_
     if (m.header == FARI_HEADER_PROMPT) {
         float fw = push_text_font(app, d, H->title, "fari", app->skin->type.wordmark, p->wordmark, 0U, 0, true);
         if (H->in_drill) {
-            char path[180];
-            snprintf(path, sizeof path, " ~ prep / %.140s", drill_title != NULL ? drill_title : "");
-            push_text_font(app, d,
-                           (fari_rect){H->title.x + fw + 2.0f * s, H->title.y, fmaxf(10.0f, H->title.w - fw), H->title.h},
-                           path, app->skin->type.hbtn, p->wordmark2, 0U, 0, true);
+            const char *pfx = (prompt_prefix != NULL && prompt_prefix[0] != '\0') ? prompt_prefix : " ~ prep / ";
+            float px = H->title.x + fw + 2.0f * s;
+            float rem_w = fmaxf(10.0f, (H->title.x + H->title.w) - px);
+            float pw = push_text_font(app, d, (fari_rect){px, H->title.y, rem_w, H->title.h}, pfx, app->skin->type.hbtn,
+                                      p->wordmark2, 0U, 0, true);
+            if (drill_title != NULL && drill_title[0] != '\0' && px + pw < H->title.x + H->title.w - 4.0f * s) {
+                push_text_font(app, d,
+                               (fari_rect){px + pw, H->title.y, fmaxf(10.0f, (H->title.x + H->title.w) - (px + pw)),
+                                           H->title.h},
+                               drill_title, app->skin->type.hbtn, p->text, 0U, 0, true);
+            }
         } else {
             push_text_font(app, d, (fari_rect){H->title.x + fw + 2.0f * s, H->title.y, 18.0f * s, H->title.h}, " ~",
                            app->skin->type.hbtn, p->wordmark2, 0U, 0, true);
@@ -7842,41 +8568,60 @@ static void draw_settings_appearance(const player_app *app, draw_ctx *d, float w
                      app->hover_hit.kind == FARI_HIT_BTN_RESET_DEFAULTS, false, 0U);
 }
 
-/* Wraps TEXT across up to 2 lines within R, breaking on spaces so notes read cleanly without ellipsis. */
+/* Wraps TEXT across up to 4 lines within R, breaking on spaces so notes read cleanly without ellipsis. */
 static void draw_wrapped_hint(const player_app *app, draw_ctx *d, fari_rect r, const char *text, fari_font font,
                               uint32_t col, uint16_t clip) {
     if (text == NULL || text[0] == '\0' || r.w <= 8.0f || r.h <= 4.0f) {
         return;
     }
-    float full_w = measure_text_logical_w(app, d, text, font);
     float lh = font.size * app->ui_scale * 1.32f;
-    if (full_w <= r.w || r.h < lh * 1.4f) {
-        push_text_font(app, d, r, text, font, col, clip, 0, r.h < lh * 1.4f);
-        return;
+    int max_lines = (int)floorf((r.h + 2.0f) / fmaxf(8.0f, lh));
+    if (max_lines < 1) {
+        max_lines = 1;
     }
-    size_t len = strlen(text);
-    size_t best_split = 0U;
-    char line1[256];
-    for (size_t i = 0U; i < len && i + 1U < sizeof line1; ++i) {
-        if (text[i] == ' ') {
-            memcpy(line1, text, i);
-            line1[i] = '\0';
-            if (measure_text_logical_w(app, d, line1, font) <= r.w) {
-                best_split = i;
-            } else {
-                break;
+    if (max_lines > 4) {
+        max_lines = 4;
+    }
+    const char *cur = text;
+    float ly = r.y;
+    for (int line_idx = 0; line_idx < max_lines && *cur != '\0'; ++line_idx) {
+        while (*cur == ' ') {
+            ++cur;
+        }
+        if (*cur == '\0') {
+            break;
+        }
+        if (line_idx == max_lines - 1 || measure_text_logical_w(app, d, cur, font) <= r.w) {
+            bool single = (line_idx == 0 && max_lines == 1);
+            push_text_font(app, d, (fari_rect){r.x, ly, r.w, fmaxf(lh, r.y + r.h - ly)}, cur, font, col, clip, 0,
+                           single);
+            break;
+        }
+        size_t len = strlen(cur);
+        size_t best_split = 0U;
+        char buf[256];
+        for (size_t i = 0U; i < len && i + 1U < sizeof buf; ++i) {
+            if (cur[i] == ' ') {
+                memcpy(buf, cur, i);
+                buf[i] = '\0';
+                if (measure_text_logical_w(app, d, buf, font) <= r.w) {
+                    best_split = i;
+                } else {
+                    break;
+                }
             }
         }
+        if (best_split == 0U) {
+            push_text_font(app, d, (fari_rect){r.x, ly, r.w, fmaxf(lh, r.y + r.h - ly)}, cur, font, col, clip, 0,
+                           false);
+            break;
+        }
+        memcpy(buf, cur, best_split);
+        buf[best_split] = '\0';
+        push_text_font(app, d, (fari_rect){r.x, ly, r.w, lh}, buf, font, col, clip, 0, false);
+        cur += best_split + 1U;
+        ly += lh;
     }
-    if (best_split == 0U) {
-        push_text_font(app, d, r, text, font, col, clip, 0, false);
-        return;
-    }
-    memcpy(line1, text, best_split);
-    line1[best_split] = '\0';
-    const char *line2 = text + best_split + 1U;
-    push_text_font(app, d, (fari_rect){r.x, r.y, r.w, lh}, line1, font, col, clip, 0, false);
-    push_text_font(app, d, (fari_rect){r.x, r.y + lh, r.w, fmaxf(lh, r.h - lh)}, line2, font, col, clip, 0, false);
 }
 
 static void draw_settings_select_row(const player_app *app, draw_ctx *d, fari_rect row, bool is_sel, bool is_hov,
@@ -8000,9 +8745,13 @@ static void draw_settings_switch_row(const player_app *app, draw_ctx *d, fari_re
                                     can_reset, reset_rect, key_id, NULL, TAG_TONE_DEFAULT, clip);
 }
 
-static void draw_settings_segmented(const player_app *app, draw_ctx *d, const fari_rect segs[3],
-                                    const char *const labels[3], int selected_idx, bool locked_after_first,
-                                    fari_hit_kind hover_kind, uint16_t clip) {
+static void draw_settings_segmented_n(const player_app *app, draw_ctx *d, const fari_rect *segs,
+                                      const char *const *labels, size_t count, int selected_idx,
+                                      bool locked_after_first, bool all_disabled, fari_hit_kind hover_kind,
+                                      uint16_t clip) {
+    if (count == 0U || segs == NULL || labels == NULL) {
+        return;
+    }
     const fari_palette *p = &app->pal;
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     float s = app->ui_scale;
@@ -8010,29 +8759,29 @@ static void draw_settings_segmented(const player_app *app, draw_ctx *d, const fa
 
     if (sheet) {
         fari_rect track = {segs[0].x - 2.0f * s, segs[0].y - 2.0f * s,
-                           (segs[2].x + segs[2].w - segs[0].x) + 4.0f * s, segs[0].h + 4.0f * s};
+                           (segs[count - 1U].x + segs[count - 1U].w - segs[0].x) + 4.0f * s, segs[0].h + 4.0f * s};
         push_fill(d, track, 9.0f * s, p->sw_track, clip);
-        for (int i = 0; i < 3; ++i) {
-            bool on = (i == selected_idx);
-            bool dis = (locked_after_first && i > 0);
-            bool hov = (!dis && app->hover_hit.kind == hover_kind && app->hover_hit.item_index == i);
+        for (size_t i = 0U; i < count; ++i) {
+            bool on = ((int)i == selected_idx);
+            bool dis = all_disabled || (locked_after_first && i > 0U);
+            bool hov = (!dis && app->hover_hit.kind == hover_kind && app->hover_hit.item_index == (int32_t)i);
             if (on) {
                 push_shadow(d, segs[i], 7.0f * s, 3.0f * s, 1.0f * s, pack_ui_rgba(0U, 0U, 0U, 0x20U), clip);
                 push_fill(d, segs[i], 7.0f * s, p->btn_fill, clip);
             } else if (hov) {
                 push_fill(d, segs[i], 7.0f * s, p->hover, clip);
             }
-            uint32_t fg = on ? p->text : (dis ? blend_alpha(p->text3, 125U) : p->text2);
+            uint32_t fg = dis ? blend_alpha(p->text3, 140U) : (on ? p->text : p->text2);
             push_text_font(app, d, segs[i], labels[i], app->skin->type.button, fg, clip, 1, true);
         }
         return;
     }
 
     float rad = fminf(m.btn_radius, 7.0f * s);
-    for (int i = 0; i < 3; ++i) {
-        bool on = (i == selected_idx);
-        bool dis = (locked_after_first && i > 0);
-        bool hov = (!dis && app->hover_hit.kind == hover_kind && app->hover_hit.item_index == i);
+    for (size_t i = 0U; i < count; ++i) {
+        bool on = ((int)i == selected_idx);
+        bool dis = all_disabled || (locked_after_first && i > 0U);
+        bool hov = (!dis && app->hover_hit.kind == hover_kind && app->hover_hit.item_index == (int32_t)i);
         uint32_t fill = on ? p->accent : (hov ? brighten_hover(p->btn_fill, app->theme.dark_theme) : p->btn_fill);
         uint32_t brd = on ? p->accent : p->btn_border;
         uint32_t fg = on ? p->on_accent : p->btn_text;
@@ -8045,6 +8794,12 @@ static void draw_settings_segmented(const player_app *app, draw_ctx *d, const fa
         push_border(d, segs[i], rad, 1.0f, brd, clip);
         push_text_font(app, d, segs[i], labels[i], app->skin->type.button, fg, clip, 1, true);
     }
+}
+
+static void draw_settings_segmented(const player_app *app, draw_ctx *d, const fari_rect segs[3],
+                                    const char *const labels[3], int selected_idx, bool locked_after_first,
+                                    fari_hit_kind hover_kind, uint16_t clip) {
+    draw_settings_segmented_n(app, d, segs, labels, 3U, selected_idx, locked_after_first, false, hover_kind, clip);
 }
 
 static void draw_settings_prep(const player_app *app, draw_ctx *d, fari_rect body) {
@@ -8531,11 +9286,18 @@ static void draw_settings_speech(const player_app *app, draw_ctx *d, fari_rect b
     float dy = -scroll;
 
     fari_rect r_group_hdr = shift_rect_y(S.group_hdr, dy);
-    fari_rect r_then_try = shift_rect_y(S.then_try_lbl, dy);
     fari_rect r_route_chip = shift_rect_y(S.route_chip, dy);
     fari_rect r_route_reset = shift_rect_y(S.route_reset, dy);
     fari_rect r_kokoro_row = shift_rect_y(S.kokoro_row, dy);
     fari_rect r_kokoro_reset = shift_rect_y(S.kokoro_reset, dy);
+    fari_rect r_expr_group = shift_rect_y(S.expr_group, dy);
+    fari_rect r_expr_reset = shift_rect_y(S.expr_reset, dy);
+    fari_rect r_expr_segs[3];
+    for (int i = 0; i < 3; ++i) {
+        r_expr_segs[i] = shift_rect_y(S.expr_segs[i], dy);
+    }
+    fari_rect r_expr_hint = shift_rect_y(S.expr_hint, dy);
+    fari_rect r_cast_row = shift_rect_y(S.cast_row, dy);
     fari_rect r_sfx_row = shift_rect_y(S.sfx_row, dy);
     fari_rect r_sfx_reset = shift_rect_y(S.sfx_reset, dy);
     fari_rect r_render_group = shift_rect_y(S.render_group, dy);
@@ -8550,10 +9312,15 @@ static void draw_settings_speech(const player_app *app, draw_ctx *d, fari_rect b
     fari_rect r_in_flight_inc = shift_rect_y(S.in_flight_inc, dy);
     fari_rect r_in_flight_reset = shift_rect_y(S.in_flight_reset, dy);
 
-    push_text_font(app, d, r_group_hdr, m.lowercase ? "when the voice fails" : "When the voice fails",
-                   app->skin->type.group, p->group, bclip, 0, true);
-    push_text_font(app, d, r_then_try, m.lowercase ? "then try" : "Then try", app->skin->type.label, p->text2, bclip, 0,
-                   true);
+    /* 1. When the voice fails + inline "then try" note */
+    const char *fail_title = m.lowercase ? "when the voice fails" : "When the voice fails";
+    float ftw = push_text_font(app, d, r_group_hdr, fail_title, app->skin->type.group, p->group, bclip, 0, true);
+    if (r_group_hdr.x + ftw + 14.0f * s < r_group_hdr.x + r_group_hdr.w) {
+        push_text_font(app, d,
+                       (fari_rect){r_group_hdr.x + ftw + 8.0f * s, r_group_hdr.y,
+                                   fmaxf(20.0f, r_group_hdr.w - ftw - 8.0f * s), r_group_hdr.h},
+                       "then try", app->skin->type.group_note, p->group_note, bclip, 0, true);
+    }
 
     /* Fallback route chip */
     bool route_ro = fari_setting_origin_readonly(app->catalog.settings.speech_fallback_route.origin);
@@ -8617,7 +9384,64 @@ static void draw_settings_speech(const player_app *app, draw_ctx *d, fari_rect b
         fari_setting_bool_can_reset(&app->catalog.settings.speech_local_fallback), r_kokoro_reset,
         FARI_SETKEY_SPEECH_LOCAL_FALLBACK, bclip);
 
-    /* Sound effects switch row (shown only when a snapshot key carries the sfx capability). */
+    /* 2. Expression group: segmented Clean / Voices / Directed + wrapped hint + origin/reset. */
+    float eright = draw_settings_origin(
+        app, d, r_expr_group.x + r_expr_group.w, r_expr_group.y + r_expr_group.h * 0.5f,
+        app->catalog.settings.speech_expression.origin,
+        fari_setting_str_can_reset(&app->catalog.settings.speech_expression), r_expr_reset,
+        FARI_SETKEY_SPEECH_EXPRESSION, bclip);
+    const char *expr_title = m.lowercase ? "expression" : "Expression";
+    float etw = push_text_font(app, d, r_expr_group, expr_title, app->skin->type.group, p->group, bclip, 0, true);
+    if (r_expr_group.x + etw + 14.0f * s < eright) {
+        push_text_font(app, d,
+                       (fari_rect){r_expr_group.x + etw + 8.0f * s, r_expr_group.y,
+                                   fmaxf(20.0f, eright - (r_expr_group.x + etw + 8.0f * s)), r_expr_group.h},
+                       "what the voices act out", app->skin->type.group_note, p->group_note, bclip, 0, true);
+    }
+
+    static const char *const expr_cap[3] = {"Clean", "Voices", "Directed"};
+    static const char *const expr_low[3] = {"clean", "voices", "directed"};
+    const char *expr_val = (app->catalog.settings.speech_expression.value[0] != '\0')
+                               ? app->catalog.settings.speech_expression.value
+                               : "directed";
+    int expr_idx = (int)fari_cast_expression_index(expr_val);
+    bool expr_ro = fari_setting_origin_readonly(app->catalog.settings.speech_expression.origin);
+    draw_settings_segmented_n(app, d, r_expr_segs, m.lowercase ? expr_low : expr_cap, 3U, expr_idx, false, expr_ro,
+                              FARI_HIT_SETTINGS_EXPRESSION, bclip);
+    if (r_expr_hint.h > 0.0f) {
+        const char *ehint = fari_cast_expression_hint(&app->catalog, expr_val);
+        draw_wrapped_hint(app, d, r_expr_hint, ehint, app->skin->type.group_note, p->text3, bclip);
+    }
+
+    /* 3. Cast drill-in row. */
+    bool cast_hov = (app->hover_hit.kind == FARI_HIT_SETTINGS_CAST_OPEN);
+    if (sheet) {
+        uint32_t bg = ((p->field_fill >> 24U) > 0U) ? p->field_fill : p->chip_fill;
+        if (cast_hov) {
+            bg = brighten_hover(bg, app->theme.dark_theme);
+        }
+        push_fill(d, r_cast_row, m.row_radius, bg, bclip);
+    } else if (cast_hov) {
+        push_fill(d, r_cast_row, m.row_radius, p->hover, bclip);
+    }
+    float cast_pad = sheet ? 12.0f * s : 4.0f * s;
+    float cast_chev_w = 22.0f * s;
+    fari_rect cast_chev = {r_cast_row.x + r_cast_row.w - cast_pad - cast_chev_w + 6.0f * s, r_cast_row.y, cast_chev_w,
+                           r_cast_row.h};
+    draw_icon_chevron_right(d, cast_chev, s * 0.85f, cast_hov ? p->accent : p->text3, bclip);
+    float cast_tw = fmaxf(20.0f, cast_chev.x - (r_cast_row.x + cast_pad) - 4.0f * s);
+    const char *cast_summary = fari_cast_summary_line(&app->catalog);
+    if (cast_summary == NULL || cast_summary[0] == '\0') {
+        cast_summary = m.lowercase ? "voices for speakers" : "Voices for speakers";
+    }
+    push_text_font(app, d, (fari_rect){r_cast_row.x + cast_pad, r_cast_row.y + 4.0f * s, cast_tw, 18.0f * s},
+                   m.lowercase ? "cast" : "Cast", app->skin->type.row_name, p->row_name, bclip, 0, true);
+    push_text_font(app, d,
+                   (fari_rect){r_cast_row.x + cast_pad, r_cast_row.y + r_cast_row.h * 0.5f + 1.0f * s, cast_tw,
+                               fmaxf(12.0f, r_cast_row.h * 0.5f - 4.0f * s)},
+                   cast_summary, app->skin->type.row_sub, p->row_sub, bclip, 0, true);
+
+    /* 4. Sound effects switch row (shown only when a snapshot key carries the sfx capability). */
     if (S.has_sfx_key) {
         const fari_key_record *sfx_key = fari_catalog_find_key_with_capability(&app->catalog, "sfx");
         const char *sfx_tag = NULL;
@@ -8647,7 +9471,7 @@ static void draw_settings_speech(const player_app *app, draw_ctx *d, fari_rect b
             FARI_SETKEY_SPEECH_SOUND_EFFECTS, sfx_tag, sfx_tone, bclip);
     }
 
-    /* Rendering group (cloud parallel render window controls). */
+    /* 5. Rendering group (cloud parallel render window controls). */
     const char *render_title = m.lowercase ? "rendering" : "Rendering";
     const char *render_note = m.lowercase ? "cloud voices only" : "Cloud voices only";
     float rt_w = push_text_font(
@@ -8755,6 +9579,339 @@ static void draw_settings_speech(const player_app *app, draw_ctx *d, fari_rect b
             float thumb_y = S.picker_list.y + 2.0f * s + (app->settings_scroll / max_s) * (track_h - thumb_h);
             push_fill(d, (fari_rect){S.picker_list.x + S.picker_list.w - 4.0f * s, thumb_y, 3.0f * s, thumb_h}, -1.0f,
                       blend_alpha(p->text2, 110U), pclip);
+        }
+    }
+}
+
+static void draw_cast_speaker_row(const player_app *app, draw_ctx *d, fari_rect row, const char *speaker_name,
+                                  const char *voice_label, const char *tag_text, settings_tag_tone tag_tone,
+                                  bool hovered, bool sheet, uint16_t clip) {
+    const fari_palette *p = &app->pal;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    float s = app->ui_scale;
+    if (hovered) {
+        push_fill(d, row, sheet ? 0.0f : m.row_radius, p->hover, clip);
+    }
+    float pad_x = sheet ? 12.0f * s : 6.0f * s;
+    float chev_w = 20.0f * s;
+    float rcy = row.y + row.h * 0.5f;
+    fari_rect chev = {row.x + row.w - pad_x - chev_w + 6.0f * s, row.y, chev_w, row.h};
+    draw_icon_chevron_right(d, chev, s * 0.85f, hovered ? p->accent : p->text3, clip);
+    float right = chev.x - 4.0f * s;
+    if (tag_text != NULL && tag_text[0] != '\0') {
+        right = draw_settings_tag_right(app, d, right, rcy, tag_text, tag_tone, clip);
+    }
+    float tx = row.x + pad_x;
+    float tw = fmaxf(20.0f, right - tx);
+    push_text_font(app, d, (fari_rect){tx, row.y + 4.0f * s, tw, 18.0f * s}, speaker_name, app->skin->type.row_name,
+                   p->row_name, clip, 0, true);
+    const char *sub = (voice_label != NULL && voice_label[0] != '\0') ? voice_label : "auto";
+    push_text_font(app, d,
+                   (fari_rect){tx, row.y + row.h * 0.5f + 1.0f * s, tw, fmaxf(12.0f, row.h * 0.5f - 4.0f * s)}, sub,
+                   app->skin->type.row_sub, p->row_sub, clip, 0, true);
+}
+
+static void draw_settings_cast(const player_app *app, draw_ctx *d, fari_rect body) {
+    const fari_palette *p = &app->pal;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    float s = app->ui_scale;
+    bool sheet = (m.header == FARI_HEADER_SHEET || app->skin->metrics.player == FARI_PLAYER_GLASS);
+    fari_settings_cast_layout C =
+        fari_layout_settings_cast(app->skin, s, body, &app->catalog, app->settings_cast_family);
+
+    /* Family segmented capsule (only active families). */
+    if (C.active_family_count > 0U) {
+        const char *fam_labels[FARI_MAX_CAST_FAMILIES];
+        for (size_t i = 0U; i < C.active_family_count; ++i) {
+            const fari_cast_family *f = &app->catalog.cast.families[C.active_families[i]];
+            fam_labels[i] = f->label[0] != '\0' ? f->label : f->id;
+        }
+        draw_settings_segmented_n(app, d, C.fam_segs, fam_labels, C.active_family_count, (int)C.selected_family_idx,
+                                  false, false, FARI_HIT_SETTINGS_CAST_FAMILY, 0U);
+    }
+
+    const fari_cast_family *fam = (C.selected_catalog_family >= 0)
+                                      ? &app->catalog.cast.families[C.selected_catalog_family]
+                                      : NULL;
+    const char *fam_id = (fam != NULL) ? fam->id : "";
+
+    uint16_t lclip = push_clip(d, C.list);
+    bool needs_scroll = C.content_h > C.list.h + 1.0f;
+    float max_s = fmaxf(0.0f, C.content_h - C.list.h);
+    float scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll));
+    float right_inset = needs_scroll ? 8.0f * s : 0.0f;
+    float base_x = C.list.x;
+    float base_y = C.list.y - scroll;
+
+    if (C.has_last_reading) {
+        fari_rect lg = {base_x + C.last_group.x, base_y + C.last_group.y, fmaxf(20.0f, C.last_group.w - right_inset),
+                        C.last_group.h};
+        push_text_font(app, d, lg, m.lowercase ? "from your last reading" : "From your last reading",
+                       app->skin->type.group, p->group, lclip, 0, true);
+        if (sheet && C.last_count > 0U) {
+            fari_rect lp = {base_x + C.last_panel.x, base_y + C.last_panel.y,
+                            fmaxf(20.0f, C.last_panel.w - right_inset), C.last_panel.h};
+            uint32_t bg = ((p->field_fill >> 24U) > 0U) ? p->field_fill : p->chip_fill;
+            push_fill(d, lp, m.row_radius, bg, lclip);
+        }
+        for (size_t i = 0U; i < C.last_count; ++i) {
+            const fari_cast_speaker *sp = &app->catalog.cast.last_speakers[i];
+            fari_rect row = {base_x + C.last_rows[i].x, base_y + C.last_rows[i].y,
+                             fmaxf(20.0f, C.last_rows[i].w - right_inset), C.last_rows[i].h};
+            if (row.y + row.h < C.list.y || row.y > C.list.y + C.list.h) {
+                continue;
+            }
+            if (sheet && i > 0U) {
+                push_fill(d, (fari_rect){row.x + 12.0f * s, row.y, fmaxf(10.0f, row.w - 24.0f * s), 1.0f}, 0.0f,
+                          p->divider, lclip);
+            }
+            const char *vid = fari_cast_speaker_voice_id(&app->catalog, sp, fam_id);
+            const char *vlabel = fari_cast_voice_label(fam, vid);
+            const char *tag = "this reading";
+            settings_tag_tone tone = TAG_TONE_DEFAULT;
+            if (sp->is_narrator) {
+                tag = "default voice";
+                tone = TAG_TONE_DEFAULT;
+            } else if (fari_cast_speaker_is_pinned(&app->catalog, sp->name, fam_id)) {
+                tag = "pinned";
+                tone = TAG_TONE_PAID;
+            }
+            bool hov =
+                (app->hover_hit.kind == FARI_HIT_SETTINGS_CAST_SPEAKER && app->hover_hit.item_index == (int32_t)i);
+            draw_cast_speaker_row(app, d, row, sp->name, vlabel, tag, tone, hov, sheet, lclip);
+        }
+        fari_rect hr = {base_x + C.hint_rect.x, base_y + C.hint_rect.y,
+                        fmaxf(20.0f, C.hint_rect.w - right_inset), C.hint_rect.h};
+        draw_wrapped_hint(
+            app, d, hr,
+            "Pin a speaker to give them the same voice in every reading. "
+            "The others get a voice per reading, never one another's.",
+            app->skin->type.group_note, p->text3, lclip);
+    } else {
+        fari_rect hr = {base_x + C.hint_rect.x, base_y + C.hint_rect.y,
+                        fmaxf(20.0f, C.hint_rect.w - right_inset), C.hint_rect.h};
+        draw_wrapped_hint(app, d, hr, "Speakers appear here after a reading with Voices or Directed.",
+                          app->skin->type.group_note, p->text3, lclip);
+    }
+
+    if (C.pinned_count > 0U) {
+        fari_rect pg = {base_x + C.pinned_group.x, base_y + C.pinned_group.y,
+                        fmaxf(20.0f, C.pinned_group.w - right_inset), C.pinned_group.h};
+        push_text_font(app, d, pg, m.lowercase ? "pinned elsewhere" : "Pinned elsewhere", app->skin->type.group,
+                       p->group, lclip, 0, true);
+        if (sheet) {
+            fari_rect pp = {base_x + C.pinned_panel.x, base_y + C.pinned_panel.y,
+                            fmaxf(20.0f, C.pinned_panel.w - right_inset), C.pinned_panel.h};
+            uint32_t bg = ((p->field_fill >> 24U) > 0U) ? p->field_fill : p->chip_fill;
+            push_fill(d, pp, m.row_radius, bg, lclip);
+        }
+        for (size_t i = 0U; i < C.pinned_count; ++i) {
+            int32_t pi = C.pinned_indices[i];
+            const fari_cast_pin *pin = &app->catalog.cast.pins[pi];
+            fari_rect row = {base_x + C.pinned_rows[i].x, base_y + C.pinned_rows[i].y,
+                             fmaxf(20.0f, C.pinned_rows[i].w - right_inset), C.pinned_rows[i].h};
+            if (row.y + row.h < C.list.y || row.y > C.list.y + C.list.h) {
+                continue;
+            }
+            if (sheet && i > 0U) {
+                push_fill(d, (fari_rect){row.x + 12.0f * s, row.y, fmaxf(10.0f, row.w - 24.0f * s), 1.0f}, 0.0f,
+                          p->divider, lclip);
+            }
+            const char *vid = fari_cast_pin_find(&app->catalog, pin->speaker, fam_id);
+            const char *vlabel = fari_cast_voice_label(fam, vid);
+            bool hov = (app->hover_hit.kind == FARI_HIT_SETTINGS_CAST_PINNED_SPEAKER && app->hover_hit.item_index == pi);
+            draw_cast_speaker_row(app, d, row, pin->speaker, vlabel, "pinned", TAG_TONE_PAID, hov, sheet, lclip);
+        }
+    }
+
+    if (needs_scroll) {
+        float track_h = C.list.h - 4.0f * s;
+        float thumb_h = fmaxf(18.0f * s, track_h * (C.list.h / C.content_h));
+        float thumb_y = C.list.y + 2.0f * s + (scroll / fmaxf(1.0f, max_s)) * (track_h - thumb_h);
+        push_fill(d, (fari_rect){C.list.x + C.list.w - 4.0f * s, thumb_y, 3.0f * s, thumb_h}, -1.0f,
+                  blend_alpha(p->text2, 110U), lclip);
+    }
+
+    if (app->settings_err_msg[0] != '\0' && strncmp(app->settings_err_key, "cast.", 5U) == 0) {
+        fari_rect eb = {body.x, body.y + body.h - 16.0f * s, body.w, 16.0f * s};
+        push_text_font(app, d, eb, app->settings_err_msg, app->skin->type.group_note, p->error, 0U, 0, true);
+    }
+}
+
+static void draw_settings_voice(const player_app *app, draw_ctx *d, fari_rect body) {
+    const fari_palette *p = &app->pal;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    float s = app->ui_scale;
+    bool sheet = (m.header == FARI_HEADER_SHEET || app->skin->metrics.player == FARI_PLAYER_GLASS);
+    bool prompt = (m.header == FARI_HEADER_PROMPT);
+    fari_settings_voice_layout VL = fari_layout_settings_voice(
+        app->skin, s, body, &app->catalog, app->settings_cast_family, app->settings_cast_speaker);
+    const fari_cast_family *fam = (VL.catalog_family >= 0) ? &app->catalog.cast.families[VL.catalog_family] : NULL;
+
+    /* Group header: "Voice" + "<family> voices" */
+    const char *vtitle = m.lowercase ? "voice" : "Voice";
+    float vtw = push_text_font(app, d, VL.group_hdr, vtitle, app->skin->type.group, p->group, 0U, 0, true);
+    if (fam != NULL && VL.group_hdr.x + vtw + 14.0f * s < VL.group_hdr.x + VL.group_hdr.w) {
+        char note[64];
+        const char *flbl = fam->label[0] != '\0' ? fam->label : fam->id;
+        if (m.lowercase) {
+            char low[40];
+            size_t n = strlen(flbl);
+            if (n >= sizeof low) {
+                n = sizeof low - 1U;
+            }
+            for (size_t i = 0U; i < n; ++i) {
+                low[i] = (char)tolower((unsigned char)flbl[i]);
+            }
+            low[n] = '\0';
+            snprintf(note, sizeof note, "%s voices", low);
+        } else {
+            snprintf(note, sizeof note, "%s voices", flbl);
+        }
+        push_text_font(app, d,
+                       (fari_rect){VL.group_hdr.x + vtw + 8.0f * s, VL.group_hdr.y,
+                                   fmaxf(20.0f, VL.group_hdr.w - vtw - 8.0f * s), VL.group_hdr.h},
+                       note, app->skin->type.group_note, p->group_note, 0U, 0, true);
+    }
+
+    /* Scrollable voice list */
+    if (sheet) {
+        uint32_t bg = ((p->field_fill >> 24U) > 0U) ? p->field_fill : p->chip_fill;
+        push_fill(d, VL.list, m.row_radius, bg, 0U);
+    }
+    uint16_t lclip = push_clip(d, VL.list);
+    bool needs_scroll = VL.content_h > VL.list.h + 1.0f;
+    float max_s = fmaxf(0.0f, VL.content_h - VL.list.h);
+    float scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll));
+    float right_inset = needs_scroll ? 8.0f * s : 0.0f;
+    size_t total_rows = VL.voice_count + 1U;
+
+    for (size_t ri = 0U; ri < total_rows; ++ri) {
+        float ry = VL.list.y + (float)ri * VL.row_h - scroll;
+        if (ry + VL.row_h < VL.list.y || ry > VL.list.y + VL.list.h) {
+            continue;
+        }
+        if (sheet && ri > 0U) {
+            push_fill(d, (fari_rect){VL.list.x + 12.0f * s, ry, fmaxf(10.0f, VL.list.w - 24.0f * s), 1.0f}, 0.0f,
+                      p->divider, lclip);
+        }
+        bool is_auto = (ri == 0U);
+        int32_t vi = is_auto ? -1 : (int32_t)(ri - 1U);
+        bool is_narr = (!is_auto && vi == VL.narrator_voice_idx);
+        bool is_pinned = (!is_auto && vi == VL.pinned_voice_idx);
+        bool is_sel = is_auto ? (VL.pinned_voice_idx < 0) : is_pinned;
+        bool is_cursor = ((int32_t)ri == app->settings_voice_cursor);
+        bool is_hov_row = (!is_narr &&
+                           ((app->hover_hit.kind == FARI_HIT_SETTINGS_VOICE_PICK && app->hover_hit.item_index == vi) ||
+                            (app->hover_hit.kind == FARI_HIT_SETTINGS_VOICE_PREVIEW &&
+                             app->hover_hit.item_index == vi)));
+        bool is_hov_prev = (!is_narr && !is_auto && app->hover_hit.kind == FARI_HIT_SETTINGS_VOICE_PREVIEW &&
+                            app->hover_hit.item_index == vi);
+
+        fari_rect row = {VL.list.x, ry + 1.0f, fmaxf(20.0f, VL.list.w - right_inset), fmaxf(14.0f, VL.row_h - 2.0f)};
+        float tx = row.x + m.row_pad_x;
+        draw_settings_select_row(app, d, row, is_sel, is_hov_row || (!is_sel && is_cursor && !is_narr), lclip, &tx);
+
+        float rcy = row.y + row.h * 0.5f;
+        float right = row.x + row.w - m.row_pad_x;
+
+        if (is_narr) {
+            right = draw_settings_tag_right(app, d, right, rcy, "narrator", TAG_TONE_DEFAULT, lclip);
+        } else if (is_pinned) {
+            right = draw_settings_tag_right(app, d, right, rcy, "pinned", TAG_TONE_PAID, lclip);
+        }
+
+        /* Show preview affordance on hovered or selected/focused voice row (not auto, not narrator). */
+        if (!is_auto && !is_narr && (is_hov_row || is_sel || is_cursor)) {
+            fari_rect prev_r = fari_settings_voice_preview_rect(&VL, app->skin, s, (size_t)vi, scroll);
+            if (prev_r.w > 0.0f) {
+                if (is_hov_prev) {
+                    push_fill(d, prev_r, fminf(m.btn_radius, 5.0f * s), p->hover, lclip);
+                }
+                const char *plbl = m.lowercase ? "preview" : "Preview";
+                uint32_t pcol = is_hov_prev ? p->text : p->accent;
+                float ptw = measure_text_logical_w(app, d, plbl, app->skin->type.tag);
+                float txt_right = prev_r.x + prev_r.w - 4.0f * s;
+                float txt_x = fmaxf(prev_r.x + 12.0f * s, txt_right - ptw);
+                fari_rect icon_r = {txt_x - 11.0f * s, prev_r.y, 10.0f * s, prev_r.h};
+                draw_icon_play(d, icon_r, s * 0.62f, pcol, lclip);
+                push_text_font(app, d, (fari_rect){txt_x, prev_r.y, fmaxf(12.0f, txt_right - txt_x), prev_r.h}, plbl,
+                               app->skin->type.tag, pcol, lclip, 0, true);
+                if (prev_r.x - 6.0f * s < right) {
+                    right = prev_r.x - 6.0f * s;
+                }
+            }
+        }
+
+        const char *name = is_auto ? "auto" : (fam->voices[vi].label[0] != '\0' ? fam->voices[vi].label : fam->voices[vi].id);
+        const char *desc = is_auto ? "chosen per reading" : fam->voices[vi].description;
+        uint32_t ncol = is_narr ? blend_alpha(p->text3, 130U) : p->row_name;
+        uint32_t scol = is_narr ? blend_alpha(p->text3, 115U) : p->row_sub;
+        float aw = fmaxf(20.0f, right - tx);
+
+        if (prompt) {
+            /* Single-line Console row: "Aoede  breezy" */
+            float nw = push_text_font(app, d, (fari_rect){tx, row.y, aw, row.h}, name, app->skin->type.row_name, ncol,
+                                      lclip, 0, true);
+            if (desc != NULL && desc[0] != '\0' && tx + nw + 10.0f * s < right) {
+                push_text_font(app, d,
+                               (fari_rect){tx + nw + 8.0f * s, row.y, fmaxf(12.0f, right - (tx + nw + 8.0f * s)), row.h},
+                               desc, app->skin->type.row_sub, scol, lclip, 0, true);
+            }
+        } else {
+            float name_y = row.y + 3.0f * s;
+            float name_h = 18.0f * s;
+            float nw = push_text_font(app, d, (fari_rect){tx, name_y, aw, name_h}, name, app->skin->type.row_name, ncol,
+                                      lclip, 0, true);
+            if ((fari_select_style)m.select == FARI_SELECT_TALLY && is_sel) {
+                float dx = tx + nw + 7.0f * s;
+                if (dx + 7.0f * s < right) {
+                    fari_rect dot = {dx, name_y + (name_h - 6.0f * s) * 0.5f, 6.0f * s, 6.0f * s};
+                    push_shadow(d, dot, -1.0f, 5.0f * s, 0.0f, p->sel_mark, lclip);
+                    push_fill(d, dot, -1.0f, p->sel_mark, lclip);
+                }
+            }
+            if (desc != NULL && desc[0] != '\0') {
+                float sub_y = row.y + row.h * 0.5f;
+                push_text_font(app, d, (fari_rect){tx, sub_y, aw, fmaxf(12.0f, row.y + row.h - sub_y - 2.0f * s)},
+                               desc, app->skin->type.row_sub, scol, lclip, 0, true);
+            }
+        }
+    }
+
+    if (needs_scroll) {
+        float track_h = VL.list.h - 4.0f * s;
+        float thumb_h = fmaxf(18.0f * s, track_h * (VL.list.h / VL.content_h));
+        float thumb_y = VL.list.y + 2.0f * s + (scroll / fmaxf(1.0f, max_s)) * (track_h - thumb_h);
+        push_fill(d, (fari_rect){VL.list.x + VL.list.w - 4.0f * s, thumb_y, 3.0f * s, thumb_h}, -1.0f,
+                  blend_alpha(p->text2, 110U), lclip);
+    }
+
+    /* Preview hint once (or inline error if preview/write failed). */
+    if (app->settings_err_msg[0] != '\0' && strncmp(app->settings_err_key, "cast.", 5U) == 0) {
+        draw_wrapped_hint(app, d, VL.hint_rect, app->settings_err_msg, app->skin->type.group_note, p->error, 0U);
+    } else {
+        const char *phint = m.lowercase ? "a preview plays one short line, one request on cloud voices"
+                                        : "A preview plays one short line, one request on cloud voices";
+        draw_wrapped_hint(app, d, VL.hint_rect, phint, app->skin->type.group_note, p->text3, 0U);
+    }
+
+    /* Keyboard shortcut footer on skins with kbd_hints (Console). */
+    if (VL.kbd_hint.w > 40.0f) {
+        push_fill(d, (fari_rect){VL.kbd_hint.x, VL.kbd_divider_y, VL.kbd_hint.w, 1.0f}, 0.0f, p->divider, 0U);
+        static const char *const keys[4] = {"enter", "space", "u", "esc"};
+        static const char *const acts[4] = {" pin", " preview", " unpin", " back"};
+        float kx = VL.kbd_hint.x;
+        float max_x = VL.kbd_hint.x + VL.kbd_hint.w;
+        for (int i = 0; i < 4 && kx < max_x - 20.0f * s; ++i) {
+            float kw = push_text_font(app, d, (fari_rect){kx, VL.kbd_hint.y, max_x - kx, VL.kbd_hint.h}, keys[i],
+                                      app->skin->type.kbd, p->text, 0U, 0, true);
+            kx += kw;
+            if (kx < max_x - 10.0f * s) {
+                float aw = push_text_font(app, d, (fari_rect){kx, VL.kbd_hint.y, max_x - kx, VL.kbd_hint.h}, acts[i],
+                                          app->skin->type.kbd, p->text3, 0U, 0, true);
+                kx += aw + 12.0f * s;
+            }
         }
     }
 }
@@ -8918,15 +10075,33 @@ static void draw_settings_ui(player_app *app, draw_ctx *d, float w, float h) {
                                                                 app->has_prev_mode, in_drill);
     const char *drill_title = NULL;
     const char *drill_sub = NULL;
+    const char *prompt_prefix = NULL;
+    char voice_sub_buf[64] = "";
     if (app->settings_sub == FARI_SETTINGS_SUB_ENTRY) {
         int32_t ei = fari_prep_entry_find(&app->catalog, app->settings_entry_id);
         drill_title = (ei >= 0) ? app->catalog.prep_entries[ei].label : app->settings_entry_id;
         drill_sub = "Prep model";
+        prompt_prefix = " ~ prep / ";
     } else if (app->settings_sub == FARI_SETTINGS_SUB_ADD) {
         drill_title = app->skin->metrics.lowercase ? "add a model" : "Add a model";
         drill_sub = "Custom prep entry";
+        prompt_prefix = " ~ prep / ";
+    } else if (app->settings_sub == FARI_SETTINGS_SUB_CAST) {
+        drill_title = app->skin->metrics.lowercase ? "cast" : "Cast";
+        drill_sub = "Voices for speakers";
+        prompt_prefix = " ~ speech / ";
+    } else if (app->settings_sub == FARI_SETTINGS_SUB_VOICE) {
+        drill_title = app->settings_cast_speaker;
+        const fari_cast_family *fam = fari_cast_active_family(&app->catalog, app->settings_cast_family);
+        if (fam != NULL) {
+            snprintf(voice_sub_buf, sizeof voice_sub_buf, "%s voices", fam->label[0] != '\0' ? fam->label : fam->id);
+            drill_sub = voice_sub_buf;
+        } else {
+            drill_sub = "Voice";
+        }
+        prompt_prefix = " ~ speech / cast / ";
     }
-    draw_settings_header(app, d, &H, drill_title, drill_sub);
+    draw_settings_header(app, d, &H, drill_title, drill_sub, prompt_prefix);
 
     if (app->settings_tab == FARI_SETTINGS_TAB_APPEARANCE) {
         draw_settings_appearance(app, d, w, h);
@@ -8939,7 +10114,13 @@ static void draw_settings_ui(player_app *app, draw_ctx *d, float w, float h) {
             draw_settings_prep(app, d, H.body);
         }
     } else if (app->settings_tab == FARI_SETTINGS_TAB_SPEECH) {
-        draw_settings_speech(app, d, H.body);
+        if (app->settings_sub == FARI_SETTINGS_SUB_CAST) {
+            draw_settings_cast(app, d, H.body);
+        } else if (app->settings_sub == FARI_SETTINGS_SUB_VOICE) {
+            draw_settings_voice(app, d, H.body);
+        } else {
+            draw_settings_speech(app, d, H.body);
+        }
     } else if (app->settings_tab == FARI_SETTINGS_TAB_PRIVACY) {
         draw_settings_privacy(app, d, H.body);
     }
@@ -10710,6 +11891,7 @@ int main(int argc, char **argv) {
         .job = {.pid = -1, .status_fd = -1, .pcm_fd = -1, .stderr_fd = -1},
         .refresh = {.pid = -1, .fd = -1},
         .settings_writer = {.pid = -1, .stderr_fd = -1},
+        .voice_preview = {.pid = -1, .stderr_fd = -1},
         .providers = {.pid = -1, .stdout_fd = -1, .stderr_fd = -1},
         .settings_add_backend = -1,
         .overlay_mode = true,
@@ -11101,6 +12283,9 @@ int main(int argc, char **argv) {
         if (app.settings_writer.stderr_fd >= 0) {
             pfds[nfds++] = (struct pollfd){.fd = app.settings_writer.stderr_fd, .events = POLLIN};
         }
+        if (app.voice_preview.stderr_fd >= 0) {
+            pfds[nfds++] = (struct pollfd){.fd = app.voice_preview.stderr_fd, .events = POLLIN};
+        }
         if (app.providers.stdout_fd >= 0) {
             pfds[nfds++] = (struct pollfd){.fd = app.providers.stdout_fd, .events = POLLIN};
         }
@@ -11127,7 +12312,8 @@ int main(int argc, char **argv) {
                 timeout_ms = 1000;
             }
         }
-        if ((app.job.pid > 0 || app.refresh.pid > 0 || app.settings_writer.pid > 0 || app.providers.pid > 0) &&
+        if ((app.job.pid > 0 || app.refresh.pid > 0 || app.settings_writer.pid > 0 || app.voice_preview.pid > 0 ||
+             app.providers.pid > 0) &&
             (timeout_ms < 0 || timeout_ms > 50)) {
             timeout_ms = 50;
         }
@@ -11190,6 +12376,7 @@ int main(int argc, char **argv) {
 
         poll_supervised_job(&app);
         poll_settings_writer(&app);
+        poll_voice_preview(&app);
         poll_provider_fetch(&app);
         poll_catalog_refresh(&app);
 
@@ -11277,6 +12464,7 @@ int main(int argc, char **argv) {
 
     stop_supervised_job(&app);
     drain_settings_writer(&app);
+    drain_voice_preview(&app);
     stop_provider_fetch(&app);
     stop_catalog_refresh(&app);
     close_overlay_ui(&app);

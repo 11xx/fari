@@ -1856,6 +1856,80 @@ static void test_truncation_sweep_all_skins(void) {
                             sk->metrics.lowercase ? "reset to defaults" : "Reset to defaults", sk->type.button,
                             cu.btn_reset_defaults.w - 10.0f * s, &failures);
 
+            /* Settings Speech Expression, Cast drill-in, and Voice picker truncation checks. */
+            const char *cast_sweep_json =
+                "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
+                "\"settings\":{\"speech.expression\":{\"value\":\"directed\",\"origin\":\"settings\",\"config_value\":\"clean\"}},"
+                "\"cast\":{"
+                "\"families\":["
+                "{\"id\":\"kokoro\",\"label\":\"Kokoro\",\"active\":true,\"voices\":[{\"id\":\"af_heart\",\"label\":\"Heart\",\"description\":\"warm\"}]},"
+                "{\"id\":\"gemini\",\"label\":\"Gemini\",\"active\":true,\"voices\":["
+                "{\"id\":\"Aoede\",\"label\":\"Aoede\",\"description\":\"breezy\"},"
+                "{\"id\":\"Callirrhoe\",\"label\":\"Callirrhoe\",\"description\":\"easy-going\"},"
+                "{\"id\":\"Kore\",\"label\":\"Kore\",\"description\":\"firm\"}"
+                "]},"
+                "{\"id\":\"elevenlabs\",\"label\":\"ElevenLabs\",\"active\":true,\"voices\":[{\"id\":\"rachel\",\"label\":\"Rachel\",\"description\":\"calm\"}]}"
+                "],"
+                "\"pins\":{\"Pneuma\":{\"gemini\":\"Aoede\"},\"Host\":{\"gemini\":\"Puck\"}},"
+                "\"last_reading\":{\"run_id\":\"r1\",\"speakers\":["
+                "{\"name\":\"Narrator\",\"is_narrator\":true,\"voices\":{\"gemini\":\"Kore\"},\"pinned_families\":[]},"
+                "{\"name\":\"Pneuma\",\"is_narrator\":false,\"voices\":{\"gemini\":\"Aoede\"},\"pinned_families\":[\"gemini\"]}"
+                "]},"
+                "\"summary\":{\"kokoro\":\"Narrator Heart, others chosen per reading\"},"
+                "\"expression_hints\":{\"directed\":\"Each speaker gets a voice.\"}"
+                "},"
+                "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]}";
+            fari_route_catalog *cast_cat = calloc(1U, sizeof *cast_cat);
+            assert(cast_cat != NULL);
+            assert(fari_catalog_parse_json(cast_sweep_json, cast_cat));
+
+            fari_settings_header_layout sp_hdr =
+                fari_layout_settings_header(sk, s, cu_w, cu_h, FARI_SETTINGS_TAB_SPEECH, true, false);
+            fari_settings_speech_layout sp_lay = fari_layout_settings_speech(sk, s, sp_hdr.body, cast_cat);
+            static const char *const expr_cap[3] = {"Clean", "Voices", "Directed"};
+            static const char *const expr_low[3] = {"clean", "voices", "directed"};
+            const char *const *elabs = sk->metrics.lowercase ? expr_low : expr_cap;
+            for (int ei = 0; ei < 3; ++ei) {
+                check_slot_fits(g, sk, s, "speech.expr_seg", elabs[ei], sk->type.button,
+                                sp_lay.expr_segs[ei].w - 8.0f * s, &failures);
+            }
+            check_slot_fits(g, sk, s, "speech.cast_row", sk->metrics.lowercase ? "cast" : "Cast", sk->type.row_name,
+                            sp_lay.cast_row.w - 40.0f * s, &failures);
+
+            fari_settings_header_layout cast_hdr =
+                fari_layout_settings_header(sk, s, cu_w, cu_h, FARI_SETTINGS_TAB_SPEECH, true, true);
+            bool prompt_hdr = (sk->metrics.header == FARI_HEADER_PROMPT);
+            check_slot_fits(g, sk, s, "cast.title",
+                            prompt_hdr ? "fari ~ speech / cast" : (sk->metrics.lowercase ? "cast" : "Cast"),
+                            prompt_hdr ? sk->type.hbtn : sk->type.title, cast_hdr.title.w, &failures);
+            if (cast_hdr.subtitle.w > 0.0f) {
+                check_slot_fits(g, sk, s, "cast.subtitle", "Voices for speakers", sk->type.row_sub,
+                                cast_hdr.subtitle.w, &failures);
+            }
+            fari_settings_cast_layout cast_lay = fari_layout_settings_cast(sk, s, cast_hdr.body, cast_cat, 1);
+            assert(cast_lay.active_family_count == 3U);
+            static const char *const fam_names[3] = {"Kokoro", "Gemini", "ElevenLabs"};
+            for (size_t fi = 0U; fi < cast_lay.active_family_count; ++fi) {
+                check_slot_fits(g, sk, s, "cast.family_seg", fam_names[fi], sk->type.button,
+                                cast_lay.fam_segs[fi].w - 8.0f * s, &failures);
+            }
+            check_slot_fits(g, sk, s, "cast.speaker_name", "Narrator", sk->type.row_name,
+                            cast_lay.last_rows[0].w - 140.0f * s, &failures);
+
+            fari_settings_voice_layout vox_lay =
+                fari_layout_settings_voice(sk, s, cast_hdr.body, cast_cat, 1, "Pneuma");
+            check_slot_fits(g, sk, s, "voice.title",
+                            prompt_hdr ? "fari ~ speech / cast / Pneuma" : "Pneuma",
+                            prompt_hdr ? sk->type.hbtn : sk->type.title, cast_hdr.title.w, &failures);
+            check_slot_fits(g, sk, s, "voice.auto", "auto", sk->type.row_name, vox_lay.list.w - 140.0f * s, &failures);
+            check_slot_fits(g, sk, s, "voice.preview", sk->metrics.lowercase ? "preview" : "Preview", sk->type.tag,
+                            vox_lay.preview_w - 16.0f * s, &failures);
+            if (vox_lay.kbd_hint.w > 0.0f) {
+                check_slot_fits(g, sk, s, "voice.kbd_hint", "enter pin   space preview   u unpin   esc back",
+                                sk->type.kbd, vox_lay.kbd_hint.w, &failures);
+            }
+            free(cast_cat);
+
             fari_job_layout jl_load = fari_layout_job_status(sk, s, (float)pw, (float)ph, false);
             check_slot_fits(g, sk, s, "job.load.back", sk->metrics.lowercase ? "back" : "Back", sk->type.pill_small,
                             jl_load.btn_back.w - 10.0f * s, &failures);
@@ -4888,13 +4962,17 @@ static void test_offscreen_speech_rendering_steppers_and_ipc(void) {
             fari_layout_settings_header(sk, 1.0f, 460.0f, 420.0f, FARI_SETTINGS_TAB_SPEECH, false, false);
         fari_settings_speech_layout S = fari_layout_settings_speech(sk, 1.0f, H.body, &cat);
         assert(S.has_sfx_key);
+        assert(S.expr_group.y >= S.kokoro_row.y + S.kokoro_row.h);
+        assert(S.cast_row.y >= S.expr_segs[0].y + S.expr_segs[0].h);
+        assert(S.sfx_row.y >= S.cast_row.y + S.cast_row.h);
         assert(S.render_group.y >= S.sfx_row.y + S.sfx_row.h);
         assert(S.horizon_row.y >= S.render_group.y + S.render_group.h);
         assert(S.in_flight_row.y >= S.horizon_row.y + S.horizon_row.h);
-        /* Rendering group fits inside the fixed 420 px card with Sound effects present. */
-        assert(S.in_flight_row.y + S.in_flight_row.h <= H.body.y + H.body.h + 0.5f);
+        /* Rendering group sits below Expression, Cast, and Sound effects and scrolls into view. */
+        assert(S.content_h > H.body.h);
         assert(S.horizon_reset.w > 0.0f && S.in_flight_reset.w > 0.0f);
 
+        float scroll = fmaxf(0.0f, S.content_h - H.body.h);
         fari_hit_ctx hc = {
             .mode = FARI_MODE_SETTINGS,
             .skin = sk,
@@ -4902,20 +4980,21 @@ static void test_offscreen_speech_rendering_steppers_and_ipc(void) {
             .width = 460.0f,
             .height = 420.0f,
             .settings_tab = FARI_SETTINGS_TAB_SPEECH,
+            .settings_scroll = scroll,
             .catalog = &cat,
         };
-        assert(fari_hit_test(&hc, S.horizon_dec.x + 6.0f, S.horizon_dec.y + 6.0f).kind ==
+        assert(fari_hit_test(&hc, S.horizon_dec.x + 6.0f, S.horizon_dec.y + 6.0f - scroll).kind ==
                FARI_HIT_SETTINGS_HORIZON_DEC);
-        assert(fari_hit_test(&hc, S.horizon_inc.x + 6.0f, S.horizon_inc.y + 6.0f).kind ==
+        assert(fari_hit_test(&hc, S.horizon_inc.x + 6.0f, S.horizon_inc.y + 6.0f - scroll).kind ==
                FARI_HIT_SETTINGS_HORIZON_INC);
-        fari_hit_result hr = fari_hit_test(&hc, S.horizon_reset.x + 6.0f, S.horizon_reset.y + 6.0f);
+        fari_hit_result hr = fari_hit_test(&hc, S.horizon_reset.x + 6.0f, S.horizon_reset.y + 6.0f - scroll);
         assert(hr.kind == FARI_HIT_SETTINGS_RESET && hr.item_index == (int32_t)FARI_SETKEY_SPEECH_HORIZON_SECONDS);
 
-        assert(fari_hit_test(&hc, S.in_flight_dec.x + 6.0f, S.in_flight_dec.y + 6.0f).kind ==
+        assert(fari_hit_test(&hc, S.in_flight_dec.x + 6.0f, S.in_flight_dec.y + 6.0f - scroll).kind ==
                FARI_HIT_SETTINGS_IN_FLIGHT_DEC);
-        assert(fari_hit_test(&hc, S.in_flight_inc.x + 6.0f, S.in_flight_inc.y + 6.0f).kind ==
+        assert(fari_hit_test(&hc, S.in_flight_inc.x + 6.0f, S.in_flight_inc.y + 6.0f - scroll).kind ==
                FARI_HIT_SETTINGS_IN_FLIGHT_INC);
-        fari_hit_result ir = fari_hit_test(&hc, S.in_flight_reset.x + 6.0f, S.in_flight_reset.y + 6.0f);
+        fari_hit_result ir = fari_hit_test(&hc, S.in_flight_reset.x + 6.0f, S.in_flight_reset.y + 6.0f - scroll);
         assert(ir.kind == FARI_HIT_SETTINGS_RESET && ir.item_index == (int32_t)FARI_SETKEY_SPEECH_MAX_IN_FLIGHT);
     }
 
@@ -5064,6 +5143,415 @@ static void test_offscreen_speech_rendering_steppers_and_ipc(void) {
     rmdir(dir);
 }
 
+static void test_settings_expression_cast_and_voice_picker(void) {
+    assert(fari_setting_key_from_name("speech.expression") == FARI_SETKEY_SPEECH_EXPRESSION);
+    assert(strcmp(fari_setting_key_name(FARI_SETKEY_SPEECH_EXPRESSION), "speech.expression") == 0);
+    assert(fari_cast_expression_index("clean") == 0);
+    assert(fari_cast_expression_index("speakers") == 1);
+    assert(fari_cast_expression_index("directed") == 2);
+
+    char kbuf[256] = "";
+    assert(fari_cast_pin_key("Pneuma", "gemini", kbuf, sizeof kbuf));
+    assert(strcmp(kbuf, "cast.\"Pneuma\".voices.gemini") == 0);
+    assert(fari_cast_pin_key("Ren\xC3\xA9 Moreau", "gemini", kbuf, sizeof kbuf));
+    assert(strcmp(kbuf, "cast.\"Ren\xC3\xA9 Moreau\".voices.gemini") == 0);
+
+    const char *snap_cast =
+        "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
+        "\"settings\":{"
+        "\"speech.expression\":{\"value\":\"directed\",\"origin\":\"settings\",\"config_value\":\"clean\"}"
+        "},"
+        "\"cast\":{"
+        "\"families\":["
+        "{\"id\":\"kokoro\",\"label\":\"Kokoro\",\"active\":true,\"voices\":["
+        "{\"id\":\"af_heart\",\"label\":\"Heart\",\"description\":\"warm\"},"
+        "{\"id\":\"af_bella\",\"label\":\"Bella\",\"description\":\"clear\"}"
+        "]},"
+        "{\"id\":\"gemini\",\"label\":\"Gemini\",\"active\":true,\"voices\":["
+        "{\"id\":\"Aoede\",\"label\":\"Aoede\",\"description\":\"breezy\"},"
+        "{\"id\":\"Leda\",\"label\":\"Leda\",\"description\":\"youthful\"},"
+        "{\"id\":\"Kore\",\"label\":\"Kore\",\"description\":\"firm\"},"
+        "{\"id\":\"Puck\",\"label\":\"Puck\",\"description\":\"spirited\"}"
+        "]},"
+        "{\"id\":\"elevenlabs\",\"label\":\"ElevenLabs\",\"active\":false,\"voices\":["
+        "{\"id\":\"rachel\",\"label\":\"Rachel\",\"description\":\"calm\"}"
+        "]}"
+        "],"
+        "\"pins\":{"
+        "\"Pneuma\":{\"gemini\":\"Aoede\"},"
+        "\"Host\":{\"gemini\":\"Puck\"},"
+        "\"Ren\\u00e9 Moreau\":{\"gemini\":\"Leda\"}"
+        "},"
+        "\"last_reading\":{\"run_id\":\"run-42\",\"speakers\":["
+        "{\"name\":\"Narrator\",\"is_narrator\":true,\"voices\":{\"kokoro\":\"af_heart\",\"gemini\":\"Kore\"},\"pinned_families\":[]},"
+        "{\"name\":\"Pneuma\",\"is_narrator\":false,\"voices\":{\"kokoro\":\"af_bella\",\"gemini\":\"Aoede\"},\"pinned_families\":[\"gemini\"]},"
+        "{\"name\":\"Xyris\",\"is_narrator\":false,\"voices\":{\"kokoro\":\"af_bella\",\"gemini\":\"Leda\"},\"pinned_families\":[]}"
+        "]},"
+        "\"summary\":{"
+        "\"kokoro\":\"Narrator Heart, others chosen per reading\","
+        "\"gemini\":\"Narrator Kore, 3 pinned, others chosen per reading\""
+        "},"
+        "\"expression_hints\":{"
+        "\"clean\":\"One voice cleanly.\","
+        "\"speakers\":\"Separate voices per speaker.\","
+        "\"directed\":\"Each speaker gets a voice, and Gemini plays the mood of each line.\""
+        "}"
+        "},"
+        "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]}";
+
+    fari_route_catalog *cat = calloc(1U, sizeof *cat);
+    assert(cat != NULL);
+    assert(fari_catalog_parse_json(snap_cast, cat));
+    assert(cat->cast.present);
+    assert(cat->cast.family_count == 3U);
+    assert(fari_cast_active_family_count(cat) == 2U);
+    assert(strcmp(fari_cast_summary_line(cat), "Narrator Heart, others chosen per reading") == 0);
+    assert(strcmp(fari_cast_expression_hint(cat, "speakers"), "Separate voices per speaker.") == 0);
+    assert(fari_setting_str_can_reset(&cat->settings.speech_expression));
+    assert(cat->cast.has_last_reading && cat->cast.last_speaker_count == 3U);
+    assert(strcmp(fari_cast_pin_find(cat, "Ren\xC3\xA9 Moreau", "gemini"), "Leda") == 0);
+    assert(fari_cast_speaker_is_pinned(cat, "Pneuma", "gemini"));
+    assert(!fari_cast_speaker_is_pinned(cat, "Pneuma", "kokoro"));
+    assert(fari_cast_is_narrator_voice_for_speaker(cat, "gemini", "Pneuma", "Kore"));
+    assert(!fari_cast_is_narrator_voice_for_speaker(cat, "gemini", "Narrator", "Kore"));
+    assert(!fari_cast_is_narrator_voice_for_speaker(cat, "gemini", "Pneuma", "Leda"));
+
+    for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+
+        /* 1. Speech tab: Expression segments, reset mark, and Cast row hits. */
+        fari_settings_header_layout Hs =
+            fari_layout_settings_header(sk, 1.0f, 460.0f, 420.0f, FARI_SETTINGS_TAB_SPEECH, false, false);
+        fari_settings_speech_layout S = fari_layout_settings_speech(sk, 1.0f, Hs.body, cat);
+        assert(S.expr_reset.w > 0.0f);
+        assert(S.expr_hint.h > 0.0f);
+        assert(S.cast_row.y >= S.expr_hint.y + S.expr_hint.h);
+        fari_hit_ctx hc = {
+            .mode = FARI_MODE_SETTINGS,
+            .skin = sk,
+            .scale = 1.0f,
+            .width = 460.0f,
+            .height = 420.0f,
+            .settings_tab = FARI_SETTINGS_TAB_SPEECH,
+            .settings_sub = FARI_SETTINGS_SUB_NONE,
+            .catalog = cat,
+        };
+        for (int ei = 0; ei < 3; ++ei) {
+            fari_hit_result he = fari_hit_test(&hc, S.expr_segs[ei].x + 12.0f, S.expr_segs[ei].y + 12.0f);
+            assert(he.kind == FARI_HIT_SETTINGS_EXPRESSION && he.item_index == ei);
+        }
+        fari_hit_result hr = fari_hit_test(&hc, S.expr_reset.x + 8.0f, S.expr_reset.y + 8.0f);
+        assert(hr.kind == FARI_HIT_SETTINGS_RESET && hr.item_index == (int32_t)FARI_SETKEY_SPEECH_EXPRESSION);
+        assert(fari_hit_test(&hc, S.cast_row.x + 20.0f, S.cast_row.y + 16.0f).kind == FARI_HIT_SETTINGS_CAST_OPEN);
+
+        /* 2. Cast drill-in: only active families shown; speaker and pinned-elsewhere hits. */
+        fari_settings_header_layout Hc =
+            fari_layout_settings_header(sk, 1.0f, 460.0f, 420.0f, FARI_SETTINGS_TAB_SPEECH, false, true);
+        fari_settings_cast_layout C = fari_layout_settings_cast(sk, 1.0f, Hc.body, cat, 1);
+        assert(C.active_family_count == 2U);
+        assert(C.has_last_reading && C.last_count == 3U);
+        assert(C.pinned_count == 2U); /* Host + Rene Moreau (Pneuma is in last_reading) */
+
+        hc.settings_sub = FARI_SETTINGS_SUB_CAST;
+        hc.settings_cast_family = 1;
+        fari_hit_result hf0 = fari_hit_test(&hc, C.fam_segs[0].x + 12.0f, C.fam_segs[0].y + 12.0f);
+        assert(hf0.kind == FARI_HIT_SETTINGS_CAST_FAMILY && hf0.item_index == 0);
+        fari_hit_result hf1 = fari_hit_test(&hc, C.fam_segs[1].x + 12.0f, C.fam_segs[1].y + 12.0f);
+        assert(hf1.kind == FARI_HIT_SETTINGS_CAST_FAMILY && hf1.item_index == 1);
+        fari_hit_result hsp =
+            fari_hit_test(&hc, C.list.x + 20.0f, C.list.y + C.last_rows[1].y + C.last_rows[1].h * 0.5f);
+        assert(hsp.kind == FARI_HIT_SETTINGS_CAST_SPEAKER && hsp.item_index == 1);
+        float c_scroll = fmaxf(0.0f, C.content_h - C.list.h);
+        hc.settings_scroll = c_scroll;
+        fari_hit_result hpin = fari_hit_test(&hc, C.list.x + 20.0f,
+                                             C.list.y + C.pinned_rows[0].y + C.pinned_rows[0].h * 0.5f - c_scroll);
+        assert(hpin.kind == FARI_HIT_SETTINGS_CAST_PINNED_SPEAKER && hpin.item_index == C.pinned_indices[0]);
+
+        /* 3. Voice picker: auto, normal voice, preview rect, and non-pickable narrator voice. */
+        hc.settings_sub = FARI_SETTINGS_SUB_VOICE;
+        hc.settings_cast_family = 1;
+        hc.settings_cast_speaker = "Pneuma";
+        hc.settings_scroll = 0.0f;
+        fari_settings_voice_layout VL = fari_layout_settings_voice(sk, 1.0f, Hc.body, cat, 1, "Pneuma");
+        assert(VL.voice_count == 4U);
+        assert(VL.pinned_voice_idx == 0);   /* Aoede */
+        assert(VL.narrator_voice_idx == 2); /* Kore */
+        assert(fari_settings_voice_preview_rect(&VL, sk, 1.0f, 2U, 0.0f).w == 0.0f);
+
+        fari_hit_result hauto = fari_hit_test(&hc, VL.list.x + 20.0f, VL.list.y + VL.row_h * 0.5f);
+        assert(hauto.kind == FARI_HIT_SETTINGS_VOICE_PICK && hauto.item_index == -1);
+
+        fari_hit_result hleda = fari_hit_test(&hc, VL.list.x + 20.0f, VL.list.y + VL.row_h * 2.5f);
+        assert(hleda.kind == FARI_HIT_SETTINGS_VOICE_PICK && hleda.item_index == 1);
+
+        fari_rect lprev = fari_settings_voice_preview_rect(&VL, sk, 1.0f, 1U, 0.0f);
+        assert(lprev.w > 20.0f);
+        fari_hit_result hprev = fari_hit_test(&hc, lprev.x + lprev.w * 0.5f, lprev.y + lprev.h * 0.5f);
+        assert(hprev.kind == FARI_HIT_SETTINGS_VOICE_PREVIEW && hprev.item_index == 1);
+
+        /* Narrator voice (Kore, row 3 = voice index 2) is NOT pickable or previewable for Pneuma. */
+        float kore_y = VL.list.y + VL.row_h * 3.5f;
+        assert(fari_hit_test(&hc, VL.list.x + 20.0f, kore_y).kind == FARI_HIT_DRAG);
+        assert(fari_hit_test(&hc, VL.list.x + VL.list.w - 30.0f, kore_y).kind == FARI_HIT_DRAG);
+
+        /* For Narrator itself, Kore IS pickable. */
+        hc.settings_cast_speaker = "Narrator";
+        fari_settings_voice_layout VLn = fari_layout_settings_voice(sk, 1.0f, Hc.body, cat, 1, "Narrator");
+        assert(VLn.is_narrator_speaker && VLn.narrator_voice_idx == -1);
+        fari_hit_result hkore_n = fari_hit_test(&hc, VLn.list.x + 20.0f, VLn.list.y + VLn.row_h * 3.5f);
+        assert(hkore_n.kind == FARI_HIT_SETTINGS_VOICE_PICK && hkore_n.item_index == 2);
+    }
+
+    /* 4. Null last_reading shows only pinned group and the empty-reading hint. */
+    const char *snap_null_lr =
+        "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
+        "\"cast\":{"
+        "\"families\":[{\"id\":\"gemini\",\"label\":\"Gemini\",\"active\":true,\"voices\":[{\"id\":\"Puck\",\"label\":\"Puck\",\"description\":\"spirited\"}]}],"
+        "\"pins\":{\"Host\":{\"gemini\":\"Puck\"}},"
+        "\"last_reading\":null,"
+        "\"summary\":{\"gemini\":\"1 pinned\"},"
+        "\"expression_hints\":{\"clean\":\"Clean.\"}"
+        "},"
+        "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]}";
+    fari_route_catalog *cat_null = calloc(1U, sizeof *cat_null);
+    assert(cat_null != NULL);
+    assert(fari_catalog_parse_json(snap_null_lr, cat_null));
+    assert(!cat_null->cast.has_last_reading);
+    fari_settings_header_layout Hn = fari_layout_settings_header(fari_skin_get(FARI_SKIN_STUDIO), 1.0f, 460.0f, 420.0f,
+                                                                 FARI_SETTINGS_TAB_SPEECH, false, true);
+    fari_settings_cast_layout Cn =
+        fari_layout_settings_cast(fari_skin_get(FARI_SKIN_STUDIO), 1.0f, Hn.body, cat_null, 0);
+    assert(!Cn.has_last_reading && Cn.last_count == 0U);
+    assert(Cn.hint_rect.h > 0.0f);
+    assert(Cn.pinned_count == 1U);
+    free(cat_null);
+    free(cat);
+}
+
+static bool log_contains(const char *path, const char *needle) {
+    FILE *lf = fopen(path, "r");
+    if (lf == NULL) {
+        return false;
+    }
+    char buf[8192] = "";
+    size_t got = fread(buf, 1U, sizeof buf - 1U, lf);
+    fclose(lf);
+    buf[got] = '\0';
+    return strstr(buf, needle) != NULL;
+}
+
+static bool wait_log_contains(const char *path, const char *needle) {
+    for (int i = 0; i < 150; ++i) {
+        if (log_contains(path, needle)) {
+            return true;
+        }
+        sleep_ms(20);
+    }
+    return false;
+}
+
+static void test_offscreen_cast_ipc_and_cli_argv(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char dir[] = "/tmp/fari-cast-ipc-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+
+    char cache_home[128];
+    char cache_fari[144];
+    char cat_path[180];
+    char shim_path[180];
+    char log_path[180];
+    char sock_path[180];
+    char png_speech[180];
+    char png_cast[180];
+    char png_voice[180];
+
+    snprintf(cache_home, sizeof cache_home, "%s/cache", dir);
+    snprintf(cache_fari, sizeof cache_fari, "%s/cache/fari", dir);
+    assert(mkdir(cache_home, 0755) == 0);
+    assert(mkdir(cache_fari, 0755) == 0);
+    snprintf(cat_path, sizeof cat_path, "%s/ui-catalog.json", cache_fari);
+    snprintf(shim_path, sizeof shim_path, "%s/fari-shim.sh", dir);
+    snprintf(log_path, sizeof log_path, "%s/argv.log", dir);
+    snprintf(sock_path, sizeof sock_path, "%s/cast.sock", dir);
+    snprintf(png_speech, sizeof png_speech, "%s/speech.png", dir);
+    snprintf(png_cast, sizeof png_cast, "%s/cast.png", dir);
+    snprintf(png_voice, sizeof png_voice, "%s/voice.png", dir);
+
+    const char *snap_init =
+        "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
+        "\"settings\":{"
+        "\"speech.expression\":{\"value\":\"directed\",\"origin\":\"default\",\"config_value\":\"directed\"}"
+        "},"
+        "\"cast\":{"
+        "\"families\":["
+        "{\"id\":\"kokoro\",\"label\":\"Kokoro\",\"active\":true,\"voices\":[{\"id\":\"af_heart\",\"label\":\"Heart\",\"description\":\"warm\"}]},"
+        "{\"id\":\"gemini\",\"label\":\"Gemini\",\"active\":true,\"voices\":["
+        "{\"id\":\"Aoede\",\"label\":\"Aoede\",\"description\":\"breezy\"},"
+        "{\"id\":\"Leda\",\"label\":\"Leda\",\"description\":\"youthful\"},"
+        "{\"id\":\"Kore\",\"label\":\"Kore\",\"description\":\"firm\"},"
+        "{\"id\":\"Puck\",\"label\":\"Puck\",\"description\":\"spirited\"}"
+        "]},"
+        "{\"id\":\"elevenlabs\",\"label\":\"ElevenLabs\",\"active\":false,\"voices\":[{\"id\":\"rachel\",\"label\":\"Rachel\",\"description\":\"calm\"}]}"
+        "],"
+        "\"pins\":{\"Pneuma\":{\"gemini\":\"Aoede\"},\"Host\":{\"gemini\":\"Puck\"}},"
+        "\"last_reading\":{\"run_id\":\"r1\",\"speakers\":["
+        "{\"name\":\"Narrator\",\"is_narrator\":true,\"voices\":{\"kokoro\":\"af_heart\",\"gemini\":\"Kore\"},\"pinned_families\":[]},"
+        "{\"name\":\"Pneuma\",\"is_narrator\":false,\"voices\":{\"kokoro\":\"af_heart\",\"gemini\":\"Aoede\"},\"pinned_families\":[\"gemini\"]},"
+        "{\"name\":\"Xyris\",\"is_narrator\":false,\"voices\":{\"kokoro\":\"af_heart\",\"gemini\":\"Leda\"},\"pinned_families\":[]}"
+        "]},"
+        "\"summary\":{\"kokoro\":\"Narrator Heart\",\"gemini\":\"Narrator Kore, 2 pinned\"},"
+        "\"expression_hints\":{\"clean\":\"Clean.\",\"speakers\":\"Speakers.\",\"directed\":\"Directed.\"}"
+        "},"
+        "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]}\n";
+    FILE *f1 = fopen(cat_path, "w");
+    assert(f1 != NULL);
+    fputs(snap_init, f1);
+    fclose(f1);
+
+    /* Log each argv element wrapped in <> so argument boundaries are verified exactly. */
+    FILE *sh = fopen(shim_path, "w");
+    assert(sh != NULL);
+    fprintf(sh,
+            "#!/bin/sh\n"
+            "printf 'ARGV:' >> '%s'\n"
+            "for a in \"$@\"; do printf '<%%s>' \"$a\" >> '%s'; done\n"
+            "printf '\\n' >> '%s'\n"
+            "if [ \"$1\" = \"open\" ] && [ \"$2\" = \"--snapshot\" ]; then\n"
+            "  cat '%s'\n"
+            "fi\n",
+            log_path, log_path, log_path, cat_path);
+    fclose(sh);
+    assert(chmod(shim_path, 0755) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        unsetenv("WAYLAND_DISPLAY");
+        setenv("XDG_CACHE_HOME", cache_home, 1);
+        setenv("XDG_RUNTIME_DIR", dir, 1);
+        setenv("FARI_BIN", shim_path, 1);
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--offscreen", "800x640", "--mode", "open", "--control-socket", sock_path, (char *)NULL);
+        _exit(127);
+    }
+
+    char resp[4096] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+
+    /* 1. Open Speech tab and set Expression to speakers. */
+    assert(send_ipc(sock_path, "{\"verb\":\"settings\",\"arg\":\"speech\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"settings_tab\": \"speech\"") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_set\",\"arg\":\"speech.expression\",\"value\":\"speakers\"}\n",
+                    resp, sizeof resp));
+    assert(wait_log_contains(log_path, "ARGV:<settings><set><speech.expression><speakers>\n"));
+
+    char req[512];
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", png_speech);
+    assert(send_ipc(sock_path, req, resp, sizeof resp));
+
+    /* 2. Open Cast (defaults to first active family: kokoro). */
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_cast\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"settings_sub\": \"cast\"") != NULL);
+    assert(strstr(resp, "\"settings_cast_family\": \"kokoro\"") != NULL);
+    assert(strstr(resp, "\"settings_cast_speaker\": \"\"") != NULL);
+
+    /* 3. Switch family to index 1 (gemini). */
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_cast_family\",\"arg\":\"1\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"settings_cast_family\": \"gemini\"") != NULL);
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", png_cast);
+    assert(send_ipc(sock_path, req, resp, sizeof resp));
+
+    /* 4. Open Pneuma in voice picker. */
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_cast_speaker\",\"arg\":\"Pneuma\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"settings_sub\": \"voice\"") != NULL);
+    assert(strstr(resp, "\"settings_cast_speaker\": \"Pneuma\"") != NULL);
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", png_voice);
+    assert(send_ipc(sock_path, req, resp, sizeof resp));
+
+    /* 5. Narrator voice Kore is rejected for Pneuma (stays in voice picker). */
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_cast_pick\",\"arg\":\"Kore\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"settings_sub\": \"voice\"") != NULL);
+
+    /* 6. Preview Leda on gemini. */
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_cast_preview\",\"arg\":\"Leda\"}\n", resp, sizeof resp));
+    assert(wait_log_contains(log_path, "ARGV:<voices><preview><gemini><Leda>\n"));
+
+    /* 7. Pick Leda -> pins Pneuma and returns to Cast list. */
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_cast_pick\",\"arg\":\"Leda\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"settings_sub\": \"cast\"") != NULL);
+    assert(strstr(resp, "\"settings_cast_speaker\": \"\"") != NULL);
+    assert(wait_log_contains(log_path, "ARGV:<settings><set><cast.\"Pneuma\".voices.gemini><Leda>\n"));
+
+    /* 8. Re-open Pneuma and pick auto -> unpins Pneuma. */
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_cast_speaker\",\"arg\":\"Pneuma\"}\n", resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_cast_pick\",\"arg\":\"auto\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"settings_sub\": \"cast\"") != NULL);
+    assert(wait_log_contains(log_path, "ARGV:<settings><unset><cast.\"Pneuma\".voices.gemini>\n"));
+
+    /* 9. Speaker name containing a space and an accented letter (via \u00e9 JSON escape). */
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_cast_speaker\",\"arg\":\"Ren\\u00e9 Moreau\"}\n", resp,
+                    sizeof resp));
+    assert(strstr(resp, "\"settings_sub\": \"voice\"") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_cast_pick\",\"arg\":\"Leda\"}\n", resp, sizeof resp));
+    assert(wait_log_contains(log_path, "ARGV:<settings><set><cast.\"Ren\xC3\xA9 Moreau\".voices.gemini><Leda>\n"));
+
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_cast_speaker\",\"arg\":\"Ren\xC3\xA9 Moreau\"}\n", resp,
+                    sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\":\"settings_cast_pick\",\"arg\":\"auto\"}\n", resp, sizeof resp));
+    assert(wait_log_contains(log_path, "ARGV:<settings><unset><cast.\"Ren\xC3\xA9 Moreau\".voices.gemini>\n"));
+
+    /* Confirm narrator voice Kore was never written for Pneuma. */
+    assert(!log_contains(log_path, "ARGV:<settings><set><cast.\"Pneuma\".voices.gemini><Kore>\n"));
+
+    assert(send_ipc(sock_path, "{\"verb\":\"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    ush_image img_s = {0};
+    ush_image img_c = {0};
+    ush_image img_v = {0};
+    assert(ush_image_decode_file(png_speech, NULL, &img_s) == USH_OK);
+    assert(ush_image_decode_file(png_cast, NULL, &img_c) == USH_OK);
+    assert(ush_image_decode_file(png_voice, NULL, &img_v) == USH_OK);
+    size_t px_bytes = (size_t)img_s.width * (size_t)img_s.height * 4U;
+    assert(memcmp(img_s.rgba, img_c.rgba, px_bytes) != 0);
+    assert(memcmp(img_c.rgba, img_v.rgba, px_bytes) != 0);
+    ush_image_deinit(&img_s);
+    ush_image_deinit(&img_c);
+    ush_image_deinit(&img_v);
+
+    unlink(png_speech);
+    unlink(png_cast);
+    unlink(png_voice);
+    unlink(log_path);
+    unlink(shim_path);
+    unlink(cat_path);
+    unlink(sock_path);
+    rmdir(cache_fari);
+    rmdir(cache_home);
+    rmdir(dir);
+}
+
 int main(void) {
     atexit(cleanup_tracked_child);
     signal(SIGABRT, on_test_fatal_signal);
@@ -5104,6 +5592,8 @@ int main(void) {
     test_settings_privacy_keys_parsing_and_layout();
     test_offscreen_speech_sound_effects_row_and_ipc();
     test_offscreen_speech_rendering_steppers_and_ipc();
+    test_settings_expression_cast_and_voice_picker();
+    test_offscreen_cast_ipc_and_cli_argv();
     test_offscreen_settings_ipc_writes_resets_and_provider_pins();
     puts("test_gui: OK");
     return 0;
