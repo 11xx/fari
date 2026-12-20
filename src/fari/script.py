@@ -341,7 +341,7 @@ class DocumentBrief:
 
     def prompt_context(self) -> dict[str, Any]:
         """Compact representation passed as context to later chunk prep calls."""
-        return {
+        ctx: dict[str, Any] = {
             "kind": self.kind,
             "register": self.register,
             "cast": [
@@ -351,6 +351,9 @@ class DocumentBrief:
             ],
             "lexicon": dict(self.lexicon),
         }
+        if self.narrator:
+            ctx["narrator"] = self.narrator
+        return ctx
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {

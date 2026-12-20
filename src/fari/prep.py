@@ -1848,8 +1848,9 @@ def build_expressive_instruction(
             'Return JSON only: {"brief": {"cast": [{"name": "...", "voice_hint": "..."}], '
             '"lexicon": {}}, "segments": [{"speaker": "...", "delivery": "...", '
             '"kind": "prose|dialogue|heading|verse|footnote|code", "text": "...", '
-            '"cues": []}]}. Keep canonical speaker names from the document brief and include in '
-            "brief only newly introduced speakers or lexicon terms."
+            '"cues": []}]}. Keep canonical speaker names from the document brief, use the '
+            "brief's narrator name for narration, and include in brief only newly introduced "
+            "speakers or lexicon terms."
         )
     return "\n\n".join(parts)
 

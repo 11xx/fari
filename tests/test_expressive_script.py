@@ -100,6 +100,7 @@ def test_document_brief_round_trip_and_merge(tmp_path):
     assert first.voice_hint_for("Mara") == "female, warm"
     assert first.voice_hint_for("Torin") == "male, gravelly"
     assert first.lexicon == {"Oakhaven": "OAK-hay-ven", "Vael": "VAYL"}
+    assert first.prompt_context()["narrator"] == "narrator"
 
     brief_path = tmp_path / "brief.json"
     script.write_brief(brief_path, first)
