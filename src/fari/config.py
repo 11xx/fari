@@ -109,6 +109,12 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         # Append content-free usage and telemetry records when true.
         "keep": True,
     },
+    "cache": {
+        # Content-addressed audio and preparation caches under $XDG_CACHE_HOME/fari.
+        "enabled": True,
+        "audio_max_mb": 2048,
+        "prep_max_mb": 256,
+    },
     "routing": {
         # Cloud routes default to zero data retention and forbid training.
         "setup": "",
@@ -294,6 +300,8 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
             raise ValueError(f"{name} must be between 1 and 4, not {value!r}")
         if section == "library" and key == "opus_bitrate" and num_int <= 0:
             raise ValueError(f"{name} must be positive, not {value!r}")
+        if section == "cache" and key in {"audio_max_mb", "prep_max_mb"} and num_int < 0:
+            raise ValueError(f"{name} must be non-negative, not {value!r}")
         return num_int
     if isinstance(value, (dict, list)):
         raise ValueError(f"{name} must be text, not {value!r}")

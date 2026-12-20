@@ -33,11 +33,13 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import credentials, dialects, script, telemetry, validate
+from . import cache, credentials, dialects, script, telemetry, validate
 from .text import clean, unwrap
 
 if TYPE_CHECKING:
     from .adapters.http_transport import CancelToken, PersistentHttpPool, PersistentHttpsClient
+
+PREP_PROMPT_VERSION = 1
 
 INSTRUCTION = (
     "Prepare the text supplied for text-to-speech. Repair unambiguous "
@@ -380,6 +382,7 @@ class Preparation:
     segments: tuple[PreparedSegment, ...] = ()
     brief: script.DocumentBrief | None = None
     validation_notice: str | None = None
+    cached: bool = False
 
 
 EFFORTS: tuple[str, ...] = ("lowest", "low", "medium", "high")
@@ -3029,6 +3032,131 @@ def _plain_fallback_segments(baseline: str) -> tuple[PreparedSegment, ...]:
     )
 
 
+def _serialize_preparation(result: Preparation) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "text": result.text,
+        "applied_backend": result.applied_backend,
+        "model": result.model,
+        "prep_entry": result.prep_entry,
+        "segments": [
+            {
+                "speaker": seg.speaker,
+                "delivery": seg.delivery,
+                "kind": seg.kind,
+                "text": seg.text,
+                "cues": [c.to_dict() for c in seg.cues],
+            }
+            for seg in result.segments
+        ],
+    }
+    if result.title:
+        payload["title"] = result.title
+    if result.brief is not None:
+        payload["brief"] = result.brief.to_dict()
+    return payload
+
+
+def _deserialize_preparation(
+    data: Mapping[str, Any],
+    *,
+    requested_backend: str,
+    fallback_used: bool = False,
+) -> Preparation | None:
+    text = data.get("text")
+    applied_backend = data.get("applied_backend")
+    if not isinstance(text, str) or not isinstance(applied_backend, str) or not applied_backend:
+        return None
+    raw_segments = data.get("segments", ())
+    if not isinstance(raw_segments, list):
+        return None
+    segments: list[PreparedSegment] = []
+    for item in raw_segments:
+        if not isinstance(item, Mapping):
+            return None
+        seg_text = item.get("text")
+        if not isinstance(seg_text, str):
+            return None
+        try:
+            cues = script.normalize_cues(item.get("cues", ()))
+        except (TypeError, ValueError):
+            return None
+        segments.append(
+            PreparedSegment(
+                speaker=str(item.get("speaker") or "narrator"),
+                delivery=str(item.get("delivery") or ""),
+                kind=script.effective_kind(str(item.get("kind") or script.DEFAULT_KIND)),
+                text=seg_text,
+                cues=cues,
+            )
+        )
+    raw_brief = data.get("brief")
+    brief_obj: script.DocumentBrief | None = None
+    if raw_brief is not None:
+        if not isinstance(raw_brief, Mapping):
+            return None
+        brief_obj = script.DocumentBrief.from_dict(raw_brief)
+    raw_title = data.get("title")
+    title = raw_title if isinstance(raw_title, str) and raw_title else None
+    model = str(data.get("model") or "")
+    prep_entry = str(data.get("prep_entry") or "")
+    return Preparation(
+        text=text,
+        requested_backend=requested_backend,
+        applied_backend=applied_backend,
+        accepted=True,
+        error=None,
+        model=model,
+        usage_units={},
+        session_ref=None,
+        title=title,
+        prep_entry=prep_entry,
+        prep_fallback_used=fallback_used,
+        segments=tuple(segments),
+        brief=brief_obj,
+        validation_notice=None,
+        cached=True,
+    )
+
+
+def _prep_cache_key_for(
+    *,
+    text: str,
+    should_unwrap: bool,
+    backend: str,
+    model: str,
+    effort: str,
+    entry_id: str,
+    expression: str,
+    dialect: dialects.DialectProfile | str | None,
+    opening_excerpt: str | None,
+    brief_context: script.DocumentBrief | None,
+    is_first: bool,
+) -> str:
+    is_expressive = expression in {"speakers", "directed"}
+    dialect_profile = _resolve_dialect(dialect) if is_expressive else None
+    return cache.prep_cache_key(
+        text=text,
+        should_unwrap=should_unwrap,
+        backend=backend,
+        model=model,
+        effort=effort,
+        entry_id=entry_id,
+        expression=expression,
+        dialect_name=dialect_profile.id if dialect_profile is not None else "",
+        dialect_version=dialect_profile.version if dialect_profile is not None else 0,
+        is_first=bool(is_first),
+        prompt_version=PREP_PROMPT_VERSION,
+        opening_excerpt=(
+            opening_excerpt if (is_expressive and is_first and opening_excerpt) else None
+        ),
+        brief_context=(
+            brief_context.prompt_context()
+            if (is_expressive and not is_first and brief_context is not None)
+            else None
+        ),
+    )
+
+
 def prepare(
     text: str,
     backend: str,
@@ -3051,6 +3179,12 @@ def prepare(
     brief_context: script.DocumentBrief | None = None,
     is_first: bool = True,
     cancel: CancelToken | None = None,
+    cache_read: bool = False,
+    cache_write: bool = False,
+    cache_max_bytes: int | None = None,
+    cache_evict: bool = True,
+    on_cache_write: Callable[[], None] | None = None,
+    on_cache_notice: Callable[[str], None] | None = None,
 ) -> Preparation:
     """Prepare one chunk, trying an optional fallback entry once before deterministic text."""
     canonical = resolve_backend(backend)
@@ -3073,8 +3207,33 @@ def prepare(
         if primary_unavailable:
             primary_error = primary_unavailable
         else:
+            primary_cache_key: str | None = None
+            if cache_read or cache_write:
+                primary_cache_key = _prep_cache_key_for(
+                    text=text,
+                    should_unwrap=should_unwrap,
+                    backend=canonical,
+                    model=resolved_model,
+                    effort=eff,
+                    entry_id=primary_id,
+                    expression=expression,
+                    dialect=dialect,
+                    opening_excerpt=opening_excerpt,
+                    brief_context=brief_context,
+                    is_first=is_first,
+                )
+            if cache_read and primary_cache_key is not None:
+                cached_raw = cache.get_prep(primary_cache_key)
+                if cached_raw is not None:
+                    loaded = _deserialize_preparation(
+                        cached_raw,
+                        requested_backend=canonical,
+                        fallback_used=False,
+                    )
+                    if loaded is not None:
+                        return loaded
             try:
-                return _correct(
+                result = _correct(
                     baseline,
                     canonical,
                     model,
@@ -3091,6 +3250,26 @@ def prepare(
                     brief_context=brief_context,
                     is_first=is_first,
                 )
+                if (
+                    cache_write
+                    and primary_cache_key is not None
+                    and result.accepted
+                    and result.applied_backend != "deterministic"
+                    and result.validation_notice is None
+                ):
+                    try:
+                        cache.put_prep(
+                            primary_cache_key,
+                            _serialize_preparation(result),
+                            max_bytes=cache_max_bytes,
+                            evict=cache_evict,
+                        )
+                        if on_cache_write is not None:
+                            on_cache_write()
+                    except OSError as err:
+                        if on_cache_notice is not None:
+                            on_cache_notice(f"could not write prep cache: {err}")
+                return result
             except RETRIABLE as error:
                 if isinstance(error, InterruptedError) and cancel is not None and cancel.is_cancelled:
                     raise
@@ -3112,6 +3291,31 @@ def prepare(
                 (fb_backend, fb_resolved_model, fb_effort) != (canonical, resolved_model, eff)
             )
             if fb_backend in CORRECTORS and is_distinct:
+                fb_cache_key: str | None = None
+                if cache_read or cache_write:
+                    fb_cache_key = _prep_cache_key_for(
+                        text=text,
+                        should_unwrap=should_unwrap,
+                        backend=fb_backend,
+                        model=fb_resolved_model,
+                        effort=fb_effort,
+                        entry_id=fb_id,
+                        expression=expression,
+                        dialect=dialect,
+                        opening_excerpt=opening_excerpt,
+                        brief_context=brief_context,
+                        is_first=is_first,
+                    )
+                if cache_read and fb_cache_key is not None:
+                    cached_fb_raw = cache.get_prep(fb_cache_key)
+                    if cached_fb_raw is not None:
+                        loaded_fb = _deserialize_preparation(
+                            cached_fb_raw,
+                            requested_backend=canonical,
+                            fallback_used=True,
+                        )
+                        if loaded_fb is not None:
+                            return loaded_fb
                 fb_raw_pin = fallback_pin if fallback_pin is not None else getattr(fallback, "pin", None)
                 fb_guard = (
                     _as_pin_guard(fb_raw_pin, fb_id, fb_resolved_model)
@@ -3136,11 +3340,11 @@ def prepare(
                         brief_context=brief_context,
                         is_first=is_first,
                     )
-                    return Preparation(
+                    wrapped_fb = Preparation(
                         text=fb_result.text,
                         requested_backend=canonical,
                         applied_backend=fb_result.applied_backend,
-                        accepted=True,
+                        accepted=fb_result.accepted,
                         error=None,
                         model=fb_result.model,
                         usage_units=fb_result.usage_units,
@@ -3152,6 +3356,26 @@ def prepare(
                         brief=fb_result.brief,
                         validation_notice=fb_result.validation_notice,
                     )
+                    if (
+                        cache_write
+                        and fb_cache_key is not None
+                        and wrapped_fb.accepted
+                        and wrapped_fb.applied_backend != "deterministic"
+                        and wrapped_fb.validation_notice is None
+                    ):
+                        try:
+                            cache.put_prep(
+                                fb_cache_key,
+                                _serialize_preparation(wrapped_fb),
+                                max_bytes=cache_max_bytes,
+                                evict=cache_evict,
+                            )
+                            if on_cache_write is not None:
+                                on_cache_write()
+                        except OSError as err:
+                            if on_cache_notice is not None:
+                                on_cache_notice(f"could not write prep cache: {err}")
+                    return wrapped_fb
                 except RETRIABLE as fb_error:
                     if (
                         isinstance(fb_error, InterruptedError)
@@ -3329,6 +3553,7 @@ def prepare_stream(
                     segments=result.segments,
                     brief=merged_snapshot,
                     validation_notice=result.validation_notice,
+                    cached=result.cached,
                 )
             chunk_seen += 1
             yield result

@@ -28,6 +28,7 @@ from typing import Any
 from . import (
     adapters,
     audio,
+    cache,
     casting,
     catalog,
     config as configlib,
@@ -102,6 +103,7 @@ class Result:
     reading_id: str | None = None
     take_id: str | None = None
     script_id: str | None = None
+    cached_segment_ids: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def fallbacks(self) -> list[str]:
@@ -115,7 +117,14 @@ class Result:
             "synthesis": self.synth_source,
             "notices": list(self.notices),
             "preparation": preparation_report(self.preparations),
-            "segments": [{"id": seg.id, "route": seg.route} for seg in self.segments],
+            "segments": [
+                {
+                    "id": seg.id,
+                    "route": seg.route,
+                    **({"cached": True} if seg.id in self.cached_segment_ids else {}),
+                }
+                for seg in self.segments
+            ],
         }
 
 
@@ -131,6 +140,8 @@ def preparation_report(results: list[prep.Preparation]) -> list[dict[str, Any]]:
             "prep_entry": p.prep_entry,
             "prep_fallback_used": p.prep_fallback_used,
         }
+        if p.cached:
+            entry["cached"] = True
         if p.session_ref:
             entry["session_ref"] = p.session_ref
         report.append(entry)
@@ -151,6 +162,12 @@ def _prepared(
     dialect: dialects.DialectProfile | None = None,
     opening_excerpt: str | None = None,
     cancel: CancelToken | None = None,
+    cache_read: bool = False,
+    cache_write: bool = False,
+    cache_max_bytes: int | None = None,
+    cache_evict: bool = True,
+    on_cache_write: Callable[[], None] | None = None,
+    on_cache_notice: Callable[[str], None] | None = None,
 ):
     prep_config = configuration["prep"]
     primary, fallback, primary_unavail = (
@@ -167,6 +184,18 @@ def _prepared(
             extra_opts["opening_excerpt"] = opening_excerpt
     if cancel is not None:
         extra_opts["cancel"] = cancel
+    if cache_read:
+        extra_opts["cache_read"] = True
+    if cache_write:
+        extra_opts["cache_write"] = True
+    if cache_max_bytes is not None:
+        extra_opts["cache_max_bytes"] = cache_max_bytes
+    if not cache_evict:
+        extra_opts["cache_evict"] = False
+    if on_cache_write is not None:
+        extra_opts["on_cache_write"] = on_cache_write
+    if on_cache_notice is not None:
+        extra_opts["on_cache_notice"] = on_cache_notice
     return prep.prepare_stream(
         chunks,
         primary.backend or "none",
@@ -277,6 +306,8 @@ def _record_prep_receipts(
     grouped: dict[tuple[str, str], dict[str, int]] = {}
     for item in results:
         if item.requested_backend in {"none", "deterministic"}:
+            continue
+        if item.cached:
             continue
         applied = item.applied_backend
         if applied == "deterministic" and not item.usage_units:
@@ -543,6 +574,7 @@ def _safe_record_telemetry(
     error_message: str | None = None,
     prep_entry: str = "",
     prep_fallback_used: bool = False,
+    prep_cached: bool = False,
     speech_max_in_flight: int | None = None,
     speech_peak_in_flight: int | None = None,
     speech_rate_limit_shrinks: int | None = None,
@@ -565,6 +597,7 @@ def _safe_record_telemetry(
                 error_message=error_message,
                 prep_entry=prep_entry,
                 prep_fallback_used=prep_fallback_used,
+                prep_cached=prep_cached,
                 speech_max_in_flight=speech_max_in_flight,
                 speech_peak_in_flight=speech_peak_in_flight,
                 speech_rate_limit_shrinks=speech_rate_limit_shrinks,
@@ -573,6 +606,20 @@ def _safe_record_telemetry(
         )
     except OSError:
         pass
+
+
+def _telemetry_prep_state(
+    results: list[prep.Preparation],
+    requested_prep: str,
+) -> tuple[str, bool]:
+    """Return ``(prep_backend_label, prep_cached_flag)`` for run telemetry."""
+    if not results:
+        return requested_prep, False
+    any_cached = any(r.cached for r in results)
+    all_cached = all(r.cached for r in results)
+    if all_cached:
+        return "cached", True
+    return requested_prep, any_cached
 
 
 def _summarize_prep_outcome(results: list[prep.Preparation]) -> tuple[str, bool]:
@@ -767,6 +814,8 @@ class _RouteState:
     chunks_rendered: int = 0
     chars_rendered: int = 0
     audio_bytes_rendered: int = 0
+    chunks_cached: int = 0
+    chars_cached: int = 0
 
 
 def _route_cfg(base_cfg: dict[str, Any], route_id: str) -> dict[str, Any]:
@@ -1319,6 +1368,9 @@ class _WindowSlot:
     start_sample: int = 0
     emitted_src_bytes: int = 0
     resampler: playback_mod.PcmResampler | None = None
+    cached: bool = False
+    cache_key: str = ""
+    emitted_pcm: list[bytes] = field(default_factory=list)
 
     @property
     def first_seq_index(self) -> int:
@@ -1400,7 +1452,22 @@ def _speak(
     prep_config = configuration["prep"]
     speech_config = configuration["speech"]
     library_config = configuration.get("library", configlib.DEFAULTS["library"])
+    cache_config = configuration.get("cache", configlib.DEFAULTS["cache"])
     opus_bitrate = int(library_config.get("opus_bitrate", 24))
+    cache_enabled = bool(cache_config.get("enabled", True))
+    audio_cache_max_bytes = (
+        int(cache_config.get("audio_max_mb", cache.DEFAULT_AUDIO_MAX_MB)) * cache.BYTES_PER_MB
+    )
+    prep_cache_max_bytes = (
+        int(cache_config.get("prep_max_mb", cache.DEFAULT_PREP_MAX_MB)) * cache.BYTES_PER_MB
+    )
+    prep_cache_can_read = cache_enabled and resolved_keep != "nothing"
+    prep_cache_can_write = cache_enabled and resolved_keep in {"everything", "text"}
+    audio_cache_dirty = False
+    prep_cache_dirty = False
+    prep_cache_dirty_lock = threading.Lock()
+    midstream_fallback_occurred = False
+    cached_segment_ids: set[str] = set()
     daemon_config = configuration["daemon"]
     proj_lexicon = dict(project_lexicon or {})
     should_play = speech_config["play"] if play is None else play
@@ -1415,9 +1482,19 @@ def _speak(
     remaining_candidates = list(fallback_candidates)
     speech_fallbacks: list[dict[str, Any]] = []
 
+    expression = str(speech_config.get("expression", "directed") or "directed").strip().lower()
+    active_prep_backend = (
+        (prep_targets[0].backend or "none") if prep_targets is not None else prep_backend
+    )
+    prep_enabled = (
+        bool(prep_config.get("enabled", False))
+        and active_prep_backend not in {"", "none"}
+    )
+    expressive_mode = prep_enabled and expression in {"speakers", "directed"}
+
     chunk_limit = int(prep_config["chunk_chars"])
     first_limit = int(prep_config["first_chunk_chars"])
-    if not active.spec.is_local:
+    if not prep_enabled and not active.spec.is_local:
         if chunk_limit == configlib.DEFAULTS["prep"]["chunk_chars"]:
             chunk_limit = active.spec.chunk_chars
         if first_limit == configlib.DEFAULTS["prep"]["first_chunk_chars"]:
@@ -1447,15 +1524,6 @@ def _speak(
             raise ValueError(f"clip duration {clip[1]}s is shorter than one audio sample at {sample_rate} Hz")
         max_audio_bytes = max_samples * SAMPLE_WIDTH
 
-    expression = str(speech_config.get("expression", "directed") or "directed").strip().lower()
-    active_prep_backend = (
-        (prep_targets[0].backend or "none") if prep_targets is not None else prep_backend
-    )
-    expressive_mode = (
-        bool(prep_config.get("enabled", False))
-        and active_prep_backend not in {"", "none"}
-        and expression in {"speakers", "directed"}
-    )
     opening_excerpt = (
         stream_source[: prep.OPENING_EXCERPT_CHARS]
         if (expressive_mode and not is_streaming and isinstance(stream_source, str))
@@ -1801,6 +1869,23 @@ def _speak(
                 else None
             )
 
+            def _mark_prep_cache_dirty() -> None:
+                nonlocal prep_cache_dirty
+                with prep_cache_dirty_lock:
+                    prep_cache_dirty = True
+
+            def _on_prep_cache_notice(message: str) -> None:
+                with notices_lock:
+                    notices.append(message)
+                if status is not None:
+                    status.emit(
+                        "notice",
+                        route=active.route,
+                        prep_backend=prep_backend,
+                        run_id=active_run_id,
+                        message=message,
+                    )
+
             prepared_stream = _prepared(
                 configuration,
                 parts_iter,
@@ -1814,6 +1899,12 @@ def _speak(
                 dialect=active_dialect if expressive_mode else None,
                 opening_excerpt=opening_excerpt,
                 cancel=run_cancel,
+                cache_read=prep_cache_can_read,
+                cache_write=prep_cache_can_write,
+                cache_max_bytes=prep_cache_max_bytes,
+                cache_evict=False,
+                on_cache_write=_mark_prep_cache_dirty,
+                on_cache_notice=_on_prep_cache_notice,
             )
             stack.callback(prepared_stream.close)
             if speech_file is not None:
@@ -1921,7 +2012,7 @@ def _speak(
                 local_only: bool = False,
                 mid_stream: bool = False,
             ) -> bool:
-                nonlocal active, use_render_window, retry_warm_adapter, retry_warm_future, local_daemon_warmed
+                nonlocal active, use_render_window, retry_warm_adapter, retry_warm_future, local_daemon_warmed, midstream_fallback_occurred
                 if active.spec.is_local:
                     return False
                 from_route = active.route
@@ -2002,6 +2093,10 @@ def _speak(
                     _attach_retry_warmup(new_state)
                     if new_state.spec.is_local:
                         use_render_window = False
+                    if mid_stream:
+                        midstream_fallback_occurred = True
+                    if prep_enabled and new_state.spec.max_chars > 0:
+                        _resplit_pending_for_limit(new_state.spec.max_chars)
                     notices.extend(route_notices)
                     _record_switch(
                         from_route,
@@ -2068,6 +2163,8 @@ def _speak(
                 item: _PendingSegment,
                 st: _RouteState,
                 route_dialect: dialects.DialectProfile,
+                *,
+                lexicon: dict[str, str] | None = None,
             ) -> tuple[script.Segment, str, str]:
                 if item.prep_seg is None:
                     seg = script.Segment(
@@ -2083,6 +2180,7 @@ def _speak(
                             style=style_text,
                             cues=(),
                             text=item.text,
+                            lexicon=lexicon,
                         ),
                         text=item.text,
                         speaker="narrator",
@@ -2144,6 +2242,7 @@ def _speak(
                         style=seg_delivery,
                         cues=effective_cues,
                         text=item.text,
+                        lexicon=lexicon,
                     ),
                     text=item.text,
                     speaker=canonical_speaker,
@@ -2162,22 +2261,24 @@ def _speak(
             ) -> tuple[tuple[script.Segment, ...], SynthesisRequest]:
                 st = active if state is None else state
                 route_dialect = dialects.dialect_for_route(st.route, st.spec)
+                merged_lex = library.merge_lexicon(
+                    run_brief.lexicon if expressive_mode else {},
+                    proj_lexicon,
+                )
                 built_segs: list[script.Segment] = []
                 speaker_voices_map: dict[str, str] = {}
                 first_voice = st.voice_name
                 first_lang = st.lang_code
                 for idx, item in enumerate(batch_items):
-                    seg, seg_voice, seg_lang = _build_segment_for_item(item, st, route_dialect)
+                    seg, seg_voice, seg_lang = _build_segment_for_item(
+                        item, st, route_dialect, lexicon=merged_lex
+                    )
                     built_segs.append(seg)
                     if idx == 0:
                         first_voice = seg_voice
                         first_lang = seg_lang
                     if seg.speaker and seg_voice and seg.speaker not in speaker_voices_map:
                         speaker_voices_map[seg.speaker] = seg_voice
-                merged_lex = library.merge_lexicon(
-                    run_brief.lexicon if expressive_mode else {},
-                    proj_lexicon,
-                )
                 lexicon_pairs = tuple(merged_lex.items()) if merged_lex else ()
                 req = SynthesisRequest(
                     segments=tuple(built_segs),
@@ -2222,7 +2323,33 @@ def _speak(
                 )
                 return len(dialects.render_segment_text(probe, route_dialect))
 
-            def _write_out_frame(out_frame: bytes, route_state: _RouteState) -> bool:
+            def _audio_cache_can_read(st: _RouteState) -> bool:
+                return (
+                    cache_enabled
+                    and resolved_keep != "nothing"
+                    and st.route != "fixture:silence"
+                )
+
+            def _audio_cache_can_write(st: _RouteState) -> bool:
+                return (
+                    cache_enabled
+                    and resolved_keep == "everything"
+                    and st.route != "fixture:silence"
+                )
+
+            def _iter_pcm_slices(pcm: bytes) -> Iterator[bytes]:
+                raw_step = max(SAMPLE_WIDTH, (sample_rate * SAMPLE_WIDTH) // 10)
+                step = raw_step - (raw_step % SAMPLE_WIDTH)
+                for offset in range(0, len(pcm), step):
+                    yield pcm[offset : offset + step]
+
+            def _write_out_frame(
+                out_frame: bytes,
+                route_state: _RouteState,
+                *,
+                cached: bool = False,
+                capture: list[bytes] | None = None,
+            ) -> bool:
                 nonlocal frames_written, clip_hit, first_audio_emitted, playing_emitted
                 if not out_frame:
                     return False
@@ -2248,7 +2375,10 @@ def _speak(
                                 first_audio_seconds=round(timings.first_audio, 3),
                             )
                     frames_written += len(out_frame)
-                    route_state.audio_bytes_rendered += len(out_frame)
+                    if not cached:
+                        route_state.audio_bytes_rendered += len(out_frame)
+                    if capture is not None:
+                        capture.append(out_frame)
                     if player is not None:
                         player.write(out_frame)
                         if status is not None and not playing_emitted and not player.stopped:
@@ -2270,6 +2400,8 @@ def _speak(
                 *,
                 src_rate: int,
                 route_state: _RouteState,
+                cached: bool = False,
+                capture: list[bytes] | None = None,
             ) -> None:
                 resampler = (
                     playback_mod.PcmResampler(src_rate, sample_rate)
@@ -2279,7 +2411,7 @@ def _speak(
                 try:
                     for raw_frame in stream_frames:
                         out = resampler.process(raw_frame) if resampler is not None else raw_frame
-                        if _write_out_frame(out, route_state):
+                        if _write_out_frame(out, route_state, cached=cached, capture=capture):
                             return
                         if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
                             return
@@ -2290,7 +2422,12 @@ def _speak(
                         and not run_cancel.is_cancelled
                         and not (player is not None and player.stopped)
                     ):
-                        _write_out_frame(resampler.flush(), route_state)
+                        _write_out_frame(
+                            resampler.flush(),
+                            route_state,
+                            cached=cached,
+                            capture=capture,
+                        )
 
             def _estimated_segment_ranges(
                 batch_segments: Sequence[script.Segment],
@@ -2425,28 +2562,38 @@ def _speak(
                 *,
                 chunk_cost: float | None,
                 cost_already_settled: bool,
+                cached: bool = False,
+                cache_key: str = "",
+                captured_pcm: list[bytes] | None = None,
             ) -> None:
+                nonlocal audio_cache_dirty
                 end_sample = frames_written // SAMPLE_WIDTH
                 batch_seconds = (end_sample - start_sample) / sample_rate
                 total_chars = sum(len(seg.text) for seg in batch_segments)
-                seg_state.chunks_rendered += 1
-                seg_state.chars_rendered += total_chars
-                if not cost_already_settled:
-                    if chunk_cost is not None:
-                        seg_state.cost_guard.record_actual(float(chunk_cost))
-                    elif seg_state.adapter.cost_basis() == "metered":
-                        seg_state.cost_guard.record_actual(
-                            seg_state.spec.actual_usd(
-                                chars=total_chars, audio_seconds=batch_seconds
+                if cached:
+                    seg_state.chunks_cached += 1
+                    seg_state.chars_cached += total_chars
+                    for seg in batch_segments:
+                        cached_segment_ids.add(seg.id)
+                else:
+                    seg_state.chunks_rendered += 1
+                    seg_state.chars_rendered += total_chars
+                    if not cost_already_settled:
+                        if chunk_cost is not None:
+                            seg_state.cost_guard.record_actual(float(chunk_cost))
+                        elif seg_state.adapter.cost_basis() == "metered":
+                            seg_state.cost_guard.record_actual(
+                                seg_state.spec.actual_usd(
+                                    chars=total_chars, audio_seconds=batch_seconds
+                                )
                             )
+                    if not seg_state.spec.is_local and not clip_hit and not run_cancel.is_cancelled:
+                        joined_text = "\n\n".join(seg.text for seg in batch_segments if seg.text)
+                        policy.check_audio_plausibility(
+                            joined_text,
+                            batch_seconds,
+                            seg_state.spec.chars_per_second,
                         )
-                if not seg_state.spec.is_local and not clip_hit and not run_cancel.is_cancelled:
-                    joined_text = "\n\n".join(seg.text for seg in batch_segments if seg.text)
-                    policy.check_audio_plausibility(
-                        joined_text,
-                        batch_seconds,
-                        seg_state.spec.chars_per_second,
-                    )
                 if end_sample > start_sample:
                     if len(batch_segments) == 1:
                         seg = batch_segments[0]
@@ -2480,12 +2627,105 @@ def _speak(
                                     extent="estimated",
                                 )
                             )
+                if (
+                    not cached
+                    and _audio_cache_can_write(seg_state)
+                    and not clip_hit
+                    and not run_cancel.is_cancelled
+                    and not (player is not None and player.stopped)
+                    and not midstream_fallback_occurred
+                    and cache_key
+                    and captured_pcm
+                ):
+                    pcm_bytes = b"".join(captured_pcm)
+                    if pcm_bytes:
+                        try:
+                            cache.put_audio(
+                                cache_key,
+                                sample_rate,
+                                pcm_bytes,
+                                evict=False,
+                            )
+                            audio_cache_dirty = True
+                        except OSError as cache_err:
+                            _emit_run_notice(f"could not write audio cache: {cache_err}")
 
             pending_segments: deque[_PendingSegment] = deque()
             prepared_exhausted = False
             pulled_chunk_index = 0
             next_seq_index = 0
             recent_spoken_tail = ""
+
+            def _resplit_pending_for_limit(limit: int) -> None:
+                """Split already-prepared pending segments exceeding ``limit`` without re-prepping."""
+                nonlocal next_seq_index
+                if limit <= 0 or not pending_segments:
+                    return
+                if not any(len(it.text) > limit for it in pending_segments):
+                    return
+                old_items = list(pending_segments)
+                pending_segments.clear()
+                cursor_seq = min(it.seq_index for it in old_items)
+                for it in old_items:
+                    if len(it.text) <= limit:
+                        pending_segments.append(
+                            _PendingSegment(
+                                seq_index=cursor_seq,
+                                chunk_index=it.chunk_index,
+                                is_first_in_chunk=it.is_first_in_chunk,
+                                prepared=it.prepared,
+                                prep_seg=it.prep_seg,
+                                speaker=it.speaker,
+                                delivery=it.delivery,
+                                kind=it.kind,
+                                text=it.text,
+                                cues=it.cues,
+                                previous_text=it.previous_text,
+                                next_text=it.next_text,
+                                source_span=it.source_span,
+                            )
+                        )
+                        cursor_seq += 1
+                        continue
+                    pieces = script.split_text_with_cues(it.text, it.cues, limit)
+                    prev_ctx = it.previous_text
+                    for p_idx, (p_text, p_cues) in enumerate(pieces):
+                        upcoming = [pt for pt, _ in pieces[p_idx + 1 :] if pt]
+                        if it.next_text:
+                            upcoming.append(it.next_text)
+                        next_ctx = " ".join(upcoming)[:200] if upcoming else ""
+                        p_prep_seg = (
+                            prep.PreparedSegment(
+                                speaker=it.prep_seg.speaker,
+                                delivery=it.prep_seg.delivery,
+                                kind=it.prep_seg.kind,
+                                text=p_text,
+                                cues=p_cues,
+                            )
+                            if it.prep_seg is not None
+                            else None
+                        )
+                        pending_segments.append(
+                            _PendingSegment(
+                                seq_index=cursor_seq,
+                                chunk_index=it.chunk_index,
+                                is_first_in_chunk=(it.is_first_in_chunk and p_idx == 0),
+                                prepared=it.prepared,
+                                prep_seg=p_prep_seg,
+                                speaker=it.speaker,
+                                delivery=it.delivery,
+                                kind=it.kind,
+                                text=p_text,
+                                cues=p_cues,
+                                previous_text=prev_ctx,
+                                next_text=next_ctx,
+                                source_span=it.source_span,
+                            )
+                        )
+                        if p_text:
+                            prev_ctx = f"{prev_ctx} {p_text}".strip()[-200:]
+                        cursor_seq += 1
+                next_seq_index = max(next_seq_index, cursor_seq - 1)
 
             def _ensure_pending_segments() -> bool:
                 nonlocal prepared_exhausted, pulled_chunk_index, next_seq_index, recent_spoken_tail, prep_emitted
@@ -2523,27 +2763,41 @@ def _speak(
                         else ""
                     )
 
+                    route_max_chars = active.spec.max_chars if prep_enabled else 0
+
                     if not expressive_mode:
-                        next_seq_index += 1
-                        prev_text = recent_spoken_tail
-                        recent_spoken_tail = prepared.text[-200:] if prepared.text else recent_spoken_tail
-                        pending_segments.append(
-                            _PendingSegment(
-                                seq_index=next_seq_index,
-                                chunk_index=pulled_chunk_index,
-                                is_first_in_chunk=True,
-                                prepared=prepared,
-                                prep_seg=None,
-                                speaker="narrator",
-                                delivery=style_text,
-                                kind=script.DEFAULT_KIND,
-                                text=prepared.text,
-                                cues=(),
-                                previous_text=prev_text,
-                                next_text=chunk_next_text,
-                                source_span=chunk_span,
-                            )
+                        pieces = (
+                            script.split_text_with_cues(prepared.text, (), route_max_chars)
+                            if (route_max_chars > 0 and len(prepared.text) > route_max_chars)
+                            else [(prepared.text, ())]
                         )
+                        for p_idx, (p_text, _) in enumerate(pieces):
+                            next_seq_index += 1
+                            prev_text = recent_spoken_tail
+                            upcoming_parts = [pt for pt, _ in pieces[p_idx + 1 :] if pt]
+                            if chunk_next_text:
+                                upcoming_parts.append(chunk_next_text)
+                            piece_next = " ".join(upcoming_parts)[:200] if upcoming_parts else ""
+                            if p_text:
+                                combined_prev = f"{recent_spoken_tail} {p_text}".strip()
+                                recent_spoken_tail = combined_prev[-200:]
+                            pending_segments.append(
+                                _PendingSegment(
+                                    seq_index=next_seq_index,
+                                    chunk_index=pulled_chunk_index,
+                                    is_first_in_chunk=(p_idx == 0),
+                                    prepared=prepared,
+                                    prep_seg=None,
+                                    speaker="narrator",
+                                    delivery=style_text,
+                                    kind=script.DEFAULT_KIND,
+                                    text=p_text,
+                                    cues=(),
+                                    previous_text=prev_text,
+                                    next_text=piece_next,
+                                    source_span=chunk_span,
+                                )
+                            )
                         return True
 
                     if prepared.brief is not None:
@@ -2565,10 +2819,28 @@ def _speak(
                     if brief_path is not None:
                         script.write_brief(brief_path, run_brief)
 
-                    for pos, pseg in enumerate(chunk_segs):
+                    expanded_segs: list[prep.PreparedSegment] = []
+                    for pseg in chunk_segs:
+                        if route_max_chars > 0 and len(pseg.text) > route_max_chars:
+                            for p_text, p_cues in script.split_text_with_cues(
+                                pseg.text, pseg.cues, route_max_chars
+                            ):
+                                expanded_segs.append(
+                                    prep.PreparedSegment(
+                                        speaker=pseg.speaker,
+                                        delivery=pseg.delivery,
+                                        kind=pseg.kind,
+                                        text=p_text,
+                                        cues=p_cues,
+                                    )
+                                )
+                        else:
+                            expanded_segs.append(pseg)
+
+                    for pos, pseg in enumerate(expanded_segs):
                         next_seq_index += 1
                         prev_text = recent_spoken_tail
-                        upcoming_parts = [s.text for s in chunk_segs[pos + 1 :] if s.text]
+                        upcoming_parts = [s.text for s in expanded_segs[pos + 1 :] if s.text]
                         if chunk_next_text:
                             upcoming_parts.append(chunk_next_text)
                         seg_next = " ".join(upcoming_parts)[:200] if upcoming_parts else ""
@@ -2834,6 +3106,11 @@ def _speak(
                     if src_rate != sample_rate:
                         slot.resampler = playback_mod.PcmResampler(src_rate, sample_rate)
                     slot.stream_started = True
+                capture_buf = (
+                    slot.emitted_pcm
+                    if (_audio_cache_can_write(slot.state) and not slot.cached)
+                    else None
+                )
                 for raw_frame in batch_frames:
                     slot.emitted_src_bytes += len(raw_frame)
                     out = (
@@ -2841,7 +3118,7 @@ def _speak(
                         if slot.resampler is not None
                         else raw_frame
                     )
-                    if _write_out_frame(out, slot.state):
+                    if _write_out_frame(out, slot.state, capture=capture_buf):
                         return True
                     if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
                         return True
@@ -2885,6 +3162,30 @@ def _speak(
                         _requeue_items(batch)
                         break
                     batch_segments, req = _make_batch(batch, state=active)
+                    batch_cache_key = cache.audio_cache_key(
+                        sample_rate, [seg.render_key for seg in batch_segments]
+                    )
+                    if _audio_cache_can_read(active):
+                        cached_pcm = cache.get_audio(batch_cache_key, sample_rate)
+                        if cached_pcm is not None:
+                            cached_audio_s = (len(cached_pcm) // SAMPLE_WIDTH) / sample_rate
+                            slot = _WindowSlot(
+                                items=tuple(batch),
+                                segments=batch_segments,
+                                request=req,
+                                state=active,
+                                estimated_audio_s=cached_audio_s,
+                                reserved_usd=0.0,
+                                dispatched_limit=effective_limit,
+                                frames=[cached_pcm],
+                                actual_audio_s=cached_audio_s,
+                                cost_usd=0.0,
+                                cost_settled=True,
+                                cached=True,
+                                cache_key=batch_cache_key,
+                            )
+                            ready_slots[slot.first_seq_index] = slot
+                            continue
                     batch_chars = sum(len(s.text) for s in batch_segments)
                     try:
                         reserved = active.cost_guard.reserve_synth_chunk(batch_chars)
@@ -2899,6 +3200,7 @@ def _speak(
                         estimated_audio_s=est_s,
                         reserved_usd=reserved,
                         dispatched_limit=effective_limit,
+                        cache_key=batch_cache_key,
                     )
                     _submit_slot(slot)
 
@@ -3041,6 +3343,11 @@ def _speak(
                                 raise slot.error
 
                             assert slot.frames is not None
+                            slot_capture = (
+                                slot.emitted_pcm
+                                if (_audio_cache_can_write(slot.state) and not slot.cached)
+                                else None
+                            )
                             if slot.stream_started:
                                 _drain_slot_frames(slot)
                                 if (
@@ -3049,7 +3356,11 @@ def _speak(
                                     and not run_cancel.is_cancelled
                                     and not (player is not None and player.stopped)
                                 ):
-                                    _write_out_frame(slot.resampler.flush(), slot.state)
+                                    _write_out_frame(
+                                        slot.resampler.flush(),
+                                        slot.state,
+                                        capture=slot_capture,
+                                    )
                                 start_sample = slot.start_sample
                             else:
                                 slot_samples = sum(len(f) for f in slot.frames) // SAMPLE_WIDTH
@@ -3058,17 +3369,29 @@ def _speak(
                                     slot.segments,
                                     estimated_total_samples=slot_samples,
                                 )
-                                _emit_frames(
-                                    slot.frames,
-                                    src_rate=slot.state.adapter.sample_rate,
-                                    route_state=slot.state,
-                                )
+                                if slot.cached:
+                                    _emit_frames(
+                                        _iter_pcm_slices(slot.frames[0]),
+                                        src_rate=sample_rate,
+                                        route_state=slot.state,
+                                        cached=True,
+                                    )
+                                else:
+                                    _emit_frames(
+                                        slot.frames,
+                                        src_rate=slot.state.adapter.sample_rate,
+                                        route_state=slot.state,
+                                        capture=slot_capture,
+                                    )
                             _finalize_batch(
                                 slot.segments,
                                 slot.state,
                                 start_sample,
                                 chunk_cost=slot.cost_usd,
                                 cost_already_settled=slot.cost_settled,
+                                cached=slot.cached,
+                                cache_key=slot.cache_key,
+                                captured_pcm=slot_capture,
                             )
                             next_emit_index = slot.last_seq_index + 1
                             if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
@@ -3175,6 +3498,9 @@ def _speak(
                     chunk_cancelled = False
                     switched_seq = False
                     recorded = False
+                    batch_was_cached = False
+                    batch_cache_key = ""
+                    batch_pcm_chunks: list[bytes] | None = None
                     start_sample = frames_written // SAMPLE_WIDTH
                     if len(batch) == 1:
                         start_sample = _record_batch_start(batch, batch_segments)
@@ -3185,6 +3511,28 @@ def _speak(
                         if run_cancel.is_cancelled or (player is not None and player.stopped):
                             chunk_cancelled = True
                             break
+                        batch_cache_key = cache.audio_cache_key(
+                            sample_rate, [seg.render_key for seg in batch_segments]
+                        )
+                        if _audio_cache_can_read(active):
+                            cached_pcm = cache.get_audio(batch_cache_key, sample_rate)
+                            if cached_pcm is not None:
+                                if not recorded:
+                                    start_sample = _record_batch_start(
+                                        batch,
+                                        batch_segments,
+                                        estimated_total_samples=len(cached_pcm) // SAMPLE_WIDTH,
+                                    )
+                                    recorded = True
+                                _emit_frames(
+                                    _iter_pcm_slices(cached_pcm),
+                                    src_rate=sample_rate,
+                                    route_state=active,
+                                    cached=True,
+                                )
+                                batch_was_cached = True
+                                chunk_cost = 0.0
+                                break
                         batch_chars = sum(len(s.text) for s in batch_segments)
                         try:
                             reserved_usd = active.cost_guard.reserve_synth_chunk(batch_chars)
@@ -3209,6 +3557,7 @@ def _speak(
                         if peak_in_flight < 1:
                             peak_in_flight = 1
                         attempt_start_sample = frames_written // SAMPLE_WIDTH
+                        batch_pcm_chunks = [] if _audio_cache_can_write(active) else None
                         try:
                             with active.adapter.frames(request, run_cancel) as stream:
                                 def _recording_stream() -> Iterator[bytes]:
@@ -3223,6 +3572,7 @@ def _speak(
                                     _recording_stream(),
                                     src_rate=active.adapter.sample_rate,
                                     route_state=active,
+                                    capture=batch_pcm_chunks,
                                 )
                         except KeyboardInterrupt:
                             if not recorded:
@@ -3315,6 +3665,9 @@ def _speak(
                         start_sample,
                         chunk_cost=chunk_cost,
                         cost_already_settled=True,
+                        cached=batch_was_cached,
+                        cache_key=batch_cache_key,
+                        captured_pcm=None if batch_was_cached else batch_pcm_chunks,
                     )
                     next_emit_index = batch[-1].seq_index + 1
                     if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
@@ -3334,7 +3687,14 @@ def _speak(
         run.phase(
             "interrupted",
             audio_seconds=_seconds(frames_written, sample_rate),
-            segments=[{"id": seg.id, "route": seg.route} for seg in segments],
+            segments=[
+                {
+                    "id": seg.id,
+                    "route": seg.route,
+                    **({"cached": True} if seg.id in cached_segment_ids else {}),
+                }
+                for seg in segments
+            ],
             notices=list(notices),
             cast=dict(frozen_cast),
             lexicon={
@@ -3374,6 +3734,18 @@ def _speak(
             warm_pool.shutdown(wait=False, cancel_futures=True)
         if work_dir is not None:
             shutil.rmtree(work_dir, ignore_errors=True)
+        if audio_cache_dirty:
+            try:
+                cache.evict_audio(max_bytes=audio_cache_max_bytes)
+            except OSError as evict_err:
+                notices.append(f"could not evict audio cache: {evict_err}")
+        with prep_cache_dirty_lock:
+            needs_prep_evict = prep_cache_dirty
+        if needs_prep_evict:
+            try:
+                cache.evict_prep(max_bytes=prep_cache_max_bytes)
+            except OSError as evict_err:
+                notices.append(f"could not evict prep cache: {evict_err}")
         run_id = run.manifest.get("id") if isinstance(run, library.Take) else None
         receipt_states = [
             st
@@ -3393,6 +3765,22 @@ def _speak(
                 )
                 key_fp_fn = getattr(st.adapter, "key_fingerprint", None)
                 cred_src_fn = getattr(st.adapter, "credential_source", None)
+                if st.chunks_cached > 0:
+                    est_chars_val = (
+                        max(0, source_chars[0] - st.chars_cached)
+                        if len(receipt_states) == 1
+                        else st.chars_rendered
+                    )
+                    est_usd_val = (
+                        0.0
+                        if st.chunks_rendered == 0
+                        else round(st.cost_guard.estimated_synth_usd, 6)
+                    )
+                else:
+                    est_chars_val = (
+                        source_chars[0] if len(receipt_states) == 1 else st.chars_rendered
+                    )
+                    est_usd_val = round(st.cost_guard.estimated_synth_usd, 6)
                 receipt = usage.Receipt(
                     stage="synth",
                     route=st.route,
@@ -3403,14 +3791,12 @@ def _speak(
                     privacy_claims=st.adapter.privacy_claims(),
                     policy_satisfied=st.policy_label,
                     cost_basis=st.adapter.cost_basis(),
-                    estimated_units={
-                        "chars": source_chars[0] if len(receipt_states) == 1 else st.chars_rendered
-                    },
+                    estimated_units={"chars": est_chars_val},
                     actual_units={
                         "chars": st.chars_rendered,
                         "audio_seconds": round(st_seconds, 3),
                     },
-                    estimated_usd=round(st.cost_guard.estimated_synth_usd, 6),
+                    estimated_usd=est_usd_val,
                     actual_usd=round(st_actual_usd, 6),
                     run_id=run_id,
                     ephemeral=directory is None,
@@ -3450,10 +3836,11 @@ def _speak(
             err_prep_entry, err_prep_fb = _summarize_prep_outcome(results)
             if not err_prep_entry and prep_targets is not None:
                 err_prep_entry = prep_targets[0].entry_id
+            err_prep_label, err_prep_cached = _telemetry_prep_state(results, prep_backend)
             _safe_record_telemetry(
                 surface=surface,
                 route=active.route,
-                prep_backend=prep_backend,
+                prep_backend=err_prep_label,
                 outcome=t_outcome,
                 exit_code=t_exit,
                 run_id=run_id,
@@ -3462,6 +3849,7 @@ def _speak(
                 error_message=t_msg,
                 prep_entry=err_prep_entry,
                 prep_fallback_used=err_prep_fb,
+                prep_cached=err_prep_cached,
                 speech_max_in_flight=speech_max_in_flight,
                 speech_peak_in_flight=peak_in_flight,
                 speech_rate_limit_shrinks=rate_limit_shrinks,
@@ -3505,7 +3893,14 @@ def _speak(
         "chars": sum(st.chars_rendered for st in used_routes),
     }
     manifest_extra: dict[str, Any] = {
-        "segments": [{"id": seg.id, "route": seg.route} for seg in segments],
+        "segments": [
+            {
+                "id": seg.id,
+                "route": seg.route,
+                **({"cached": True} if seg.id in cached_segment_ids else {}),
+            }
+            for seg in segments
+        ],
         "notices": list(notices),
         "speech_fallbacks": speech_fallbacks,
         "usage": usage_totals,
@@ -3541,6 +3936,7 @@ def _speak(
         reading_id=active_reading.id if active_reading is not None else None,
         take_id=run_id,
         script_id=active_script_id,
+        cached_segment_ids=frozenset(cached_segment_ids),
     )
     # Synthesis outruns playback by roughly sevenfold, so the pipeline finishes
     # with most of the audio still unheard. Waiting keeps a foreground command
@@ -3556,16 +3952,18 @@ def _speak(
             audio_seconds=round(seconds, 3),
             stopped=stopped,
         )
+    run_prep_label, run_prep_cached = _telemetry_prep_state(results, prep_backend)
     _safe_record_telemetry(
         surface=surface,
         route=active.route,
-        prep_backend=prep_backend,
+        prep_backend=run_prep_label,
         outcome="stopped" if stopped else "complete",
         exit_code=0,
         run_id=run_id,
         stage_timings=timings.report(),
         prep_entry=run_prep_entry,
         prep_fallback_used=run_prep_fallback_used,
+        prep_cached=run_prep_cached,
         speech_max_in_flight=speech_max_in_flight,
         speech_peak_in_flight=peak_in_flight,
         speech_rate_limit_shrinks=rate_limit_shrinks,

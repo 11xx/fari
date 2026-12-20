@@ -99,6 +99,7 @@ class TelemetryEvent:
     error_message: str | None = None
     prep_entry: str = ""
     prep_fallback_used: bool = False
+    prep_cached: bool = False
     speech_max_in_flight: int | None = None
     speech_peak_in_flight: int | None = None
     speech_rate_limit_shrinks: int | None = None
@@ -126,6 +127,8 @@ class TelemetryEvent:
             "error_class": self.error_class,
             "exit_code": int(self.exit_code),
         }
+        if self.prep_cached:
+            record["prep_cached"] = True
         if self.speech_max_in_flight is not None:
             record["speech_max_in_flight"] = int(self.speech_max_in_flight)
         if self.speech_peak_in_flight is not None:

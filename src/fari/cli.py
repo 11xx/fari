@@ -22,6 +22,7 @@ from typing import Any
 from . import (
     audio,
     batch,
+    cache,
     casting,
     catalog,
     config,
@@ -270,6 +271,50 @@ def library_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]])
         print(f"bytes: {info['bytes']}")
         return 0
     raise ValueError(f"unknown library action: {action}")
+
+
+def cache_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Inspect or clear the content-addressed audio and preparation caches."""
+    action = args.cache_action
+    cache_cfg = configured.get("cache", config.DEFAULTS["cache"])
+    if action == "info":
+        info = cache.cache_info(cache_cfg)
+        if args.json:
+            print(json.dumps(info, indent=2, ensure_ascii=False))
+            return 0
+        print(f"enabled: {str(info['enabled']).lower()}")
+        a = info["audio"]
+        p = info["prep"]
+        print(
+            f"audio: {a['path']} ({a['entries']} entries, {a['bytes']} bytes, cap {a['max_mb']} MB)"
+        )
+        print(
+            f"prep: {p['path']} ({p['entries']} entries, {p['bytes']} bytes, cap {p['max_mb']} MB)"
+        )
+        return 0
+    if action == "clear":
+        only_audio = bool(getattr(args, "audio", False))
+        only_prep = bool(getattr(args, "prep", False))
+        clear_audio = True if not (only_audio or only_prep) else only_audio
+        clear_prep = True if not (only_audio or only_prep) else only_prep
+        report = cache.clear_cache(audio=clear_audio, prep=clear_prep)
+        if args.json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            return 0
+        if clear_audio:
+            a = report["audio"]
+            print(
+                f"cleared audio: {a['removed_entries']} entries, "
+                f"{a['removed_bytes']} bytes ({a['path']})"
+            )
+        if clear_prep:
+            p = report["prep"]
+            print(
+                f"cleared prep: {p['removed_entries']} entries, "
+                f"{p['removed_bytes']} bytes ({p['path']})"
+            )
+        return 0
+    raise ValueError(f"unknown cache action: {action}")
 
 
 def replay(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
@@ -1341,8 +1386,17 @@ def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     ]
     ui_bin = playback_mod.fari_ui_binary()
     resolved_root = library.resolve_root(getattr(args, "root", None))
+    cinfo = cache.cache_info(configured.get("cache", config.DEFAULTS["cache"]))
     print(f"config: {args.config_path}")
     print(f"library: {resolved_root.path} ({resolved_root.source})")
+    print(
+        f"audio cache: {cinfo['audio']['bytes']} bytes "
+        f"({cinfo['audio']['entries']} entries, cap {cinfo['audio']['max_mb']} MB, {cinfo['audio']['path']})"
+    )
+    print(
+        f"prep cache: {cinfo['prep']['bytes']} bytes "
+        f"({cinfo['prep']['entries']} entries, cap {cinfo['prep']['max_mb']} MB, {cinfo['prep']['path']})"
+    )
     print(f"route: {configured['speech'].get('route', 'local:kokoro')}")
     print(f"prep: {'enabled' if prep_enabled else 'disabled'} ({backend})")
     print(f"zdr: {configured.get('routing', {}).get('zdr', True)}")
@@ -2305,6 +2359,35 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     add_speech_options(c_explain, settings)
     c_explain.set_defaults(handler=config_cmd)
 
+    cache_parser = subcommands.add_parser(
+        "cache",
+        help="inspect or clear the audio and preparation caches",
+        description=(
+            "Inspect cache paths, entry counts, sizes, and configured caps, or "
+            "clear cached audio and preparation entries."
+        ),
+        formatter_class=Help,
+    )
+    cache_sub = cache_parser.add_subparsers(dest="cache_action", required=True)
+    cache_info_p = cache_sub.add_parser(
+        "info",
+        help="report audio and prep cache paths, entries, bytes, and caps",
+        formatter_class=Help,
+    )
+    cache_info_p.add_argument("--json", action="store_true", help="emit cache info as JSON")
+    cache_info_p.set_defaults(handler=cache_cmd, **_speech_defaults())
+
+    cache_clear_p = cache_sub.add_parser(
+        "clear",
+        help="delete cached entries (both audio and prep when neither flag is given)",
+        formatter_class=Help,
+    )
+    cache_scope = cache_clear_p.add_mutually_exclusive_group()
+    cache_scope.add_argument("--audio", action="store_true", help="clear only the audio cache")
+    cache_scope.add_argument("--prep", action="store_true", help="clear only the prep cache")
+    cache_clear_p.add_argument("--json", action="store_true", help="emit clear summary as JSON")
+    cache_clear_p.set_defaults(handler=cache_cmd, **_speech_defaults())
+
     sfx_parser = subcommands.add_parser(
         "sfx",
         help="generate one sound effect through ElevenLabs sound-generation",
@@ -2437,6 +2520,7 @@ def main() -> None:
             "init",
             "library",
             "readings",
+            "cache",
         }:
             playback_mod.refresh_ui_snapshot(configured)
         status_fd = getattr(arguments, "status_fd", None)

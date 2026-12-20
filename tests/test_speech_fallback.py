@@ -371,6 +371,7 @@ def test_chunk2_network_error_falls_back_sticky_records_telemetry_and_manifest_a
     assert by_route[fallback_spec.route]["actual_usd"] == pytest.approx(0.008)
 
     # Next reading starts on the primary again (not sticky across readings)
+    cfg["cache"]["enabled"] = False
     result2 = pipeline.speak(
         _three_chunk_text(),
         cfg,
@@ -653,6 +654,7 @@ def test_cost_ceiling_mid_reading_continues_on_kokoro_with_notice_and_stops_when
         f"Paragraph number {i} has several words to speak cleanly." for i in range(4)
     )
     cfg = api.default_config()
+    cfg["cache"]["enabled"] = False
     cfg["speech"]["route"] = primary_spec.route
     cfg["speech"]["fallback_route"] = cloud_fb_spec.route
     cfg["speech"]["local_fallback"] = True

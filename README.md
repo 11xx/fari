@@ -188,7 +188,53 @@ fari replay                   # play the latest take again without synthesis
 fari replay <ref> --speed 2   # replay by reading/take TypeID, random prefix, or path
 fari library info             # root, project id, reading/take counts, bytes on disk
 fari library reindex          # rebuild library.sqlite3 from manifests
+fari cache info               # audio and prep cache paths, entries, bytes, and caps
+fari cache clear              # clear cached audio and prep entries (--audio or --prep)
 ```
+
+### Content reuse and caches
+
+Repeated readings reuse prepared text and synthesized audio across runs through
+two content-addressed caches under `${XDG_CACHE_HOME:-~/.cache}/fari`:
+
+- **Acoustic render keys (`fari/render-key-2`):** each segment's render key
+  hashes the route, model, revision, sample rate, language, voice, acoustic
+  adapter parameters (speed, output format, style, voice settings), delivery
+  style, normalized point cues, spoken text, and the digest of merged lexicon
+  entries whose word matches the segment text as a whole word
+  (case-insensitive). Non-acoustic policy and routing settings such as ZDR,
+  credentials, and OpenRouter provider pins are excluded.
+- **Audio cache (`$XDG_CACHE_HOME/fari/audio/<hex2>/<hex>.wav`):** stores
+  16-bit mono WAV at the output sample rate, keyed by output rate and ordered
+  batch render keys. Hits skip adapter calls and cost reservations, record zero
+  characters and zero USD in usage receipts, write timeline extents as usual,
+  mark segments `"cached": true` in `take.json`, and refresh file mtimes.
+  Entries are written atomically only after a batch completes fully and passes
+  audio plausibility checks (never for clipped, stopped, cancelled, partial,
+  failed, mid-stream fallback repeat, or `fixture:silence` batches). Reads
+  apply whenever `keep` is not `nothing`; writes require `keep = "everything"`.
+- **Preparation cache (`$XDG_CACHE_HOME/fari/prep/<hex2>/<hex>.json`):**
+  stores prepared chunk text, segments, optional brief, and entry metadata,
+  keyed by chunk text, unwrap flag, backend, model, effort, entry id,
+  expression level, dialect name and version, first-chunk flag, prompt template
+  version, and digests of any opening excerpt or brief context. Hits make zero
+  backend calls at zero cost and record the prep stage as `cached` in
+  telemetry. Deterministic fallback, degraded, cancelled, and failed outputs
+  are never cached. Reads and writes apply whenever `keep` is `everything` or
+  `text`.
+- **Route-independent prep chunking:** when preparation is enabled, source text
+  is chunked strictly by `prep.first_chunk_chars` and `prep.chunk_chars`
+  regardless of the active speech route. Segments longer than the active
+  route's `max_chars` are split for synthesis at sentence boundaries (then word
+  boundaries) with speaker, delivery, and point cues rebased to each piece.
+  Mid-reading route fallback reuses already-prepared segments without
+  re-chunking or re-preparing.
+
+Both caches are controlled by `[cache]` (`enabled = true`, `audio_max_mb =
+2048`, `prep_max_mb = 256`). When a cache exceeds its cap after writes,
+least-recently-used entries (by mtime) are evicted down to 90% of the cap.
+Inspect sizes with `fari cache info [--json]` or `fari doctor`, and clear with
+`fari cache clear [--audio | --prep] [--json]`.
 
 ## Playback
 
@@ -313,6 +359,11 @@ opus_bitrate = 24
 
 [logs]
 keep = true
+
+[cache]
+enabled = true
+audio_max_mb = 2048
+prep_max_mb = 256
 
 [routing]
 zdr = true

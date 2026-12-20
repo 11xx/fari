@@ -169,6 +169,18 @@
 # keep = true
 
 # ---------------------------------------------------------------------------
+# [cache] Content-addressed audio and preparation caches
+# ---------------------------------------------------------------------------
+[cache]
+# Reuse cached segment audio and prepared chunks across readings.
+# enabled = true
+
+# Size caps in MiB under $XDG_CACHE_HOME/fari/{audio,prep}. When exceeded
+# after a write, least-recently-used entries are evicted down to 90% of cap.
+# audio_max_mb = 2048
+# prep_max_mb = 256
+
+# ---------------------------------------------------------------------------
 # [routing] Privacy and cost policy for anything that leaves the machine
 # ---------------------------------------------------------------------------
 [routing]

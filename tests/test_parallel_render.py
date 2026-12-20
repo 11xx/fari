@@ -321,6 +321,7 @@ def test_out_of_order_completion_writes_strictly_in_order_and_matches_sequential
     releaser.start()
 
     cfg_par = api.default_config()
+    cfg_par["cache"]["enabled"] = False
     cfg_par["speech"]["route"] = spec.route
     cfg_par["speech"]["style"] = "warm, steady"
     cfg_par["speech"]["play"] = True
@@ -395,6 +396,7 @@ def test_concurrency_respects_max_in_flight_and_horizon_ahead_of_playhead(monkey
     driver.start()
 
     cfg_h = api.default_config()
+    cfg_h["cache"]["enabled"] = False
     cfg_h["speech"]["route"] = spec.route
     cfg_h["speech"]["play"] = True
     cfg_h["speech"]["max_in_flight"] = 4
@@ -555,6 +557,7 @@ def test_cost_reservations_block_past_ceiling_and_continue_on_kokoro(monkeypatch
     releaser.start()
 
     cfg = api.default_config()
+    cfg["cache"]["enabled"] = False
     cfg["speech"]["route"] = spec.route
     cfg["speech"]["local_fallback"] = True
     cfg["speech"]["play"] = False

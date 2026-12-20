@@ -450,7 +450,7 @@ def test_elevenlabs_dialogue_char_cap_context_and_escaping(tmp_path, monkeypatch
         cfg["routing"]["zdr"] = False
         cfg["routing"]["training"] = "allow"
         cfg["routing"]["max_cost_usd"] = 1.0
-        cfg["prep"].update(enabled=True, backend="openrouter")
+        cfg["prep"].update(enabled=True, backend="openrouter", first_chunk_chars=5000, chunk_chars=5000)
         cfg["keys"] = {
             "api.elevenlabs.io": {
                 "tier": "free",
@@ -805,6 +805,7 @@ def test_s9_window_packed_order_and_mid_run_fallback_reissues_by_segment(tmp_pat
         monkeypatch.setenv("OPENAI_API_KEY", "sk-oa-fb-key")
 
         cfg_fb = copy.deepcopy(cfg)
+        cfg_fb["cache"]["enabled"] = False
         cfg_fb["speech"]["fallback_route"] = "openai:gpt-4o-mini-tts"
         cfg_fb["speech"]["max_in_flight"] = 2
         cfg_fb["keys"]["openai"] = {
