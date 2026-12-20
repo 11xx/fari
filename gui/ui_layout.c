@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1263,9 +1264,9 @@ fari_settings_privacy_layout fari_layout_settings_privacy(const fari_skin *skin,
     fari_skin_metrics m = metrics_for(skin, s);
     fari_settings_privacy_layout L = {0};
     bool sheet = settings_uses_sheet_header(skin);
-    float row_h = sheet ? 40.0f * s : 34.0f * s;
-    float gap = sheet ? 6.0f * s : 8.0f * s;
-    float y = body.y + 4.0f * s;
+    float row_h = sheet ? 36.0f * s : 30.0f * s;
+    float gap = sheet ? 4.0f * s : 6.0f * s;
+    float y = body.y + 2.0f * s;
     float rsz = 20.0f * s;
 
     L.zdr_row = (fari_rect){body.x, y, body.w, row_h};
@@ -1280,7 +1281,7 @@ fari_settings_privacy_layout fari_layout_settings_privacy(const fari_skin *skin,
         float rx = settings_switch_reset_x(skin, m, L.training_row, rsz, s);
         L.training_reset = (fari_rect){rx, L.training_row.y + (row_h - rsz) * 0.5f, rsz, rsz};
     }
-    y += row_h + gap + 4.0f * s;
+    y += row_h + gap + 2.0f * s;
 
     L.cost_row = (fari_rect){body.x, y, body.w, row_h};
     float step_w = 26.0f * s;
@@ -1300,8 +1301,45 @@ fari_settings_privacy_layout fari_layout_settings_privacy(const fari_skin *skin,
     L.cost_dec = (fari_rect){L.cost_val.x - 4.0f * s - step_w, sy, step_w, sh};
 
     if (m.kbd_hints) {
-        L.kbd_hint = (fari_rect){body.x, body.y + body.h - 20.0f * s, body.w, 20.0f * s};
+        L.kbd_hint = (fari_rect){body.x, body.y + body.h - 18.0f * s, body.w, 18.0f * s};
     }
+
+    y = L.cost_row.y + L.cost_row.h + 12.0f * s;
+    L.keys_group = (fari_rect){body.x, y, body.w, 18.0f * s};
+    y += L.keys_group.h + 4.0f * s;
+    L.keys_cols = (fari_rect){body.x, y, body.w, 16.0f * s};
+    y += L.keys_cols.h + 4.0f * s;
+
+    float list_bottom = m.kbd_hints ? (L.kbd_hint.y - 6.0f * s) : (body.y + body.h);
+    L.keys_list = (fari_rect){body.x, y, body.w, fmaxf(36.0f * s, list_bottom - y)};
+
+    float pad_x = sheet ? 10.0f * s : 2.0f * s;
+    float col_gap = 6.0f * s;
+    float usable_w = fmaxf(120.0f * s, body.w - 2.0f * pad_x - 8.0f * s);
+    L.keys_col_host_w = floorf(usable_w * 0.34f);
+    L.keys_col_tier_w = floorf(usable_w * 0.15f);
+    L.keys_col_tier_x = body.x + pad_x + L.keys_col_host_w + col_gap;
+    L.keys_col_cando_x = L.keys_col_tier_x + L.keys_col_tier_w + col_gap;
+    L.keys_col_cando_w = fmaxf(40.0f * s, (body.x + body.w - pad_x - 8.0f * s) - L.keys_col_cando_x);
+
+    float base_rh = sheet ? 30.0f * s : 28.0f * s;
+    float note_rh = 15.0f * s;
+    float ky = 0.0f;
+    if (cat != NULL) {
+        size_t n = cat->key_count;
+        if (n > (size_t)FARI_MAX_KEYS) {
+            n = (size_t)FARI_MAX_KEYS;
+        }
+        L.keys_count = n;
+        for (size_t i = 0U; i < n; ++i) {
+            const fari_key_record *k = &cat->keys[i];
+            float rh = base_rh + ((k->missing_perm_count > 0U || k->disabled_feat_count > 0U) ? note_rh : 0.0f);
+            L.keys_row_y[i] = ky;
+            L.keys_row_h[i] = rh;
+            ky += rh;
+        }
+    }
+    L.keys_content_h = ky;
     return L;
 }
 
@@ -3392,6 +3430,316 @@ bool fari_providers_parse_json(const char *json, fari_or_provider *out, size_t c
     return true;
 }
 
+static size_t parse_json_str_array(const char *obj, const char *obj_end, const char *field, char *dst_base,
+                                   size_t max_items, size_t item_cap) {
+    const char *arr = find_obj_field(obj, obj_end, field);
+    if (arr == NULL || *arr != '[') {
+        return 0U;
+    }
+    const char *arr_end = find_matching_bracket(arr);
+    if (arr_end == NULL || arr_end > obj_end) {
+        return 0U;
+    }
+    size_t count = 0U;
+    const char *p = arr + 1;
+    while (p < arr_end && count < max_items) {
+        p = skip_ws(p);
+        if (p >= arr_end || *p == ']') {
+            break;
+        }
+        if (*p == ',') {
+            ++p;
+            continue;
+        }
+        if (*p != '"') {
+            break;
+        }
+        char *slot = dst_base + count * item_cap;
+        if (parse_json_str(&p, slot, item_cap) && slot[0] != '\0') {
+            ++count;
+        }
+    }
+    return count;
+}
+
+static void parse_keys_snapshot(const char *root, const char *root_end, fari_route_catalog *out) {
+    const char *arr = find_obj_field(root, root_end, "keys");
+    if (arr == NULL || *arr != '[') {
+        return;
+    }
+    const char *arr_end = find_matching_bracket(arr);
+    if (arr_end == NULL || arr_end > root_end) {
+        return;
+    }
+    const char *p = arr + 1;
+    while (p < arr_end && out->key_count < (size_t)FARI_MAX_KEYS) {
+        p = skip_ws(p);
+        if (p >= arr_end || *p == ']') {
+            break;
+        }
+        if (*p == ',') {
+            ++p;
+            continue;
+        }
+        if (*p != '{') {
+            break;
+        }
+        const char *oe = find_matching_brace(p);
+        if (oe == NULL || oe > arr_end) {
+            break;
+        }
+        fari_key_record k = {0};
+        (void)extract_direct_string(p, oe, "host", k.host, sizeof k.host);
+        (void)extract_direct_string(p, oe, "provider", k.provider, sizeof k.provider);
+        (void)extract_direct_string(p, oe, "tier", k.tier, sizeof k.tier);
+        (void)extract_direct_bool(p, oe, "configured", &k.configured);
+        k.capability_count = parse_json_str_array(p, oe, "capabilities", &k.capabilities[0][0],
+                                                  (size_t)FARI_MAX_KEY_ITEMS, sizeof k.capabilities[0]);
+        k.missing_perm_count = parse_json_str_array(p, oe, "missing_permissions", &k.missing_permissions[0][0],
+                                                    (size_t)FARI_MAX_KEY_ITEMS, sizeof k.missing_permissions[0]);
+        k.disabled_feat_count = parse_json_str_array(p, oe, "disabled_features", &k.disabled_features[0][0],
+                                                     (size_t)FARI_MAX_KEY_ITEMS, sizeof k.disabled_features[0]);
+        const char *av = find_obj_field(p, oe, "allowance");
+        if (av != NULL && *av == '{') {
+            const char *ae = find_matching_brace(av);
+            if (ae != NULL && ae <= oe) {
+                double rem = 0.0;
+                double lim = 0.0;
+                double cnt = 0.0;
+                bool has_rem = extract_direct_double(av, ae, "remaining", &rem);
+                bool has_lim = extract_direct_double(av, ae, "character_limit", &lim);
+                bool has_cnt = extract_direct_double(av, ae, "character_count", &cnt);
+                if (has_rem || has_lim) {
+                    k.has_allowance = true;
+                    k.allowance_limit = has_lim ? (int64_t)llround(lim) : 0;
+                    k.allowance_count = has_cnt ? (int64_t)llround(cnt) : 0;
+                    if (has_rem) {
+                        k.allowance_remaining = (int64_t)llround(rem);
+                    } else {
+                        int64_t diff = k.allowance_limit - k.allowance_count;
+                        k.allowance_remaining = (diff > 0) ? diff : 0;
+                    }
+                }
+            }
+        }
+        if (k.host[0] != '\0' || k.provider[0] != '\0') {
+            out->keys[out->key_count++] = k;
+        }
+        p = oe + 1;
+    }
+}
+
+bool fari_key_has_capability(const fari_key_record *key, const char *cap) {
+    if (key == NULL || cap == NULL || cap[0] == '\0') {
+        return false;
+    }
+    for (size_t i = 0U; i < key->capability_count; ++i) {
+        const char *c = key->capabilities[i];
+        if (strcasecmp(c, cap) == 0) {
+            return true;
+        }
+        if (strcasecmp(cap, "sfx") == 0 &&
+            (strcasecmp(c, "sound_effects") == 0 || strcasecmp(c, "sound_generation") == 0)) {
+            return true;
+        }
+        if (strcasecmp(cap, "tts") == 0 &&
+            (strcasecmp(c, "speech") == 0 || strcasecmp(c, "text_to_speech") == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const fari_key_record *fari_catalog_find_key_with_capability(const fari_route_catalog *cat, const char *cap) {
+    if (cat == NULL || cap == NULL || cap[0] == '\0') {
+        return NULL;
+    }
+    for (size_t i = 0U; i < cat->key_count; ++i) {
+        if (fari_key_has_capability(&cat->keys[i], cap)) {
+            return &cat->keys[i];
+        }
+    }
+    return NULL;
+}
+
+bool fari_key_may_train(const fari_key_record *key) {
+    if (key == NULL || strcasecmp(key->tier, "free") != 0) {
+        return false;
+    }
+    return strcasecmp(key->provider, "gemini") == 0 || strstr(key->host, "generativelanguage") != NULL;
+}
+
+static void append_token_unique(char *out, size_t cap, const char *tok) {
+    if (out == NULL || cap == 0U || tok == NULL || tok[0] == '\0') {
+        return;
+    }
+    size_t tlen = strlen(tok);
+    const char *p = out;
+    while ((p = strstr(p, tok)) != NULL) {
+        bool left_ok = (p == out || p[-1] == ' ');
+        bool right_ok = (p[tlen] == '\0' || p[tlen] == ' ');
+        if (left_ok && right_ok) {
+            return;
+        }
+        p += tlen;
+    }
+    size_t cur = strlen(out);
+    if (cur > 0U && cur + 1U < cap) {
+        out[cur++] = ' ';
+        out[cur] = '\0';
+    }
+    if (cur < cap) {
+        snprintf(out + cur, cap - cur, "%s", tok);
+    }
+}
+
+void fari_key_format_can_do(const fari_route_catalog *cat, const fari_key_record *key, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return;
+    }
+    out[0] = '\0';
+    if (key == NULL) {
+        return;
+    }
+    if (key->capability_count > 0U) {
+        for (size_t i = 0U; i < key->capability_count; ++i) {
+            const char *c = key->capabilities[i];
+            if (strcasecmp(c, "tts") == 0 || strcasecmp(c, "text_to_speech") == 0) {
+                append_token_unique(out, cap, "speech");
+            } else if (strcasecmp(c, "sfx") == 0 || strcasecmp(c, "sound_effects") == 0 ||
+                       strcasecmp(c, "sound_generation") == 0) {
+                append_token_unique(out, cap, "sfx");
+            } else {
+                append_token_unique(out, cap, c);
+            }
+        }
+        return;
+    }
+    bool has_prep = false;
+    bool has_speech = false;
+    const char *prov = key->provider;
+    if (strcasecmp(prov, "openrouter") == 0 || strcasecmp(prov, "gemini") == 0 || strcasecmp(prov, "openai") == 0) {
+        has_prep = true;
+        has_speech = true;
+    } else if (strcasecmp(prov, "elevenlabs") == 0) {
+        has_speech = true;
+    } else if (strcasecmp(prov, "groq") == 0) {
+        has_prep = true;
+    }
+    if (cat != NULL && prov[0] != '\0') {
+        size_t plen = strlen(prov);
+        for (size_t i = 0U; i < cat->count; ++i) {
+            const fari_route_item *it = &cat->items[i];
+            if (!it->is_setup && strncasecmp(it->route, prov, plen) == 0 && it->route[plen] == ':') {
+                has_speech = true;
+                break;
+            }
+        }
+        for (size_t i = 0U; i < cat->prep_count; ++i) {
+            if (strcasecmp(cat->prep_items[i].backend, prov) == 0) {
+                has_prep = true;
+                break;
+            }
+        }
+        for (size_t i = 0U; i < cat->prep_entry_count; ++i) {
+            if (strcasecmp(cat->prep_entries[i].backend, prov) == 0) {
+                has_prep = true;
+                break;
+            }
+        }
+    }
+    if (has_prep && has_speech) {
+        snprintf(out, cap, "prep speech");
+    } else if (has_speech) {
+        snprintf(out, cap, "speech");
+    } else if (has_prep) {
+        snprintf(out, cap, "prep");
+    }
+}
+
+void fari_key_format_allowance(const fari_key_record *key, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return;
+    }
+    out[0] = '\0';
+    if (key == NULL || !key->has_allowance) {
+        return;
+    }
+    int64_t rem = (key->allowance_remaining > 0) ? key->allowance_remaining : 0;
+    if (rem >= 1000000) {
+        if (rem % 1000000 == 0) {
+            snprintf(out, cap, "%lldm left", (long long)(rem / 1000000));
+        } else {
+            snprintf(out, cap, "%.1fm left", (double)rem / 1000000.0);
+        }
+    } else if (rem >= 1000) {
+        if (rem % 1000 == 0) {
+            snprintf(out, cap, "%lldk left", (long long)(rem / 1000));
+        } else {
+            snprintf(out, cap, "%.1fk left", (double)rem / 1000.0);
+        }
+    } else {
+        snprintf(out, cap, "%lld left", (long long)rem);
+    }
+}
+
+static bool key_list_contains(const char arr[][32], size_t count, const char *val) {
+    for (size_t i = 0U; i < count; ++i) {
+        if (strcasecmp(arr[i], val) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void fari_key_format_note(const fari_key_record *key, bool lowercase, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return;
+    }
+    out[0] = '\0';
+    if (key == NULL || (key->missing_perm_count == 0U && key->disabled_feat_count == 0U)) {
+        return;
+    }
+    size_t pos = 0U;
+    if (key->missing_perm_count > 0U) {
+        int w = snprintf(out + pos, cap - pos, "%s", lowercase ? "missing: " : "Missing: ");
+        if (w > 0 && (size_t)w < cap - pos) {
+            pos += (size_t)w;
+        }
+        for (size_t i = 0U; i < key->missing_perm_count && pos + 2U < cap; ++i) {
+            w = snprintf(out + pos, cap - pos, "%s%s", (i > 0U) ? ", " : "", key->missing_permissions[i]);
+            if (w > 0 && (size_t)w < cap - pos) {
+                pos += (size_t)w;
+            }
+        }
+    }
+    bool extra_disabled = false;
+    for (size_t i = 0U; i < key->disabled_feat_count; ++i) {
+        if (!key_list_contains(key->missing_permissions, key->missing_perm_count, key->disabled_features[i])) {
+            extra_disabled = true;
+            break;
+        }
+    }
+    if (extra_disabled && pos + 4U < cap) {
+        int w = snprintf(out + pos, cap - pos, "%s%s", (pos > 0U) ? "; " : "",
+                         (lowercase || pos > 0U) ? "disabled: " : "Disabled: ");
+        if (w > 0 && (size_t)w < cap - pos) {
+            pos += (size_t)w;
+        }
+        bool first = true;
+        for (size_t i = 0U; i < key->disabled_feat_count && pos + 2U < cap; ++i) {
+            if (key_list_contains(key->missing_permissions, key->missing_perm_count, key->disabled_features[i])) {
+                continue;
+            }
+            w = snprintf(out + pos, cap - pos, "%s%s", first ? "" : ", ", key->disabled_features[i]);
+            first = false;
+            if (w > 0 && (size_t)w < cap - pos) {
+                pos += (size_t)w;
+            }
+        }
+    }
+}
+
 bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
     if (json == NULL || out == NULL) {
         return false;
@@ -3428,6 +3776,7 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
         parse_prep_items(start, root_end, &parsed);
         parse_prep_entries(start, root_end, &parsed);
         parse_settings_snapshot(start, root_end, &parsed.settings);
+        parse_keys_snapshot(start, root_end, &parsed);
         /* Fallback when an older snapshot omits prep_entries: synthesize from prep_items. */
         if (parsed.prep_entry_count == 0U && parsed.prep_count > 0U) {
             for (size_t i = 0U; i < parsed.prep_count && parsed.prep_entry_count < (size_t)FARI_MAX_PREP_ENTRIES;

@@ -19,6 +19,8 @@ enum {
     FARI_MAX_PREP_MODELS = 8,
     FARI_MAX_PREP_ENTRIES = 32,
     FARI_MAX_OPENROUTER_PROVIDERS = 24,
+    FARI_MAX_KEYS = 16,
+    FARI_MAX_KEY_ITEMS = 8,
     FARI_PICKER_FILTER_BYTES = 64,
     FARI_SHADOW_GUTTER = 12,
     FARI_LEGEND_KEYS = 5,
@@ -432,6 +434,18 @@ typedef struct fari_settings_privacy_layout {
     fari_rect cost_val;
     fari_rect cost_inc;
     fari_rect cost_reset;
+    fari_rect keys_group;
+    fari_rect keys_cols;
+    fari_rect keys_list;
+    float keys_col_host_w;
+    float keys_col_tier_x;
+    float keys_col_tier_w;
+    float keys_col_cando_x;
+    float keys_col_cando_w;
+    float keys_row_y[FARI_MAX_KEYS];
+    float keys_row_h[FARI_MAX_KEYS];
+    float keys_content_h;
+    size_t keys_count;
     fari_rect kbd_hint;
 } fari_settings_privacy_layout;
 
@@ -585,6 +599,23 @@ typedef struct fari_or_provider {
     double estimated_cost_usd;
 } fari_or_provider;
 
+typedef struct fari_key_record {
+    char host[96];
+    char provider[32];
+    char tier[24];
+    bool configured;
+    char capabilities[FARI_MAX_KEY_ITEMS][24];
+    size_t capability_count;
+    char missing_permissions[FARI_MAX_KEY_ITEMS][32];
+    size_t missing_perm_count;
+    char disabled_features[FARI_MAX_KEY_ITEMS][32];
+    size_t disabled_feat_count;
+    bool has_allowance;
+    int64_t allowance_remaining;
+    int64_t allowance_limit;
+    int64_t allowance_count;
+} fari_key_record;
+
 typedef struct fari_route_catalog {
     fari_route_item items[FARI_MAX_CATALOG_ITEMS];
     size_t count;
@@ -600,6 +631,8 @@ typedef struct fari_route_catalog {
     size_t prep_count;
     fari_prep_entry prep_entries[FARI_MAX_PREP_ENTRIES];
     size_t prep_entry_count;
+    fari_key_record keys[FARI_MAX_KEYS];
+    size_t key_count;
     fari_settings_snapshot settings;
 } fari_route_catalog;
 
@@ -771,6 +804,12 @@ bool fari_setting_double_can_reset(const fari_setting_double *s);
 double fari_cost_step(double current, int dir);
 int32_t fari_prep_entry_find(const fari_route_catalog *cat, const char *entry_id);
 bool fari_providers_parse_json(const char *json, fari_or_provider *out, size_t cap, size_t *out_count);
+bool fari_key_has_capability(const fari_key_record *key, const char *cap);
+const fari_key_record *fari_catalog_find_key_with_capability(const fari_route_catalog *cat, const char *cap);
+bool fari_key_may_train(const fari_key_record *key);
+void fari_key_format_can_do(const fari_route_catalog *cat, const fari_key_record *key, char *out, size_t cap);
+void fari_key_format_allowance(const fari_key_record *key, char *out, size_t cap);
+void fari_key_format_note(const fari_key_record *key, bool lowercase, char *out, size_t cap);
 
 /* Per-output UI state and overlay choices ($XDG_STATE_HOME/fari/ui-state.json) */
 void fari_ui_state_load(fari_ui_state_store *store);

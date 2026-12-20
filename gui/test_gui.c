@@ -4418,6 +4418,126 @@ static void test_ipc_open_prep_override_survives_refresh_and_does_not_persist(vo
     rmdir(root);
 }
 
+static void test_settings_privacy_keys_parsing_and_layout(void) {
+    const char *snap =
+        "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
+        "\"keys\":["
+        "{\"host\":\"openrouter.ai\",\"provider\":\"openrouter\",\"tier\":\"paid\","
+        "\"source\":\"env:OPENROUTER_API_KEY\",\"secret\":\"sk-or-secret-value\","
+        "\"fingerprint\":\"sha256:0123456789abcdef\",\"configured\":true,"
+        "\"capabilities\":[],\"missing_permissions\":[],\"disabled_features\":[],\"allowance\":null},"
+        "{\"host\":\"generativelanguage.googleapis.com\",\"provider\":\"gemini\",\"tier\":\"free\","
+        "\"source\":\"authinfo:generativelanguage.googleapis.com\",\"configured\":true,"
+        "\"capabilities\":[],\"missing_permissions\":[],\"disabled_features\":[],\"allowance\":null},"
+        "{\"host\":\"api.elevenlabs.io\",\"provider\":\"elevenlabs\",\"tier\":\"free\","
+        "\"source\":\"pass:api/elevenlabs\",\"configured\":true,"
+        "\"capabilities\":[\"tts\",\"sfx\"],"
+        "\"missing_permissions\":[\"voices_read\"],\"disabled_features\":[\"voices_read\"],"
+        "\"allowance\":{\"character_count\":0,\"character_limit\":10000,\"remaining\":10000}},"
+        "{\"host\":\"api.groq.com\",\"provider\":\"groq\",\"tier\":\"paid\","
+        "\"source\":\"env:GROQ_API_KEY\",\"configured\":true,"
+        "\"capabilities\":[],\"missing_permissions\":[],\"disabled_features\":[],\"allowance\":null},"
+        "{\"host\":\"api.openai.com\",\"provider\":\"openai\",\"tier\":\"paid\","
+        "\"source\":\"env:OPENAI_API_KEY\",\"configured\":true,"
+        "\"capabilities\":[],\"missing_permissions\":[\"models_read\"],\"disabled_features\":[\"models\"],"
+        "\"allowance\":{\"character_count\":500,\"character_limit\":10000,\"remaining\":9500}},"
+        "{\"host\":\"extra.example.com\",\"provider\":\"elevenlabs\",\"tier\":\"paid\","
+        "\"source\":\"pass:extra\",\"configured\":true,"
+        "\"capabilities\":[],\"missing_permissions\":[],\"disabled_features\":[],\"allowance\":null}"
+        "],"
+        "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]}\n";
+
+    fari_route_catalog cat = {0};
+    assert(fari_catalog_parse_json(snap, &cat));
+    assert(cat.key_count == 6U);
+
+    char can_do[96] = "";
+    char allow[32] = "";
+    char note[160] = "";
+
+    /* OpenRouter: empty capabilities -> default "prep speech"; no training warning. */
+    assert(strcmp(cat.keys[0].host, "openrouter.ai") == 0);
+    assert(strcmp(cat.keys[0].tier, "paid") == 0);
+    assert(!fari_key_may_train(&cat.keys[0]));
+    fari_key_format_can_do(&cat, &cat.keys[0], can_do, sizeof can_do);
+    assert(strcmp(can_do, "prep speech") == 0);
+    fari_key_format_allowance(&cat.keys[0], allow, sizeof allow);
+    assert(allow[0] == '\0');
+    fari_key_format_note(&cat.keys[0], false, note, sizeof note);
+    assert(note[0] == '\0');
+
+    /* Gemini free: triggers may train warning tag. */
+    assert(fari_key_may_train(&cat.keys[1]));
+    fari_key_format_can_do(&cat, &cat.keys[1], can_do, sizeof can_do);
+    assert(strcmp(can_do, "prep speech") == 0);
+
+    /* ElevenLabs free with tts+sfx, allowance 10k left, and missing voices_read note. */
+    assert(!fari_key_may_train(&cat.keys[2]));
+    assert(fari_key_has_capability(&cat.keys[2], "sfx"));
+    assert(fari_catalog_find_key_with_capability(&cat, "sfx") == &cat.keys[2]);
+    fari_key_format_can_do(&cat, &cat.keys[2], can_do, sizeof can_do);
+    assert(strcmp(can_do, "speech sfx") == 0);
+    fari_key_format_allowance(&cat.keys[2], allow, sizeof allow);
+    assert(strcmp(allow, "10k left") == 0);
+    fari_key_format_note(&cat.keys[2], false, note, sizeof note);
+    assert(strcmp(note, "Missing: voices_read") == 0);
+    fari_key_format_note(&cat.keys[2], true, note, sizeof note);
+    assert(strcmp(note, "missing: voices_read") == 0);
+
+    /* Groq: empty capabilities -> default "prep". */
+    fari_key_format_can_do(&cat, &cat.keys[3], can_do, sizeof can_do);
+    assert(strcmp(can_do, "prep") == 0);
+
+    /* OpenAI: 9.5k left allowance and distinct missing/disabled note. */
+    fari_key_format_allowance(&cat.keys[4], allow, sizeof allow);
+    assert(strcmp(allow, "9.5k left") == 0);
+    fari_key_format_note(&cat.keys[4], false, note, sizeof note);
+    assert(strcmp(note, "Missing: models_read; disabled: models") == 0);
+
+    /* ElevenLabs empty capabilities -> default "speech". */
+    fari_key_format_can_do(&cat, &cat.keys[5], can_do, sizeof can_do);
+    assert(strcmp(can_do, "speech") == 0);
+
+    /* No secret, source string, or fingerprint is stored in any fari_key_record. */
+    const unsigned char *raw_keys = (const unsigned char *)cat.keys;
+    size_t raw_len = sizeof cat.keys;
+    const char *forbidden[] = {"sk-or-secret-value", "OPENROUTER_API_KEY", "sha256:0123456789abcdef",
+                               "pass:api/elevenlabs", "authinfo:"};
+    for (size_t fi = 0U; fi < sizeof forbidden / sizeof forbidden[0]; ++fi) {
+        size_t flen = strlen(forbidden[fi]);
+        for (size_t off = 0U; off + flen <= raw_len; ++off) {
+            assert(memcmp(raw_keys + off, forbidden[fi], flen) != 0);
+        }
+    }
+
+    /* Layout across all five skins: valid columns, taller note rows, overflow triggers scrolling, read-only hits. */
+    for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+        fari_settings_header_layout H =
+            fari_layout_settings_header(sk, 1.0f, 460.0f, 420.0f, FARI_SETTINGS_TAB_PRIVACY, false, false);
+        fari_settings_privacy_layout V = fari_layout_settings_privacy(sk, 1.0f, H.body, &cat);
+        assert(V.keys_count == 6U);
+        assert(V.keys_group.y >= V.cost_row.y + V.cost_row.h);
+        assert(V.keys_cols.y >= V.keys_group.y + V.keys_group.h);
+        assert(V.keys_list.y >= V.keys_cols.y + V.keys_cols.h);
+        assert(V.keys_list.h >= 36.0f);
+        assert(V.keys_col_host_w > 80.0f && V.keys_col_tier_w > 40.0f && V.keys_col_cando_w > 120.0f);
+        assert(V.keys_row_h[2] > V.keys_row_h[0]); /* row with missing_permissions note is taller */
+        assert(V.keys_content_h > V.keys_list.h);  /* 6 keys overflow the card and scroll inside keys_list */
+
+        fari_hit_ctx hc = {
+            .mode = FARI_MODE_SETTINGS,
+            .skin = sk,
+            .scale = 1.0f,
+            .width = 460.0f,
+            .height = 420.0f,
+            .settings_tab = FARI_SETTINGS_TAB_PRIVACY,
+            .catalog = &cat,
+        };
+        assert(fari_hit_test(&hc, V.keys_list.x + 20.0f, V.keys_list.y + 10.0f).kind == FARI_HIT_DRAG);
+    }
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
@@ -4451,6 +4571,7 @@ int main(void) {
     test_offscreen_run_notices_and_clear_on_new_run();
     test_settings_snapshot_prep_entries_providers_and_cost_step();
     test_settings_view_layouts_and_hit_testing();
+    test_settings_privacy_keys_parsing_and_layout();
     test_offscreen_settings_ipc_writes_resets_and_provider_pins();
     puts("test_gui: OK");
     return 0;

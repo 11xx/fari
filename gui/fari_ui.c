@@ -4675,6 +4675,14 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                     app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll + delta));
                     app->needs_redraw = true;
                 }
+            } else if (app->settings_tab == FARI_SETTINGS_TAB_PRIVACY) {
+                fari_settings_privacy_layout V =
+                    fari_layout_settings_privacy(app->skin, app->ui_scale, H.body, &app->catalog);
+                if (fari_rect_contains(V.keys_list, px, py) && V.keys_content_h > V.keys_list.h + 1.0f) {
+                    float max_s = fmaxf(0.0f, V.keys_content_h - V.keys_list.h);
+                    app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll + delta));
+                    app->needs_redraw = true;
+                }
             }
             return;
         }
@@ -7427,12 +7435,12 @@ typedef enum settings_tag_tone {
     TAG_TONE_WARN,
 } settings_tag_tone;
 
-/* Draws one skin-styled tag right-aligned ending at RIGHT_X, vertically centred on CY, and
- * returns the new right boundary to the left of the tag. */
-static float draw_settings_tag_right(const player_app *app, draw_ctx *d, float right_x, float cy, const char *text,
-                                     settings_tag_tone tone, uint16_t clip) {
+/* Draws one skin-styled tag positioned by its left edge (when LEFT_ALIGNED is true) or right
+ * edge, vertically centred on CY, and returns the updated horizontal cursor. */
+static float draw_settings_tag_at(const player_app *app, draw_ctx *d, float x_anchor, bool left_aligned, float cy,
+                                  const char *text, settings_tag_tone tone, uint16_t clip) {
     if (text == NULL || text[0] == '\0') {
-        return right_x;
+        return x_anchor;
     }
     const fari_palette *p = &app->pal;
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
@@ -7449,7 +7457,7 @@ static float draw_settings_tag_right(const player_app *app, draw_ctx *d, float r
         border = p->paid_border;
         fg = p->paid_text;
     } else if (tone == TAG_TONE_WARN) {
-        fill = 0U;
+        fill = blend_alpha(p->warning, app->theme.dark_theme ? 36U : 28U);
         border = p->warning;
         fg = p->warning;
     }
@@ -7467,7 +7475,7 @@ static float draw_settings_tag_right(const player_app *app, draw_ctx *d, float r
         th = fmaxf(th, 20.0f * s);
     }
     float tw = measure_text_logical_w(app, d, buf, app->skin->type.tag) + 2.0f * pad;
-    fari_rect box = {right_x - tw, cy - th * 0.5f, tw, th};
+    fari_rect box = {left_aligned ? x_anchor : (x_anchor - tw), cy - th * 0.5f, tw, th};
     if (m.tag == FARI_TAG_OUTLINE || m.tag == FARI_TAG_PILL) {
         push_fill(d, box, m.tag_radius, fill, clip);
         push_border(d, box, m.tag_radius, 1.0f, border, clip);
@@ -7480,6 +7488,9 @@ static float draw_settings_tag_right(const player_app *app, draw_ctx *d, float r
         } else if (tone == TAG_TONE_FREE) {
             lf = blend_alpha(p->free_text, app->theme.dark_theme ? 48U : 34U);
             fg = p->free_text;
+        } else if (tone == TAG_TONE_WARN) {
+            lf = blend_alpha(p->warning, app->theme.dark_theme ? 48U : 34U);
+            fg = p->warning;
         } else if (tone == TAG_TONE_DEFAULT) {
             fg = p->text2;
         }
@@ -7489,7 +7500,17 @@ static float draw_settings_tag_right(const player_app *app, draw_ctx *d, float r
         }
     }
     push_text_font(app, d, box, buf, app->skin->type.tag, fg, clip, 1, true);
-    return box.x - 6.0f * s;
+    return left_aligned ? (box.x + box.w + 6.0f * s) : (box.x - 6.0f * s);
+}
+
+static float draw_settings_tag_right(const player_app *app, draw_ctx *d, float right_x, float cy, const char *text,
+                                     settings_tag_tone tone, uint16_t clip) {
+    return draw_settings_tag_at(app, d, right_x, false, cy, text, tone, clip);
+}
+
+static float draw_settings_tag_left(const player_app *app, draw_ctx *d, float left_x, float cy, const char *text,
+                                    settings_tag_tone tone, uint16_t clip) {
+    return draw_settings_tag_at(app, d, left_x, true, cy, text, tone, clip);
 }
 
 static void draw_settings_reset_mark(const player_app *app, draw_ctx *d, fari_rect r, bool hovered, uint16_t clip) {
@@ -8558,8 +8579,106 @@ static void draw_settings_privacy(const player_app *app, draw_ctx *d, fari_rect 
         FARI_SETKEY_ROUTING_MAX_COST, 0U);
 
     if (app->settings_err_msg[0] != '\0' && strncmp(app->settings_err_key, "routing.", 8U) == 0) {
-        fari_rect eb = {body.x, V.cost_row.y + V.cost_row.h + 8.0f * s, body.w, 18.0f * s};
+        fari_rect eb = {body.x, V.cost_row.y + V.cost_row.h + 2.0f * s, body.w, 16.0f * s};
         push_text_font(app, d, eb, app->settings_err_msg, app->skin->type.group_note, p->error, 0U, 0, true);
+    }
+
+    /* Keys section (read-only capability table; secrets, sources, and fingerprints are never shown). */
+    const char *keys_title = m.lowercase ? "keys" : "Keys";
+    const char *keys_note = m.lowercase ? "secrets are never shown" : "Secrets are never shown";
+    float kt_w = push_text_font(app, d, (fari_rect){V.keys_group.x, V.keys_group.y, 70.0f * s, V.keys_group.h},
+                                keys_title, app->skin->type.group, p->group, 0U, 0, true);
+    push_text_font(app, d,
+                   (fari_rect){V.keys_group.x + kt_w + 8.0f * s, V.keys_group.y,
+                               fmaxf(20.0f, V.keys_group.w - kt_w - 8.0f * s), V.keys_group.h},
+                   keys_note, app->skin->type.group_note, p->group_note, 0U, 0, true);
+
+    float kpad_x = sheet ? 10.0f * s : 2.0f * s;
+    float host_x = V.keys_list.x + kpad_x;
+    if (V.keys_count == 0U) {
+        push_text_font(app, d, (fari_rect){host_x, V.keys_cols.y, fmaxf(40.0f, V.keys_cols.w - 2.0f * kpad_x), 20.0f * s},
+                       m.lowercase ? "no api keys configured" : "No API keys configured",
+                       app->skin->type.group_note, p->text3, 0U, 0, true);
+    } else {
+        push_text_font(app, d, (fari_rect){host_x, V.keys_cols.y, V.keys_col_host_w, V.keys_cols.h},
+                       m.lowercase ? "host" : "Host", app->skin->type.group_note, p->text3, 0U, 0, true);
+        push_text_font(app, d, (fari_rect){V.keys_col_tier_x, V.keys_cols.y, V.keys_col_tier_w, V.keys_cols.h},
+                       m.lowercase ? "tier" : "Tier", app->skin->type.group_note, p->text3, 0U, 0, true);
+        push_text_font(app, d, (fari_rect){V.keys_col_cando_x, V.keys_cols.y, V.keys_col_cando_w, V.keys_cols.h},
+                       m.lowercase ? "can do" : "Can do", app->skin->type.group_note, p->text3, 0U, 0, true);
+
+        if (sheet) {
+            uint32_t kbg = ((p->field_fill >> 24U) > 0U) ? p->field_fill : p->chip_fill;
+            push_fill(d, V.keys_list, m.row_radius, kbg, 0U);
+        }
+
+        uint16_t kclip = push_clip(d, V.keys_list);
+        bool needs_scroll = V.keys_content_h > V.keys_list.h + 1.0f;
+        float base_rh = sheet ? 30.0f * s : 28.0f * s;
+        float row_right = V.keys_list.x + V.keys_list.w - kpad_x - (needs_scroll ? 8.0f * s : 0.0f);
+        float max_scroll = fmaxf(0.0f, V.keys_content_h - V.keys_list.h);
+        float scroll = fmaxf(0.0f, fminf(max_scroll, app->settings_scroll));
+
+        for (size_t i = 0U; i < V.keys_count; ++i) {
+            const fari_key_record *k = &app->catalog.keys[i];
+            float ry = V.keys_list.y + V.keys_row_y[i] - scroll;
+            float rh = V.keys_row_h[i];
+            if (ry + rh < V.keys_list.y || ry > V.keys_list.y + V.keys_list.h) {
+                continue;
+            }
+            if (sheet && i > 0U) {
+                push_fill(d, (fari_rect){V.keys_list.x + 10.0f * s, ry, fmaxf(10.0f, V.keys_list.w - 20.0f * s), 1.0f},
+                          0.0f, p->divider, kclip);
+            }
+            float cy = ry + base_rh * 0.5f;
+            const char *host_lbl = (k->host[0] != '\0') ? k->host : k->provider;
+            push_text_font(app, d, (fari_rect){host_x, ry, V.keys_col_host_w, base_rh}, host_lbl,
+                           app->skin->type.label, p->text, kclip, 0, true);
+
+            const char *tier_lbl = (k->tier[0] != '\0') ? k->tier : "unknown";
+            settings_tag_tone tier_tone = TAG_TONE_DEFAULT;
+            if (strcasecmp(tier_lbl, "free") == 0) {
+                tier_tone = TAG_TONE_FREE;
+            } else if (strcasecmp(tier_lbl, "paid") == 0 || strcasecmp(tier_lbl, "zdr_enterprise") == 0) {
+                tier_tone = TAG_TONE_PAID;
+            }
+            (void)draw_settings_tag_left(app, d, V.keys_col_tier_x, cy, tier_lbl, tier_tone, kclip);
+
+            float cx = V.keys_col_cando_x;
+            char can_do[96] = "";
+            fari_key_format_can_do(&app->catalog, k, can_do, sizeof can_do);
+            if (can_do[0] != '\0' && cx < row_right) {
+                float cw = push_text_font(app, d, (fari_rect){cx, ry, fmaxf(12.0f, row_right - cx), base_rh}, can_do,
+                                          app->skin->type.label, p->text2, kclip, 0, true);
+                cx += cw + 6.0f * s;
+            }
+            if (fari_key_may_train(k) && cx < row_right) {
+                cx = draw_settings_tag_left(app, d, cx, cy, "may train", TAG_TONE_WARN, kclip);
+            }
+            if (k->has_allowance && cx < row_right) {
+                char allow[32] = "";
+                fari_key_format_allowance(k, allow, sizeof allow);
+                if (allow[0] != '\0') {
+                    push_text_font(app, d, (fari_rect){cx, ry, fmaxf(12.0f, row_right - cx), base_rh}, allow,
+                                   app->skin->type.group_note, p->text3, kclip, 0, true);
+                }
+            }
+
+            char knote[160] = "";
+            fari_key_format_note(k, m.lowercase, knote, sizeof knote);
+            if (knote[0] != '\0') {
+                push_text_font(app, d,
+                               (fari_rect){host_x, ry + base_rh - 2.0f * s, fmaxf(20.0f, row_right - host_x), 15.0f * s},
+                               knote, app->skin->type.group_note, p->text3, kclip, 0, true);
+            }
+        }
+        if (needs_scroll) {
+            float track_h = V.keys_list.h - 4.0f * s;
+            float thumb_h = fmaxf(18.0f * s, track_h * (V.keys_list.h / V.keys_content_h));
+            float thumb_y = V.keys_list.y + 2.0f * s + (scroll / fmaxf(1.0f, max_scroll)) * (track_h - thumb_h);
+            push_fill(d, (fari_rect){V.keys_list.x + V.keys_list.w - 4.0f * s, thumb_y, 3.0f * s, thumb_h}, -1.0f,
+                      blend_alpha(p->text2, 110U), kclip);
+        }
     }
 
     if (V.kbd_hint.w > 40.0f) {
