@@ -603,6 +603,9 @@ typedef struct player_app {
     ush_layer_cursor last_cursor;
     bool has_last_cursor;
     fari_hit_result hover_hit;
+    float text_hint_alpha;
+    uint64_t text_hint_last_ms;
+    char text_hint_text[64];
     uint32_t active_mods;
     bool needs_redraw;
     bool frame_requested;
@@ -3506,6 +3509,56 @@ static float surface_scale_f(const player_app *app);
 static ush_text_area_ops build_editor_ops(player_app *app, ush_text_measure_umber_ctx *mctx);
 static void apply_surface_geometry(player_app *app, bool commit_now);
 static void picker_rebuild(player_app *app, bool snap_to_selected);
+static bool ensure_offscreen_renderer_ready(player_app *app, char *err, size_t err_cap);
+static void offscreen_update_text_scale(player_app *app, int *out_pw, int *out_ph, float *out_sx, float *out_sy,
+                                        float *out_ts);
+
+static bool compose_editor_has_text(const player_app *app) {
+    return app->editor != NULL && ush_text_area_text(app->editor).len > 0U;
+}
+
+static const char *compose_text_hint_target(const player_app *app) {
+    if (app->mode != FARI_MODE_COMPOSE || app->picker_open) {
+        return NULL;
+    }
+    bool has_text = compose_editor_has_text(app);
+    bool lower = app->skin->metrics.lowercase;
+    switch (app->hover_hit.kind) {
+    case FARI_HIT_BTN_TEXT_PASTE:
+        if (has_text) {
+            return lower ? "paste & replace (shift: speak)" : "Paste & replace (Shift: speak)";
+        }
+        return lower ? "paste from clipboard (shift: speak)" : "Paste from clipboard (Shift: speak)";
+    case FARI_HIT_BTN_TEXT_SELECT_ALL:
+        if (!has_text) {
+            return NULL;
+        }
+        return lower ? "select all (C-a)" : "Select all (Ctrl+A)";
+    case FARI_HIT_BTN_TEXT_CLEAR:
+        if (!has_text) {
+            return NULL;
+        }
+        return lower ? "clear text" : "Clear text";
+    default:
+        return NULL;
+    }
+}
+
+static bool compose_text_hint_animating(const player_app *app) {
+    if (app->mode != FARI_MODE_COMPOSE) {
+        return false;
+    }
+    const char *target = compose_text_hint_target(app);
+    float target_alpha = (target != NULL && target[0] != '\0') ? 1.0f : 0.0f;
+    return fabsf(app->text_hint_alpha - target_alpha) > 0.001f ||
+           (target_alpha == 0.0f && app->text_hint_text[0] != '\0');
+}
+
+static void reset_compose_text_hint(player_app *app) {
+    app->text_hint_alpha = 0.0f;
+    app->text_hint_last_ms = 0U;
+    app->text_hint_text[0] = '\0';
+}
 
 static uint32_t compose_desired_height(player_app *app, uint32_t card_w, uint32_t card_h) {
     const fari_skin *skin = (app->skin != NULL) ? app->skin : fari_skin_get(app->theme.skin);
@@ -3513,6 +3566,12 @@ static uint32_t compose_desired_height(player_app *app, uint32_t card_w, uint32_
     float content_h = 0.0f;
     float line_h = 0.0f;
     if (app->editor != NULL) {
+        if (app->offscreen.enabled) {
+            char oerr[128] = "";
+            if (ensure_offscreen_renderer_ready(app, oerr, sizeof oerr)) {
+                offscreen_update_text_scale(app, NULL, NULL, NULL, NULL, NULL);
+            }
+        }
         fari_compose_layout L = fari_layout_compose_recent(skin, s, (float)card_w, (float)card_h, app->has_audio,
                                                            app->recent.count, app->recent_expanded);
         float ds = surface_scale_f(app);
@@ -3775,6 +3834,7 @@ static void picker_set_open(player_app *app, bool open) {
     app->picker_filter[0] = '\0';
     app->picker_scroll = 0.0f;
     if (open) {
+        reset_compose_text_hint(app);
         refresh_output_metrics(app);
         picker_rebuild(app, true);
         if (!was_open) {
@@ -3805,6 +3865,7 @@ static void picker_force_close(player_app *app) {
     app->picker_open = false;
     app->picker_filter[0] = '\0';
     app->picker_scroll = 0.0f;
+    reset_compose_text_hint(app);
     menu_close(app);
     app->picker_layout = (fari_picker_layout){0};
 }
@@ -4106,6 +4167,9 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
 
     if (app->editor != NULL) {
         ush_text_area_set_focused(app->editor, next_mode == FARI_MODE_COMPOSE, mono_ms());
+    }
+    if (next_mode != FARI_MODE_COMPOSE) {
+        reset_compose_text_hint(app);
     }
     if (next_mode == FARI_MODE_COMPOSE) {
         app->recent_focus = -1;
@@ -6280,9 +6344,47 @@ static void handle_ipc_client(player_app *app, int fd) {
         char txt[2048] = "";
         if (extract_json_string(req, "text", txt, sizeof txt) && app->editor != NULL) {
             (void)ush_text_area_set_text(app->editor, txt, strlen(txt));
-            compose_fit_height(app, true);
+            compose_fit_height(app, !app->offscreen.enabled);
             app->needs_redraw = true;
         }
+    } else if (strcmp(verb, "scroll_text") == 0 && has_arg) {
+        if (app->editor != NULL) {
+            fari_geom g = app->morph.active ? app->morph.to : app->geom;
+            fari_compose_layout L = fari_layout_compose_recent(app->skin, app->ui_scale, (float)g.width,
+                                                               (float)g.height, app->has_audio,
+                                                               app->recent.count, app->recent_expanded);
+            float ds = surface_scale_f(app);
+            ush_text_measure_umber_ctx mctx = {0};
+            ush_text_area_ops ops = build_editor_ops(app, &mctx);
+            const ush_text_area_ops *ops_ptr = (mctx.core != NULL) ? &ops : NULL;
+            float vw = L.text_inner.w * ds;
+            float vh = L.text_inner.h * ds;
+            ush_text_area_ensure_layout(app->editor, vw, ops_ptr);
+            if (strcmp(arg, "bottom") == 0) {
+                float ch = ush_text_area_content_height(app->editor);
+                ush_text_area_set_scroll_y(app->editor, fmaxf(0.0f, ch - vh), vh);
+            } else if (strcmp(arg, "top") == 0) {
+                ush_text_area_set_scroll_y(app->editor, 0.0f, vh);
+            } else {
+                char *ep = NULL;
+                float sy = strtof(arg, &ep);
+                if (ep != arg && isfinite(sy)) {
+                    ush_text_area_set_scroll_y(app->editor, sy * ds, vh);
+                }
+            }
+            app->needs_redraw = true;
+        }
+    } else if (strcmp(verb, "text_action_hover") == 0 && has_arg) {
+        if (strcmp(arg, "paste") == 0) {
+            app->hover_hit = (fari_hit_result){.kind = FARI_HIT_BTN_TEXT_PASTE, .item_index = -1};
+        } else if (strcmp(arg, "select_all") == 0) {
+            app->hover_hit = (fari_hit_result){.kind = FARI_HIT_BTN_TEXT_SELECT_ALL, .item_index = -1};
+        } else if (strcmp(arg, "clear") == 0) {
+            app->hover_hit = (fari_hit_result){.kind = FARI_HIT_BTN_TEXT_CLEAR, .item_index = -1};
+        } else {
+            app->hover_hit = (fari_hit_result){.kind = FARI_HIT_NONE, .item_index = -1};
+        }
+        app->needs_redraw = true;
     } else if (strcmp(verb, "recent") == 0) {
         if (has_arg && strcmp(arg, "expand") == 0) {
             recent_set_expanded(app, true);
@@ -6899,7 +7001,100 @@ static fari_cursor_hint cursor_hint_for_hit(player_app *app, fari_hit_kind kind)
     if (kind == FARI_HIT_PREP_TOGGLE && active_prep_backend(app) == NULL) {
         return FARI_CURSOR_DEFAULT;
     }
+    if ((kind == FARI_HIT_BTN_TEXT_SELECT_ALL || kind == FARI_HIT_BTN_TEXT_CLEAR) && !compose_editor_has_text(app)) {
+        return FARI_CURSOR_DEFAULT;
+    }
     return fari_cursor_for_hit(kind, false);
+}
+
+static void compose_paste_replace(player_app *app, float w, float h, bool shift_speak) {
+    if (app->editor == NULL || app->clip_ops.get_text == NULL) {
+        return;
+    }
+    char *clip_utf8 = NULL;
+    size_t clip_len = 0U;
+    ush_status st = app->clip_ops.get_text(app->clip_ops.userdata, &clip_utf8, &clip_len);
+    if (st != USH_OK || clip_utf8 == NULL || clip_len == 0U) {
+        if (clip_utf8 != NULL) {
+            if (app->clip_ops.free_text != NULL) {
+                app->clip_ops.free_text(app->clip_ops.userdata, clip_utf8);
+            } else {
+                free(clip_utf8);
+            }
+        }
+        return;
+    }
+    bool has_valid_byte = false;
+    for (size_t i = 0U; i < clip_len; ++i) {
+        unsigned char b = (unsigned char)clip_utf8[i];
+        if (b != 0U && ((b >= 0x20U && b != 0x7FU) || b == '\n' || b == '\r' || b == '\t')) {
+            has_valid_byte = true;
+            break;
+        }
+    }
+    if (has_valid_byte) {
+        fari_compose_layout L = fari_layout_compose_recent(app->skin, app->ui_scale, w, h, app->has_audio,
+                                                           app->recent.count, app->recent_expanded);
+        float ds = surface_scale_f(app);
+        uint64_t now_ms = mono_ms();
+        ush_text_measure_umber_ctx mctx = {0};
+        ush_text_area_ops ops = build_editor_ops(app, &mctx);
+        const ush_text_area_ops *ops_ptr = (mctx.core != NULL) ? &ops : NULL;
+        bool changed = false;
+        app->recent_focus = -1;
+        ush_text_area_set_focused(app->editor, true, now_ms);
+        ush_text_area_select_all(app->editor);
+        (void)ush_text_area_insert_utf8(app->editor, clip_utf8, clip_len, now_ms, L.text_inner.w * ds,
+                                        L.text_inner.h * ds, ops_ptr, &changed);
+        if (changed) {
+            compose_fit_height(app, true);
+        }
+        update_cursor_shape(app, to_layer_cursor(cursor_hint_for_hit(app, app->hover_hit.kind)));
+        app->needs_redraw = true;
+    }
+    if (app->clip_ops.free_text != NULL) {
+        app->clip_ops.free_text(app->clip_ops.userdata, clip_utf8);
+    } else {
+        free(clip_utf8);
+    }
+    if (has_valid_byte && shift_speak) {
+        ush_text_view tv = ush_text_area_text(app->editor);
+        bool any_non_ws = false;
+        for (size_t i = 0U; i < tv.len; ++i) {
+            if (!isspace((unsigned char)tv.data[i])) {
+                any_non_ws = true;
+                break;
+            }
+        }
+        if (any_non_ws) {
+            submit_compose_speak(app);
+        }
+    }
+}
+
+static void compose_select_all(player_app *app) {
+    if (!compose_editor_has_text(app)) {
+        return;
+    }
+    app->recent_focus = -1;
+    ush_text_area_set_focused(app->editor, true, mono_ms());
+    ush_text_area_select_all(app->editor);
+    app->needs_redraw = true;
+}
+
+static void compose_clear_text(player_app *app) {
+    if (!compose_editor_has_text(app)) {
+        return;
+    }
+    app->recent_focus = -1;
+    ush_text_area_set_focused(app->editor, true, mono_ms());
+    bool changed = false;
+    (void)ush_text_area_clear(app->editor, &changed);
+    if (changed) {
+        compose_fit_height(app, true);
+    }
+    update_cursor_shape(app, to_layer_cursor(cursor_hint_for_hit(app, app->hover_hit.kind)));
+    app->needs_redraw = true;
 }
 
 /* Re-resolves hover and cursor for a pointer that stayed still while the card changed shape
@@ -7336,6 +7531,15 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 update_cursor_shape(app, USH_LAYER_CURSOR_TEXT);
                 app->needs_redraw = true;
             }
+            break;
+        case FARI_HIT_BTN_TEXT_PASTE:
+            compose_paste_replace(app, w, h, (app->active_mods & USH_MOD_SHIFT) != 0U);
+            break;
+        case FARI_HIT_BTN_TEXT_SELECT_ALL:
+            compose_select_all(app);
+            break;
+        case FARI_HIT_BTN_TEXT_CLEAR:
+            compose_clear_text(app);
             break;
         case FARI_HIT_BTN_SPEAK:
             submit_compose_speak(app);
@@ -8538,6 +8742,44 @@ static void draw_icon_close(draw_ctx *d, fari_rect r, float sz, uint32_t col, ui
     draw_line_seg(d, cx + half, cy - half, cx - half, cy + half, t, col, clip);
 }
 
+static void draw_icon_clipboard(draw_ctx *d, fari_rect r, float sz, uint32_t col, uint16_t clip) {
+    float cx = r.x + r.w * 0.5f;
+    float cy = r.y + r.h * 0.5f;
+    float bw = sz * 0.76f;
+    float bh = sz * 0.80f;
+    float t = fmaxf(1.0f, sz * 0.115f);
+    float cw = sz * 0.42f;
+    float ch = sz * 0.22f;
+    push_border(d, (fari_rect){cx - bw * 0.5f, cy - bh * 0.5f + sz * 0.08f, bw, bh}, sz * 0.14f, t, col, clip);
+    push_fill(d, (fari_rect){cx - cw * 0.5f, cy - bh * 0.5f - ch * 0.28f, cw, ch}, sz * 0.08f, col, clip);
+}
+
+static void draw_icon_select_all(draw_ctx *d, fari_rect r, float sz, uint32_t col, uint16_t clip) {
+    float cx = r.x + r.w * 0.5f;
+    float cy = r.y + r.h * 0.5f;
+    float half = sz * 0.46f;
+    float seg = sz * 0.27f;
+    float t = fmaxf(1.0f, sz * 0.12f);
+    float lx = cx - half;
+    float rx = cx + half - seg;
+    float ty = cy - half;
+    float by = cy + half - seg;
+    /* Four dashed selection corner brackets. */
+    push_fill(d, (fari_rect){lx, ty, seg, t}, 0.0f, col, clip);
+    push_fill(d, (fari_rect){lx, ty, t, seg}, 0.0f, col, clip);
+    push_fill(d, (fari_rect){rx, ty, seg, t}, 0.0f, col, clip);
+    push_fill(d, (fari_rect){cx + half - t, ty, t, seg}, 0.0f, col, clip);
+    push_fill(d, (fari_rect){lx, cy + half - t, seg, t}, 0.0f, col, clip);
+    push_fill(d, (fari_rect){lx, by, t, seg}, 0.0f, col, clip);
+    push_fill(d, (fari_rect){rx, cy + half - t, seg, t}, 0.0f, col, clip);
+    push_fill(d, (fari_rect){cx + half - t, by, t, seg}, 0.0f, col, clip);
+    /* Two tiny text lines inside the selection frame. */
+    float lw = sz * 0.46f;
+    float lh = fmaxf(1.0f, sz * 0.11f);
+    push_fill(d, (fari_rect){cx - lw * 0.5f, cy - sz * 0.14f, lw, lh}, 0.0f, col, clip);
+    push_fill(d, (fari_rect){cx - lw * 0.5f, cy + sz * 0.06f, lw, lh}, 0.0f, col, clip);
+}
+
 static void draw_icon_sliders(draw_ctx *d, fari_rect r, float s, uint32_t col, uint16_t clip) {
     float cx = r.x + r.w * 0.5f;
     float cy = r.y + r.h * 0.5f;
@@ -9567,6 +9809,94 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
                 };
             }
         }
+    }
+
+    /* Floating bottom-right quick-action pill and fade-animated inline hover hint. */
+    {
+        bool dark = app->theme.dark_theme;
+        bool liquid = (m.header == FARI_HEADER_SHEET);
+        bool console = (m.header == FARI_HEADER_PROMPT);
+        bool glass = ((fari_player_style)m.player == FARI_PLAYER_GLASS);
+        bool reader = (m.field == FARI_FIELD_RULE);
+        bool has_text = compose_editor_has_text(app);
+
+        const char *target_hint = compose_text_hint_target(app);
+        bool snap_hint = app->theme.reduced_motion || (app->offscreen.enabled && app->offscreen.settle_animations);
+        (void)fari_text_hint_step(&app->text_hint_alpha, &app->text_hint_last_ms, app->text_hint_text,
+                                  sizeof app->text_hint_text, target_hint, mono_ms(), snap_hint);
+        if (app->text_hint_alpha > 0.004f && app->text_hint_text[0] != '\0' && L.text_action_hint.w > 12.0f * s) {
+            uint16_t hclip = push_clip(d, L.text_action_hint);
+            uint8_t ha = (uint8_t)lroundf(fminf(1.0f, fmaxf(0.0f, app->text_hint_alpha)) * 255.0f);
+            fari_rect hbox = {L.text_action_hint.x, L.text_action_pill.y, L.text_action_hint.w, L.text_action_pill.h};
+            push_text_font(app, d, hbox, app->text_hint_text, app->skin->type.kbd, dim_rgba(p->text2, ha), hclip, 0,
+                           true);
+        }
+
+        float pill_r = liquid ? -1.0f : (console ? 2.0f * s : fminf(8.0f * s, L.text_action_pill.h * 0.40f));
+        float btn_r = liquid ? -1.0f : (console ? 1.5f * s : fminf(6.0f * s, L.btn_text_paste.h * 0.35f));
+        uint32_t pill_fill = 0U;
+        uint32_t pill_brd = 0U;
+        if (liquid) {
+            pill_fill = dark ? pack_ui_rgba(38U, 38U, 42U, 210U) : pack_ui_rgba(255U, 255U, 255U, 210U);
+            pill_brd = dark ? pack_ui_rgba(255U, 255U, 255U, 38U) : pack_ui_rgba(0U, 0U, 0U, 32U);
+        } else if (glass) {
+            pill_fill = dark ? pack_ui_rgba(255U, 255U, 255U, 24U) : pack_ui_rgba(255U, 255U, 255U, 175U);
+            pill_brd = dark ? pack_ui_rgba(255U, 255U, 255U, 42U) : pack_ui_rgba(255U, 255U, 255U, 220U);
+        } else if (console) {
+            pill_fill = blend_alpha(p->card_top, 238U);
+            pill_brd = blend_alpha(p->chip_border, 230U);
+        } else if (reader) {
+            pill_fill = blend_alpha(p->chip_fill, 230U);
+            pill_brd = blend_alpha(p->chip_border, 215U);
+        } else {
+            pill_fill = blend_alpha(p->chip_fill, 235U);
+            pill_brd = blend_alpha(p->chip_border, 210U);
+        }
+        push_fill(d, L.text_action_pill, pill_r, pill_fill, 0U);
+        push_border(d, L.text_action_pill, pill_r, 1.0f, pill_brd, 0U);
+
+        /* 1. Paste button (icon + label) */
+        bool hov_paste = (!app->picker_open && app->hover_hit.kind == FARI_HIT_BTN_TEXT_PASTE);
+        if (hov_paste) {
+            push_fill(d, L.btn_text_paste, btn_r, blend_alpha(p->accent, dark ? 44U : 28U), 0U);
+        }
+        uint32_t fg_paste = hov_paste ? p->accent : mix_argb(p->text, p->text2, 0.12f);
+        float paste_pad_l = liquid ? (8.0f * s) : (7.0f * s);
+        float icon_w = 10.0f * s;
+        float icon_gap = 4.0f * s;
+        float paste_pad_r = 7.0f * s;
+        fari_rect ic_r = {L.btn_text_paste.x + paste_pad_l, L.btn_text_paste.y, icon_w, L.btn_text_paste.h};
+        draw_icon_clipboard(d, ic_r, 10.0f * s, fg_paste, 0U);
+        float lbl_x = ic_r.x + icon_w + icon_gap;
+        float lbl_w = fmaxf(8.0f, (L.btn_text_paste.x + L.btn_text_paste.w - paste_pad_r) - lbl_x);
+        push_text_font(app, d, (fari_rect){lbl_x, L.btn_text_paste.y, lbl_w, L.btn_text_paste.h},
+                       m.lowercase ? "paste" : "Paste", app->skin->type.tag, fg_paste, 0U, 0, true);
+
+        /* Vertical separator */
+        float sep_h = 12.0f * s;
+        float sep_x = L.btn_text_paste.x + L.btn_text_paste.w + 2.0f * s;
+        float sep_y = L.text_action_pill.y + (L.text_action_pill.h - sep_h) * 0.5f;
+        uint32_t sep_col = (glass || liquid)
+                               ? (dark ? pack_ui_rgba(255U, 255U, 255U, 34U) : pack_ui_rgba(0U, 0U, 0U, 26U))
+                               : blend_alpha(p->divider, 190U);
+        push_fill(d, (fari_rect){sep_x, sep_y, fmaxf(1.0f, 1.0f * s), sep_h}, 0.0f, sep_col, 0U);
+
+        /* 2. Select all icon button */
+        bool hov_sel = (has_text && !app->picker_open && app->hover_hit.kind == FARI_HIT_BTN_TEXT_SELECT_ALL);
+        if (hov_sel) {
+            push_fill(d, L.btn_text_select_all, btn_r,
+                      dark ? pack_ui_rgba(255U, 255U, 255U, 28U) : pack_ui_rgba(0U, 0U, 0U, 18U), 0U);
+        }
+        uint32_t fg_sel = !has_text ? dim_rgba(p->text2, 77U) : (hov_sel ? p->text : p->text2);
+        draw_icon_select_all(d, L.btn_text_select_all, 9.5f * s, fg_sel, 0U);
+
+        /* 3. Clear icon button */
+        bool hov_clr = (has_text && !app->picker_open && app->hover_hit.kind == FARI_HIT_BTN_TEXT_CLEAR);
+        if (hov_clr) {
+            push_fill(d, L.btn_text_clear, btn_r, blend_alpha(p->error, dark ? 48U : 30U), 0U);
+        }
+        uint32_t fg_clr = !has_text ? dim_rgba(p->text2, 77U) : (hov_clr ? p->error : p->text2);
+        draw_icon_close(d, L.btn_text_clear, 8.6f * s, fg_clr, 0U);
     }
 
     /* Chip row. When the route dropdown is open, the model chip widens right over the prep chip
@@ -13681,6 +14011,9 @@ static bool overlay_is_animating(const player_app *app) {
     if (app->mode == FARI_MODE_NOWPLAYING && app->spoken.scroll_animating) {
         return true;
     }
+    if (compose_text_hint_animating(app)) {
+        return true;
+    }
     return false;
 }
 
@@ -14152,6 +14485,9 @@ static void settle_offscreen_state(player_app *app, bool settle) {
                 app->picker_layout = (fari_picker_layout){0};
             }
         }
+        const char *target_hint = compose_text_hint_target(app);
+        (void)fari_text_hint_step(&app->text_hint_alpha, &app->text_hint_last_ms, app->text_hint_text,
+                                  sizeof app->text_hint_text, target_hint, mono_ms(), true);
     } else {
         picker_step(app);
         if (app->morph.active) {

@@ -20,6 +20,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <umber-shell/controls.h>
 #include <umber-shell/media.h>
 #include <umber.h>
 #include <umber/cpu.h>
@@ -1816,6 +1817,7 @@ static void test_truncation_sweep_all_skins(void) {
         char why[256] = "";
         umber *g = umber_open(NULL, faces, fcount, why, sizeof why);
         assert(g != NULL);
+        umber_set_text_quarter(g, true);
         for (int k = 0; k < 2; ++k) {
             float s = scales[k];
             uint32_t pw = 0U, ph = 0U;
@@ -1853,6 +1855,13 @@ static void test_truncation_sweep_all_skins(void) {
                             sk->type.button, cl.btn_scroll.w - 10.0f * s, &failures);
             check_slot_fits(g, sk, s, "compose.btn_speak", sk->speak_label, sk->type.button_pri,
                             cl.btn_speak.w - 10.0f * s, &failures);
+            {
+                bool liquid = (sk->metrics.header == FARI_HEADER_SHEET);
+                float paste_pad_l = liquid ? (8.0f * s) : (7.0f * s);
+                float paste_avail = cl.btn_text_paste.w - (paste_pad_l + 10.0f * s + 4.0f * s + 7.0f * s);
+                check_slot_fits(g, sk, s, "compose.btn_text_paste", sk->metrics.lowercase ? "paste" : "Paste",
+                                sk->type.tag, paste_avail, &failures);
+            }
             if (sk->metrics.toggle == FARI_SWITCH_IOS) {
                 check_slot_fits(g, sk, s, "compose.prep_ios", "Prep", sk->type.chip_name,
                                 cl.prep_toggle.w - (16.0f + 46.0f + 12.0f) * s, &failures);
@@ -7170,6 +7179,367 @@ static void test_offscreen_capture_ux_lifecycle(void) {
     (void)rmdir(dir);
 }
 
+typedef struct test_fake_clip {
+    const char *text;
+    size_t len;
+    ush_status status;
+    int get_calls;
+    int free_calls;
+} test_fake_clip;
+
+static ush_status test_fake_clip_get(void *userdata, char **out_utf8, size_t *out_len) {
+    test_fake_clip *fc = userdata;
+    fc->get_calls++;
+    if (fc->status != USH_OK) {
+        *out_utf8 = NULL;
+        *out_len = 0U;
+        return fc->status;
+    }
+    if (fc->text == NULL || fc->len == 0U) {
+        *out_utf8 = NULL;
+        *out_len = 0U;
+        return USH_OK;
+    }
+    char *copy = malloc(fc->len + 1U);
+    assert(copy != NULL);
+    memcpy(copy, fc->text, fc->len);
+    copy[fc->len] = '\0';
+    *out_utf8 = copy;
+    *out_len = fc->len;
+    return USH_OK;
+}
+
+static void test_fake_clip_free(void *userdata, char *utf8) {
+    test_fake_clip *fc = userdata;
+    fc->free_calls++;
+    free(utf8);
+}
+
+static bool test_paste_replace_helper(ush_text_area *ta, const ush_clipboard_ops *clip, float vw, float vh,
+                                      uint64_t now_ms, bool *out_would_speak) {
+    *out_would_speak = false;
+    char *clip_utf8 = NULL;
+    size_t clip_len = 0U;
+    ush_status st = clip->get_text(clip->userdata, &clip_utf8, &clip_len);
+    if (st != USH_OK || clip_utf8 == NULL || clip_len == 0U) {
+        if (clip_utf8 != NULL) {
+            clip->free_text(clip->userdata, clip_utf8);
+        }
+        return false;
+    }
+    bool has_valid = false;
+    for (size_t i = 0U; i < clip_len; ++i) {
+        unsigned char b = (unsigned char)clip_utf8[i];
+        if (b != 0U && ((b >= 0x20U && b != 0x7FU) || b == '\n' || b == '\r' || b == '\t')) {
+            has_valid = true;
+            break;
+        }
+    }
+    bool changed = false;
+    if (has_valid) {
+        ush_text_area_select_all(ta);
+        assert(ush_text_area_insert_utf8(ta, clip_utf8, clip_len, now_ms, vw, vh, NULL, &changed) == USH_OK);
+    }
+    clip->free_text(clip->userdata, clip_utf8);
+    if (has_valid) {
+        ush_text_view tv = ush_text_area_text(ta);
+        for (size_t i = 0U; i < tv.len; ++i) {
+            if (tv.data[i] != ' ' && tv.data[i] != '\t' && tv.data[i] != '\n' && tv.data[i] != '\r') {
+                *out_would_speak = true;
+                break;
+            }
+        }
+    }
+    return has_valid;
+}
+
+static bool test_files_equal(const char *pa, const char *pb) {
+    FILE *fa = fopen(pa, "rb");
+    FILE *fb = fopen(pb, "rb");
+    if (fa == NULL || fb == NULL) {
+        if (fa != NULL) {
+            fclose(fa);
+        }
+        if (fb != NULL) {
+            fclose(fb);
+        }
+        return false;
+    }
+    bool eq = true;
+    unsigned char ba[4096];
+    unsigned char bb[4096];
+    for (;;) {
+        size_t na = fread(ba, 1U, sizeof ba, fa);
+        size_t nb = fread(bb, 1U, sizeof bb, fb);
+        if (na != nb || (na > 0U && memcmp(ba, bb, na) != 0)) {
+            eq = false;
+            break;
+        }
+        if (na == 0U) {
+            break;
+        }
+    }
+    fclose(fa);
+    fclose(fb);
+    return eq;
+}
+
+static void test_compose_text_quick_actions(void) {
+    /* 1. Geometry and hit-testing invariants across all 5 skins and 4 scales. */
+    const float scales[4] = {1.0f, 1.25f, 1.5f, 2.0f};
+    for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+        for (int ki = 0; ki < 4; ++ki) {
+            float s = scales[ki];
+            uint32_t auto_h = fari_compose_auto_height_recent(sk, s, 0.0f, 0.0f, 0U, 1080U, 0U, false);
+            float w = 460.0f * s;
+            float h = (float)auto_h;
+            fari_compose_layout cl = fari_layout_compose(sk, s, w, h, true);
+
+            /* Always-reserved 26 px scaled bottom lane inside text_area. */
+            assert(cl.text_action_lane.h >= 25.5f * s);
+            assert(fabsf((cl.text_action_lane.y + cl.text_action_lane.h) - (cl.text_area.y + cl.text_area.h)) < 0.5f);
+            assert(cl.text_inner.y + cl.text_inner.h <= cl.text_action_lane.y + 0.5f);
+            assert(cl.text_inner.h >= 16.0f * s - 0.5f);
+
+            /* Pill fits completely inside the lane; hint never overlaps pill. */
+            assert(cl.text_action_pill.x >= cl.text_action_lane.x);
+            assert(cl.text_action_pill.x + cl.text_action_pill.w <= cl.text_action_lane.x + cl.text_action_lane.w + 0.5f);
+            assert(cl.text_action_pill.y >= cl.text_action_lane.y);
+            assert(cl.text_action_pill.y + cl.text_action_pill.h <= cl.text_action_lane.y + cl.text_action_lane.h + 0.5f);
+            assert(cl.text_action_hint.x + cl.text_action_hint.w <= cl.text_action_pill.x - 1.0f);
+
+            /* Hit-testing routes each button cleanly, masks when picker_open, falls through above pill. */
+            fari_hit_ctx ctx = {
+                .mode = FARI_MODE_COMPOSE,
+                .skin = sk,
+                .scale = s,
+                .width = w,
+                .height = h,
+                .has_audio = true,
+                .picker_open = false,
+            };
+            fari_hit_result hp = fari_hit_test(&ctx, cl.btn_text_paste.x + cl.btn_text_paste.w * 0.5f,
+                                               cl.btn_text_paste.y + cl.btn_text_paste.h * 0.5f);
+            fari_hit_result hs = fari_hit_test(&ctx, cl.btn_text_select_all.x + cl.btn_text_select_all.w * 0.5f,
+                                               cl.btn_text_select_all.y + cl.btn_text_select_all.h * 0.5f);
+            fari_hit_result hc = fari_hit_test(&ctx, cl.btn_text_clear.x + cl.btn_text_clear.w * 0.5f,
+                                               cl.btn_text_clear.y + cl.btn_text_clear.h * 0.5f);
+            assert(hp.kind == FARI_HIT_BTN_TEXT_PASTE);
+            assert(hs.kind == FARI_HIT_BTN_TEXT_SELECT_ALL);
+            assert(hc.kind == FARI_HIT_BTN_TEXT_CLEAR);
+            assert(fari_cursor_for_hit(hp.kind, false) == FARI_CURSOR_POINTER);
+            assert(fari_cursor_for_hit(hs.kind, false) == FARI_CURSOR_POINTER);
+            assert(fari_cursor_for_hit(hc.kind, false) == FARI_CURSOR_POINTER);
+
+            /* Area above the lane routes to FARI_HIT_TEXT_AREA. */
+            fari_hit_result ht =
+                fari_hit_test(&ctx, cl.text_inner.x + cl.text_inner.w * 0.5f, cl.text_inner.y + 4.0f * s);
+            assert(ht.kind == FARI_HIT_TEXT_AREA);
+            /* Empty hint portion of lane falls through to FARI_HIT_TEXT_AREA. */
+            fari_hit_result hl =
+                fari_hit_test(&ctx, cl.text_action_hint.x + 6.0f * s, cl.text_action_hint.y + 6.0f * s);
+            assert(hl.kind == FARI_HIT_TEXT_AREA);
+
+            /* Masked when picker_open is true. */
+            ctx.picker_open = true;
+            fari_hit_result hm = fari_hit_test(&ctx, cl.btn_text_paste.x + cl.btn_text_paste.w * 0.5f,
+                                               cl.btn_text_paste.y + cl.btn_text_paste.h * 0.5f);
+            assert(hm.kind != FARI_HIT_BTN_TEXT_PASTE);
+            assert(hm.kind != FARI_HIT_BTN_TEXT_SELECT_ALL);
+            assert(hm.kind != FARI_HIT_BTN_TEXT_CLEAR);
+        }
+    }
+
+    /* 2. Fade-animated inline hover hint state machine (130 ms in, 150 ms out, reduced-motion snap). */
+    float alpha = 0.0f;
+    uint64_t last_ms = 0U;
+    char hint[64] = "";
+    assert(!fari_text_hint_step(&alpha, &last_ms, hint, sizeof hint, NULL, 1000U, false));
+    assert(alpha == 0.0f && hint[0] == '\0');
+    /* Start hover enter after resting idle: first frame initializes timer without snapping. */
+    assert(fari_text_hint_step(&alpha, &last_ms, hint, sizeof hint, "Paste from clipboard (Shift: speak)", 5000U,
+                               false));
+    assert(alpha == 0.0f && strcmp(hint, "Paste from clipboard (Shift: speak)") == 0);
+    assert(fari_text_hint_step(&alpha, &last_ms, hint, sizeof hint, "Paste from clipboard (Shift: speak)", 5065U,
+                               false));
+    assert(alpha > 0.45f && alpha < 0.55f);
+    assert(!fari_text_hint_step(&alpha, &last_ms, hint, sizeof hint, "Paste from clipboard (Shift: speak)", 5130U,
+                                false));
+    assert(alpha == 1.0f && last_ms == 0U);
+    /* Switch hint text while visible stays at 1.0. */
+    assert(!fari_text_hint_step(&alpha, &last_ms, hint, sizeof hint, "Clear text", 6000U, false));
+    assert(alpha == 1.0f && strcmp(hint, "Clear text") == 0);
+    /* Hover leave fades out over 150 ms while keeping previous text until alpha hits 0. */
+    assert(fari_text_hint_step(&alpha, &last_ms, hint, sizeof hint, NULL, 9000U, false));
+    assert(alpha == 1.0f && strcmp(hint, "Clear text") == 0);
+    assert(fari_text_hint_step(&alpha, &last_ms, hint, sizeof hint, NULL, 9075U, false));
+    assert(alpha > 0.45f && alpha < 0.55f && strcmp(hint, "Clear text") == 0);
+    assert(!fari_text_hint_step(&alpha, &last_ms, hint, sizeof hint, NULL, 9150U, false));
+    assert(alpha == 0.0f && hint[0] == '\0' && last_ms == 0U);
+    /* Snap mode (reduced motion / settled offscreen). */
+    assert(!fari_text_hint_step(&alpha, &last_ms, hint, sizeof hint, "Select all (Ctrl+A)", 9500U, true));
+    assert(alpha == 1.0f && strcmp(hint, "Select all (Ctrl+A)") == 0);
+    assert(!fari_text_hint_step(&alpha, &last_ms, hint, sizeof hint, NULL, 9600U, true));
+    assert(alpha == 0.0f && hint[0] == '\0');
+
+    /* 3. Editor actions (Select all, Clear + Undo, Paste & replace + Undo, empty/null clipboard, scroll clearance). */
+    ush_text_area *ta = NULL;
+    assert(ush_text_area_open(&ta) == USH_OK && ta != NULL);
+    bool changed = false;
+    bool would_speak = false;
+
+    /* Select all on empty buffer is a clean no-op. */
+    ush_text_area_select_all(ta);
+    assert(!ush_text_area_has_selection(ta));
+
+    /* Paste into empty buffer works and sets text cleanly. */
+    test_fake_clip fc = {.text = "Hello world", .len = 11U, .status = USH_OK};
+    ush_clipboard_ops clip = {.get_text = test_fake_clip_get, .free_text = test_fake_clip_free, .userdata = &fc};
+    assert(test_paste_replace_helper(ta, &clip, 400.0f, 80.0f, 100U, &would_speak));
+    assert(would_speak && fc.get_calls == 1 && fc.free_calls == 1);
+    assert(strcmp(ush_text_area_text(ta).data, "Hello world") == 0);
+
+    /* Select all selects full buffer. */
+    ush_text_area_select_all(ta);
+    size_t ss = 0U, se = 0U;
+    ush_text_area_selection_range(ta, &ss, &se);
+    assert(ush_text_area_has_selection(ta) && ss == 0U && se == 11U);
+
+    /* Empty clipboard and all-NUL clipboard leave existing text untouched. */
+    fc = (test_fake_clip){.text = "", .len = 0U, .status = USH_OK};
+    assert(!test_paste_replace_helper(ta, &clip, 400.0f, 80.0f, 200U, &would_speak));
+    assert(!would_speak && strcmp(ush_text_area_text(ta).data, "Hello world") == 0);
+    fc = (test_fake_clip){.text = "\0\0", .len = 2U, .status = USH_OK};
+    assert(!test_paste_replace_helper(ta, &clip, 400.0f, 80.0f, 250U, &would_speak));
+    assert(!would_speak && strcmp(ush_text_area_text(ta).data, "Hello world") == 0);
+
+    /* Paste & replace replaces entire text and preserves Ctrl+Z undo. */
+    fc = (test_fake_clip){.text = "Replacement line", .len = 16U, .status = USH_OK};
+    assert(test_paste_replace_helper(ta, &clip, 400.0f, 80.0f, 300U, &would_speak));
+    assert(would_speak && strcmp(ush_text_area_text(ta).data, "Replacement line") == 0);
+    assert(ush_text_area_undo(ta, 350U, 400.0f, 80.0f, NULL, &changed) == USH_OK && changed);
+    assert(strcmp(ush_text_area_text(ta).data, "Hello world") == 0);
+
+    /* Clear empties text and Ctrl+Z undo restores original text. */
+    assert(ush_text_area_clear(ta, &changed) == USH_OK && changed);
+    assert(ush_text_area_text(ta).len == 0U);
+    assert(ush_text_area_undo(ta, 400U, 400.0f, 80.0f, NULL, &changed) == USH_OK && changed);
+    assert(strcmp(ush_text_area_text(ta).data, "Hello world") == 0);
+
+    /* Whitespace-only paste replaces text without triggering Shift+Paste speak. */
+    fc = (test_fake_clip){.text = "   \n\t", .len = 5U, .status = USH_OK};
+    assert(test_paste_replace_helper(ta, &clip, 400.0f, 80.0f, 450U, &would_speak));
+    assert(!would_speak);
+
+    /* Scroll-to-bottom brings the last line cleanly above text_action_lane.y. */
+    const fari_skin *studio = fari_skin_get(FARI_SKIN_STUDIO);
+    uint32_t sh = fari_compose_auto_height_recent(studio, 1.0f, 0.0f, 0.0f, 0U, 1080U, 0U, false);
+    fari_compose_layout sl = fari_layout_compose(studio, 1.0f, 460.0f, (float)sh, false);
+    const char *ml = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8\nLine 9\nLine 10\nLine 11\nLine 12";
+    assert(ush_text_area_set_text(ta, ml, strlen(ml)) == USH_OK);
+    ush_text_area_ensure_layout(ta, sl.text_inner.w, NULL);
+    (void)ush_text_area_scroll_wheel(ta, 10000.0f, sl.text_inner.h);
+    size_t lc = ush_text_area_line_count(ta);
+    assert(lc >= 12U);
+    ush_text_area_line last_ln = {0};
+    assert(ush_text_area_line_at(ta, lc - 1U, &last_ln));
+    float last_bottom_card_y = sl.text_inner.y + (last_ln.y - ush_text_area_scroll_y(ta)) + last_ln.height;
+    assert(last_bottom_card_y <= sl.text_action_lane.y + 0.5f);
+    ush_text_area_close(ta);
+
+    /* 4. Offscreen IPC smoke check: scrolled text, hover hint on/off PNG diff. */
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || bin[0] == '\0') {
+        bin = "./build/fari-ui";
+    }
+    char dir[] = "/tmp/fari-test-qa-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char rt_dir[128], state_dir[128], cfg_dir[128], cache_dir[128], data_dir[128];
+    char sock_path[256], png_idle[256], png_hover[256], png_left[256];
+    assert(snprintf(rt_dir, sizeof rt_dir, "%s/rt", dir) < (int)sizeof rt_dir);
+    assert(snprintf(state_dir, sizeof state_dir, "%s/state", dir) < (int)sizeof state_dir);
+    assert(snprintf(cfg_dir, sizeof cfg_dir, "%s/cfg", dir) < (int)sizeof cfg_dir);
+    assert(snprintf(cache_dir, sizeof cache_dir, "%s/cache", dir) < (int)sizeof cache_dir);
+    assert(snprintf(data_dir, sizeof data_dir, "%s/data", dir) < (int)sizeof data_dir);
+    assert(snprintf(sock_path, sizeof sock_path, "%s/ctl.sock", rt_dir) < (int)sizeof sock_path);
+    assert(snprintf(png_idle, sizeof png_idle, "%s/idle.png", dir) < (int)sizeof png_idle);
+    assert(snprintf(png_hover, sizeof png_hover, "%s/hover.png", dir) < (int)sizeof png_hover);
+    assert(snprintf(png_left, sizeof png_left, "%s/left.png", dir) < (int)sizeof png_left);
+    assert(mkdir(rt_dir, 0700) == 0);
+    assert(mkdir(state_dir, 0700) == 0);
+    assert(mkdir(cfg_dir, 0700) == 0);
+    assert(mkdir(cache_dir, 0700) == 0);
+    assert(mkdir(data_dir, 0700) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        unsetenv("WAYLAND_DISPLAY");
+        setenv("FARI_DAEMON_ENABLED", "0", 1);
+        setenv("XDG_STATE_HOME", state_dir, 1);
+        setenv("XDG_CONFIG_HOME", cfg_dir, 1);
+        setenv("XDG_CACHE_HOME", cache_dir, 1);
+        setenv("XDG_DATA_HOME", data_dir, 1);
+        setenv("XDG_RUNTIME_DIR", rt_dir, 1);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--offscreen", "540x420", "--mode", "open", "--skin", "studio", "--theme", "dark",
+              "--control-socket", sock_path, (char *)NULL);
+        _exit(127);
+    }
+    g_test_child_pid = (sig_atomic_t)pid;
+    char resp[4096] = "";
+    bool ready = false;
+    for (int i = 0; i < 150; ++i) {
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+    assert(send_ipc(sock_path,
+                    "{\"verb\":\"set_text\",\"text\":\"Line 1\\nLine 2\\nLine 3\\nLine 4\\nLine 5\\nLine 6\\nLine 7\\nLine 8\\nLine 9\\nLine 10\"}\n",
+                    resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\":\"scroll_text\",\"arg\":\"bottom\"}\n", resp, sizeof resp));
+    char req[512];
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", png_idle);
+    assert(send_ipc(sock_path, req, resp, sizeof resp) && strstr(resp, "\"ok\":true") != NULL);
+
+    assert(send_ipc(sock_path, "{\"verb\":\"text_action_hover\",\"arg\":\"paste\"}\n", resp, sizeof resp));
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", png_hover);
+    assert(send_ipc(sock_path, req, resp, sizeof resp) && strstr(resp, "\"ok\":true") != NULL);
+
+    assert(send_ipc(sock_path, "{\"verb\":\"text_action_hover\",\"arg\":\"none\"}\n", resp, sizeof resp));
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s\"}\n", png_left);
+    assert(send_ipc(sock_path, req, resp, sizeof resp) && strstr(resp, "\"ok\":true") != NULL);
+
+    assert(!test_files_equal(png_idle, png_hover));
+    assert(test_files_equal(png_idle, png_left));
+
+    (void)send_ipc(sock_path, "{\"verb\":\"stop\"}\n", resp, sizeof resp);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    g_test_child_pid = 0;
+    unlink(png_idle);
+    unlink(png_hover);
+    unlink(png_left);
+    unlink(sock_path);
+    rmdir(rt_dir);
+    rmdir(state_dir);
+    rmdir(cfg_dir);
+    rmdir(cache_dir);
+    rmdir(data_dir);
+    rmdir(dir);
+}
+
 int main(void) {
     atexit(cleanup_tracked_child);
     signal(SIGABRT, on_test_fatal_signal);
@@ -7179,6 +7549,7 @@ int main(void) {
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
     test_viewport_clamping_and_taste_bounds();
     test_hit_testing_and_cursor_routing();
+    test_compose_text_quick_actions();
     test_prep_picker_catalog_rows_and_hits();
     test_truncation_sweep_all_skins();
     test_highlight_envelope_alignment();

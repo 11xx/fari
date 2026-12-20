@@ -146,6 +146,9 @@ typedef enum fari_hit_kind {
     FARI_HIT_RESIZE_CORNER,
     /* Compose controls */
     FARI_HIT_TEXT_AREA,
+    FARI_HIT_BTN_TEXT_PASTE,
+    FARI_HIT_BTN_TEXT_SELECT_ALL,
+    FARI_HIT_BTN_TEXT_CLEAR,
     FARI_HIT_BTN_SPEAK,
     FARI_HIT_BTN_REGION,
     FARI_HIT_BTN_SCROLL,
@@ -289,6 +292,12 @@ typedef struct fari_compose_layout {
     fari_rect btn_close;
     fari_rect text_area;
     fari_rect text_inner;
+    fari_rect text_action_lane;
+    fari_rect text_action_hint;
+    fari_rect text_action_pill;
+    fari_rect btn_text_paste;
+    fari_rect btn_text_select_all;
+    fari_rect btn_text_clear;
     fari_rect route_picker;
     fari_rect prep_toggle; /* whole prep chip */
     fari_rect prep_switch; /* switch hit region inside the prep chip */
@@ -1023,6 +1032,9 @@ uint32_t fari_compose_auto_height(const fari_skin *skin, float s, float content_
 uint32_t fari_compose_auto_height_recent(const fari_skin *skin, float s, float content_h_logical,
                                          float line_h_logical, uint32_t manual_floor_h, uint32_t output_h,
                                          size_t recent_count, bool recent_expanded);
+/* Steps inline compose text-action hint opacity (130 ms fade-in, 150 ms fade-out). Returns true while animating. */
+bool fari_text_hint_step(float *alpha, uint64_t *last_ms, char *text_buf, size_t text_cap,
+                         const char *target_text, uint64_t now_ms, bool snap);
 /* Recent readings helpers: JSON parsing, duration and meta formatting, and keyboard focus movement. */
 bool fari_recent_parse_json(const char *json, fari_recent_list *out, char *err_buf, size_t err_cap);
 void fari_recent_format_duration(bool has_duration, double audio_seconds, char *out, size_t cap);

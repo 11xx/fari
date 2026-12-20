@@ -471,6 +471,116 @@ typedef struct recent_metrics {
     float box_pad_x;
 } recent_metrics;
 
+static const float FARI_TEXT_ACTION_LANE_H = 26.0f;
+static const float FARI_TEXT_ACTION_LANE_GAP = 2.0f;
+
+static float compose_field_pad_v(const fari_skin_metrics *m, float s) {
+    return m->field_pad_y + (FARI_TEXT_ACTION_LANE_GAP + FARI_TEXT_ACTION_LANE_H) * s;
+}
+
+static void layout_compose_text_actions(const fari_skin *skin, const fari_skin_metrics *m, float s,
+                                        fari_compose_layout *L) {
+    float lane_h = FARI_TEXT_ACTION_LANE_H * s;
+    float lane_y = L->text_area.y + L->text_area.h - lane_h;
+    L->text_action_lane = (fari_rect){L->text_area.x, lane_y, L->text_area.w, lane_h};
+
+    bool liquid = (m->header == FARI_HEADER_SHEET);
+    bool reader = (m->field == FARI_FIELD_RULE);
+    float pill_h = 20.0f * s;
+    float pill_inset_b = 4.0f * s;
+    float pill_inset_r = liquid ? (9.0f * s) : (reader ? (2.0f * s) : (6.0f * s));
+    float hint_pad_l = reader ? 0.0f : fmaxf(8.0f * s, m->field_pad_x);
+    float hint_gap_r = 8.0f * s;
+
+    float pad_out = 2.0f * s;
+    float paste_pad_l = liquid ? (8.0f * s) : (7.0f * s);
+    float icon_w = 10.0f * s;
+    float icon_gap = 4.0f * s;
+    float paste_pad_r = 7.0f * s;
+    bool console = ((fari_player_style)m->player == FARI_PLAYER_CONSOLE);
+    float paste_em = console ? 0.68f : ((m->select == FARI_SELECT_TALLY) ? 0.49f : 0.56f);
+    float paste_extra = console ? (4.0f * s) : (2.0f * s);
+    float label_w = fmaxf(26.0f * s, ceilf(skin->type.tag.size * s * paste_em * 5.0f) + paste_extra);
+    float paste_w = paste_pad_l + icon_w + icon_gap + label_w + paste_pad_r;
+    float sep_space = 5.0f * s;
+    float icon_btn_w = 22.0f * s;
+    float icon_btn_gap = 2.0f * s;
+    float pill_w = pad_out + paste_w + sep_space + icon_btn_w + icon_btn_gap + icon_btn_w + pad_out;
+
+    float max_pill_w = fmaxf(0.0f, L->text_action_lane.w - pill_inset_r);
+    if (pill_w > max_pill_w) {
+        pill_w = max_pill_w;
+    }
+    float pill_x = L->text_action_lane.x + L->text_action_lane.w - pill_inset_r - pill_w;
+    float pill_y = L->text_action_lane.y + L->text_action_lane.h - pill_inset_b - pill_h;
+    L->text_action_pill = (fari_rect){pill_x, pill_y, pill_w, pill_h};
+
+    float btn_y = pill_y + 1.0f * s;
+    float btn_h = fmaxf(1.0f, pill_h - 2.0f * s);
+    L->btn_text_paste = (fari_rect){pill_x + pad_out, btn_y, paste_w, btn_h};
+    L->btn_text_select_all = (fari_rect){L->btn_text_paste.x + paste_w + sep_space, btn_y, icon_btn_w, btn_h};
+    L->btn_text_clear = (fari_rect){L->btn_text_select_all.x + icon_btn_w + icon_btn_gap, btn_y, icon_btn_w, btn_h};
+
+    float hint_x = L->text_action_lane.x + hint_pad_l;
+    float hint_w = fmaxf(0.0f, pill_x - hint_gap_r - hint_x);
+    L->text_action_hint = (fari_rect){hint_x, lane_y, hint_w, lane_h};
+}
+
+bool fari_text_hint_step(float *alpha, uint64_t *last_ms, char *text_buf, size_t text_cap,
+                         const char *target_text, uint64_t now_ms, bool snap) {
+    if (alpha == NULL || last_ms == NULL || text_buf == NULL || text_cap == 0U) {
+        return false;
+    }
+    bool want = (target_text != NULL && target_text[0] != '\0');
+    float target = want ? 1.0f : 0.0f;
+    if (want) {
+        (void)snprintf(text_buf, text_cap, "%s", target_text);
+    }
+    if (*alpha < 0.0f) {
+        *alpha = 0.0f;
+    } else if (*alpha > 1.0f) {
+        *alpha = 1.0f;
+    }
+    if (snap) {
+        *alpha = target;
+        *last_ms = 0U;
+        if (!want) {
+            text_buf[0] = '\0';
+        }
+        return false;
+    }
+    if (fabsf(*alpha - target) <= 0.001f) {
+        *alpha = target;
+        *last_ms = 0U;
+        if (!want) {
+            text_buf[0] = '\0';
+        }
+        return false;
+    }
+    if (*last_ms == 0U || now_ms <= *last_ms) {
+        *last_ms = now_ms;
+        return true;
+    }
+    float dt_ms = (float)(now_ms - *last_ms);
+    *last_ms = now_ms;
+    float dur_ms = want ? 130.0f : 150.0f;
+    float step = dt_ms / dur_ms;
+    if (want) {
+        *alpha = fminf(1.0f, *alpha + step);
+    } else {
+        *alpha = fmaxf(0.0f, *alpha - step);
+    }
+    if (fabsf(*alpha - target) <= 0.001f) {
+        *alpha = target;
+        *last_ms = 0U;
+        if (!want) {
+            text_buf[0] = '\0';
+        }
+        return false;
+    }
+    return true;
+}
+
 static recent_metrics recent_metrics_for(const fari_skin *skin, float s) {
     skin = skin_or_default(skin);
     bool liquid = (skin->metrics.header == FARI_HEADER_SHEET);
@@ -585,15 +695,16 @@ fari_compose_layout fari_layout_compose_recent(const fari_skin *skin, float s, f
     }
 
     float text_y = m.pad_top + m.header_h + m.header_gap;
+    float field_pad_v = compose_field_pad_v(&m, s);
+    float min_text_h = fmaxf(44.0f * s, field_pad_v + 16.0f * s);
     float recent_total_h = 0.0f;
     size_t want = (recent_count > (size_t)FARI_MAX_RECENT_READINGS) ? (size_t)FARI_MAX_RECENT_READINGS : recent_count;
     if (want > 0U) {
         recent_metrics rm = recent_metrics_for(skin, s);
         float default_lh = skin->type.editor.size * s * 1.25f;
-        float field_pad_v = (m.field == FARI_FIELD_RULE) ? (m.field_pad_y + 12.0f * s) : (2.0f * m.field_pad_y);
-        float comf_text_h = fmaxf(36.0f * s, field_pad_v + 2.0f * default_lh);
+        float comf_text_h = fmaxf(min_text_h, field_pad_v + 2.0f * default_lh);
         float fixed_above_comf = text_y + comf_text_h + m.field_gap + m.chip_h + m.row_gap + m.btn_h + m.pad_bottom;
-        float fixed_above_min = text_y + 36.0f * s + m.field_gap + m.chip_h + m.row_gap + m.btn_h + m.pad_bottom;
+        float fixed_above_min = text_y + min_text_h + m.field_gap + m.chip_h + m.row_gap + m.btn_h + m.pad_bottom;
         float avail_comf = height - fixed_above_comf;
         float avail_min = height - fixed_above_min;
 
@@ -640,15 +751,15 @@ fari_compose_layout fari_layout_compose_recent(const fari_skin *skin, float s, f
 
     float btn_y = height - m.pad_bottom - recent_total_h - m.btn_h;
     float chips_y = btn_y - m.row_gap - m.chip_h;
-    float text_h = fmaxf(36.0f * s, chips_y - m.field_gap - text_y);
+    float text_h = fmaxf(min_text_h, chips_y - m.field_gap - text_y);
     L.text_area = (fari_rect){m.pad_x, text_y, inner_w, text_h};
+    layout_compose_text_actions(skin, &m, s, &L);
+    float inner_h = fmaxf(16.0f * s, (L.text_action_lane.y - FARI_TEXT_ACTION_LANE_GAP * s) - (text_y + m.field_pad_y));
     if (m.field == FARI_FIELD_RULE) {
-        L.text_inner = (fari_rect){m.pad_x, text_y + m.field_pad_y, inner_w,
-                                   fmaxf(16.0f, text_h - m.field_pad_y - 12.0f * s)};
+        L.text_inner = (fari_rect){m.pad_x, text_y + m.field_pad_y, inner_w, inner_h};
     } else {
         L.text_inner = (fari_rect){m.pad_x + m.field_pad_x, text_y + m.field_pad_y,
-                                   fmaxf(16.0f, inner_w - 2.0f * m.field_pad_x),
-                                   fmaxf(16.0f, text_h - 2.0f * m.field_pad_y)};
+                                   fmaxf(16.0f, inner_w - 2.0f * m.field_pad_x), inner_h};
     }
 
     float prep_w = fminf(prep_chip_width(skin, s), inner_w * 0.45f);
@@ -2215,7 +2326,7 @@ uint32_t fari_compose_auto_height_recent(const fari_skin *skin, float s, float c
     float least = 2.0f * lh;
     float most = 7.0f * lh;
     float inner_h = f_clamp(content_h_logical, least, most);
-    float field_pad_v = (m.field == FARI_FIELD_RULE) ? (m.field_pad_y + 12.0f * s) : (2.0f * m.field_pad_y);
+    float field_pad_v = compose_field_pad_v(&m, s);
     float chrome = m.pad_top + m.header_h + m.header_gap + m.field_gap + m.chip_h + m.row_gap + m.btn_h +
                    m.pad_bottom + field_pad_v;
     float recent_h = 0.0f;
@@ -2349,6 +2460,17 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
     if (c->mode == FARI_MODE_COMPOSE) {
         fari_compose_layout L = fari_layout_compose_recent(c->skin, c->scale, width, height, c->has_audio,
                                                            c->recent_count, c->recent_expanded);
+        if (!c->picker_open) {
+            if (fari_rect_contains(L.btn_text_paste, px, py)) {
+                return hit(FARI_HIT_BTN_TEXT_PASTE, -1);
+            }
+            if (fari_rect_contains(L.btn_text_select_all, px, py)) {
+                return hit(FARI_HIT_BTN_TEXT_SELECT_ALL, -1);
+            }
+            if (fari_rect_contains(L.btn_text_clear, px, py)) {
+                return hit(FARI_HIT_BTN_TEXT_CLEAR, -1);
+            }
+        }
         if (fari_rect_contains(L.text_area, px, py)) {
             return hit(FARI_HIT_TEXT_AREA, -1);
         }
