@@ -51,6 +51,7 @@ from . import (
     script,
     script_text,
     status as status_mod,
+    subtitles as subtitles_mod,
     synth,
     telemetry,
     timing as timing_mod,
@@ -774,6 +775,70 @@ def lipsync_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]])
         cli_output.emit_success(payload)
         return 0
     print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def subtitles_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Export SRT, WebVTT, ASS, or JSON subtitles for a retained take."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    take = library.find_take_for_ref(resolved.path, args.ref)
+    cache_enabled = bool(
+        configured.get("cache", config.DEFAULTS["cache"]).get("enabled", True)
+    )
+    res = subtitles_mod.export_subtitles(
+        take,
+        fmt=args.subtitle_format,
+        style=str(args.subtitle_style),
+        out=args.out,
+        max_chars=int(args.max_chars),
+        max_lines=int(args.max_lines),
+        min_duration=float(args.min_duration),
+        max_duration=float(args.max_duration),
+        min_gap=float(args.min_gap),
+        words_per_cue=int(args.words_per_cue),
+        speakers=bool(args.speakers),
+        include_cues=bool(args.include_cues),
+        fps=args.fps,
+        recompute_timing=bool(args.recompute_timing),
+        timing_method=str(args.timing_method),
+        cache_enabled=cache_enabled,
+        force=bool(args.force),
+    )
+    doc = res["document"]
+    if args.json:
+        if res["path"] is not None:
+            cli_output.emit_success(
+                {
+                    "schema": doc["schema"],
+                    "take_id": doc["take_id"],
+                    "reading_id": doc["reading_id"],
+                    "path": res["path"],
+                    "format": res["format"],
+                    "style": doc["style"],
+                    "fps": doc["fps"],
+                    "cue_count": len(doc["cues"]),
+                    "estimated": doc["estimated"],
+                    "sources": doc["sources"],
+                    "notices": doc["notices"],
+                    "bytes": res["bytes"],
+                }
+            )
+        else:
+            cli_output.emit_success(
+                {
+                    **doc,
+                    "format": res["format"],
+                    "content": res["content"],
+                }
+            )
+        return 0
+    if res["path"] is not None:
+        print(res["path"])
+    else:
+        sys.stdout.write(res["content"])
+        sys.stdout.flush()
+    for message in doc["notices"]:
+        print(f"fari: {message}", file=sys.stderr)
     return 0
 
 
@@ -2951,6 +3016,130 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     )
     lipsync_parser.set_defaults(handler=lipsync_cmd, **_speech_defaults())
 
+    subtitles_parser = subcommands.add_parser(
+        "subtitles",
+        help="export SRT, WebVTT, ASS, or JSON subtitles from take timings",
+        description=(
+            "Export subtitles for a retained take from timing.jsonl (computing "
+            "timings automatically when missing). Phrase style is the default; "
+            "word and karaoke styles are also supported."
+        ),
+        epilog=_epilog(config_path),
+        formatter_class=Help,
+    )
+    subtitles_parser.add_argument(
+        "ref",
+        nargs="?",
+        default="latest",
+        metavar="REF",
+        help="latest, a reading or take TypeID, a unique prefix of its random part, or a path [latest]",
+    )
+    subtitles_parser.add_argument(
+        "--format",
+        dest="subtitle_format",
+        choices=subtitles_mod.SUBTITLE_FORMATS,
+        default=None,
+        help="output format (inferred from --out extension when omitted) [srt]",
+    )
+    subtitles_parser.add_argument(
+        "--style",
+        dest="subtitle_style",
+        choices=subtitles_mod.SUBTITLE_STYLES,
+        default=subtitles_mod.DEFAULT_STYLE,
+        help=f"subtitle cue style [{subtitles_mod.DEFAULT_STYLE}]",
+    )
+    subtitles_parser.add_argument(
+        "--out",
+        default=None,
+        metavar="PATH",
+        help="output file path, directory, or '-' for stdout [stdout]",
+    )
+    subtitles_parser.add_argument(
+        "--max-chars",
+        type=int,
+        default=subtitles_mod.DEFAULT_MAX_CHARS,
+        metavar="N",
+        help=f"maximum characters per line [{subtitles_mod.DEFAULT_MAX_CHARS}]",
+    )
+    subtitles_parser.add_argument(
+        "--max-lines",
+        type=int,
+        default=subtitles_mod.DEFAULT_MAX_LINES,
+        metavar="N",
+        help=f"maximum lines per cue [{subtitles_mod.DEFAULT_MAX_LINES}]",
+    )
+    subtitles_parser.add_argument(
+        "--min-duration",
+        type=float,
+        default=subtitles_mod.DEFAULT_MIN_DURATION,
+        metavar="SEC",
+        help=f"minimum cue duration in seconds [{subtitles_mod.DEFAULT_MIN_DURATION}]",
+    )
+    subtitles_parser.add_argument(
+        "--max-duration",
+        type=float,
+        default=subtitles_mod.DEFAULT_MAX_DURATION,
+        metavar="SEC",
+        help=f"maximum phrase cue duration in seconds [{subtitles_mod.DEFAULT_MAX_DURATION}]",
+    )
+    subtitles_parser.add_argument(
+        "--min-gap",
+        type=float,
+        default=subtitles_mod.DEFAULT_MIN_GAP,
+        metavar="SEC",
+        help=f"minimum gap between adjacent cues in seconds [{subtitles_mod.DEFAULT_MIN_GAP}]",
+    )
+    subtitles_parser.add_argument(
+        "--words-per-cue",
+        type=int,
+        default=subtitles_mod.DEFAULT_WORDS_PER_CUE,
+        metavar="N",
+        help=f"words per cue in word style [{subtitles_mod.DEFAULT_WORDS_PER_CUE}]",
+    )
+    subtitles_parser.add_argument(
+        "--speakers",
+        action="store_true",
+        default=False,
+        help="include speaker labels (omitting 'narrator')",
+    )
+    subtitles_parser.add_argument(
+        "--include-cues",
+        action="store_true",
+        default=False,
+        help="include non-pause SDH cues such as [laugh] and [sigh]",
+    )
+    subtitles_parser.add_argument(
+        "--fps",
+        default=None,
+        metavar="FPS",
+        help="quantize cue boundaries to video frame rate (e.g. 24, 23.976, 30000/1001, 30, 60)",
+    )
+    subtitles_parser.add_argument(
+        "--recompute-timing",
+        action="store_true",
+        default=False,
+        help="recompute timing.jsonl even if it already exists",
+    )
+    subtitles_parser.add_argument(
+        "--timing-method",
+        choices=timing_mod.TIMING_METHODS,
+        default="auto",
+        help="alignment method when computing timings [auto]",
+    )
+    subtitles_parser.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="overwrite an existing --out file",
+    )
+    subtitles_parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="emit subtitle export result in a fari.result/1 envelope",
+    )
+    subtitles_parser.set_defaults(handler=subtitles_cmd, **_speech_defaults())
+
     script_parser = subcommands.add_parser(
         "script",
         help="inspect, edit, and re-render versioned reading scripts",
@@ -3547,6 +3736,7 @@ def main() -> None:
                 "export",
                 "timing",
                 "lipsync",
+                "subtitles",
             }
             and not (
                 getattr(arguments, "command", None) == "script"

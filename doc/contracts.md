@@ -46,6 +46,7 @@ Covered by the v1 contract:
 - the Python API `fari.api` (the names listed under Python API below);
 - the export result payload and the `fari.stems/1` manifest;
 - the `fari.lipsync/1` lip-sync payload and `fari lipsync` CLI (additive);
+- the subtitles result payload and the `fari.subtitles/1` document;
 - `fari readings --caller NAME` and the `caller` and `tags` fields of `fari readings --json` entries.
 
 Not covered by the v1 contract:
@@ -360,3 +361,107 @@ Top-level fields:
   (`{start, end, start_sample, end_sample, value, speaker, segment_id}`).
   Leading, trailing, and inter-segment `X` rest cues set `speaker` and
   `segment_id` to `null`.
+
+## Subtitles Result and Schema (`fari.subtitles/1`)
+
+`fari subtitles [REF] [--format srt|vtt|ass|json] [--style phrase|word|karaoke] [--out PATH] [--max-chars N] [--max-lines N] [--min-duration SEC] [--max-duration SEC] [--min-gap SEC] [--words-per-cue N] [--speakers] [--include-cues] [--fps FPS] [--recompute-timing] [--timing-method METHOD] [--force] [--json]`
+exports subtitles derived from a take's `timing.jsonl` (`fari.timing/1`),
+computing timings automatically when absent. When `--format` is omitted, the
+format is inferred from the `--out` file extension (`srt`, `vtt`, `ass`, or
+`json`), defaulting to `srt`.
+
+Visible cue text always comes from `TimingCue.display` (clean text from
+`Segment.text`), never from lexicon-respelled or dialect-escaped
+`TimingCue.spoken`. Non-speech point cues (`{laugh}`, `{sigh}`, `{pause}`,
+`{long_pause}`) are omitted from visible captions by default; `--include-cues`
+includes non-pause SDH cues as `[laugh]`, `[sigh]`, and similar labels while
+still omitting `{pause}` and `{long_pause}`. All timed non-speech cues remain
+preserved in `non_speech_cues` inside `fari.subtitles/1` JSON output.
+
+With `--speakers`, non-`narrator` speakers are prefixed as `Speaker: ` in SRT,
+ASS, and JSON text/lines, and wrapped as `<v Speaker>...</v>` in WebVTT. ASS
+`Dialogue` lines always populate the `Name` field with the cue speaker.
+
+With `--style karaoke`, ASS uses `{\kf<cs>}` / `{\k<cs>}` centisecond tags,
+WebVTT uses monotonic inline `<HH:MM:SS.mmm>` word timestamps, JSON carries
+both cue bounds and per-word bounds in `words[]`, and SRT renders clean phrase
+cues alongside a notice explaining that SRT lacks inline karaoke tags.
+
+With `--fps FPS` (positive integer, float, or `N/D` fraction; `23.976`,
+`29.97`, and `59.94` map to exact NTSC rationals `24000/1001`, `30000/1001`,
+and `60000/1001`), cue boundaries are quantized to frame boundaries while
+preserving monotonicity and non-overlap.
+
+When invoked with `--json` and `--out PATH` (other than `-`), the
+`fari.result/1` envelope `result` contains:
+
+- `schema`: `"fari.subtitles/1"`.
+- `take_id`, `reading_id`: TypeIDs for the exported take and parent reading.
+- `path`: absolute path to the written subtitle file.
+- `format`: `"srt"`, `"vtt"`, `"ass"`, or `"json"`.
+- `style`: `"phrase"`, `"word"`, or `"karaoke"`.
+- `fps`: quantized frame rate as a number, or `null`.
+- `cue_count`: number of visible subtitle cues emitted.
+- `estimated`: `true` if any emitted cue contains an estimated timing record.
+- `sources`: map of timing source name to token count.
+- `notices`: list of human-readable notice strings.
+- `bytes`: size of the written file in bytes.
+
+When invoked with `--json` and without `--out` (or with `--out -`), `result`
+is the full `fari.subtitles/1` object below plus `format` and `content` (the
+formatted subtitle text):
+
+```json
+{
+  "schema": "fari.subtitles/1",
+  "take_id": "take_...",
+  "reading_id": "reading_...",
+  "sample_rate": 24000,
+  "style": "phrase",
+  "fps": null,
+  "estimated": false,
+  "sources": {
+    "provider": 2
+  },
+  "notices": [],
+  "non_speech_cues": [],
+  "cues": [
+    {
+      "index": 1,
+      "start_sample": 0,
+      "end_sample": 24000,
+      "start_seconds": 0.0,
+      "end_seconds": 1.0,
+      "text": "Hello world.",
+      "lines": ["Hello world."],
+      "speaker": "narrator",
+      "segment_id": "seg-0001",
+      "estimated": false,
+      "sources": ["provider"],
+      "words": [
+        {
+          "display": "Hello",
+          "start_sample": 0,
+          "end_sample": 10800,
+          "start_seconds": 0.0,
+          "end_seconds": 0.45,
+          "source": "provider",
+          "estimated": false
+        },
+        {
+          "display": "world.",
+          "start_sample": 12000,
+          "end_sample": 24000,
+          "start_seconds": 0.5,
+          "end_seconds": 1.0,
+          "source": "provider",
+          "estimated": false
+        }
+      ]
+    }
+  ]
+}
+```
+
+Validation errors (unsupported format/style, invalid limits or `--fps`, or
+existing `--out` without `--force`) fail with `invalid_request` (exit 2).
