@@ -1226,6 +1226,7 @@ def test_free_tier_key_under_host_records_zero_usd_and_free_tier_cost_basis(monk
     cfg = api.default_config()
     cfg["speech"]["route"] = "gemini:gemini-3.8-flash-lite-tts"
     cfg["speech"]["play"] = False
+    cfg["speech"]["expression"] = "clean"
     cfg["prep"]["enabled"] = True
     cfg["prep"]["backend"] = "gemini"
     cfg["routing"]["public_preview"] = True

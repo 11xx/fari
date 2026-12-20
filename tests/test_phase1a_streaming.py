@@ -279,6 +279,7 @@ def test_prep_records_stage_prep_receipts(monkeypatch):
     cfg = api.default_config()
     cfg["speech"]["route"] = "fixture:silence"
     cfg["speech"]["play"] = False
+    cfg["speech"]["expression"] = "clean"
     cfg["prep"]["enabled"] = True
     cfg["prep"]["backend"] = "pi"
     cfg["routing"]["allow_subscription_cli"] = True

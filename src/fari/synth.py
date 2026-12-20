@@ -75,13 +75,21 @@ class Voice:
     lang: str
     device: str
 
-    def request(self, text: str) -> dict[str, object]:
+    def request(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        lang: str | None = None,
+        speed: float | None = None,
+        device: str | None = None,
+    ) -> dict[str, object]:
         return {
             "text": text,
-            "voice": self.voice,
-            "speed": self.speed,
-            "lang": self.lang,
-            "device": self.device,
+            "voice": voice or self.voice,
+            "speed": self.speed if speed is None else speed,
+            "lang": lang or self.lang,
+            "device": device or self.device,
         }
 
 
@@ -276,8 +284,15 @@ class Synthesizer:
         self,
         text: str,
         on_closer: Callable[[Callable[[], None]], None] | None = None,
+        *,
+        voice: str | None = None,
+        lang: str | None = None,
+        speed: float | None = None,
+        device: str | None = None,
     ) -> Iterator[Iterator[bytes]]:
-        request = self.voice.request(text)
+        request = self.voice.request(
+            text, voice=voice, lang=lang, speed=speed, device=device
+        )
         if self.use_daemon:
             try:
                 connection = ensure_daemon(

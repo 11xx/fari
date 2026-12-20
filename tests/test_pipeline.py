@@ -145,6 +145,7 @@ def test_a_fallback_is_recorded_against_the_chunk_that_caused_it(setup, monkeypa
 @pytest.mark.parametrize("backend", ("pi", "antigravity"))
 def test_harness_preparation_is_recorded_with_chunk_timings(setup, monkeypatch, backend):
     configured, _ = setup
+    configured["speech"]["expression"] = "clean"
     configured["prep"].update(enabled=True, backend=backend)
     configured["routing"]["allow_subscription_cli"] = True
     monkeypatch.setitem(
@@ -359,6 +360,7 @@ def test_prep_entry_selection_precedence_and_fallback_telemetry(setup, tmp_path,
 
     # 1. prep.entry selects backend, model, and effort over prep.backend/prep.model.
     cfg1 = copy.deepcopy(configured)
+    cfg1["speech"]["expression"] = "clean"
     cfg1["routing"]["zdr"] = False
     cfg1["keys"] = {
         "groq": {"tier": "paid", "key_fingerprint": credentials.fingerprint("test-groq-key")}
@@ -439,6 +441,7 @@ def test_prep_entry_selection_precedence_and_fallback_telemetry(setup, tmp_path,
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     monkeypatch.setenv("AUTHINFO", str(tmp_path / "missing-authinfo"))
     cfg5 = copy.deepcopy(configured)
+    cfg5["speech"]["expression"] = "clean"
     cfg5["prep"].update(
         enabled=True,
         entry="groq:openai/gpt-oss-20b",
