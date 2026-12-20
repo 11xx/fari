@@ -1228,17 +1228,16 @@ static void layout_stepper_controls(fari_rect row, const fari_skin_metrics *m, b
     float rsz = 20.0f * s;
     float sy = row.y + (row.h - sh) * 0.5f;
     float right = row.x + row.w - (sheet ? 12.0f * s : 4.0f * s);
+    /* Every stepper row reserves the same trailing slot, sized for the widest origin badge,
+     * so steppers in one group share a right edge whatever trails them. The reset mark sits
+     * at the slot's right end. */
+    float slot = (m != NULL && m->tag == FARI_TAG_BRACKET) ? 106.0f * s : 92.0f * s;
     *out_reset = (fari_rect){0};
     if (can_reset) {
         *out_reset = (fari_rect){right - rsz, row.y + (row.h - rsz) * 0.5f, rsz, rsz};
-        right = out_reset->x - 8.0f * s;
-    } else if (origin == FARI_ORIGIN_CONFIG) {
-        float reserve = (m != NULL && m->tag == FARI_TAG_BRACKET) ? 106.0f * s : 92.0f * s;
-        right -= reserve;
-    } else if (fari_setting_origin_readonly(origin)) {
-        float reserve = (m != NULL && m->tag == FARI_TAG_BRACKET) ? 60.0f * s : 50.0f * s;
-        right -= reserve;
     }
+    (void)origin;
+    right -= slot;
     *out_inc = (fari_rect){right - step_w, sy, step_w, sh};
     *out_val = (fari_rect){out_inc->x - 4.0f * s - val_w, sy, val_w, sh};
     *out_dec = (fari_rect){out_val->x - 4.0f * s - step_w, sy, step_w, sh};
