@@ -30,9 +30,36 @@ typedef enum fari_ui_mode {
     FARI_MODE_COMPOSE = 0,
     FARI_MODE_CAPTURE_HANDOFF = 1,
     FARI_MODE_PLAYBACK = 2,
-    FARI_MODE_CUSTOMIZE = 3,
+    FARI_MODE_SETTINGS = 3,
     FARI_MODE_NOWPLAYING = 4, /* expanded player: the spoken text, seek bar and controls */
 } fari_ui_mode;
+
+typedef enum fari_settings_tab {
+    FARI_SETTINGS_TAB_APPEARANCE = 0,
+    FARI_SETTINGS_TAB_PREP = 1,
+    FARI_SETTINGS_TAB_SPEECH = 2,
+    FARI_SETTINGS_TAB_PRIVACY = 3,
+    FARI_SETTINGS_TAB_COUNT = 4,
+} fari_settings_tab;
+
+typedef enum fari_settings_sub {
+    FARI_SETTINGS_SUB_NONE = 0,
+    FARI_SETTINGS_SUB_ENTRY,
+    FARI_SETTINGS_SUB_ADD,
+} fari_settings_sub;
+
+typedef enum fari_setting_key_id {
+    FARI_SETKEY_NONE = -1,
+    FARI_SETKEY_PREP_ENABLED = 0,
+    FARI_SETKEY_PREP_ENTRY = 1,
+    FARI_SETKEY_PREP_FALLBACK = 2,
+    FARI_SETKEY_SPEECH_FALLBACK_ROUTE = 3,
+    FARI_SETKEY_SPEECH_LOCAL_FALLBACK = 4,
+    FARI_SETKEY_ROUTING_ZDR = 5,
+    FARI_SETKEY_ROUTING_TRAINING = 6,
+    FARI_SETKEY_ROUTING_MAX_COST = 7,
+    FARI_SETKEY_COUNT = 8,
+} fari_setting_key_id;
 
 typedef enum fari_job_state {
     FARI_JOB_IDLE = 0,
@@ -102,6 +129,7 @@ typedef enum fari_hit_kind {
     FARI_HIT_PICKER_SEARCH,
     FARI_HIT_PICKER_PANEL,
     FARI_HIT_PREP_TOGGLE,
+    FARI_HIT_PREP_SETTINGS, /* clicking the model label on the compose prep chip opens Settings at Prep */
     FARI_HIT_PREP_MENU,   /* split segment on the prep chip: opens the prep backend dropdown */
     FARI_HIT_PREP_ITEM,   /* prep dropdown row: a backend, or a model inside the model list */
     FARI_HIT_PREP_MODELS, /* trailing control on a backend row: opens that backend's model list */
@@ -121,7 +149,7 @@ typedef enum fari_hit_kind {
     FARI_HIT_BTN_BACK_COMPOSE,
     FARI_HIT_TITLE,         /* pill or expanded player title: toggles expanded view */
     FARI_HIT_BTN_NEW,       /* expanded player to compose */
-    /* Customize controls */
+    /* Settings / Appearance controls */
     FARI_HIT_SKIN,
     FARI_HIT_THEME_MODE,
     FARI_HIT_ACCENT,
@@ -130,6 +158,32 @@ typedef enum fari_hit_kind {
     FARI_HIT_SLIDER_RADIUS,
     FARI_HIT_BTN_RESET_DEFAULTS,
     FARI_HIT_BTN_BACK,
+    FARI_HIT_SETTINGS_TAB,
+    FARI_HIT_SETTINGS_RESET,
+    FARI_HIT_SETTINGS_PREP_ENABLED,
+    FARI_HIT_SETTINGS_ENTRY_SELECT,
+    FARI_HIT_SETTINGS_ENTRY_DETAIL,
+    FARI_HIT_SETTINGS_ENTRY_UNHIDE,
+    FARI_HIT_SETTINGS_ADD_MODEL,
+    FARI_HIT_SETTINGS_SHOW_HIDDEN,
+    FARI_HIT_SETTINGS_PROVIDER,
+    FARI_HIT_SETTINGS_EFFORT,
+    FARI_HIT_SETTINGS_USE_FALLBACK,
+    FARI_HIT_SETTINGS_HIDE_ENTRY,
+    FARI_HIT_SETTINGS_REMOVE_ENTRY,
+    FARI_HIT_SETTINGS_ADD_BACKEND,
+    FARI_HIT_SETTINGS_ADD_SUGGESTION,
+    FARI_HIT_SETTINGS_ADD_MODEL_INPUT,
+    FARI_HIT_SETTINGS_ADD_EFFORT,
+    FARI_HIT_SETTINGS_ADD_SUBMIT,
+    FARI_HIT_SETTINGS_FALLBACK_ROUTE,
+    FARI_HIT_SETTINGS_FALLBACK_ITEM,
+    FARI_HIT_SETTINGS_FALLBACK_PANEL,
+    FARI_HIT_SETTINGS_LOCAL_FALLBACK,
+    FARI_HIT_SETTINGS_ZDR,
+    FARI_HIT_SETTINGS_TRAINING,
+    FARI_HIT_SETTINGS_COST_DEC,
+    FARI_HIT_SETTINGS_COST_INC,
     /* Shared */
     FARI_HIT_BTN_CLOSE,
 } fari_hit_kind;
@@ -191,8 +245,10 @@ typedef struct fari_compose_layout {
     fari_rect text_area;
     fari_rect text_inner;
     fari_rect route_picker;
-    fari_rect prep_toggle; /* whole prep chip, including its split segment */
-    fari_rect prep_menu;   /* split segment at the prep chip's trailing edge */
+    fari_rect prep_toggle; /* whole prep chip */
+    fari_rect prep_switch; /* switch hit region inside the prep chip */
+    fari_rect prep_label;  /* model label hit region inside the prep chip: opens Settings at Prep */
+    fari_rect prep_menu;   /* legacy split segment (zero-width once Settings replaces the dropdown) */
     fari_rect btn_speak;
     fari_rect btn_region;
     fari_rect btn_scroll;
@@ -291,6 +347,100 @@ typedef struct fari_customize_layout {
     float label_x;
 } fari_customize_layout;
 
+typedef struct fari_settings_header_layout {
+    fari_rect header;
+    fari_rect body;
+    fari_rect title;
+    fari_rect subtitle;
+    fari_rect btn_back;
+    fari_rect btn_close;
+    fari_rect tab_bar;
+    fari_rect tabs[FARI_SETTINGS_TAB_COUNT];
+    bool in_drill;
+} fari_settings_header_layout;
+
+typedef struct fari_settings_prep_layout {
+    fari_rect sw_row;
+    fari_rect sw_reset;
+    fari_rect group_hdr;
+    fari_rect entry_reset;
+    fari_rect list;
+    fari_rect btn_add;
+    fari_rect btn_hidden;
+    fari_rect kbd_hint;
+    int32_t visible_indices[FARI_MAX_PREP_ENTRIES];
+    size_t visible_count;
+    size_t hidden_count;
+    float row_h;
+    float content_h;
+    float chevron_w;
+    float unhide_w;
+} fari_settings_prep_layout;
+
+typedef struct fari_settings_entry_layout {
+    fari_rect prov_group;
+    fari_rect prov_list;
+    fari_rect prov_note;
+    float prov_row_h;
+    float prov_content_h;
+    fari_rect effort_group;
+    fari_rect effort_segs[3];
+    fari_rect sw_fallback;
+    fari_rect sw_fallback_reset;
+    fari_rect sw_hide;
+    fari_rect btn_remove;
+    bool has_providers;
+    bool is_custom;
+} fari_settings_entry_layout;
+
+typedef struct fari_settings_add_layout {
+    fari_rect backend_group;
+    fari_rect backend_list;
+    int32_t avail_backends[FARI_MAX_PREP_ITEMS];
+    size_t avail_count;
+    float backend_row_h;
+    fari_rect model_group;
+    fari_rect model_list;
+    fari_rect model_input;
+    fari_rect model_input_inner;
+    float model_row_h;
+    size_t suggestion_count;
+    bool is_cli;
+    fari_rect effort_group;
+    fari_rect effort_segs[3];
+    fari_rect btn_save;
+} fari_settings_add_layout;
+
+typedef struct fari_settings_speech_layout {
+    fari_rect group_hdr;
+    fari_rect then_try_lbl;
+    fari_rect route_chip;
+    fari_rect route_reset;
+    fari_rect picker_panel;
+    fari_rect picker_list;
+    int32_t cloud_routes[FARI_MAX_CATALOG_ITEMS];
+    size_t cloud_count;
+    float picker_row_h;
+    float picker_content_h;
+    fari_rect kokoro_row;
+    fari_rect kokoro_reset;
+} fari_settings_speech_layout;
+
+typedef struct fari_settings_privacy_layout {
+    fari_rect zdr_row;
+    fari_rect zdr_reset;
+    fari_rect training_row;
+    fari_rect training_reset;
+    fari_rect cost_row;
+    fari_rect cost_dec;
+    fari_rect cost_val;
+    fari_rect cost_inc;
+    fari_rect cost_reset;
+    fari_rect kbd_hint;
+} fari_settings_privacy_layout;
+
+struct fari_route_catalog;
+
 /* Everything hit testing needs about the visible overlay. */
 typedef struct fari_hit_ctx {
     fari_ui_mode mode;
@@ -309,6 +459,17 @@ typedef struct fari_hit_ctx {
     bool chip_widened;     /* the open dropdown's chip covers the entire chip row */
     int32_t prep_sub;      /* prep item whose models are listed, or -1 for the backend list */
     uint32_t prep_models;  /* bit i set when prep item i offers more than one model */
+    /* Settings view state */
+    fari_settings_tab settings_tab;
+    fari_settings_sub settings_sub;
+    bool settings_show_hidden;
+    bool settings_fallback_open;
+    float settings_scroll;
+    float settings_prov_scroll;
+    int32_t settings_entry_idx;
+    int32_t settings_add_backend;
+    size_t settings_prov_count;
+    const struct fari_route_catalog *catalog;
 } fari_hit_ctx;
 
 typedef struct fari_route_item {
@@ -477,6 +638,10 @@ typedef struct fari_ui_state_store {
 
 /* Mode helpers */
 const char *fari_mode_name(fari_ui_mode mode);
+const char *fari_settings_tab_name(fari_settings_tab tab);
+bool fari_settings_tab_from_name(const char *name, fari_settings_tab *out);
+const char *fari_setting_key_name(fari_setting_key_id key);
+fari_setting_key_id fari_setting_key_from_name(const char *name);
 const char *fari_job_state_name(fari_job_state state);
 bool fari_mode_wants_keyboard(fari_ui_mode mode);
 bool fari_mode_is_resizable(fari_ui_mode mode);
@@ -526,6 +691,19 @@ fari_nowplaying_layout fari_layout_nowplaying(const fari_skin *skin, float s, fl
 void fari_widget_size(const fari_skin *skin, float s, float *w, float *h);
 fari_job_layout fari_layout_job_status(const fari_skin *skin, float s, float width, float height, bool show_retry);
 fari_customize_layout fari_layout_customize(const fari_skin *skin, float s, float width, float height, bool has_back);
+fari_settings_header_layout fari_layout_settings_header(const fari_skin *skin, float s, float width, float height,
+                                                        fari_settings_tab active_tab, bool has_back, bool in_drill);
+fari_settings_prep_layout fari_layout_settings_prep(const fari_skin *skin, float s, fari_rect body,
+                                                    const fari_route_catalog *cat, bool show_hidden);
+fari_settings_entry_layout fari_layout_settings_entry(const fari_skin *skin, float s, fari_rect body,
+                                                      const fari_route_catalog *cat, int32_t entry_idx,
+                                                      size_t prov_count);
+fari_settings_add_layout fari_layout_settings_add(const fari_skin *skin, float s, fari_rect body,
+                                                  const fari_route_catalog *cat, int32_t selected_backend);
+fari_settings_speech_layout fari_layout_settings_speech(const fari_skin *skin, float s, fari_rect body,
+                                                        const fari_route_catalog *cat);
+fari_settings_privacy_layout fari_layout_settings_privacy(const fari_skin *skin, float s, fari_rect body,
+                                                          const fari_route_catalog *cat);
 /* Preferred playback pill size for SKIN at scale S. */
 void fari_playback_size(const fari_skin *skin, float s, uint32_t *w, uint32_t *h);
 /* Target compose card height from editor content height (logical px), clamped to [2, 7] lines plus

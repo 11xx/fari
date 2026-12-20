@@ -123,8 +123,8 @@ static void test_viewport_clamping_and_taste_bounds(void) {
     assert(comp_over.margin_left == FARI_VIEWPORT_MARGIN);
     assert(comp_over.margin_top == FARI_VIEWPORT_MARGIN);
 
-    /* 3. Customize bounds on 1000x800 match the expanded player: <= min(760, 65%)=650 x <= min(640, 70%)=560 */
-    fari_geom cust_over = fari_clamp_geometry(FARI_MODE_CUSTOMIZE,
+    /* 3. Settings bounds on 1000x800 match the expanded player: <= min(760, 65%)=650 x <= min(640, 70%)=560 */
+    fari_geom cust_over = fari_clamp_geometry(FARI_MODE_SETTINGS,
                                               (fari_geom){.margin_left = 9999, .margin_top = 9999, .width = 900U, .height = 900U},
                                               1000U, 800U);
     assert(cust_over.width == 650U && cust_over.height == 560U);
@@ -143,7 +143,7 @@ static void test_viewport_clamping_and_taste_bounds(void) {
     assert((uint32_t)tiny_comp.margin_left + tiny_comp.width <= 400U - FARI_VIEWPORT_MARGIN);
     assert((uint32_t)tiny_comp.margin_top + tiny_comp.height <= 300U - FARI_VIEWPORT_MARGIN);
 
-    fari_geom tiny_cust = fari_clamp_geometry(FARI_MODE_CUSTOMIZE,
+    fari_geom tiny_cust = fari_clamp_geometry(FARI_MODE_SETTINGS,
                                               (fari_geom){.margin_left = -100, .margin_top = 999, .width = 500U, .height = 500U},
                                               400U, 300U);
     assert(tiny_cust.width == 260U && tiny_cust.height == 210U);
@@ -455,15 +455,16 @@ static void test_hit_testing_and_cursor_routing(void) {
     h = fari_hit_test(&pctx, (float)pw - 2.0f, (float)ph - 2.0f);
     assert(h.kind == FARI_HIT_DRAG);
 
-    /* Customize hit routing: 5 skins + System/Dark/Light + Skin/Custom Accents + Sliders + Reset */
-    fari_customize_layout cu = fari_layout_customize(studio, 1.0f, 420.0f, 340.0f, true);
+    /* Settings Appearance tab hit routing: 5 skins + System/Dark/Light + Skin/Custom Accents + Sliders + Reset */
+    fari_customize_layout cu = fari_layout_customize(studio, 1.0f, 484.0f, 420.0f, true);
     fari_hit_ctx cctx = {
-        .mode = FARI_MODE_CUSTOMIZE,
+        .mode = FARI_MODE_SETTINGS,
         .skin = studio,
         .scale = 1.0f,
-        .width = 420.0f,
-        .height = 340.0f,
+        .width = 484.0f,
+        .height = 420.0f,
         .has_back = true,
+        .settings_tab = FARI_SETTINGS_TAB_APPEARANCE,
     };
     h = fari_hit_test(&cctx, cu.skins[FARI_SKIN_LIQUID].x + 10.0f, cu.skins[FARI_SKIN_LIQUID].y + 10.0f);
     assert(h.kind == FARI_HIT_SKIN && h.item_index == (int32_t)FARI_SKIN_LIQUID);
@@ -482,7 +483,7 @@ static void test_hit_testing_and_cursor_routing(void) {
 static void test_mode_state_catalog_and_persistence(void) {
     /* Keyboard interactivity contract per mode */
     assert(fari_mode_wants_keyboard(FARI_MODE_COMPOSE) == true);
-    assert(fari_mode_wants_keyboard(FARI_MODE_CUSTOMIZE) == true);
+    assert(fari_mode_wants_keyboard(FARI_MODE_SETTINGS) == true);
     assert(fari_mode_wants_keyboard(FARI_MODE_PLAYBACK) == false);
     assert(fari_mode_wants_keyboard(FARI_MODE_CAPTURE_HANDOFF) == false);
 
@@ -782,11 +783,12 @@ static void test_live_libmpv_fari_ui_ipc_roundtrip(void) {
     assert(send_ipc(sock_path, "{\"verb\": \"replay\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"paused\": false") != NULL);
 
-    /* Mode-morph IPC verbs: open -> compose, customize -> customize */
+    /* Mode-morph IPC verbs: open -> compose, customize -> settings (appearance tab) */
     assert(send_ipc(sock_path, "{\"verb\": \"open\", \"prep\": \"none\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"mode\": \"compose\"") != NULL);
     assert(send_ipc(sock_path, "{\"verb\": \"customize\"}\n", resp, sizeof resp));
-    assert(strstr(resp, "\"mode\": \"customize\"") != NULL);
+    assert(strstr(resp, "\"mode\": \"settings\"") != NULL);
+    assert(strstr(resp, "\"settings_tab\": \"appearance\"") != NULL);
 
     assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
 
@@ -865,7 +867,8 @@ static void test_live_compose_mode_lazy_mpv_and_ipc_morph(void) {
     assert(strstr(resp, "\"skin\": \"studio\"") != NULL);
 
     assert(send_ipc(sock_path, "{\"verb\": \"customize\"}\n", resp, sizeof resp));
-    assert(strstr(resp, "\"mode\": \"customize\"") != NULL);
+    assert(strstr(resp, "\"mode\": \"settings\"") != NULL);
+    assert(strstr(resp, "\"settings_tab\": \"appearance\"") != NULL);
     assert(send_ipc(sock_path, "{\"verb\": \"open\", \"route\": \"openrouter:kokoro-82m\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"mode\": \"compose\"") != NULL);
     assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
@@ -1722,7 +1725,7 @@ static void test_truncation_sweep_all_skins(void) {
                 bool prompt = (sk->metrics.header == FARI_HEADER_PROMPT);
                 check_slot_fits(g, sk, s, "compose.title", prompt ? "fari ~ compose" : sk->title,
                                 prompt ? sk->type.hbtn : sk->type.wordmark, cl.title.w, &failures);
-                check_slot_fits(g, sk, s, "compose.btn_customize", prompt ? "skin" : "Appearance", sk->type.hbtn,
+                check_slot_fits(g, sk, s, "compose.btn_customize", prompt ? "settings" : "Settings", sk->type.hbtn,
                                 cl.btn_customize.w - 6.0f * s, &failures);
                 check_slot_fits(g, sk, s, "compose.btn_back_playback", prompt ? "player" : "Player", sk->type.hbtn,
                                 cl.btn_back_playback.w - 6.0f * s, &failures);
@@ -1740,15 +1743,36 @@ static void test_truncation_sweep_all_skins(void) {
                                 cl.prep_toggle.w - (16.0f + 46.0f + 12.0f) * s, &failures);
             } else {
                 float sw_w = (sk->metrics.toggle == FARI_SWITCH_BOX) ? 10.0f * s : 24.0f * s;
-                float avail = cl.prep_toggle.w - 2.0f * sk->metrics.chip_pad_x * s - sw_w - 12.0f * s;
-                check_slot_fits(g, sk, s, "compose.prep", sk->metrics.lowercase ? "prep gemini" : "Prep gemini",
-                                sk->type.chip_name, avail, &failures);
+                float avail = cl.prep_toggle.w - 2.0f * sk->metrics.chip_pad_x * s - sw_w - 7.0f * s;
+                check_slot_fits(g, sk, s, "compose.prep", sk->metrics.lowercase ? "prep" : "Prep", sk->type.chip_name,
+                                avail, &failures);
+                fari_font tiny = sk->type.chip_sub;
+                tiny.size = 7.0f;
+                check_slot_fits(g, sk, s, "compose.prep_tiny", "DeepSeek Flash", tiny, avail, &failures);
             }
 
-            fari_size_bounds cub = fari_mode_bounds(FARI_MODE_CUSTOMIZE, 1920U, 1080U);
-            float cu_w = fminf(420.0f * s, (float)cub.max_w);
-            float cu_h = fminf(340.0f * s, (float)cub.max_h);
+            fari_size_bounds cub = fari_mode_bounds(FARI_MODE_SETTINGS, 1920U, 1080U);
+            float cu_w = fminf((sk->metrics.select == FARI_SELECT_TALLY ? 484.0f : 460.0f) * s, (float)cub.max_w);
+            float cu_h = fminf(420.0f * s, (float)cub.max_h);
             fari_customize_layout cu = fari_layout_customize(sk, s, cu_w, cu_h, true);
+            static const char *const tab_cap[FARI_SETTINGS_TAB_COUNT] = {"Appearance", "Prep", "Speech", "Privacy"};
+            static const char *const tab_low[FARI_SETTINGS_TAB_COUNT] = {"appearance", "prep", "speech", "privacy"};
+            const char *const *tlabs = sk->metrics.lowercase ? tab_low : tab_cap;
+            for (int at = 0; at < (int)FARI_SETTINGS_TAB_COUNT; ++at) {
+                fari_settings_header_layout sh =
+                    fari_layout_settings_header(sk, s, cu_w, cu_h, (fari_settings_tab)at, true, false);
+                for (int ti = 0; ti < (int)FARI_SETTINGS_TAB_COUNT; ++ti) {
+                    bool is_on = (ti == at);
+                    bool sheet_hdr =
+                        (sk->metrics.header == FARI_HEADER_SHEET || sk->metrics.player == FARI_PLAYER_GLASS);
+                    fari_font tf = (!sheet_hdr && sk->metrics.header == FARI_HEADER_WORDMARK && is_on)
+                                       ? sk->type.title
+                                       : sk->type.hbtn;
+                    float pad = (sk->metrics.header == FARI_HEADER_PROMPT && is_on) ? 8.0f * s
+                                : ((sk->metrics.select == FARI_SELECT_TALLY && is_on) ? 12.0f * s : 0.0f);
+                    check_slot_fits(g, sk, s, "settings.tab", tlabs[ti], tf, sh.tabs[ti].w - pad, &failures);
+                }
+            }
             if (sk->metrics.header != FARI_HEADER_SHEET) {
                 bool prompt = (sk->metrics.header == FARI_HEADER_PROMPT);
                 check_slot_fits(g, sk, s, "customize.title", prompt ? "fari ~ skin" : "Appearance", sk->type.title,
@@ -2704,15 +2728,18 @@ static void test_prep_picker_catalog_rows_and_hits(void) {
     fari_prep_picker_build(&cat, 0, studio, 1.0f, &sub);
     assert(sub.count == 3U && sub.item_count == 2U && sub.entries[0].kind == FARI_PICKER_BACK);
 
-    /* The prep chip's trailing segment opens the dropdown; the rest of the chip toggles prep. */
+    /* The prep chip has no dropdown segment anymore: switch toggles prep, label opens Settings at Prep. */
     fari_compose_layout cl = fari_layout_compose(studio, 1.0f, 460.0f, 240.0f, false);
-    assert(cl.prep_menu.w > 0.0f && cl.prep_menu.x + cl.prep_menu.w <= cl.prep_toggle.x + cl.prep_toggle.w + 0.01f);
+    assert(cl.prep_menu.w == 0.0f && cl.prep_switch.w > 0.0f && cl.prep_label.w > 0.0f);
     fari_hit_ctx hc = {.mode = FARI_MODE_COMPOSE, .skin = studio, .scale = 1.0f, .width = 460.0f, .height = 240.0f,
                        .prep_sub = -1};
-    fari_hit_result h = fari_hit_test(&hc, cl.prep_menu.x + cl.prep_menu.w * 0.5f, cl.prep_menu.y + 4.0f);
-    assert(h.kind == FARI_HIT_PREP_MENU);
-    h = fari_hit_test(&hc, cl.prep_toggle.x + 8.0f, cl.prep_toggle.y + 4.0f);
+    fari_hit_result h = fari_hit_test(&hc, cl.prep_switch.x + cl.prep_switch.w * 0.5f, cl.prep_switch.y + 4.0f);
     assert(h.kind == FARI_HIT_PREP_TOGGLE);
+    h = fari_hit_test(&hc, cl.prep_label.x + cl.prep_label.w * 0.5f, cl.prep_label.y + 4.0f);
+    assert(h.kind == FARI_HIT_PREP_SETTINGS);
+    for (float px = cl.prep_toggle.x + 1.0f; px < cl.prep_toggle.x + cl.prep_toggle.w; px += 4.0f) {
+        assert(fari_hit_test(&hc, px, cl.prep_toggle.y + cl.prep_toggle.h * 0.5f).kind != FARI_HIT_PREP_MENU);
+    }
 
     /* Open backend list below the row: the trailing control of a multi-model row opens its models. */
     fari_rect row = {cl.route_picker.x, cl.route_picker.y, cl.prep_toggle.x + cl.prep_toggle.w - cl.route_picker.x,
@@ -2928,7 +2955,8 @@ static void test_offscreen_one_shot_driven_and_no_wayland(void) {
     assert(strstr(resp, "\"w\":640") != NULL && strstr(resp, "\"h\":480") != NULL);
 
     assert(send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp));
-    assert(strstr(resp, "\"mode\": \"customize\"") != NULL);
+    assert(strstr(resp, "\"mode\": \"settings\"") != NULL);
+    assert(strstr(resp, "\"settings_tab\": \"appearance\"") != NULL);
     assert(strstr(resp, "\"skin\": \"console\"") != NULL);
     assert(strstr(resp, "\"dark_theme\": false") != NULL);
     assert(strstr(resp, "\"frames_drawn\": 3") != NULL);
@@ -3005,7 +3033,7 @@ static void test_widened_chip_gap_hit_testing(void) {
         assert(h.kind == FARI_HIT_ROUTE_PICKER);
         assert(fari_cursor_for_hit(h.kind, false) == FARI_CURSOR_POINTER);
         assert(fari_hit_test(&hc, cl.prep_toggle.x + 6.0f, row_y).kind == FARI_HIT_ROUTE_PICKER);
-        assert(fari_hit_test(&hc, cl.prep_menu.x + 4.0f, row_y).kind == FARI_HIT_ROUTE_PICKER);
+        assert(fari_hit_test(&hc, cl.prep_toggle.x + cl.prep_toggle.w - 4.0f, row_y).kind == FARI_HIT_ROUTE_PICKER);
 
         /* Widened prep chip: gap and both chips resolve to FARI_HIT_PREP_MENU (pointer cursor). */
         hc.picker_prep = true;

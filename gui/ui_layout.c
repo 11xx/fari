@@ -68,12 +68,88 @@ const char *fari_mode_name(fari_ui_mode mode) {
         return "capture_handoff";
     case FARI_MODE_PLAYBACK:
         return "playback";
-    case FARI_MODE_CUSTOMIZE:
-        return "customize";
+    case FARI_MODE_SETTINGS:
+        return "settings";
     case FARI_MODE_NOWPLAYING:
         return "nowplaying";
     }
     return "unknown";
+}
+
+const char *fari_settings_tab_name(fari_settings_tab tab) {
+    switch (tab) {
+    case FARI_SETTINGS_TAB_APPEARANCE:
+        return "appearance";
+    case FARI_SETTINGS_TAB_PREP:
+        return "prep";
+    case FARI_SETTINGS_TAB_SPEECH:
+        return "speech";
+    case FARI_SETTINGS_TAB_PRIVACY:
+        return "privacy";
+    case FARI_SETTINGS_TAB_COUNT:
+        break;
+    }
+    return "appearance";
+}
+
+bool fari_settings_tab_from_name(const char *name, fari_settings_tab *out) {
+    if (name == NULL || out == NULL) {
+        return false;
+    }
+    if (strcmp(name, "appearance") == 0 || strcmp(name, "0") == 0) {
+        *out = FARI_SETTINGS_TAB_APPEARANCE;
+        return true;
+    }
+    if (strcmp(name, "prep") == 0 || strcmp(name, "1") == 0) {
+        *out = FARI_SETTINGS_TAB_PREP;
+        return true;
+    }
+    if (strcmp(name, "speech") == 0 || strcmp(name, "2") == 0) {
+        *out = FARI_SETTINGS_TAB_SPEECH;
+        return true;
+    }
+    if (strcmp(name, "privacy") == 0 || strcmp(name, "3") == 0) {
+        *out = FARI_SETTINGS_TAB_PRIVACY;
+        return true;
+    }
+    return false;
+}
+
+const char *fari_setting_key_name(fari_setting_key_id key) {
+    switch (key) {
+    case FARI_SETKEY_PREP_ENABLED:
+        return "prep.enabled";
+    case FARI_SETKEY_PREP_ENTRY:
+        return "prep.entry";
+    case FARI_SETKEY_PREP_FALLBACK:
+        return "prep.fallback_entry";
+    case FARI_SETKEY_SPEECH_FALLBACK_ROUTE:
+        return "speech.fallback_route";
+    case FARI_SETKEY_SPEECH_LOCAL_FALLBACK:
+        return "speech.local_fallback";
+    case FARI_SETKEY_ROUTING_ZDR:
+        return "routing.zdr";
+    case FARI_SETKEY_ROUTING_TRAINING:
+        return "routing.training";
+    case FARI_SETKEY_ROUTING_MAX_COST:
+        return "routing.max_cost_usd";
+    case FARI_SETKEY_NONE:
+    case FARI_SETKEY_COUNT:
+        break;
+    }
+    return "";
+}
+
+fari_setting_key_id fari_setting_key_from_name(const char *name) {
+    if (name == NULL) {
+        return FARI_SETKEY_NONE;
+    }
+    for (int i = 0; i < (int)FARI_SETKEY_COUNT; ++i) {
+        if (strcmp(name, fari_setting_key_name((fari_setting_key_id)i)) == 0) {
+            return (fari_setting_key_id)i;
+        }
+    }
+    return FARI_SETKEY_NONE;
 }
 
 const char *fari_job_state_name(fari_job_state state) {
@@ -93,11 +169,11 @@ const char *fari_job_state_name(fari_job_state state) {
 }
 
 bool fari_mode_wants_keyboard(fari_ui_mode mode) {
-    return mode == FARI_MODE_COMPOSE || mode == FARI_MODE_CUSTOMIZE || mode == FARI_MODE_NOWPLAYING;
+    return mode == FARI_MODE_COMPOSE || mode == FARI_MODE_SETTINGS || mode == FARI_MODE_NOWPLAYING;
 }
 
 bool fari_mode_is_resizable(fari_ui_mode mode) {
-    return mode == FARI_MODE_COMPOSE || mode == FARI_MODE_CUSTOMIZE || mode == FARI_MODE_NOWPLAYING;
+    return mode == FARI_MODE_COMPOSE || mode == FARI_MODE_SETTINGS || mode == FARI_MODE_NOWPLAYING;
 }
 
 fari_size_bounds fari_mode_bounds(fari_ui_mode mode, uint32_t output_w, uint32_t output_h) {
@@ -140,15 +216,15 @@ fari_size_bounds fari_mode_bounds(fari_ui_mode mode, uint32_t output_w, uint32_t
         b.default_h = 300U;
         break;
     }
-    case FARI_MODE_CUSTOMIZE: {
+    case FARI_MODE_SETTINGS: {
         uint32_t cap_w = (uint32_t)((double)output_w * 0.65);
         uint32_t cap_h = (uint32_t)((double)output_h * 0.70);
         b.min_w = 340U;
         b.min_h = 240U;
         b.max_w = u32_min(760U, u32_max(1U, cap_w));
         b.max_h = u32_min(640U, u32_max(1U, cap_h));
-        b.default_w = 400U;
-        b.default_h = 300U;
+        b.default_w = 460U;
+        b.default_h = 420U;
         break;
     }
     }
@@ -383,8 +459,8 @@ fari_compose_layout fari_layout_compose(const fari_skin *skin, float s, float wi
     } else {
         bool prompt = (m.header == FARI_HEADER_PROMPT);
         float close_w = prompt ? 22.0f * s : m.header_h;
-        float cust_chars = prompt ? 4.0f : 10.0f;
-        float cust_w = text_w(skin->type.hbtn, s, (size_t)cust_chars) + 2.0f * m.hbtn_pad_x;
+        float em = prompt ? 0.68f : 0.58f;
+        float cust_w = skin->type.hbtn.size * s * em * 8.0f + 2.0f * m.hbtn_pad_x + 4.0f * s;
         float back_w = text_w(skin->type.hbtn, s, 6U) + 2.0f * m.hbtn_pad_x;
         float bh = m.header_h;
         L.btn_close = (fari_rect){width - m.pad_x - close_w, m.pad_top, close_w, bh};
@@ -411,12 +487,21 @@ fari_compose_layout fari_layout_compose(const fari_skin *skin, float s, float wi
                                    fmaxf(16.0f, text_h - 2.0f * m.field_pad_y)};
     }
 
-    float menu_w = fari_prep_models_button_w(s);
-    float prep_w = fminf(prep_chip_width(skin, s) + menu_w, inner_w * 0.5f);
+    float prep_w = fminf(prep_chip_width(skin, s), inner_w * 0.5f);
     float route_w = fmaxf(60.0f, inner_w - prep_w - gap);
     L.route_picker = (fari_rect){m.pad_x, chips_y, route_w, m.chip_h};
     L.prep_toggle = (fari_rect){m.pad_x + route_w + gap, chips_y, prep_w, m.chip_h};
-    L.prep_menu = (fari_rect){L.prep_toggle.x + prep_w - menu_w, chips_y, menu_w, m.chip_h};
+    L.prep_menu = (fari_rect){0};
+    if ((fari_switch_style)m.toggle == FARI_SWITCH_IOS) {
+        float sw_w = fminf(prep_w * 0.55f, 46.0f * s + 12.0f * s);
+        L.prep_switch = (fari_rect){L.prep_toggle.x + prep_w - sw_w, chips_y, sw_w, m.chip_h};
+        L.prep_label = (fari_rect){L.prep_toggle.x, chips_y, fmaxf(12.0f, prep_w - sw_w), m.chip_h};
+    } else {
+        float sw_glyph = ((fari_switch_style)m.toggle == FARI_SWITCH_BOX) ? 10.0f * s : 24.0f * s;
+        float sw_w = fminf(prep_w * 0.48f, m.chip_pad_x + sw_glyph + 4.0f * s);
+        L.prep_switch = (fari_rect){L.prep_toggle.x, chips_y, sw_w, m.chip_h};
+        L.prep_label = (fari_rect){L.prep_toggle.x + sw_w, chips_y, fmaxf(12.0f, prep_w - sw_w), m.chip_h};
+    }
 
     float unit = (inner_w - 2.0f * gap) / 3.6f;
     float speak_w = unit * 1.6f;
@@ -905,6 +990,402 @@ fari_customize_layout fari_layout_customize(const fari_skin *skin, float s, floa
     return L;
 }
 
+/* --- Settings view layouts --- */
+
+static bool settings_uses_sheet_header(const fari_skin *skin) {
+    return skin->metrics.header == FARI_HEADER_SHEET || skin->metrics.player == FARI_PLAYER_GLASS;
+}
+
+static float settings_tab_slot_w(const fari_skin *skin, float s, fari_settings_tab idx, bool active) {
+    static const size_t lens[FARI_SETTINGS_TAB_COUNT] = {10U, 4U, 6U, 7U};
+    size_t ch = (idx < FARI_SETTINGS_TAB_COUNT) ? lens[idx] : 6U;
+    fari_header_style hs = (fari_header_style)skin->metrics.header;
+    if (hs == FARI_HEADER_PROMPT) {
+        float w = skin->type.hbtn.size * s * 0.68f * (float)ch;
+        return w + (active ? 10.0f * s : 2.0f * s);
+    }
+    if (active) {
+        bool studio = (skin->metrics.select == FARI_SELECT_TALLY);
+        float em = studio ? 0.76f : 0.62f;
+        float extra = studio ? 14.0f * s : 2.0f * s;
+        return skin->type.title.size * s * em * (float)ch + extra;
+    }
+    return skin->type.hbtn.size * s * 0.60f * (float)ch + 2.0f * s;
+}
+
+fari_settings_header_layout fari_layout_settings_header(const fari_skin *skin, float s, float width, float height,
+                                                        fari_settings_tab active_tab, bool has_back, bool in_drill) {
+    skin = skin_or_default(skin);
+    fari_skin_metrics m = metrics_for(skin, s);
+    fari_settings_header_layout L = {0};
+    L.in_drill = in_drill;
+    const float inner_w = fmaxf(60.0f, width - 2.0f * m.pad_x);
+    const float gap = 6.0f * s;
+    L.header = (fari_rect){m.pad_x, m.pad_top, inner_w, m.header_h};
+
+    if (settings_uses_sheet_header(skin)) {
+        float d = m.header_h;
+        if (in_drill) {
+            L.btn_back = (fari_rect){m.pad_x, m.pad_top, d, d};
+            L.btn_close = (fari_rect){width - m.pad_x - d, m.pad_top, d, d};
+            float tx = m.pad_x + d + gap;
+            float tw = fmaxf(20.0f, inner_w - 2.0f * (d + gap));
+            L.title = (fari_rect){tx, m.pad_top - 1.0f * s, tw, d * 0.58f};
+            L.subtitle = (fari_rect){tx, m.pad_top + d * 0.54f, tw, d * 0.46f};
+        } else {
+            /* Sheet top level: close circle on the left, centred capsule tab switch. */
+            L.btn_close = (fari_rect){m.pad_x, m.pad_top, d, d};
+            float avail = fmaxf(120.0f * s, inner_w - 2.0f * (d + 6.0f * s));
+            float bar_w = fminf(348.0f * s, avail);
+            float bar_h = fminf(d, 30.0f * s);
+            float bar_x = m.pad_x + (inner_w - bar_w) * 0.5f;
+            if (bar_x < L.btn_close.x + d + 6.0f * s) {
+                bar_x = L.btn_close.x + d + 6.0f * s;
+                bar_w = fmaxf(100.0f, (m.pad_x + inner_w) - bar_x);
+            }
+            L.tab_bar = (fari_rect){bar_x, m.pad_top + (d - bar_h) * 0.5f, bar_w, bar_h};
+            static const float weights[FARI_SETTINGS_TAB_COUNT] = {0.33f, 0.18f, 0.24f, 0.25f};
+            float pad = 2.0f * s;
+            float inner_bw = fmaxf(40.0f, L.tab_bar.w - 2.0f * pad);
+            float x = L.tab_bar.x + pad;
+            for (int i = 0; i < (int)FARI_SETTINGS_TAB_COUNT; ++i) {
+                float sw = inner_bw * weights[i];
+                L.tabs[i] = (fari_rect){x, L.tab_bar.y + pad, sw, fmaxf(12.0f, L.tab_bar.h - 2.0f * pad)};
+                x += sw;
+            }
+        }
+    } else {
+        bool prompt = (m.header == FARI_HEADER_PROMPT);
+        float close_w = prompt ? 22.0f * s : m.header_h;
+        L.btn_close = (fari_rect){width - m.pad_x - close_w, m.pad_top, close_w, m.header_h};
+        float right = L.btn_close.x;
+        if (has_back || in_drill) {
+            float em = prompt ? 0.68f : 0.58f;
+            float back_w = skin->type.hbtn.size * s * em * 4.0f + 2.0f * m.hbtn_pad_x + 2.0f * s;
+            L.btn_back = (fari_rect){L.btn_close.x - gap - back_w, m.pad_top, back_w, m.header_h};
+            right = L.btn_back.x;
+        }
+        float left_w = fmaxf(40.0f, right - m.pad_x - gap);
+        L.title = (fari_rect){m.pad_x, m.pad_top, left_w, m.header_h};
+        if (!in_drill) {
+            float x = m.pad_x;
+            if (prompt) {
+                /* Reserve room for "fari ~ " before the four tabs. */
+                float prompt_w = skin->type.wordmark.size * s * 0.68f * 4.0f +
+                                 skin->type.hbtn.size * s * 0.68f * 2.5f + 6.0f * s;
+                x += prompt_w;
+            }
+            float tgap = prompt ? 8.0f * s : 12.0f * s;
+            float raw_w[FARI_SETTINGS_TAB_COUNT];
+            float tot = 0.0f;
+            for (int i = 0; i < (int)FARI_SETTINGS_TAB_COUNT; ++i) {
+                raw_w[i] = settings_tab_slot_w(skin, s, (fari_settings_tab)i, (fari_settings_tab)i == active_tab);
+                tot += raw_w[i];
+            }
+            float avail_tabs = fmaxf(40.0f, right - gap - x);
+            float tot_gaps = tgap * (float)(FARI_SETTINGS_TAB_COUNT - 1);
+            float shrink = (tot + tot_gaps > avail_tabs && tot > 1.0f)
+                               ? fmaxf(0.65f, (avail_tabs - tot_gaps) / tot)
+                               : 1.0f;
+            L.tab_bar = (fari_rect){x, m.pad_top, avail_tabs, m.header_h};
+            for (int i = 0; i < (int)FARI_SETTINGS_TAB_COUNT; ++i) {
+                float tw = raw_w[i] * shrink;
+                L.tabs[i] = (fari_rect){x, m.pad_top, tw, m.header_h};
+                x += tw + tgap;
+            }
+        }
+    }
+
+    float body_top = m.pad_top + m.header_h + m.header_gap;
+    L.body = (fari_rect){m.pad_x, body_top, inner_w, fmaxf(40.0f, height - m.pad_bottom - body_top)};
+    return L;
+}
+
+fari_settings_prep_layout fari_layout_settings_prep(const fari_skin *skin, float s, fari_rect body,
+                                                    const fari_route_catalog *cat, bool show_hidden) {
+    skin = skin_or_default(skin);
+    fari_skin_metrics m = metrics_for(skin, s);
+    fari_settings_prep_layout L = {0};
+    bool sheet = (m.header == FARI_HEADER_SHEET);
+    float sw_h = sheet ? 40.0f * s : 28.0f * s;
+    float y = body.y;
+    L.sw_row = (fari_rect){body.x, y, body.w, sw_h};
+    if (cat != NULL && fari_setting_bool_can_reset(&cat->settings.prep_enabled)) {
+        float rsz = 20.0f * s;
+        float rx = sheet ? (L.sw_row.x + L.sw_row.w - 46.0f * s - 14.0f * s - rsz)
+                         : (L.sw_row.x + L.sw_row.w - rsz);
+        L.sw_reset = (fari_rect){rx, L.sw_row.y + (L.sw_row.h - rsz) * 0.5f, rsz, rsz};
+    }
+    y += sw_h + 10.0f * s;
+
+    L.group_hdr = (fari_rect){body.x, y, body.w, 20.0f * s};
+    if (cat != NULL && fari_setting_str_can_reset(&cat->settings.prep_entry)) {
+        float rsz = 20.0f * s;
+        L.entry_reset = (fari_rect){L.group_hdr.x + L.group_hdr.w - rsz, L.group_hdr.y, rsz, rsz};
+    }
+    y += L.group_hdr.h + 6.0f * s;
+
+    float foot_h = 32.0f * s;
+    float foot_y = body.y + body.h - foot_h;
+    L.list = (fari_rect){body.x, y, body.w, fmaxf(44.0f * s, foot_y - 10.0f * s - y)};
+    L.row_h = fminf(m.row_h, 46.0f * s);
+    L.chevron_w = 24.0f * s;
+    L.unhide_w = 54.0f * s;
+
+    if (cat != NULL) {
+        for (size_t i = 0U; i < cat->prep_entry_count && L.visible_count < (size_t)FARI_MAX_PREP_ENTRIES; ++i) {
+            if (cat->prep_entries[i].hidden) {
+                L.hidden_count += 1U;
+                if (!show_hidden) {
+                    continue;
+                }
+            }
+            L.visible_indices[L.visible_count++] = (int32_t)i;
+        }
+    }
+    L.content_h = (float)L.visible_count * L.row_h;
+
+    float add_w = 104.0f * s;
+    L.btn_add = (fari_rect){body.x, foot_y, add_w, foot_h};
+    if (L.hidden_count > 0U) {
+        float hid_w = 96.0f * s;
+        L.btn_hidden = (fari_rect){L.btn_add.x + L.btn_add.w + 10.0f * s, foot_y, hid_w, foot_h};
+    }
+    if (m.kbd_hints) {
+        float hx = (L.btn_hidden.w > 0.0f) ? (L.btn_hidden.x + L.btn_hidden.w + 8.0f * s)
+                                           : (L.btn_add.x + L.btn_add.w + 8.0f * s);
+        float hw = fmaxf(0.0f, body.x + body.w - hx);
+        L.kbd_hint = (fari_rect){hx, foot_y, hw, foot_h};
+    }
+    return L;
+}
+
+fari_settings_entry_layout fari_layout_settings_entry(const fari_skin *skin, float s, fari_rect body,
+                                                      const fari_route_catalog *cat, int32_t entry_idx,
+                                                      size_t prov_count) {
+    skin = skin_or_default(skin);
+    fari_settings_entry_layout L = {0};
+    const fari_prep_entry *e = (cat != NULL && entry_idx >= 0 && (size_t)entry_idx < cat->prep_entry_count)
+                                   ? &cat->prep_entries[entry_idx]
+                                   : NULL;
+    L.has_providers = (e != NULL && strcmp(e->backend, "openrouter") == 0);
+    L.is_custom = (e != NULL && strcmp(e->origin, "custom") == 0);
+    bool sheet = ((fari_header_style)skin->metrics.header == FARI_HEADER_SHEET);
+
+    float y = body.y;
+    if (L.has_providers) {
+        L.prov_group = (fari_rect){body.x, y, body.w, 18.0f * s};
+        y += L.prov_group.h + 5.0f * s;
+        L.prov_row_h = 40.0f * s;
+        size_t rows = prov_count + 1U; /* providers + "Fastest available" */
+        L.prov_content_h = (float)rows * L.prov_row_h;
+        float max_list_h = fminf(124.0f * s, fmaxf(44.0f * s, body.h - 196.0f * s));
+        L.prov_list = (fari_rect){body.x, y, body.w, max_list_h};
+        y += L.prov_list.h + 6.0f * s;
+        L.prov_note = (fari_rect){body.x, y, body.w, 26.0f * s};
+        y += L.prov_note.h + 8.0f * s;
+    }
+
+    L.effort_group = (fari_rect){body.x, y, body.w, 18.0f * s};
+    y += L.effort_group.h + 5.0f * s;
+    float seg_h = 28.0f * s;
+    float seg_gap = sheet ? 2.0f * s : 6.0f * s;
+    float seg_w = (body.w - 2.0f * seg_gap) / 3.0f;
+    for (int i = 0; i < 3; ++i) {
+        L.effort_segs[i] = (fari_rect){body.x + (float)i * (seg_w + seg_gap), y, seg_w, seg_h};
+    }
+    y += seg_h + 10.0f * s;
+
+    float row_h = sheet ? 36.0f * s : 32.0f * s;
+    L.sw_fallback = (fari_rect){body.x, y, body.w, row_h};
+    if (cat != NULL && fari_setting_str_can_reset(&cat->settings.prep_fallback_entry)) {
+        float rsz = 20.0f * s;
+        float rx = sheet ? (L.sw_fallback.x + L.sw_fallback.w - 46.0f * s - 14.0f * s - rsz)
+                         : (L.sw_fallback.x + L.sw_fallback.w - rsz);
+        L.sw_fallback_reset = (fari_rect){rx, L.sw_fallback.y + (row_h - rsz) * 0.5f, rsz, rsz};
+    }
+    y += row_h + (sheet ? 2.0f * s : 6.0f * s);
+    if (L.is_custom) {
+        L.btn_remove = (fari_rect){body.x, y, fminf(120.0f * s, body.w), row_h};
+    } else {
+        L.sw_hide = (fari_rect){body.x, y, body.w, row_h};
+    }
+    return L;
+}
+
+fari_settings_add_layout fari_layout_settings_add(const fari_skin *skin, float s, fari_rect body,
+                                                  const fari_route_catalog *cat, int32_t selected_backend) {
+    skin = skin_or_default(skin);
+    fari_settings_add_layout L = {0};
+    bool sheet = ((fari_header_style)skin->metrics.header == FARI_HEADER_SHEET);
+
+    if (cat != NULL) {
+        for (size_t i = 0U; i < cat->prep_count && L.avail_count < (size_t)FARI_MAX_PREP_ITEMS; ++i) {
+            if (cat->prep_items[i].available) {
+                L.avail_backends[L.avail_count++] = (int32_t)i;
+            }
+        }
+        if (L.avail_count == 0U) {
+            for (size_t i = 0U; i < cat->prep_count && L.avail_count < (size_t)FARI_MAX_PREP_ITEMS; ++i) {
+                L.avail_backends[L.avail_count++] = (int32_t)i;
+            }
+        }
+    }
+
+    const fari_prep_item *sel =
+        (cat != NULL && selected_backend >= 0 && (size_t)selected_backend < cat->prep_count)
+            ? &cat->prep_items[selected_backend]
+            : ((cat != NULL && L.avail_count > 0U) ? &cat->prep_items[L.avail_backends[0]] : NULL);
+    L.is_cli = (sel != NULL && strcmp(sel->group, "Subscription CLI") == 0);
+    L.suggestion_count = (sel != NULL) ? sel->model_count : 0U;
+
+    float y = body.y;
+    L.backend_group = (fari_rect){body.x, y, body.w, 18.0f * s};
+    y += L.backend_group.h + 4.0f * s;
+    L.backend_row_h = 30.0f * s;
+    size_t b_rows = (L.avail_count + 1U) / 2U;
+    if (b_rows < 1U) {
+        b_rows = 1U;
+    }
+    if (b_rows > 3U) {
+        b_rows = 3U;
+    }
+    float b_h = (float)b_rows * (L.backend_row_h + 4.0f * s) - 4.0f * s;
+    L.backend_list = (fari_rect){body.x, y, body.w, b_h};
+    y += b_h + 8.0f * s;
+
+    L.model_group = (fari_rect){body.x, y, body.w, 18.0f * s};
+    y += L.model_group.h + 4.0f * s;
+    float foot_h = 32.0f * s;
+    float effort_block_h = 18.0f * s + 4.0f * s + 28.0f * s;
+    float avail_model = fmaxf(36.0f * s, (body.y + body.h - foot_h - 10.0f * s - effort_block_h - 8.0f * s) - y);
+    L.model_row_h = 28.0f * s;
+    if (L.is_cli) {
+        float inp_h = 32.0f * s;
+        L.model_input = (fari_rect){body.x, y, body.w, inp_h};
+        L.model_input_inner = (fari_rect){body.x + 8.0f * s, y + 4.0f * s, fmaxf(20.0f, body.w - 16.0f * s),
+                                          fmaxf(16.0f, inp_h - 8.0f * s)};
+        y += inp_h + 6.0f * s;
+        float rem = fmaxf(0.0f, avail_model - inp_h - 6.0f * s);
+        L.model_list = (fari_rect){body.x, y, body.w, rem};
+        y += rem + 8.0f * s;
+    } else {
+        L.model_list = (fari_rect){body.x, y, body.w, avail_model};
+        y += avail_model + 8.0f * s;
+    }
+
+    L.effort_group = (fari_rect){body.x, y, body.w, 18.0f * s};
+    y += L.effort_group.h + 4.0f * s;
+    float seg_h = 28.0f * s;
+    float seg_gap = sheet ? 2.0f * s : 6.0f * s;
+    float seg_w = (body.w - 2.0f * seg_gap) / 3.0f;
+    for (int i = 0; i < 3; ++i) {
+        L.effort_segs[i] = (fari_rect){body.x + (float)i * (seg_w + seg_gap), y, seg_w, seg_h};
+    }
+
+    L.btn_save = (fari_rect){body.x, body.y + body.h - foot_h, fminf(140.0f * s, body.w), foot_h};
+    return L;
+}
+
+fari_settings_speech_layout fari_layout_settings_speech(const fari_skin *skin, float s, fari_rect body,
+                                                        const fari_route_catalog *cat) {
+    skin = skin_or_default(skin);
+    fari_skin_metrics m = metrics_for(skin, s);
+    fari_settings_speech_layout L = {0};
+    bool sheet = (m.header == FARI_HEADER_SHEET);
+    float y = body.y + 4.0f * s;
+    L.group_hdr = (fari_rect){body.x, y, body.w, 20.0f * s};
+    y += L.group_hdr.h + 6.0f * s;
+    L.then_try_lbl = (fari_rect){body.x, y, body.w, 18.0f * s};
+    y += L.then_try_lbl.h + 6.0f * s;
+    L.route_chip = (fari_rect){body.x, y, body.w, 46.0f * s};
+    if (cat != NULL && fari_setting_str_can_reset(&cat->settings.speech_fallback_route)) {
+        float rsz = 20.0f * s;
+        L.route_reset = (fari_rect){L.route_chip.x + L.route_chip.w - 26.0f * s - rsz,
+                                    L.route_chip.y + (L.route_chip.h - rsz) * 0.5f, rsz, rsz};
+    }
+    y += L.route_chip.h + 14.0f * s;
+
+    L.kokoro_row = (fari_rect){body.x, y, body.w, sheet ? 56.0f * s : 52.0f * s};
+    if (cat != NULL && fari_setting_bool_can_reset(&cat->settings.speech_local_fallback)) {
+        float rsz = 20.0f * s;
+        float rx = sheet ? (L.kokoro_row.x + L.kokoro_row.w - 46.0f * s - 14.0f * s - rsz)
+                         : (L.kokoro_row.x + L.kokoro_row.w - rsz);
+        L.kokoro_reset = (fari_rect){rx, L.kokoro_row.y + (L.kokoro_row.h - rsz) * 0.5f, rsz, rsz};
+    }
+
+    if (cat != NULL) {
+        for (size_t i = 0U; i < cat->count && L.cloud_count < (size_t)FARI_MAX_CATALOG_ITEMS; ++i) {
+            const fari_route_item *it = &cat->items[i];
+            if (it->is_setup || strncmp(it->route, "local:", 6U) == 0) {
+                continue;
+            }
+            L.cloud_routes[L.cloud_count++] = (int32_t)i;
+        }
+    }
+    L.picker_row_h = fminf(m.row_h, 44.0f * s);
+    L.picker_content_h = (float)(L.cloud_count + 1U) * L.picker_row_h; /* "None" + cloud routes */
+    float py = L.route_chip.y + L.route_chip.h + 4.0f * s;
+    float max_ph = fmaxf(L.picker_row_h + 2.0f * m.menu_pad, (body.y + body.h) - py);
+    float desired_ph = L.picker_content_h + 2.0f * m.menu_pad;
+    float ph = fminf(desired_ph, max_ph);
+    L.picker_panel = (fari_rect){body.x, py, body.w, ph};
+    L.picker_list = (fari_rect){L.picker_panel.x + m.menu_pad, L.picker_panel.y + m.menu_pad,
+                                fmaxf(20.0f, L.picker_panel.w - 2.0f * m.menu_pad),
+                                fmaxf(20.0f, L.picker_panel.h - 2.0f * m.menu_pad)};
+    return L;
+}
+
+fari_settings_privacy_layout fari_layout_settings_privacy(const fari_skin *skin, float s, fari_rect body,
+                                                          const fari_route_catalog *cat) {
+    skin = skin_or_default(skin);
+    fari_skin_metrics m = metrics_for(skin, s);
+    fari_settings_privacy_layout L = {0};
+    bool sheet = (m.header == FARI_HEADER_SHEET);
+    float row_h = sheet ? 40.0f * s : 34.0f * s;
+    float gap = sheet ? 6.0f * s : 8.0f * s;
+    float y = body.y + 4.0f * s;
+    float rsz = 20.0f * s;
+
+    L.zdr_row = (fari_rect){body.x, y, body.w, row_h};
+    if (cat != NULL && fari_setting_bool_can_reset(&cat->settings.routing_zdr)) {
+        float rx = sheet ? (L.zdr_row.x + L.zdr_row.w - 46.0f * s - 14.0f * s - rsz)
+                         : (L.zdr_row.x + L.zdr_row.w - rsz);
+        L.zdr_reset = (fari_rect){rx, L.zdr_row.y + (row_h - rsz) * 0.5f, rsz, rsz};
+    }
+    y += row_h + gap;
+
+    L.training_row = (fari_rect){body.x, y, body.w, row_h};
+    if (cat != NULL && fari_setting_bool_can_reset(&cat->settings.routing_training)) {
+        float rx = sheet ? (L.training_row.x + L.training_row.w - 46.0f * s - 14.0f * s - rsz)
+                         : (L.training_row.x + L.training_row.w - rsz);
+        L.training_reset = (fari_rect){rx, L.training_row.y + (row_h - rsz) * 0.5f, rsz, rsz};
+    }
+    y += row_h + gap + 4.0f * s;
+
+    L.cost_row = (fari_rect){body.x, y, body.w, row_h};
+    float step_w = 26.0f * s;
+    float val_w = 64.0f * s;
+    float sh = 26.0f * s;
+    float sy = L.cost_row.y + (row_h - sh) * 0.5f;
+    float right = L.cost_row.x + L.cost_row.w - (sheet ? 8.0f * s : 0.0f);
+    if (cat != NULL && fari_setting_double_can_reset(&cat->settings.routing_max_cost_usd)) {
+        L.cost_reset = (fari_rect){right - rsz, L.cost_row.y + (row_h - rsz) * 0.5f, rsz, rsz};
+        right = L.cost_reset.x - 8.0f * s;
+    } else if (cat != NULL && (cat->settings.routing_max_cost_usd.origin == FARI_ORIGIN_CONFIG ||
+                               fari_setting_origin_readonly(cat->settings.routing_max_cost_usd.origin))) {
+        right -= 74.0f * s;
+    }
+    L.cost_inc = (fari_rect){right - step_w, sy, step_w, sh};
+    L.cost_val = (fari_rect){L.cost_inc.x - 4.0f * s - val_w, sy, val_w, sh};
+    L.cost_dec = (fari_rect){L.cost_val.x - 4.0f * s - step_w, sy, step_w, sh};
+
+    if (m.kbd_hints) {
+        L.kbd_hint = (fari_rect){body.x, body.y + body.h - 20.0f * s, body.w, 20.0f * s};
+    }
+    return L;
+}
+
 /* --- Hit testing --- */
 
 static fari_hit_result hit(fari_hit_kind kind, int32_t index) {
@@ -1118,8 +1599,11 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
         if (fari_rect_contains(L.route_picker, px, py)) {
             return hit(FARI_HIT_ROUTE_PICKER, -1);
         }
-        if (fari_rect_contains(L.prep_menu, px, py)) {
-            return hit(FARI_HIT_PREP_MENU, -1);
+        if (fari_rect_contains(L.prep_switch, px, py)) {
+            return hit(FARI_HIT_PREP_TOGGLE, -1);
+        }
+        if (fari_rect_contains(L.prep_label, px, py)) {
+            return hit(FARI_HIT_PREP_SETTINGS, -1);
         }
         if (fari_rect_contains(L.prep_toggle, px, py)) {
             return hit(FARI_HIT_PREP_TOGGLE, -1);
@@ -1147,40 +1631,214 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
         return hit_nowplaying(c, px, py);
     }
 
-    if (c->mode == FARI_MODE_CUSTOMIZE) {
-        fari_customize_layout L = fari_layout_customize(c->skin, c->scale, width, height, c->has_back);
-        if (fari_rect_contains(L.btn_close, px, py)) {
+    if (c->mode == FARI_MODE_SETTINGS) {
+        bool in_drill = (c->settings_sub != FARI_SETTINGS_SUB_NONE);
+        fari_settings_header_layout H = fari_layout_settings_header(c->skin, c->scale, width, height, c->settings_tab,
+                                                                    c->has_back, in_drill);
+        if (fari_rect_contains(H.btn_close, px, py)) {
             return hit(FARI_HIT_BTN_CLOSE, -1);
         }
-        if (c->has_back && fari_rect_contains(L.btn_back, px, py)) {
+        if ((c->has_back || in_drill) && fari_rect_contains(H.btn_back, px, py)) {
             return hit(FARI_HIT_BTN_BACK, -1);
         }
-        for (int32_t i = 0; i < (int32_t)FARI_SKIN_COUNT; ++i) {
-            if (fari_rect_contains(L.skins[i], px, py)) {
-                return hit(FARI_HIT_SKIN, i);
+        if (!in_drill) {
+            for (int32_t i = 0; i < (int32_t)FARI_SETTINGS_TAB_COUNT; ++i) {
+                if (fari_rect_contains(H.tabs[i], px, py)) {
+                    return hit(FARI_HIT_SETTINGS_TAB, i);
+                }
             }
         }
-        for (int32_t i = 0; i < (int32_t)FARI_THEME_MODE_COUNT; ++i) {
-            if (fari_rect_contains(L.theme_modes[i], px, py)) {
-                return hit(FARI_HIT_THEME_MODE, i);
+
+        if (c->settings_tab == FARI_SETTINGS_TAB_APPEARANCE) {
+            fari_customize_layout L = fari_layout_customize(c->skin, c->scale, width, height, c->has_back);
+            for (int32_t i = 0; i < (int32_t)FARI_SKIN_COUNT; ++i) {
+                if (fari_rect_contains(L.skins[i], px, py)) {
+                    return hit(FARI_HIT_SKIN, i);
+                }
             }
-        }
-        for (int32_t i = 0; i <= (int32_t)FARI_ACCENT_COUNT; ++i) {
-            if (fari_rect_contains(L.accents[i], px, py)) {
-                return hit(FARI_HIT_ACCENT, i);
+            for (int32_t i = 0; i < (int32_t)FARI_THEME_MODE_COUNT; ++i) {
+                if (fari_rect_contains(L.theme_modes[i], px, py)) {
+                    return hit(FARI_HIT_THEME_MODE, i);
+                }
             }
+            for (int32_t i = 0; i <= (int32_t)FARI_ACCENT_COUNT; ++i) {
+                if (fari_rect_contains(L.accents[i], px, py)) {
+                    return hit(FARI_HIT_ACCENT, i);
+                }
+            }
+            if (fari_rect_contains(L.slider_opacity, px, py)) {
+                return hit(FARI_HIT_SLIDER_OPACITY, -1);
+            }
+            if (fari_rect_contains(L.slider_scale, px, py)) {
+                return hit(FARI_HIT_SLIDER_SCALE, -1);
+            }
+            if (fari_rect_contains(L.slider_radius, px, py)) {
+                return hit(FARI_HIT_SLIDER_RADIUS, -1);
+            }
+            if (fari_rect_contains(L.btn_reset_defaults, px, py)) {
+                return hit(FARI_HIT_BTN_RESET_DEFAULTS, -1);
+            }
+            return hit(FARI_HIT_DRAG, -1);
         }
-        if (fari_rect_contains(L.slider_opacity, px, py)) {
-            return hit(FARI_HIT_SLIDER_OPACITY, -1);
+
+        if (c->settings_tab == FARI_SETTINGS_TAB_PREP) {
+            if (c->settings_sub == FARI_SETTINGS_SUB_ENTRY) {
+                fari_settings_entry_layout E = fari_layout_settings_entry(
+                    c->skin, c->scale, H.body, c->catalog, c->settings_entry_idx, c->settings_prov_count);
+                if (E.has_providers && fari_rect_contains(E.prov_list, px, py)) {
+                    float ly = py - E.prov_list.y + c->settings_prov_scroll;
+                    int32_t r = (E.prov_row_h > 0.0f) ? (int32_t)floorf(ly / E.prov_row_h) : -1;
+                    if (r >= 0 && (size_t)r < c->settings_prov_count) {
+                        return hit(FARI_HIT_SETTINGS_PROVIDER, r);
+                    }
+                    if (r >= 0 && (size_t)r == c->settings_prov_count) {
+                        return hit(FARI_HIT_SETTINGS_PROVIDER, -1);
+                    }
+                }
+                for (int32_t i = 0; i < 3; ++i) {
+                    if (fari_rect_contains(E.effort_segs[i], px, py)) {
+                        return hit(FARI_HIT_SETTINGS_EFFORT, i);
+                    }
+                }
+                if (fari_rect_contains(E.sw_fallback_reset, px, py)) {
+                    return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_PREP_FALLBACK);
+                }
+                if (fari_rect_contains(E.sw_fallback, px, py)) {
+                    return hit(FARI_HIT_SETTINGS_USE_FALLBACK, -1);
+                }
+                if (E.is_custom) {
+                    if (fari_rect_contains(E.btn_remove, px, py)) {
+                        return hit(FARI_HIT_SETTINGS_REMOVE_ENTRY, -1);
+                    }
+                } else if (fari_rect_contains(E.sw_hide, px, py)) {
+                    return hit(FARI_HIT_SETTINGS_HIDE_ENTRY, -1);
+                }
+                return hit(FARI_HIT_DRAG, -1);
+            }
+            if (c->settings_sub == FARI_SETTINGS_SUB_ADD) {
+                fari_settings_add_layout A =
+                    fari_layout_settings_add(c->skin, c->scale, H.body, c->catalog, c->settings_add_backend);
+                if (fari_rect_contains(A.backend_list, px, py) && A.avail_count > 0U) {
+                    float gap = 6.0f * c->scale;
+                    float col_w = (A.backend_list.w - gap) * 0.5f;
+                    int col = (px >= A.backend_list.x + col_w + gap * 0.5f) ? 1 : 0;
+                    int row = (int)floorf((py - A.backend_list.y) / (A.backend_row_h + 4.0f * c->scale));
+                    size_t idx = (size_t)(row * 2 + col);
+                    if (row >= 0 && idx < A.avail_count) {
+                        return hit(FARI_HIT_SETTINGS_ADD_BACKEND, A.avail_backends[idx]);
+                    }
+                }
+                if (A.is_cli && fari_rect_contains(A.model_input, px, py)) {
+                    return hit(FARI_HIT_SETTINGS_ADD_MODEL_INPUT, -1);
+                }
+                if (fari_rect_contains(A.model_list, px, py) && A.suggestion_count > 0U) {
+                    float ly = py - A.model_list.y + c->settings_scroll;
+                    int32_t r = (A.model_row_h > 0.0f) ? (int32_t)floorf(ly / A.model_row_h) : -1;
+                    if (r >= 0 && (size_t)r < A.suggestion_count) {
+                        return hit(FARI_HIT_SETTINGS_ADD_SUGGESTION, r);
+                    }
+                }
+                for (int32_t i = 0; i < 3; ++i) {
+                    if (fari_rect_contains(A.effort_segs[i], px, py)) {
+                        return hit(FARI_HIT_SETTINGS_ADD_EFFORT, i);
+                    }
+                }
+                if (fari_rect_contains(A.btn_save, px, py)) {
+                    return hit(FARI_HIT_SETTINGS_ADD_SUBMIT, -1);
+                }
+                return hit(FARI_HIT_DRAG, -1);
+            }
+            fari_settings_prep_layout P =
+                fari_layout_settings_prep(c->skin, c->scale, H.body, c->catalog, c->settings_show_hidden);
+            if (fari_rect_contains(P.sw_reset, px, py)) {
+                return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_PREP_ENABLED);
+            }
+            if (fari_rect_contains(P.sw_row, px, py)) {
+                return hit(FARI_HIT_SETTINGS_PREP_ENABLED, -1);
+            }
+            if (fari_rect_contains(P.entry_reset, px, py)) {
+                return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_PREP_ENTRY);
+            }
+            if (fari_rect_contains(P.list, px, py) && P.visible_count > 0U && P.row_h > 0.0f) {
+                float ly = py - P.list.y + c->settings_scroll;
+                int32_t row = (int32_t)floorf(ly / P.row_h);
+                if (row >= 0 && (size_t)row < P.visible_count) {
+                    int32_t ei = P.visible_indices[row];
+                    bool scroll = P.content_h > P.list.h + 1.0f;
+                    float right = P.list.x + P.list.w - (scroll ? 8.0f * c->scale : 0.0f);
+                    if (px >= right - P.chevron_w) {
+                        return hit(FARI_HIT_SETTINGS_ENTRY_DETAIL, ei);
+                    }
+                    if (c->catalog != NULL && ei >= 0 && (size_t)ei < c->catalog->prep_entry_count &&
+                        c->catalog->prep_entries[ei].hidden && px >= right - P.chevron_w - P.unhide_w) {
+                        return hit(FARI_HIT_SETTINGS_ENTRY_UNHIDE, ei);
+                    }
+                    return hit(FARI_HIT_SETTINGS_ENTRY_SELECT, ei);
+                }
+            }
+            if (fari_rect_contains(P.btn_add, px, py)) {
+                return hit(FARI_HIT_SETTINGS_ADD_MODEL, -1);
+            }
+            if (fari_rect_contains(P.btn_hidden, px, py)) {
+                return hit(FARI_HIT_SETTINGS_SHOW_HIDDEN, -1);
+            }
+            return hit(FARI_HIT_DRAG, -1);
         }
-        if (fari_rect_contains(L.slider_scale, px, py)) {
-            return hit(FARI_HIT_SLIDER_SCALE, -1);
+
+        if (c->settings_tab == FARI_SETTINGS_TAB_SPEECH) {
+            fari_settings_speech_layout S = fari_layout_settings_speech(c->skin, c->scale, H.body, c->catalog);
+            if (c->settings_fallback_open && fari_rect_contains(S.picker_panel, px, py)) {
+                if (fari_rect_contains(S.picker_list, px, py) && S.picker_row_h > 0.0f) {
+                    float ly = py - S.picker_list.y + c->settings_scroll;
+                    int32_t row = (int32_t)floorf(ly / S.picker_row_h);
+                    if (row == 0) {
+                        return hit(FARI_HIT_SETTINGS_FALLBACK_ITEM, -1);
+                    }
+                    if (row > 0 && (size_t)(row - 1) < S.cloud_count) {
+                        return hit(FARI_HIT_SETTINGS_FALLBACK_ITEM, S.cloud_routes[row - 1]);
+                    }
+                }
+                return hit(FARI_HIT_SETTINGS_FALLBACK_PANEL, -1);
+            }
+            if (fari_rect_contains(S.route_reset, px, py)) {
+                return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_SPEECH_FALLBACK_ROUTE);
+            }
+            if (fari_rect_contains(S.route_chip, px, py)) {
+                return hit(FARI_HIT_SETTINGS_FALLBACK_ROUTE, -1);
+            }
+            if (fari_rect_contains(S.kokoro_reset, px, py)) {
+                return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_SPEECH_LOCAL_FALLBACK);
+            }
+            if (fari_rect_contains(S.kokoro_row, px, py)) {
+                return hit(FARI_HIT_SETTINGS_LOCAL_FALLBACK, -1);
+            }
+            return hit(FARI_HIT_DRAG, -1);
         }
-        if (fari_rect_contains(L.slider_radius, px, py)) {
-            return hit(FARI_HIT_SLIDER_RADIUS, -1);
-        }
-        if (fari_rect_contains(L.btn_reset_defaults, px, py)) {
-            return hit(FARI_HIT_BTN_RESET_DEFAULTS, -1);
+
+        if (c->settings_tab == FARI_SETTINGS_TAB_PRIVACY) {
+            fari_settings_privacy_layout V = fari_layout_settings_privacy(c->skin, c->scale, H.body, c->catalog);
+            if (fari_rect_contains(V.zdr_reset, px, py)) {
+                return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_ROUTING_ZDR);
+            }
+            if (fari_rect_contains(V.zdr_row, px, py)) {
+                return hit(FARI_HIT_SETTINGS_ZDR, -1);
+            }
+            if (fari_rect_contains(V.training_reset, px, py)) {
+                return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_ROUTING_TRAINING);
+            }
+            if (fari_rect_contains(V.training_row, px, py)) {
+                return hit(FARI_HIT_SETTINGS_TRAINING, -1);
+            }
+            if (fari_rect_contains(V.cost_reset, px, py)) {
+                return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_ROUTING_MAX_COST);
+            }
+            if (fari_rect_contains(V.cost_dec, px, py)) {
+                return hit(FARI_HIT_SETTINGS_COST_DEC, -1);
+            }
+            if (fari_rect_contains(V.cost_inc, px, py)) {
+                return hit(FARI_HIT_SETTINGS_COST_INC, -1);
+            }
+            return hit(FARI_HIT_DRAG, -1);
         }
         return hit(FARI_HIT_DRAG, -1);
     }
@@ -1197,6 +1855,7 @@ fari_cursor_hint fari_cursor_for_hit(fari_hit_kind kind, bool dragging) {
     case FARI_HIT_DRAG:
         return FARI_CURSOR_GRAB;
     case FARI_HIT_TEXT_AREA:
+    case FARI_HIT_SETTINGS_ADD_MODEL_INPUT:
         return FARI_CURSOR_TEXT;
     case FARI_HIT_RESIZE_RIGHT:
         return FARI_CURSOR_EW_RESIZE;

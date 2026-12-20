@@ -202,17 +202,51 @@ typedef struct catalog_refresh {
     bool started_once;
 } catalog_refresh;
 
+typedef enum settings_write_op {
+    SETTINGS_OP_SET = 0,
+    SETTINGS_OP_UNSET,
+    SETTINGS_OP_PIN,
+    SETTINGS_OP_UNPIN,
+} settings_write_op;
+
 typedef struct settings_write_item {
-    char key[64];
+    settings_write_op op;
+    char key[192];
     char value[160];
 } settings_write_item;
 
 typedef struct settings_writer {
     pid_t pid;
-    settings_write_item queue[8];
+    int stderr_fd;
+    char stderr_buf[512];
+    size_t stderr_len;
+    settings_write_item active;
+    settings_write_item queue[16];
     size_t count;
     bool need_refresh;
 } settings_writer;
+
+typedef enum providers_state {
+    PROVIDERS_IDLE = 0,
+    PROVIDERS_LOADING,
+    PROVIDERS_READY,
+    PROVIDERS_ERROR,
+} providers_state;
+
+typedef struct provider_fetch {
+    pid_t pid;
+    int stdout_fd;
+    int stderr_fd;
+    char model[96];
+    char *buf;
+    size_t len;
+    size_t cap;
+    char err_buf[256];
+    size_t err_len;
+    providers_state state;
+    fari_or_provider items[FARI_MAX_OPENROUTER_PROVIDERS];
+    size_t count;
+} provider_fetch;
 
 typedef struct open_trace {
     const char *log_path;
@@ -434,7 +468,22 @@ typedef struct player_app {
 
     /* Interactive editor & pointer state */
     ush_text_area *editor;
+    ush_text_area *add_model_editor;
     ush_clipboard_ops clip_ops;
+    /* Settings view state */
+    fari_settings_tab settings_tab;
+    fari_settings_sub settings_sub;
+    char settings_entry_id[160];
+    bool settings_show_hidden;
+    bool settings_fallback_open;
+    float settings_scroll;
+    float settings_prov_scroll;
+    int32_t settings_add_backend;
+    int32_t settings_add_suggestion;
+    int32_t settings_add_effort;
+    provider_fetch providers;
+    char settings_err_key[192];
+    char settings_err_msg[256];
     pointer_action active_action;
     fari_hit_result pending_click_hit;
     double press_x;
@@ -685,6 +734,12 @@ static const fari_prep_model *prep_item_model(const fari_prep_item *it, const ch
 
 /* Short name of the active prep model, for the small label under the prep switch. */
 static const char *active_prep_short(const player_app *app) {
+    const char *eid = (app->catalog.settings.prep_entry.value[0] != '\0') ? app->catalog.settings.prep_entry.value
+                                                                          : app->catalog.prep_entry;
+    int32_t ei = fari_prep_entry_find(&app->catalog, eid);
+    if (ei >= 0 && app->catalog.prep_entries[ei].short_name[0] != '\0') {
+        return app->catalog.prep_entries[ei].short_name;
+    }
     const fari_prep_item *it = active_prep_item(app);
     const fari_prep_model *pm = prep_item_model(it, active_prep_model(app));
     if (pm != NULL && pm->short_name[0] != '\0') {
@@ -857,6 +912,8 @@ static void apply_catalog_selection(player_app *app, const char *preserve_route,
         if (app->prep_enabled) {
             snprintf(app->catalog.prep_on_backend, sizeof app->catalog.prep_on_backend, "%s", app->initial_prep);
         }
+    } else if (app->catalog.settings.prep_enabled.present) {
+        app->prep_enabled = app->catalog.settings.prep_enabled.value && active_prep_backend(app) != NULL;
     } else {
         app->prep_enabled = (app->catalog.default_prep[0] != '\0' && strcmp(app->catalog.default_prep, "none") != 0 &&
                              active_prep_backend(app) != NULL);
@@ -1064,7 +1121,40 @@ static void poll_catalog_refresh(player_app *app) {
     }
 }
 
-/* Spawns `fari settings set <key> <value>` for the head of the pending settings queue. */
+static void set_fd_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+}
+
+static void trim_error_line(char *dst, size_t cap, const char *src, size_t len) {
+    if (dst == NULL || cap == 0U) {
+        return;
+    }
+    dst[0] = '\0';
+    if (src == NULL || len == 0U) {
+        return;
+    }
+    while (len > 0U && (src[len - 1U] == '\n' || src[len - 1U] == '\r' || src[len - 1U] == ' ')) {
+        --len;
+    }
+    const char *line = src;
+    for (size_t i = len; i > 0U; --i) {
+        if (src[i - 1U] == '\n') {
+            line = src + i;
+            break;
+        }
+    }
+    size_t l = (size_t)((src + len) - line);
+    if (l >= cap) {
+        l = cap - 1U;
+    }
+    memcpy(dst, line, l);
+    dst[l] = '\0';
+}
+
+/* Spawns the CLI command for the head of the pending settings queue (`settings set/unset` or `prep pin/unpin`). */
 static void start_next_settings_write(player_app *app) {
     if (app->settings_writer.pid > 0 || app->settings_writer.count == 0U) {
         return;
@@ -1075,9 +1165,23 @@ static void start_next_settings_write(player_app *app) {
                 (app->settings_writer.count - 1U) * sizeof app->settings_writer.queue[0]);
     }
     app->settings_writer.count--;
+    app->settings_writer.active = item;
+    app->settings_writer.stderr_len = 0U;
+    app->settings_writer.stderr_buf[0] = '\0';
+    if (app->settings_writer.stderr_fd >= 0) {
+        close(app->settings_writer.stderr_fd);
+        app->settings_writer.stderr_fd = -1;
+    }
+
+    int errpipe[2] = {-1, -1};
+    bool has_pipe = (pipe2(errpipe, O_CLOEXEC) == 0);
 
     pid_t pid = fork();
     if (pid < 0) {
+        if (has_pipe) {
+            close(errpipe[0]);
+            close(errpipe[1]);
+        }
         return;
     }
     if (pid == 0) {
@@ -1085,34 +1189,63 @@ static void start_next_settings_write(player_app *app) {
         if (devnull >= 0) {
             (void)dup2(devnull, STDIN_FILENO);
             (void)dup2(devnull, STDOUT_FILENO);
-            (void)dup2(devnull, STDERR_FILENO);
+            if (!has_pipe) {
+                (void)dup2(devnull, STDERR_FILENO);
+            }
             if (devnull > 2) {
                 close(devnull);
             }
         }
+        if (has_pipe) {
+            close(errpipe[0]);
+            (void)dup2(errpipe[1], STDERR_FILENO);
+            if (errpipe[1] > 2) {
+                close(errpipe[1]);
+            }
+        }
         char bin_buf[256];
         snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
-        char arg1[] = "settings";
-        char arg2[] = "set";
-        char *argv[] = {bin_buf, arg1, arg2, item.key, item.value, NULL};
-        execvp(argv[0], argv);
+        char arg_settings[] = "settings";
+        char arg_prep[] = "prep";
+        char arg_set[] = "set";
+        char arg_unset[] = "unset";
+        char arg_pin[] = "pin";
+        char arg_unpin[] = "unpin";
+        if (item.op == SETTINGS_OP_UNSET) {
+            char *argv[] = {bin_buf, arg_settings, arg_unset, item.key, NULL};
+            execvp(argv[0], argv);
+        } else if (item.op == SETTINGS_OP_PIN) {
+            char *argv[] = {bin_buf, arg_prep, arg_pin, item.key, item.value, NULL};
+            execvp(argv[0], argv);
+        } else if (item.op == SETTINGS_OP_UNPIN) {
+            char *argv[] = {bin_buf, arg_prep, arg_unpin, item.key, NULL};
+            execvp(argv[0], argv);
+        } else {
+            char *argv[] = {bin_buf, arg_settings, arg_set, item.key, item.value, NULL};
+            execvp(argv[0], argv);
+        }
         _exit(127);
+    }
+    if (has_pipe) {
+        close(errpipe[1]);
+        set_fd_nonblock(errpipe[0]);
+        app->settings_writer.stderr_fd = errpipe[0];
     }
     app->settings_writer.pid = pid;
 }
 
-static void queue_settings_set(player_app *app, const char *key, const char *value) {
-    if (key == NULL || key[0] == '\0' || value == NULL) {
+static void queue_settings_op(player_app *app, settings_write_op op, const char *key, const char *value) {
+    if (key == NULL || key[0] == '\0') {
         return;
     }
-    /* Cancel any earlier snapshot refresh so stale data cannot overwrite the new choice. */
     if (app->refresh.pid > 0) {
         stop_catalog_refresh(app);
     }
     app->settings_writer.need_refresh = true;
     for (size_t i = 0U; i < app->settings_writer.count; ++i) {
-        if (strcmp(app->settings_writer.queue[i].key, key) == 0) {
-            snprintf(app->settings_writer.queue[i].value, sizeof app->settings_writer.queue[i].value, "%s", value);
+        if (app->settings_writer.queue[i].op == op && strcmp(app->settings_writer.queue[i].key, key) == 0) {
+            snprintf(app->settings_writer.queue[i].value, sizeof app->settings_writer.queue[i].value, "%s",
+                     value != NULL ? value : "");
             if (app->settings_writer.pid <= 0) {
                 start_next_settings_write(app);
             }
@@ -1122,19 +1255,91 @@ static void queue_settings_set(player_app *app, const char *key, const char *val
     size_t cap = sizeof app->settings_writer.queue / sizeof app->settings_writer.queue[0];
     if (app->settings_writer.count < cap) {
         settings_write_item *slot = &app->settings_writer.queue[app->settings_writer.count++];
+        slot->op = op;
         snprintf(slot->key, sizeof slot->key, "%s", key);
-        snprintf(slot->value, sizeof slot->value, "%s", value);
+        snprintf(slot->value, sizeof slot->value, "%s", value != NULL ? value : "");
     }
     if (app->settings_writer.pid <= 0) {
         start_next_settings_write(app);
     }
 }
 
+static void queue_settings_set(player_app *app, const char *key, const char *value) {
+    if (value == NULL) {
+        return;
+    }
+    queue_settings_op(app, SETTINGS_OP_SET, key, value);
+}
+
+static void queue_settings_unset(player_app *app, const char *key) {
+    queue_settings_op(app, SETTINGS_OP_UNSET, key, "");
+}
+
+static void queue_prep_pin(player_app *app, const char *entry_id, const char *tag) {
+    if (tag == NULL || tag[0] == '\0') {
+        queue_settings_op(app, SETTINGS_OP_UNPIN, entry_id, "");
+    } else {
+        queue_settings_op(app, SETTINGS_OP_PIN, entry_id, tag);
+    }
+}
+
+static void drain_writer_stderr(player_app *app) {
+    if (app->settings_writer.stderr_fd < 0) {
+        return;
+    }
+    for (;;) {
+        size_t rem = sizeof app->settings_writer.stderr_buf - 1U - app->settings_writer.stderr_len;
+        if (rem == 0U) {
+            char discard[128];
+            ssize_t r = read(app->settings_writer.stderr_fd, discard, sizeof discard);
+            if (r <= 0) {
+                if (r == 0) {
+                    close(app->settings_writer.stderr_fd);
+                    app->settings_writer.stderr_fd = -1;
+                }
+                break;
+            }
+            continue;
+        }
+        ssize_t r = read(app->settings_writer.stderr_fd, app->settings_writer.stderr_buf + app->settings_writer.stderr_len,
+                         rem);
+        if (r > 0) {
+            app->settings_writer.stderr_len += (size_t)r;
+            app->settings_writer.stderr_buf[app->settings_writer.stderr_len] = '\0';
+            continue;
+        }
+        if (r == 0) {
+            close(app->settings_writer.stderr_fd);
+            app->settings_writer.stderr_fd = -1;
+        }
+        break;
+    }
+}
+
 static void poll_settings_writer(player_app *app) {
+    drain_writer_stderr(app);
     if (app->settings_writer.pid > 0) {
         int st = 0;
         pid_t r = waitpid(app->settings_writer.pid, &st, WNOHANG);
         if (r == app->settings_writer.pid || (r < 0 && errno != EINTR)) {
+            drain_writer_stderr(app);
+            if (app->settings_writer.stderr_fd >= 0) {
+                close(app->settings_writer.stderr_fd);
+                app->settings_writer.stderr_fd = -1;
+            }
+            if (r == app->settings_writer.pid && (!WIFEXITED(st) || WEXITSTATUS(st) != 0)) {
+                snprintf(app->settings_err_key, sizeof app->settings_err_key, "%s", app->settings_writer.active.key);
+                trim_error_line(app->settings_err_msg, sizeof app->settings_err_msg, app->settings_writer.stderr_buf,
+                                app->settings_writer.stderr_len);
+                if (app->settings_err_msg[0] == '\0') {
+                    snprintf(app->settings_err_msg, sizeof app->settings_err_msg, "Could not save setting");
+                }
+                app->needs_redraw = true;
+            } else if (strcmp(app->settings_err_key, app->settings_writer.active.key) == 0) {
+                app->settings_err_key[0] = '\0';
+                app->settings_err_msg[0] = '\0';
+                app->needs_redraw = true;
+            }
             app->settings_writer.pid = -1;
         }
     }
@@ -1158,6 +1363,7 @@ static void drain_settings_writer(player_app *app) {
                 break;
             }
         }
+        drain_writer_stderr(app);
         int st = 0;
         pid_t r = waitpid(app->settings_writer.pid, &st, WNOHANG);
         if (r == app->settings_writer.pid || (r < 0 && errno != EINTR)) {
@@ -1174,8 +1380,565 @@ static void drain_settings_writer(player_app *app) {
         struct timespec ts = {.tv_sec = 0, .tv_nsec = 10000000L};
         nanosleep(&ts, NULL);
     }
+    if (app->settings_writer.stderr_fd >= 0) {
+        close(app->settings_writer.stderr_fd);
+        app->settings_writer.stderr_fd = -1;
+    }
     app->settings_writer.count = 0U;
     app->settings_writer.need_refresh = false;
+}
+
+static void stop_provider_fetch(player_app *app) {
+    if (app->providers.pid > 0) {
+        (void)kill(app->providers.pid, SIGTERM);
+        int st = 0;
+        while (waitpid(app->providers.pid, &st, 0) < 0 && errno == EINTR) {
+        }
+        app->providers.pid = -1;
+    }
+    if (app->providers.stdout_fd >= 0) {
+        close(app->providers.stdout_fd);
+        app->providers.stdout_fd = -1;
+    }
+    if (app->providers.stderr_fd >= 0) {
+        close(app->providers.stderr_fd);
+        app->providers.stderr_fd = -1;
+    }
+    free(app->providers.buf);
+    app->providers.buf = NULL;
+    app->providers.len = 0U;
+    app->providers.cap = 0U;
+    app->providers.err_len = 0U;
+    app->providers.err_buf[0] = '\0';
+}
+
+static void start_provider_fetch(player_app *app, const char *model) {
+    stop_provider_fetch(app);
+    app->providers.count = 0U;
+    app->providers.model[0] = '\0';
+    if (model == NULL || model[0] == '\0') {
+        app->providers.state = PROVIDERS_IDLE;
+        return;
+    }
+    snprintf(app->providers.model, sizeof app->providers.model, "%s", model);
+    int outp[2] = {-1, -1};
+    int errp[2] = {-1, -1};
+    if (pipe2(outp, O_CLOEXEC) != 0) {
+        app->providers.state = PROVIDERS_ERROR;
+        snprintf(app->providers.err_buf, sizeof app->providers.err_buf, "Could not start provider lookup");
+        return;
+    }
+    if (pipe2(errp, O_CLOEXEC) != 0) {
+        close(outp[0]);
+        close(outp[1]);
+        app->providers.state = PROVIDERS_ERROR;
+        snprintf(app->providers.err_buf, sizeof app->providers.err_buf, "Could not start provider lookup");
+        return;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(outp[0]);
+        close(outp[1]);
+        close(errp[0]);
+        close(errp[1]);
+        app->providers.state = PROVIDERS_ERROR;
+        snprintf(app->providers.err_buf, sizeof app->providers.err_buf, "Could not start provider lookup");
+        return;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            if (devnull > 2) {
+                close(devnull);
+            }
+        }
+        close(outp[0]);
+        close(errp[0]);
+        (void)dup2(outp[1], STDOUT_FILENO);
+        (void)dup2(errp[1], STDERR_FILENO);
+        if (outp[1] > 2) {
+            close(outp[1]);
+        }
+        if (errp[1] > 2) {
+            close(errp[1]);
+        }
+        char bin_buf[256];
+        snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
+        char a1[] = "prep";
+        char a2[] = "providers";
+        char a3[96];
+        snprintf(a3, sizeof a3, "%s", app->providers.model);
+        char a4[] = "--json";
+        char *argv[] = {bin_buf, a1, a2, a3, a4, NULL};
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(outp[1]);
+    close(errp[1]);
+    set_fd_nonblock(outp[0]);
+    set_fd_nonblock(errp[0]);
+    app->providers.pid = pid;
+    app->providers.stdout_fd = outp[0];
+    app->providers.stderr_fd = errp[0];
+    app->providers.state = PROVIDERS_LOADING;
+    app->needs_redraw = true;
+}
+
+static void poll_provider_fetch(player_app *app) {
+    if (app->providers.stdout_fd >= 0) {
+        char tmp[2048];
+        for (;;) {
+            ssize_t r = read(app->providers.stdout_fd, tmp, sizeof tmp);
+            if (r > 0) {
+                if (app->providers.len + (size_t)r + 1U > app->providers.cap) {
+                    size_t next_cap = (app->providers.cap == 0U) ? 8192U : (app->providers.cap * 2U);
+                    while (next_cap < app->providers.len + (size_t)r + 1U) {
+                        next_cap *= 2U;
+                    }
+                    if (next_cap <= 512U * 1024U) {
+                        char *nb = realloc(app->providers.buf, next_cap);
+                        if (nb != NULL) {
+                            app->providers.buf = nb;
+                            app->providers.cap = next_cap;
+                        }
+                    }
+                }
+                if (app->providers.buf != NULL && app->providers.len + (size_t)r + 1U <= app->providers.cap) {
+                    memcpy(app->providers.buf + app->providers.len, tmp, (size_t)r);
+                    app->providers.len += (size_t)r;
+                    app->providers.buf[app->providers.len] = '\0';
+                }
+                continue;
+            }
+            if (r == 0) {
+                close(app->providers.stdout_fd);
+                app->providers.stdout_fd = -1;
+            }
+            break;
+        }
+    }
+    if (app->providers.stderr_fd >= 0) {
+        for (;;) {
+            size_t rem = sizeof app->providers.err_buf - 1U - app->providers.err_len;
+            if (rem == 0U) {
+                char discard[128];
+                ssize_t r = read(app->providers.stderr_fd, discard, sizeof discard);
+                if (r <= 0) {
+                    if (r == 0) {
+                        close(app->providers.stderr_fd);
+                        app->providers.stderr_fd = -1;
+                    }
+                    break;
+                }
+                continue;
+            }
+            ssize_t r = read(app->providers.stderr_fd, app->providers.err_buf + app->providers.err_len, rem);
+            if (r > 0) {
+                app->providers.err_len += (size_t)r;
+                app->providers.err_buf[app->providers.err_len] = '\0';
+                continue;
+            }
+            if (r == 0) {
+                close(app->providers.stderr_fd);
+                app->providers.stderr_fd = -1;
+            }
+            break;
+        }
+    }
+    if (app->providers.pid > 0) {
+        int st = 0;
+        pid_t r = waitpid(app->providers.pid, &st, WNOHANG);
+        if (r == app->providers.pid || (r < 0 && errno != EINTR)) {
+            app->providers.pid = -1;
+            if (app->providers.stdout_fd >= 0) {
+                /* Drain any bytes left in the pipe after exit. */
+                char tmp[2048];
+                for (;;) {
+                    ssize_t rd = read(app->providers.stdout_fd, tmp, sizeof tmp);
+                    if (rd <= 0) {
+                        break;
+                    }
+                    if (app->providers.len + (size_t)rd + 1U > app->providers.cap) {
+                        size_t nc = (app->providers.cap == 0U) ? 8192U : (app->providers.cap * 2U);
+                        while (nc < app->providers.len + (size_t)rd + 1U) {
+                            nc *= 2U;
+                        }
+                        if (nc <= 512U * 1024U) {
+                            char *nb = realloc(app->providers.buf, nc);
+                            if (nb != NULL) {
+                                app->providers.buf = nb;
+                                app->providers.cap = nc;
+                            }
+                        }
+                    }
+                    if (app->providers.buf != NULL && app->providers.len + (size_t)rd + 1U <= app->providers.cap) {
+                        memcpy(app->providers.buf + app->providers.len, tmp, (size_t)rd);
+                        app->providers.len += (size_t)rd;
+                        app->providers.buf[app->providers.len] = '\0';
+                    }
+                }
+                close(app->providers.stdout_fd);
+                app->providers.stdout_fd = -1;
+            }
+            if (app->providers.stderr_fd >= 0) {
+                close(app->providers.stderr_fd);
+                app->providers.stderr_fd = -1;
+            }
+            if (r == app->providers.pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 && app->providers.buf != NULL &&
+                fari_providers_parse_json(app->providers.buf, app->providers.items,
+                                          (size_t)FARI_MAX_OPENROUTER_PROVIDERS, &app->providers.count)) {
+                app->providers.state = PROVIDERS_READY;
+            } else {
+                app->providers.state = PROVIDERS_ERROR;
+                char clean[256] = "";
+                trim_error_line(clean, sizeof clean, app->providers.err_buf, app->providers.err_len);
+                snprintf(app->providers.err_buf, sizeof app->providers.err_buf, "%s",
+                         clean[0] != '\0' ? clean : "Could not load providers");
+            }
+            free(app->providers.buf);
+            app->providers.buf = NULL;
+            app->providers.len = 0U;
+            app->providers.cap = 0U;
+            app->needs_redraw = true;
+        }
+    }
+}
+
+static const char *providers_state_name(providers_state st) {
+    switch (st) {
+    case PROVIDERS_IDLE:
+        return "idle";
+    case PROVIDERS_LOADING:
+        return "loading";
+    case PROVIDERS_READY:
+        return "ready";
+    case PROVIDERS_ERROR:
+        return "error";
+    }
+    return "idle";
+}
+
+static void settings_switch_tab(player_app *app, fari_settings_tab tab) {
+    if (tab >= FARI_SETTINGS_TAB_COUNT) {
+        tab = FARI_SETTINGS_TAB_APPEARANCE;
+    }
+    app->settings_tab = tab;
+    app->settings_sub = FARI_SETTINGS_SUB_NONE;
+    app->settings_entry_id[0] = '\0';
+    app->settings_fallback_open = false;
+    app->settings_scroll = 0.0f;
+    app->settings_prov_scroll = 0.0f;
+    stop_provider_fetch(app);
+    app->providers.state = PROVIDERS_IDLE;
+    app->providers.count = 0U;
+    if (app->add_model_editor != NULL) {
+        ush_text_area_set_focused(app->add_model_editor, false, mono_ms());
+    }
+    app->needs_redraw = true;
+}
+
+static void settings_open_entry_detail(player_app *app, const char *entry_id) {
+    if (entry_id == NULL || entry_id[0] == '\0') {
+        app->settings_sub = FARI_SETTINGS_SUB_NONE;
+        app->settings_entry_id[0] = '\0';
+        stop_provider_fetch(app);
+        app->providers.state = PROVIDERS_IDLE;
+        app->providers.count = 0U;
+        app->needs_redraw = true;
+        return;
+    }
+    int32_t ei = fari_prep_entry_find(&app->catalog, entry_id);
+    if (ei < 0) {
+        return;
+    }
+    app->settings_tab = FARI_SETTINGS_TAB_PREP;
+    app->settings_sub = FARI_SETTINGS_SUB_ENTRY;
+    snprintf(app->settings_entry_id, sizeof app->settings_entry_id, "%s", app->catalog.prep_entries[ei].id);
+    app->settings_prov_scroll = 0.0f;
+    if (strcmp(app->catalog.prep_entries[ei].backend, "openrouter") == 0) {
+        start_provider_fetch(app, app->catalog.prep_entries[ei].model);
+    } else {
+        stop_provider_fetch(app);
+        app->providers.state = PROVIDERS_IDLE;
+        app->providers.count = 0U;
+    }
+    app->needs_redraw = true;
+}
+
+static void settings_open_add_model(player_app *app) {
+    app->settings_tab = FARI_SETTINGS_TAB_PREP;
+    app->settings_sub = FARI_SETTINGS_SUB_ADD;
+    app->settings_entry_id[0] = '\0';
+    app->settings_scroll = 0.0f;
+    stop_provider_fetch(app);
+    app->providers.state = PROVIDERS_IDLE;
+    app->providers.count = 0U;
+    app->settings_add_backend = -1;
+    for (size_t i = 0U; i < app->catalog.prep_count; ++i) {
+        if (app->catalog.prep_items[i].available) {
+            app->settings_add_backend = (int32_t)i;
+            break;
+        }
+    }
+    if (app->settings_add_backend < 0 && app->catalog.prep_count > 0U) {
+        app->settings_add_backend = 0;
+    }
+    app->settings_add_suggestion = 0;
+    app->settings_add_effort = 0;
+    if (app->add_model_editor == NULL) {
+        (void)ush_text_area_open(&app->add_model_editor);
+    }
+    if (app->add_model_editor != NULL) {
+        (void)ush_text_area_set_text(app->add_model_editor, "", 0U);
+        bool is_cli = (app->settings_add_backend >= 0 &&
+                       (size_t)app->settings_add_backend < app->catalog.prep_count &&
+                       strcmp(app->catalog.prep_items[app->settings_add_backend].group, "Subscription CLI") == 0);
+        ush_text_area_set_focused(app->add_model_editor, is_cli, mono_ms());
+    }
+    app->needs_redraw = true;
+}
+
+static bool parse_bool_str(const char *val) {
+    return val != NULL &&
+           (strcmp(val, "true") == 0 || strcmp(val, "1") == 0 || strcmp(val, "yes") == 0 || strcmp(val, "allow") == 0);
+}
+
+static void settings_do_set(player_app *app, const char *key, const char *value) {
+    if (key == NULL || key[0] == '\0' || value == NULL) {
+        return;
+    }
+    if (strcmp(key, "prep.enabled") == 0) {
+        if (fari_setting_origin_readonly(app->catalog.settings.prep_enabled.origin)) {
+            return;
+        }
+        bool on = parse_bool_str(value);
+        app->catalog.settings.prep_enabled.value = on;
+        app->catalog.settings.prep_enabled.origin = FARI_ORIGIN_SETTINGS;
+        app->catalog.settings.prep_enabled.present = true;
+        app->prep_enabled = on;
+        app->explicit_prep = false;
+        const char *be = active_prep_backend(app);
+        snprintf(app->catalog.default_prep, sizeof app->catalog.default_prep, "%s", (on && be != NULL) ? be : "none");
+    } else if (strcmp(key, "prep.entry") == 0) {
+        if (fari_setting_origin_readonly(app->catalog.settings.prep_entry.origin)) {
+            return;
+        }
+        snprintf(app->catalog.settings.prep_entry.value, sizeof app->catalog.settings.prep_entry.value, "%s", value);
+        app->catalog.settings.prep_entry.origin = FARI_ORIGIN_SETTINGS;
+        app->catalog.settings.prep_entry.present = true;
+        snprintf(app->catalog.prep_entry, sizeof app->catalog.prep_entry, "%s", value);
+        int32_t ei = fari_prep_entry_find(&app->catalog, value);
+        if (ei >= 0) {
+            snprintf(app->catalog.prep_on_backend, sizeof app->catalog.prep_on_backend, "%s",
+                     app->catalog.prep_entries[ei].backend);
+            snprintf(app->catalog.prep_default_backend, sizeof app->catalog.prep_default_backend, "%s",
+                     app->catalog.prep_entries[ei].backend);
+            snprintf(app->catalog.prep_default_model, sizeof app->catalog.prep_default_model, "%s",
+                     app->catalog.prep_entries[ei].model);
+        }
+    } else if (strcmp(key, "prep.fallback_entry") == 0) {
+        if (fari_setting_origin_readonly(app->catalog.settings.prep_fallback_entry.origin)) {
+            return;
+        }
+        snprintf(app->catalog.settings.prep_fallback_entry.value,
+                 sizeof app->catalog.settings.prep_fallback_entry.value, "%s", value);
+        app->catalog.settings.prep_fallback_entry.origin = FARI_ORIGIN_SETTINGS;
+        app->catalog.settings.prep_fallback_entry.present = true;
+        snprintf(app->catalog.prep_fallback_entry, sizeof app->catalog.prep_fallback_entry, "%s", value);
+    } else if (strcmp(key, "speech.fallback_route") == 0) {
+        if (fari_setting_origin_readonly(app->catalog.settings.speech_fallback_route.origin)) {
+            return;
+        }
+        snprintf(app->catalog.settings.speech_fallback_route.value,
+                 sizeof app->catalog.settings.speech_fallback_route.value, "%s", value);
+        app->catalog.settings.speech_fallback_route.origin = FARI_ORIGIN_SETTINGS;
+        app->catalog.settings.speech_fallback_route.present = true;
+    } else if (strcmp(key, "speech.local_fallback") == 0) {
+        if (fari_setting_origin_readonly(app->catalog.settings.speech_local_fallback.origin)) {
+            return;
+        }
+        app->catalog.settings.speech_local_fallback.value = parse_bool_str(value);
+        app->catalog.settings.speech_local_fallback.origin = FARI_ORIGIN_SETTINGS;
+        app->catalog.settings.speech_local_fallback.present = true;
+    } else if (strcmp(key, "routing.zdr") == 0) {
+        if (fari_setting_origin_readonly(app->catalog.settings.routing_zdr.origin)) {
+            return;
+        }
+        app->catalog.settings.routing_zdr.value = parse_bool_str(value);
+        app->catalog.settings.routing_zdr.origin = FARI_ORIGIN_SETTINGS;
+        app->catalog.settings.routing_zdr.present = true;
+    } else if (strcmp(key, "routing.training") == 0) {
+        if (fari_setting_origin_readonly(app->catalog.settings.routing_training.origin)) {
+            return;
+        }
+        app->catalog.settings.routing_training.value = parse_bool_str(value);
+        app->catalog.settings.routing_training.origin = FARI_ORIGIN_SETTINGS;
+        app->catalog.settings.routing_training.present = true;
+    } else if (strcmp(key, "routing.max_cost_usd") == 0) {
+        if (fari_setting_origin_readonly(app->catalog.settings.routing_max_cost_usd.origin)) {
+            return;
+        }
+        app->catalog.settings.routing_max_cost_usd.value = strtod(value, NULL);
+        app->catalog.settings.routing_max_cost_usd.origin = FARI_ORIGIN_SETTINGS;
+        app->catalog.settings.routing_max_cost_usd.present = true;
+    } else if (strncmp(key, "prep_entries.", 13U) == 0) {
+        const char *rest = key + 13;
+        const char *dot = strrchr(rest, '.');
+        if (dot != NULL && dot > rest) {
+            char eid[160] = "";
+            size_t n = (size_t)(dot - rest);
+            if (n >= sizeof eid) {
+                n = sizeof eid - 1U;
+            }
+            memcpy(eid, rest, n);
+            eid[n] = '\0';
+            const char *field = dot + 1;
+            int32_t ei = fari_prep_entry_find(&app->catalog, eid);
+            if (ei >= 0) {
+                if (strcmp(field, "hidden") == 0) {
+                    app->catalog.prep_entries[ei].hidden = parse_bool_str(value);
+                } else if (strcmp(field, "enabled") == 0) {
+                    app->catalog.prep_entries[ei].enabled = parse_bool_str(value);
+                } else if (strcmp(field, "effort") == 0) {
+                    snprintf(app->catalog.prep_entries[ei].effort, sizeof app->catalog.prep_entries[ei].effort, "%s",
+                             value);
+                }
+            }
+        }
+    }
+    queue_settings_set(app, key, value);
+    app->needs_redraw = true;
+}
+
+static void settings_do_unset(player_app *app, const char *key) {
+    if (key == NULL || key[0] == '\0') {
+        return;
+    }
+    if (strcmp(key, "prep.enabled") == 0) {
+        app->catalog.settings.prep_enabled.value = app->catalog.settings.prep_enabled.config_value;
+        app->catalog.settings.prep_enabled.origin = FARI_ORIGIN_DEFAULT;
+        app->prep_enabled = app->catalog.settings.prep_enabled.value;
+    } else if (strcmp(key, "prep.entry") == 0) {
+        snprintf(app->catalog.settings.prep_entry.value, sizeof app->catalog.settings.prep_entry.value, "%s",
+                 app->catalog.settings.prep_entry.config_value);
+        app->catalog.settings.prep_entry.origin = FARI_ORIGIN_DEFAULT;
+        snprintf(app->catalog.prep_entry, sizeof app->catalog.prep_entry, "%s", app->catalog.settings.prep_entry.value);
+    } else if (strcmp(key, "prep.fallback_entry") == 0) {
+        snprintf(app->catalog.settings.prep_fallback_entry.value,
+                 sizeof app->catalog.settings.prep_fallback_entry.value, "%s",
+                 app->catalog.settings.prep_fallback_entry.config_value);
+        app->catalog.settings.prep_fallback_entry.origin = FARI_ORIGIN_DEFAULT;
+        snprintf(app->catalog.prep_fallback_entry, sizeof app->catalog.prep_fallback_entry, "%s",
+                 app->catalog.settings.prep_fallback_entry.value);
+    } else if (strcmp(key, "speech.fallback_route") == 0) {
+        snprintf(app->catalog.settings.speech_fallback_route.value,
+                 sizeof app->catalog.settings.speech_fallback_route.value, "%s",
+                 app->catalog.settings.speech_fallback_route.config_value);
+        app->catalog.settings.speech_fallback_route.origin = FARI_ORIGIN_DEFAULT;
+    } else if (strcmp(key, "speech.local_fallback") == 0) {
+        app->catalog.settings.speech_local_fallback.value = app->catalog.settings.speech_local_fallback.config_value;
+        app->catalog.settings.speech_local_fallback.origin = FARI_ORIGIN_DEFAULT;
+    } else if (strcmp(key, "routing.zdr") == 0) {
+        app->catalog.settings.routing_zdr.value = app->catalog.settings.routing_zdr.config_value;
+        app->catalog.settings.routing_zdr.origin = FARI_ORIGIN_DEFAULT;
+    } else if (strcmp(key, "routing.training") == 0) {
+        app->catalog.settings.routing_training.value = app->catalog.settings.routing_training.config_value;
+        app->catalog.settings.routing_training.origin = FARI_ORIGIN_DEFAULT;
+    } else if (strcmp(key, "routing.max_cost_usd") == 0) {
+        app->catalog.settings.routing_max_cost_usd.value = app->catalog.settings.routing_max_cost_usd.config_value;
+        app->catalog.settings.routing_max_cost_usd.origin = FARI_ORIGIN_DEFAULT;
+    }
+    queue_settings_unset(app, key);
+    app->needs_redraw = true;
+}
+
+static void settings_do_pin(player_app *app, const char *entry_id, const char *tag) {
+    if (entry_id == NULL || entry_id[0] == '\0') {
+        return;
+    }
+    int32_t ei = fari_prep_entry_find(&app->catalog, entry_id);
+    if (ei >= 0) {
+        if (tag == NULL || tag[0] == '\0') {
+            app->catalog.prep_entries[ei].pin.active = false;
+            app->catalog.prep_entries[ei].pin.tag[0] = '\0';
+            app->catalog.prep_entries[ei].pin.discount = 0.0;
+            app->catalog.prep_entries[ei].pin.state[0] = '\0';
+        } else {
+            app->catalog.prep_entries[ei].pin.active = true;
+            snprintf(app->catalog.prep_entries[ei].pin.tag, sizeof app->catalog.prep_entries[ei].pin.tag, "%s", tag);
+            snprintf(app->catalog.prep_entries[ei].pin.state, sizeof app->catalog.prep_entries[ei].pin.state, "active");
+            for (size_t i = 0U; i < app->providers.count; ++i) {
+                if (strcmp(app->providers.items[i].tag, tag) == 0) {
+                    app->catalog.prep_entries[ei].pin.discount = app->providers.items[i].discount;
+                    app->catalog.prep_entries[ei].pin.prompt_usd_per_mtok = app->providers.items[i].prompt_usd_per_mtok;
+                    app->catalog.prep_entries[ei].pin.completion_usd_per_mtok =
+                        app->providers.items[i].completion_usd_per_mtok;
+                    break;
+                }
+            }
+        }
+    }
+    queue_prep_pin(app, entry_id, tag);
+    app->needs_redraw = true;
+}
+
+static void settings_submit_add_model(player_app *app) {
+    if (app->settings_add_backend < 0 || (size_t)app->settings_add_backend >= app->catalog.prep_count) {
+        return;
+    }
+    const fari_prep_item *be = &app->catalog.prep_items[app->settings_add_backend];
+    bool is_cli = (strcmp(be->group, "Subscription CLI") == 0);
+    char model_buf[96] = "";
+    if (is_cli && app->add_model_editor != NULL) {
+        ush_text_view tv = ush_text_area_text(app->add_model_editor);
+        size_t len = tv.len;
+        while (len > 0U && (tv.data[len - 1U] == ' ' || tv.data[len - 1U] == '\n' || tv.data[len - 1U] == '\r')) {
+            --len;
+        }
+        size_t off = 0U;
+        while (off < len && tv.data[off] == ' ') {
+            ++off;
+        }
+        size_t n = (len > off) ? (len - off) : 0U;
+        if (n >= sizeof model_buf) {
+            n = sizeof model_buf - 1U;
+        }
+        if (n > 0U) {
+            memcpy(model_buf, tv.data + off, n);
+            model_buf[n] = '\0';
+        }
+    }
+    if (model_buf[0] == '\0') {
+        if (app->settings_add_suggestion >= 0 && (size_t)app->settings_add_suggestion < be->model_count) {
+            snprintf(model_buf, sizeof model_buf, "%s", be->models[app->settings_add_suggestion].id);
+        } else if (be->model[0] != '\0') {
+            snprintf(model_buf, sizeof model_buf, "%s", be->model);
+        }
+    }
+    static const char *const efforts[3] = {"lowest", "low", "medium"};
+    const char *eff = efforts[(app->settings_add_effort >= 0 && app->settings_add_effort < 3)
+                                  ? app->settings_add_effort
+                                  : 0];
+    bool collides_curated = false;
+    for (size_t i = 0U; i < app->catalog.prep_entry_count; ++i) {
+        const fari_prep_entry *e = &app->catalog.prep_entries[i];
+        if (strcmp(e->origin, "curated") == 0 && strcmp(e->backend, be->backend) == 0 &&
+            strcmp(e->model, model_buf) == 0) {
+            collides_curated = true;
+            break;
+        }
+    }
+    char eid[160];
+    if (collides_curated) {
+        snprintf(eid, sizeof eid, "%s:%s#%s", be->backend, model_buf, eff);
+    } else {
+        snprintf(eid, sizeof eid, "%s:%s", be->backend, model_buf);
+    }
+    char key[192];
+    snprintf(key, sizeof key, "prep_entries.%s.effort", eid);
+    queue_settings_set(app, key, eff);
+    settings_switch_tab(app, FARI_SETTINGS_TAB_PREP);
 }
 
 static void refresh_output_metrics(player_app *app) {
@@ -1220,7 +1983,7 @@ static void persist_ui_state(player_app *app) {
         if (app->mode == FARI_MODE_COMPOSE) {
             app->saved_compose_w = app->geom.width;
             app->saved_compose_h = app->geom.height;
-        } else if (app->mode == FARI_MODE_CUSTOMIZE) {
+        } else if (app->mode == FARI_MODE_SETTINGS) {
             app->saved_customize_w = app->geom.width;
             app->saved_customize_h = app->geom.height;
         } else if (app->mode == FARI_MODE_PLAYBACK) {
@@ -1372,7 +2135,6 @@ static uint32_t compose_desired_height(player_app *app, uint32_t card_w, uint32_
 static void preferred_mode_size(const player_app *app, fari_ui_mode mode, uint32_t *out_w, uint32_t *out_h) {
     const fari_skin *skin = (app->skin != NULL) ? app->skin : fari_skin_get(app->theme.skin);
     float s = (app->ui_scale >= 0.80f && app->ui_scale <= 1.35f) ? app->ui_scale : 1.0f;
-    fari_skin_metrics m = fari_skin_metrics_scaled(&skin->metrics, s);
     if (mode == FARI_MODE_PLAYBACK) {
         fari_playback_size(skin, s, out_w, out_h);
         return;
@@ -1387,10 +2149,10 @@ static void preferred_mode_size(const player_app *app, fari_ui_mode mode, uint32
         *out_h = fari_compose_auto_height(skin, s, 0.0f, 0.0f, app->compose_floor_h, app->output_h);
         return;
     }
-    if (mode == FARI_MODE_CUSTOMIZE) {
-        float min_h = m.pad_top + m.header_h + m.header_gap + 258.0f * s + m.pad_bottom;
-        *out_w = (uint32_t)lroundf(420.0f * s);
-        *out_h = (uint32_t)lroundf(fmaxf(328.0f * s, min_h));
+    if (mode == FARI_MODE_SETTINGS) {
+        float pref_w = (skin->metrics.select == FARI_SELECT_TALLY) ? 484.0f : 460.0f;
+        *out_w = (uint32_t)lroundf(pref_w * s);
+        *out_h = (uint32_t)lroundf(420.0f * s);
         return;
     }
     *out_w = 0U;
@@ -1834,12 +2596,12 @@ static void apply_skin_change(player_app *app, fari_skin_id new_skin, bool persi
             picker_rebuild(app, false);
         }
         apply_surface_geometry(app, true);
-    } else if (app->mode == FARI_MODE_CUSTOMIZE && app->saved_customize_h == 0U) {
+    } else if (app->mode == FARI_MODE_SETTINGS && app->saved_customize_h == 0U) {
         uint32_t cw = 0U;
         uint32_t ch = 0U;
-        preferred_mode_size(app, FARI_MODE_CUSTOMIZE, &cw, &ch);
+        preferred_mode_size(app, FARI_MODE_SETTINGS, &cw, &ch);
         refresh_output_metrics(app);
-        app->geom = fari_morph_target_geometry(app->geom, FARI_MODE_CUSTOMIZE, cw, ch, app->output_w, app->output_h);
+        app->geom = fari_morph_target_geometry(app->geom, FARI_MODE_SETTINGS, cw, ch, app->output_w, app->output_h);
         app->morph.active = false;
         apply_surface_geometry(app, true);
     }
@@ -1873,9 +2635,12 @@ static void restore_ui_state_for_output(player_app *app) {
         if (app->mode == FARI_MODE_COMPOSE && saved->compose_w > 0U && saved->compose_h > 0U) {
             g.width = saved->compose_w;
             g.height = saved->compose_h;
-        } else if (app->mode == FARI_MODE_CUSTOMIZE && saved->customize_w > 0U && saved->customize_h > 0U) {
-            g.width = saved->customize_w;
-            g.height = saved->customize_h;
+        } else if (app->mode == FARI_MODE_SETTINGS && saved->customize_w > 0U && saved->customize_h > 0U) {
+            uint32_t min_sw = 0U;
+            uint32_t min_sh = 0U;
+            preferred_mode_size(app, FARI_MODE_SETTINGS, &min_sw, &min_sh);
+            g.width = (saved->customize_w > min_sw) ? saved->customize_w : min_sw;
+            g.height = (saved->customize_h > min_sh) ? saved->customize_h : min_sh;
         }
     }
     app->geom = fari_clamp_geometry(app->mode, g, app->output_w, app->output_h);
@@ -1950,7 +2715,7 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
     if (app->mode == FARI_MODE_COMPOSE) {
         app->saved_compose_w = app->geom.width;
         app->saved_compose_h = app->geom.height;
-    } else if (app->mode == FARI_MODE_CUSTOMIZE) {
+    } else if (app->mode == FARI_MODE_SETTINGS) {
         app->saved_customize_w = app->geom.width;
         app->saved_customize_h = app->geom.height;
     } else if (app->mode == FARI_MODE_PLAYBACK) {
@@ -1978,19 +2743,17 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
         preferred_mode_size(app, FARI_MODE_COMPOSE, &def_w, &def_h);
         tw = (app->saved_compose_w > 0U) ? app->saved_compose_w : def_w;
         th = compose_desired_height(app, tw, (app->saved_compose_h > 0U) ? app->saved_compose_h : def_h);
-    } else if (next_mode == FARI_MODE_CUSTOMIZE) {
-        /* Customize opens at the size of the card it came from, so the card keeps its shape, but
-         * never shorter than its controls need. */
+    } else if (next_mode == FARI_MODE_SETTINGS) {
+        uint32_t fit_w = 0U;
+        uint32_t fit_h = 0U;
+        preferred_mode_size(app, FARI_MODE_SETTINGS, &fit_w, &fit_h);
         if (old_mode == FARI_MODE_COMPOSE || old_mode == FARI_MODE_NOWPLAYING) {
             fari_geom from = app->morph.active ? app->morph.to : app->geom;
-            uint32_t fit_w = 0U;
-            uint32_t fit_h = 0U;
-            preferred_mode_size(app, FARI_MODE_CUSTOMIZE, &fit_w, &fit_h);
-            tw = from.width;
+            tw = (from.width > fit_w) ? from.width : fit_w;
             th = (from.height > fit_h) ? from.height : fit_h;
         } else {
-            tw = app->saved_customize_w;
-            th = app->saved_customize_h;
+            tw = (app->saved_customize_w > fit_w) ? app->saved_customize_w : fit_w;
+            th = (app->saved_customize_h > fit_h) ? app->saved_customize_h : fit_h;
         }
     } else if (next_mode == FARI_MODE_NOWPLAYING) {
         tw = app->saved_nowplaying_w;
@@ -3262,7 +4025,49 @@ static void handle_ipc_client(player_app *app, int fd) {
     } else if (strcmp(verb, "open") == 0) {
         handle_open_or_customize_ipc(app, req, FARI_MODE_COMPOSE);
     } else if (strcmp(verb, "customize") == 0) {
-        handle_open_or_customize_ipc(app, req, FARI_MODE_CUSTOMIZE);
+        settings_switch_tab(app, FARI_SETTINGS_TAB_APPEARANCE);
+        handle_open_or_customize_ipc(app, req, FARI_MODE_SETTINGS);
+    } else if (strcmp(verb, "settings") == 0) {
+        fari_settings_tab tab = app->settings_tab;
+        if (has_arg && arg[0] != '\0') {
+            (void)fari_settings_tab_from_name(arg, &tab);
+        } else if (app->mode != FARI_MODE_SETTINGS) {
+            tab = FARI_SETTINGS_TAB_APPEARANCE;
+        }
+        settings_switch_tab(app, tab);
+        handle_open_or_customize_ipc(app, req, FARI_MODE_SETTINGS);
+    } else if (strcmp(verb, "settings_tab") == 0 && has_arg) {
+        fari_settings_tab tab = FARI_SETTINGS_TAB_APPEARANCE;
+        if (fari_settings_tab_from_name(arg, &tab)) {
+            if (app->mode != FARI_MODE_SETTINGS) {
+                morph_to_mode(app, FARI_MODE_SETTINGS);
+            }
+            settings_switch_tab(app, tab);
+        }
+    } else if (strcmp(verb, "settings_set") == 0 && has_arg) {
+        char val[256] = "";
+        if (extract_json_string(req, "value", val, sizeof val)) {
+            settings_do_set(app, arg, val);
+        }
+    } else if (strcmp(verb, "settings_unset") == 0 && has_arg) {
+        settings_do_unset(app, arg);
+    } else if (strcmp(verb, "settings_open_entry") == 0) {
+        if (has_arg && arg[0] != '\0') {
+            if (app->mode != FARI_MODE_SETTINGS) {
+                morph_to_mode(app, FARI_MODE_SETTINGS);
+            }
+            settings_open_entry_detail(app, arg);
+        } else {
+            settings_open_entry_detail(app, "");
+        }
+    } else if (strcmp(verb, "settings_pin") == 0 && has_arg) {
+        char tag[128] = "";
+        if (!extract_json_string(req, "tag", tag, sizeof tag)) {
+            (void)extract_json_string(req, "value", tag, sizeof tag);
+        }
+        settings_do_pin(app, arg, tag);
+    } else if (strcmp(verb, "settings_unpin") == 0 && has_arg) {
+        settings_do_pin(app, arg, "");
     } else if (strcmp(verb, "theme") == 0 && has_arg) {
         fari_theme_mode tm = FARI_THEME_SYSTEM;
         if (player_theme_mode_from_name(arg, &tm) && player_appearance_set_theme_mode(&app->theme, tm)) {
@@ -3404,6 +4209,13 @@ static void handle_ipc_client(player_app *app, int fd) {
     char esc_prep_model[200] = "";
     const char *prep_model = active_prep_model(app);
     escape_json_str((prep_model != NULL) ? prep_model : "", esc_prep_model, sizeof esc_prep_model);
+    char esc_settings_sub[200] = "";
+    const char *raw_sub = (app->settings_sub == FARI_SETTINGS_SUB_ENTRY)
+                              ? app->settings_entry_id
+                              : ((app->settings_sub == FARI_SETTINGS_SUB_ADD) ? "add" : "");
+    escape_json_str(raw_sub, esc_settings_sub, sizeof esc_settings_sub);
+    char esc_settings_err[320] = "";
+    escape_json_str(app->settings_err_msg, esc_settings_err, sizeof esc_settings_err);
     escape_json_str(raw_title, esc_title, sizeof esc_title);
     escape_json_str(app->spoken.title, esc_spoken_title, sizeof esc_spoken_title);
     escape_json_str(app->output_name, esc_output, sizeof esc_output);
@@ -3414,6 +4226,9 @@ static void handle_ipc_client(player_app *app, int fd) {
     char resp[4096];
     int m = snprintf(resp, sizeof resp,
                      "{\"ok\": true, \"mode\": \"%s\", \"skin\": \"%s\", \"picker_open\": %s, "
+                     "\"settings_tab\": \"%s\", \"settings_sub\": \"%s\", "
+                     "\"settings_providers_state\": \"%s\", \"settings_providers_count\": %zu, "
+                     "\"settings_error\": \"%s\", "
                      "\"last_skin_switch_ms\": %.3f, \"mapped\": %s, \"resident\": %s, \"has_audio\": %s, "
                      "\"job_state\": \"%s\", \"job_running\": %s, \"job_stage\": \"%s\", "
                      "\"job_error_class\": \"%s\", \"job_error\": \"%s\", \"notice\": \"%s\", "
@@ -3430,6 +4245,8 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"buffered_seconds\": %.3f, \"paused\": %s, \"speed\": %.3f, \"eof_reached\": %s, "
                      "\"seekable_ranges\": [{\"start\": 0.0, \"end\": %.3f}]}\n",
                      fari_mode_name(app->mode), fari_skin_id_name(app->theme.skin), app->picker_open ? "true" : "false",
+                     fari_settings_tab_name(app->settings_tab), esc_settings_sub,
+                     providers_state_name(app->providers.state), app->providers.count, esc_settings_err,
                      app->last_skin_switch_ms, app->mapped ? "true" : "false", app->resident_mode ? "true" : "false",
                      app->has_audio ? "true" : "false", fari_job_state_name(app->job.state),
                      app->job.pid > 0 ? "true" : "false", esc_stage, esc_err_cls, esc_err_msg, esc_notice, esc_route,
@@ -3632,7 +4449,7 @@ static int bind_resident_ipc_server(const char *sock_path, const char *req_json,
 
 static void build_wake_request(const player_app *app, bool has_cli_theme, fari_theme_mode cli_theme, char *out,
                                size_t cap) {
-    const char *verb = (app->mode == FARI_MODE_CUSTOMIZE) ? "customize" : "open";
+    const char *verb = (app->mode == FARI_MODE_SETTINGS) ? "settings" : "open";
     size_t pos = 0U;
     int n = snprintf(out, cap, "{\"verb\":\"%s\"", verb);
     if (n <= 0 || (size_t)n >= cap) {
@@ -3814,6 +4631,8 @@ static bool playback_showing_job_status(const player_app *app) {
 }
 
 static fari_hit_result hit_test_app(const player_app *app, float w, float h, float px, float py) {
+    int32_t entry_idx =
+        (app->settings_sub == FARI_SETTINGS_SUB_ENTRY) ? fari_prep_entry_find(&app->catalog, app->settings_entry_id) : -1;
     fari_hit_ctx ctx = {
         .mode = app->mode,
         .skin = app->skin,
@@ -3830,6 +4649,16 @@ static fari_hit_result hit_test_app(const player_app *app, float w, float h, flo
         .picker_prep = app->picker_prep,
         .chip_widened = app->picker_open && app->menu_surface != NULL,
         .prep_sub = app->prep_sub,
+        .settings_tab = app->settings_tab,
+        .settings_sub = app->settings_sub,
+        .settings_show_hidden = app->settings_show_hidden,
+        .settings_fallback_open = app->settings_fallback_open,
+        .settings_scroll = app->settings_scroll,
+        .settings_prov_scroll = app->settings_prov_scroll,
+        .settings_entry_idx = entry_idx,
+        .settings_add_backend = app->settings_add_backend,
+        .settings_prov_count = app->providers.count,
+        .catalog = &app->catalog,
     };
     for (size_t i = 0U; i < app->catalog.prep_count && i < 32U; ++i) {
         if (app->catalog.prep_items[i].model_count > 1U) {
@@ -3921,6 +4750,48 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
     float py = (float)ev->y - app->card_oy;
 
     if (ev->kind == USH_LAYER_POINTER_AXIS) {
+        if (app->mode == FARI_MODE_SETTINGS) {
+            bool in_drill = (app->settings_sub != FARI_SETTINGS_SUB_NONE);
+            fari_settings_header_layout H = fari_layout_settings_header(app->skin, app->ui_scale, w, h,
+                                                                        app->settings_tab, app->has_prev_mode, in_drill);
+            float delta = (float)ev->axis_value * 3.0f;
+            if (app->settings_tab == FARI_SETTINGS_TAB_PREP && app->settings_sub == FARI_SETTINGS_SUB_NONE) {
+                fari_settings_prep_layout P = fari_layout_settings_prep(app->skin, app->ui_scale, H.body, &app->catalog,
+                                                                        app->settings_show_hidden);
+                if (fari_rect_contains(P.list, px, py)) {
+                    float max_s = fmaxf(0.0f, P.content_h - P.list.h);
+                    app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll + delta));
+                    app->needs_redraw = true;
+                }
+            } else if (app->settings_tab == FARI_SETTINGS_TAB_PREP && app->settings_sub == FARI_SETTINGS_SUB_ENTRY) {
+                int32_t ei = fari_prep_entry_find(&app->catalog, app->settings_entry_id);
+                fari_settings_entry_layout E = fari_layout_settings_entry(app->skin, app->ui_scale, H.body,
+                                                                          &app->catalog, ei, app->providers.count);
+                if (E.has_providers && fari_rect_contains(E.prov_list, px, py)) {
+                    float max_s = fmaxf(0.0f, E.prov_content_h - E.prov_list.h);
+                    app->settings_prov_scroll = fmaxf(0.0f, fminf(max_s, app->settings_prov_scroll + delta));
+                    app->needs_redraw = true;
+                }
+            } else if (app->settings_tab == FARI_SETTINGS_TAB_PREP && app->settings_sub == FARI_SETTINGS_SUB_ADD) {
+                fari_settings_add_layout A = fari_layout_settings_add(app->skin, app->ui_scale, H.body, &app->catalog,
+                                                                      app->settings_add_backend);
+                if (fari_rect_contains(A.model_list, px, py)) {
+                    float ch = (float)A.suggestion_count * A.model_row_h;
+                    float max_s = fmaxf(0.0f, ch - A.model_list.h);
+                    app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll + delta));
+                    app->needs_redraw = true;
+                }
+            } else if (app->settings_tab == FARI_SETTINGS_TAB_SPEECH && app->settings_fallback_open) {
+                fari_settings_speech_layout S =
+                    fari_layout_settings_speech(app->skin, app->ui_scale, H.body, &app->catalog);
+                if (fari_rect_contains(S.picker_panel, px, py)) {
+                    float max_s = fmaxf(0.0f, S.picker_content_h - S.picker_list.h);
+                    app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll + delta));
+                    app->needs_redraw = true;
+                }
+            }
+            return;
+        }
         if (app->mode == FARI_MODE_COMPOSE) {
             if (app->picker_open && fari_rect_contains(app->picker_layout.panel, px, py)) {
                 app->picker_scroll += (float)ev->axis_value * 3.0f;
@@ -4096,6 +4967,11 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
         app->left_button_held = true;
 
         fari_hit_result hit = hit_test_app(app, w, h, px, py);
+        if (app->settings_fallback_open && hit.kind != FARI_HIT_SETTINGS_FALLBACK_ROUTE &&
+            hit.kind != FARI_HIT_SETTINGS_FALLBACK_ITEM && hit.kind != FARI_HIT_SETTINGS_FALLBACK_PANEL) {
+            app->settings_fallback_open = false;
+            app->needs_redraw = true;
+        }
         if (app->picker_open && hit.kind != FARI_HIT_ROUTE_ITEM && hit.kind != FARI_HIT_ROUTE_PICKER &&
             hit.kind != FARI_HIT_PICKER_SEARCH && hit.kind != FARI_HIT_PICKER_PANEL &&
             hit.kind != FARI_HIT_PREP_MENU && hit.kind != FARI_HIT_PREP_ITEM && hit.kind != FARI_HIT_PREP_MODELS &&
@@ -4152,7 +5028,12 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             trigger_capture_handoff(app, true);
             break;
         case FARI_HIT_BTN_CUSTOMIZE:
-            morph_to_mode(app, FARI_MODE_CUSTOMIZE);
+            settings_switch_tab(app, FARI_SETTINGS_TAB_APPEARANCE);
+            morph_to_mode(app, FARI_MODE_SETTINGS);
+            break;
+        case FARI_HIT_PREP_SETTINGS:
+            settings_switch_tab(app, FARI_SETTINGS_TAB_PREP);
+            morph_to_mode(app, FARI_MODE_SETTINGS);
             break;
         case FARI_HIT_BTN_BACK_PLAYBACK:
             if (app->has_audio) {
@@ -4292,10 +5173,202 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             reset_overlay_defaults(app);
             break;
         case FARI_HIT_BTN_BACK:
-            if (app->has_prev_mode) {
+            if (app->mode == FARI_MODE_SETTINGS && app->settings_sub != FARI_SETTINGS_SUB_NONE) {
+                settings_switch_tab(app, FARI_SETTINGS_TAB_PREP);
+            } else if (app->has_prev_mode) {
                 morph_to_mode(app, app->prev_mode);
             } else {
                 morph_to_mode(app, app->has_audio ? FARI_MODE_PLAYBACK : FARI_MODE_COMPOSE);
+            }
+            break;
+        case FARI_HIT_SETTINGS_TAB:
+            if (hit.item_index >= 0 && hit.item_index < (int32_t)FARI_SETTINGS_TAB_COUNT) {
+                settings_switch_tab(app, (fari_settings_tab)hit.item_index);
+            }
+            break;
+        case FARI_HIT_SETTINGS_RESET:
+            if (hit.item_index >= 0 && hit.item_index < (int32_t)FARI_SETKEY_COUNT) {
+                const char *k = fari_setting_key_name((fari_setting_key_id)hit.item_index);
+                if (k[0] != '\0') {
+                    settings_do_unset(app, k);
+                }
+            }
+            break;
+        case FARI_HIT_SETTINGS_PREP_ENABLED:
+            if (!fari_setting_origin_readonly(app->catalog.settings.prep_enabled.origin)) {
+                bool next = !app->catalog.settings.prep_enabled.value;
+                settings_do_set(app, "prep.enabled", next ? "true" : "false");
+            }
+            break;
+        case FARI_HIT_SETTINGS_ENTRY_SELECT:
+            if (!fari_setting_origin_readonly(app->catalog.settings.prep_entry.origin) && hit.item_index >= 0 &&
+                (size_t)hit.item_index < app->catalog.prep_entry_count) {
+                const fari_prep_entry *e = &app->catalog.prep_entries[hit.item_index];
+                if (!e->hidden && e->available) {
+                    settings_do_set(app, "prep.entry", e->id);
+                }
+            }
+            break;
+        case FARI_HIT_SETTINGS_ENTRY_DETAIL:
+            if (hit.item_index >= 0 && (size_t)hit.item_index < app->catalog.prep_entry_count) {
+                settings_open_entry_detail(app, app->catalog.prep_entries[hit.item_index].id);
+            }
+            break;
+        case FARI_HIT_SETTINGS_ENTRY_UNHIDE:
+            if (hit.item_index >= 0 && (size_t)hit.item_index < app->catalog.prep_entry_count) {
+                char key[192];
+                snprintf(key, sizeof key, "prep_entries.%s.hidden", app->catalog.prep_entries[hit.item_index].id);
+                settings_do_set(app, key, "false");
+            }
+            break;
+        case FARI_HIT_SETTINGS_ADD_MODEL:
+            settings_open_add_model(app);
+            break;
+        case FARI_HIT_SETTINGS_SHOW_HIDDEN:
+            app->settings_show_hidden = !app->settings_show_hidden;
+            app->settings_scroll = 0.0f;
+            app->needs_redraw = true;
+            break;
+        case FARI_HIT_SETTINGS_PROVIDER:
+            if (app->settings_sub == FARI_SETTINGS_SUB_ENTRY && app->settings_entry_id[0] != '\0') {
+                if (hit.item_index < 0) {
+                    settings_do_pin(app, app->settings_entry_id, "");
+                } else if ((size_t)hit.item_index < app->providers.count) {
+                    settings_do_pin(app, app->settings_entry_id, app->providers.items[hit.item_index].tag);
+                }
+            }
+            break;
+        case FARI_HIT_SETTINGS_EFFORT:
+            if (app->settings_sub == FARI_SETTINGS_SUB_ENTRY && hit.item_index >= 0 && hit.item_index < 3) {
+                int32_t ei = fari_prep_entry_find(&app->catalog, app->settings_entry_id);
+                if (ei >= 0 && strcmp(app->catalog.prep_entries[ei].origin, "custom") == 0) {
+                    static const char *const efforts[3] = {"lowest", "low", "medium"};
+                    char key[192];
+                    snprintf(key, sizeof key, "prep_entries.%s.effort", app->catalog.prep_entries[ei].id);
+                    settings_do_set(app, key, efforts[hit.item_index]);
+                }
+            }
+            break;
+        case FARI_HIT_SETTINGS_USE_FALLBACK:
+            if (app->settings_sub == FARI_SETTINGS_SUB_ENTRY &&
+                !fari_setting_origin_readonly(app->catalog.settings.prep_fallback_entry.origin)) {
+                const char *cur_fb = (app->catalog.settings.prep_fallback_entry.present)
+                                         ? app->catalog.settings.prep_fallback_entry.value
+                                         : app->catalog.prep_fallback_entry;
+                bool is_fb = (strcmp(cur_fb, app->settings_entry_id) == 0);
+                settings_do_set(app, "prep.fallback_entry", is_fb ? "" : app->settings_entry_id);
+            }
+            break;
+        case FARI_HIT_SETTINGS_HIDE_ENTRY:
+            if (app->settings_sub == FARI_SETTINGS_SUB_ENTRY) {
+                int32_t ei = fari_prep_entry_find(&app->catalog, app->settings_entry_id);
+                if (ei >= 0 && strcmp(app->catalog.prep_entries[ei].origin, "curated") == 0) {
+                    char key[192];
+                    snprintf(key, sizeof key, "prep_entries.%s.hidden", app->catalog.prep_entries[ei].id);
+                    settings_do_set(app, key, app->catalog.prep_entries[ei].hidden ? "false" : "true");
+                }
+            }
+            break;
+        case FARI_HIT_SETTINGS_REMOVE_ENTRY:
+            if (app->settings_sub == FARI_SETTINGS_SUB_ENTRY) {
+                int32_t ei = fari_prep_entry_find(&app->catalog, app->settings_entry_id);
+                if (ei >= 0 && strcmp(app->catalog.prep_entries[ei].origin, "custom") == 0) {
+                    char key[192];
+                    snprintf(key, sizeof key, "prep_entries.%s", app->catalog.prep_entries[ei].id);
+                    queue_settings_unset(app, key);
+                    settings_switch_tab(app, FARI_SETTINGS_TAB_PREP);
+                }
+            }
+            break;
+        case FARI_HIT_SETTINGS_ADD_BACKEND:
+            if (hit.item_index >= 0 && (size_t)hit.item_index < app->catalog.prep_count) {
+                app->settings_add_backend = hit.item_index;
+                app->settings_add_suggestion = 0;
+                app->settings_scroll = 0.0f;
+                if (app->add_model_editor != NULL) {
+                    (void)ush_text_area_set_text(app->add_model_editor, "", 0U);
+                    bool is_cli = strcmp(app->catalog.prep_items[hit.item_index].group, "Subscription CLI") == 0;
+                    ush_text_area_set_focused(app->add_model_editor, is_cli, mono_ms());
+                }
+                app->needs_redraw = true;
+            }
+            break;
+        case FARI_HIT_SETTINGS_ADD_SUGGESTION:
+            if (hit.item_index >= 0 && app->settings_add_backend >= 0 &&
+                (size_t)app->settings_add_backend < app->catalog.prep_count) {
+                const fari_prep_item *be = &app->catalog.prep_items[app->settings_add_backend];
+                if ((size_t)hit.item_index < be->model_count) {
+                    app->settings_add_suggestion = hit.item_index;
+                    if (app->add_model_editor != NULL && strcmp(be->group, "Subscription CLI") == 0) {
+                        const char *mid = be->models[hit.item_index].id;
+                        (void)ush_text_area_set_text(app->add_model_editor, mid, strlen(mid));
+                    }
+                    app->needs_redraw = true;
+                }
+            }
+            break;
+        case FARI_HIT_SETTINGS_ADD_MODEL_INPUT:
+            if (app->add_model_editor != NULL) {
+                ush_text_area_set_focused(app->add_model_editor, true, mono_ms());
+                app->needs_redraw = true;
+            }
+            break;
+        case FARI_HIT_SETTINGS_ADD_EFFORT:
+            if (hit.item_index >= 0 && hit.item_index < 3) {
+                app->settings_add_effort = hit.item_index;
+                app->needs_redraw = true;
+            }
+            break;
+        case FARI_HIT_SETTINGS_ADD_SUBMIT:
+            settings_submit_add_model(app);
+            break;
+        case FARI_HIT_SETTINGS_FALLBACK_ROUTE:
+            if (!fari_setting_origin_readonly(app->catalog.settings.speech_fallback_route.origin)) {
+                app->settings_fallback_open = !app->settings_fallback_open;
+                app->settings_scroll = 0.0f;
+                app->needs_redraw = true;
+            }
+            break;
+        case FARI_HIT_SETTINGS_FALLBACK_ITEM:
+            if (!fari_setting_origin_readonly(app->catalog.settings.speech_fallback_route.origin)) {
+                if (hit.item_index < 0) {
+                    settings_do_set(app, "speech.fallback_route", "");
+                } else if ((size_t)hit.item_index < app->catalog.count) {
+                    settings_do_set(app, "speech.fallback_route", app->catalog.items[hit.item_index].route);
+                }
+                app->settings_fallback_open = false;
+                app->settings_scroll = 0.0f;
+                app->needs_redraw = true;
+            }
+            break;
+        case FARI_HIT_SETTINGS_FALLBACK_PANEL:
+            break;
+        case FARI_HIT_SETTINGS_LOCAL_FALLBACK:
+            if (!fari_setting_origin_readonly(app->catalog.settings.speech_local_fallback.origin)) {
+                bool next = !app->catalog.settings.speech_local_fallback.value;
+                settings_do_set(app, "speech.local_fallback", next ? "true" : "false");
+            }
+            break;
+        case FARI_HIT_SETTINGS_ZDR:
+            if (!fari_setting_origin_readonly(app->catalog.settings.routing_zdr.origin)) {
+                bool next = !app->catalog.settings.routing_zdr.value;
+                settings_do_set(app, "routing.zdr", next ? "true" : "false");
+            }
+            break;
+        case FARI_HIT_SETTINGS_TRAINING:
+            if (!fari_setting_origin_readonly(app->catalog.settings.routing_training.origin)) {
+                bool next = !app->catalog.settings.routing_training.value;
+                settings_do_set(app, "routing.training", next ? "allow" : "forbid");
+            }
+            break;
+        case FARI_HIT_SETTINGS_COST_DEC:
+        case FARI_HIT_SETTINGS_COST_INC:
+            if (!fari_setting_origin_readonly(app->catalog.settings.routing_max_cost_usd.origin)) {
+                int dir = (hit.kind == FARI_HIT_SETTINGS_COST_INC) ? 1 : -1;
+                double next = fari_cost_step(app->catalog.settings.routing_max_cost_usd.value, dir);
+                char buf[32];
+                snprintf(buf, sizeof buf, "%.2f", next);
+                settings_do_set(app, "routing.max_cost_usd", buf);
             }
             break;
         case FARI_HIT_BTN_CLOSE:
@@ -4341,14 +5414,61 @@ static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
             } else {
                 dismiss_overlay(app);
             }
-        } else if (app->mode == FARI_MODE_CUSTOMIZE) {
-            if (app->has_prev_mode) {
+        } else if (app->mode == FARI_MODE_SETTINGS) {
+            if (app->settings_fallback_open) {
+                app->settings_fallback_open = false;
+                app->needs_redraw = true;
+            } else if (app->settings_sub != FARI_SETTINGS_SUB_NONE) {
+                settings_switch_tab(app, FARI_SETTINGS_TAB_PREP);
+            } else if (app->has_prev_mode) {
                 morph_to_mode(app, app->prev_mode);
             } else {
                 dismiss_overlay(app);
             }
         } else if (app->mode == FARI_MODE_NOWPLAYING) {
             morph_to_mode(app, FARI_MODE_PLAYBACK);
+        }
+        return;
+    }
+
+    if (app->mode == FARI_MODE_SETTINGS) {
+        if ((ev->mods & USH_MOD_CTRL) != 0U && ev->utf8_len == 1U && ev->utf8[0] >= '1' && ev->utf8[0] <= '4') {
+            settings_switch_tab(app, (fari_settings_tab)(ev->utf8[0] - '1'));
+            return;
+        }
+        if (app->settings_tab == FARI_SETTINGS_TAB_PREP && app->settings_sub == FARI_SETTINGS_SUB_ADD &&
+            app->add_model_editor != NULL && ush_text_area_is_focused(app->add_model_editor)) {
+            if (ev->key == USH_KEY_ENTER) {
+                settings_submit_add_model(app);
+                return;
+            }
+            sync_skin_state(app);
+            fari_settings_header_layout H = fari_layout_settings_header(
+                app->skin, app->ui_scale, (float)app->geom.width, (float)app->geom.height, app->settings_tab,
+                app->has_prev_mode, true);
+            fari_settings_add_layout A =
+                fari_layout_settings_add(app->skin, app->ui_scale, H.body, &app->catalog, app->settings_add_backend);
+            float ds = surface_scale_f(app);
+            ush_text_measure_umber_ctx mctx = {0};
+            ush_text_area_ops ops = build_editor_ops(app, &mctx);
+            bool changed = false;
+            ush_key_event kev = {.key = ev->key, .mods = ev->mods};
+            bool handled = false;
+            if (ev->key != USH_KEY_NONE) {
+                handled = ush_text_area_handle_key(app->add_model_editor, kev, &app->clip_ops, mono_ms(),
+                                                   A.model_input_inner.w * ds, A.model_input_inner.h * ds, &ops,
+                                                   &changed);
+            }
+            if (!handled && ev->utf8_len > 0U && (ev->mods & (USH_MOD_CTRL | USH_MOD_ALT | USH_MOD_SUPER)) == 0U &&
+                ev->utf8[0] != '\n' && ev->utf8[0] != '\r') {
+                (void)ush_text_area_insert_utf8(app->add_model_editor, ev->utf8, ev->utf8_len, mono_ms(),
+                                                A.model_input_inner.w * ds, A.model_input_inner.h * ds, &ops, &changed);
+                handled = true;
+            }
+            if (handled || changed) {
+                app->needs_redraw = true;
+            }
+            return;
         }
         return;
     }
@@ -5628,39 +6748,34 @@ static void draw_route_chip(player_app *app, draw_ctx *d, const fari_compose_lay
     draw_icon_chevron(d, chip.x + chip.w - m.chip_pad_x - 4.0f * s, chip.y + chip.h * 0.5f, s, open, p->chevron, 0U);
 }
 
-/* Prep chip: the switch, the "Prep" legend with the active backend's model in small type under
- * it, and a split segment at the trailing edge that opens the prep dropdown. SHAPE is the chip's
- * outline, wider than its layout rect while the dropdown morphs out of it; the contents stay put. */
+/* Prep chip: the on/off switch and the "Prep" legend with the active model's short name in
+ * small type underneath; clicking the label opens Settings at the Prep tab. */
 static void draw_prep_chip(player_app *app, draw_ctx *d, const fari_compose_layout *L, fari_rect shape, bool morph,
                            float widen, float grow) {
     const fari_palette *p = &app->pal;
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     float s = app->ui_scale;
     fari_rect chip = L->prep_toggle;
-    fari_rect seg = L->prep_menu;
     bool open = app->picker_open && app->picker_prep;
     const char *prep_be = active_prep_backend(app);
     bool prep_disabled = (prep_be == NULL);
     bool prep_on = (!prep_disabled && app->prep_enabled);
-    bool prep_hov = (!prep_disabled && app->hover_hit.kind == FARI_HIT_PREP_TOGGLE);
-    bool seg_hov = (app->hover_hit.kind == FARI_HIT_PREP_MENU);
+    bool chip_hov =
+        (!prep_disabled && (app->hover_hit.kind == FARI_HIT_PREP_TOGGLE || app->hover_hit.kind == FARI_HIT_PREP_SETTINGS));
+    bool label_hov = (app->hover_hit.kind == FARI_HIT_PREP_SETTINGS);
     float cr = resolve_rad(chip, m.chip_radius);
 
     if (morph) {
         push_morph_chip(app, d, shape, m.chip_radius, widen, grow);
     } else {
         uint32_t pfill = open ? p->chip_open_fill
-                              : (prep_hov ? brighten_hover(p->chip_fill, app->theme.dark_theme) : p->chip_fill);
+                              : (chip_hov ? brighten_hover(p->chip_fill, app->theme.dark_theme) : p->chip_fill);
         if (open && (p->chip_open_ring >> 24U) > 0U && app->theme.skin != FARI_SKIN_STUDIO) {
             fari_rect ring = {chip.x - 2.0f, chip.y - 2.0f, chip.w + 4.0f, chip.h + 4.0f};
             push_border(d, ring, m.chip_radius > 0.0f ? m.chip_radius + 2.0f : m.chip_radius, 2.0f, p->chip_open_ring,
                         0U);
         }
         push_fill(d, chip, m.chip_radius, pfill, 0U);
-        if (seg_hov && !open) {
-            float seg_radii[4] = {0.0f, cr, cr, 0.0f};
-            push_fill_radii(d, seg, seg_radii, brighten_hover(p->chip_fill, app->theme.dark_theme), 0U);
-        }
         if (app->theme.skin == FARI_SKIN_LIQUID && (p->btn_hi >> 24U) > 0U) {
             float inset = fminf(cr, chip.w * 0.25f);
             push_fill(d, (fari_rect){chip.x + inset, chip.y + 1.0f, fmaxf(2.0f, chip.w - 2.0f * inset), 1.0f}, 0.0f,
@@ -5669,22 +6784,18 @@ static void draw_prep_chip(player_app *app, draw_ctx *d, const fari_compose_layo
         push_border(d, chip, m.chip_radius, m.border_w > 0.0f ? m.border_w : 1.0f,
                     open ? p->chip_open_border : p->chip_border, 0U);
     }
-    /* Split line between the switch and the dropdown segment, like the speed control's. */
-    float rule_h = chip.h * 0.5f;
-    push_fill(d, (fari_rect){seg.x, chip.y + (chip.h - rule_h) * 0.5f, 1.0f, rule_h}, 0.0f, p->divider, 0U);
-    draw_icon_chevron(d, seg.x + seg.w * 0.5f, chip.y + chip.h * 0.5f, s * 0.9f, open, p->chevron, 0U);
 
     float pcy = chip.y + chip.h * 0.5f;
-    uint32_t plbl_col = prep_disabled ? p->text3 : p->chip_name;
+    uint32_t plbl_col = prep_disabled ? p->text3 : (label_hov ? p->accent : p->chip_name);
     const char *prep_title = m.lowercase ? "prep" : "Prep";
     const char *tiny = prep_disabled ? (m.lowercase ? "unavailable" : "Unavailable") : active_prep_short(app);
     fari_font tiny_font = app->skin->type.chip_sub;
     tiny_font.size = 7.0f;
-    uint32_t tiny_col = prep_on ? p->accent : p->chip_sub;
-    float content_r = seg.x - 6.0f * s;
+    uint32_t tiny_col = (prep_on || label_hov) ? p->accent : p->chip_sub;
+    float content_r = chip.x + chip.w - m.chip_pad_x;
     float label_x = 0.0f;
     if ((fari_switch_style)m.toggle == FARI_SWITCH_IOS) {
-        float sw_x = content_r - 46.0f * s;
+        float sw_x = chip.x + chip.w - 6.0f * s - 46.0f * s;
         draw_switch(app, d, sw_x, pcy, prep_on, prep_disabled, 0U);
         label_x = chip.x + 14.0f * s;
         content_r = sw_x - 6.0f * s;
@@ -5730,7 +6841,7 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
             draw_header_btn(app, d, L.btn_back_playback, "player", false, false,
                             app->hover_hit.kind == FARI_HIT_BTN_BACK_PLAYBACK, 0U);
         }
-        draw_header_btn(app, d, L.btn_customize, "skin", false, false, app->hover_hit.kind == FARI_HIT_BTN_CUSTOMIZE,
+        draw_header_btn(app, d, L.btn_customize, "settings", false, false, app->hover_hit.kind == FARI_HIT_BTN_CUSTOMIZE,
                         0U);
         draw_header_btn(app, d, L.btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
         push_fill(d, (fari_rect){L.header.x, L.header.y + L.header.h + 7.0f * s, L.header.w, 1.0f}, 0.0f, p->divider,
@@ -5741,7 +6852,7 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
             draw_header_btn(app, d, L.btn_back_playback, "Player", false, false,
                             app->hover_hit.kind == FARI_HIT_BTN_BACK_PLAYBACK, 0U);
         }
-        draw_header_btn(app, d, L.btn_customize, "Appearance", false, false,
+        draw_header_btn(app, d, L.btn_customize, "Settings", false, false,
                         app->hover_hit.kind == FARI_HIT_BTN_CUSTOMIZE, 0U);
         draw_header_btn(app, d, L.btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
     }
@@ -6643,39 +7754,217 @@ static void draw_slider_row(const player_app *app, draw_ctx *d, fari_rect track,
                    app->skin->type.label, p->text, 0U, 2, true);
 }
 
-static void draw_customize_ui(player_app *app, draw_ctx *d, float w, float h) {
+typedef enum settings_tag_tone {
+    TAG_TONE_DEFAULT = 0,
+    TAG_TONE_FREE,
+    TAG_TONE_PAID,
+    TAG_TONE_WARN,
+} settings_tag_tone;
+
+/* Draws one skin-styled tag right-aligned ending at RIGHT_X, vertically centred on CY, and
+ * returns the new right boundary to the left of the tag. */
+static float draw_settings_tag_right(const player_app *app, draw_ctx *d, float right_x, float cy, const char *text,
+                                     settings_tag_tone tone, uint16_t clip) {
+    if (text == NULL || text[0] == '\0') {
+        return right_x;
+    }
+    const fari_palette *p = &app->pal;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    float s = app->ui_scale;
+    uint32_t fill = p->tag_fill;
+    uint32_t border = p->tag_border;
+    uint32_t fg = p->tag_text;
+    if (tone == TAG_TONE_FREE) {
+        fill = p->free_fill;
+        border = p->free_border;
+        fg = p->free_text;
+    } else if (tone == TAG_TONE_PAID) {
+        fill = p->paid_fill;
+        border = p->paid_border;
+        fg = p->paid_text;
+    } else if (tone == TAG_TONE_WARN) {
+        fill = 0U;
+        border = p->warning;
+        fg = p->warning;
+    }
+    char buf[48];
+    if (m.tag == FARI_TAG_BRACKET) {
+        snprintf(buf, sizeof buf, "[%s]", text);
+    } else {
+        snprintf(buf, sizeof buf, "%s", text);
+    }
+    float pad = (m.tag == FARI_TAG_BRACKET) ? 0.0f : (m.tag_pad_x + 2.0f * s);
+    float tw = measure_text_logical_w(app, d, buf, app->skin->type.tag) + 2.0f * pad;
+    float th = m.tag_h;
+    fari_rect box = {right_x - tw, cy - th * 0.5f, tw, th};
+    if (m.tag == FARI_TAG_OUTLINE || m.tag == FARI_TAG_PILL) {
+        push_fill(d, box, m.tag_radius, fill, clip);
+        push_border(d, box, m.tag_radius, 1.0f, border, clip);
+    } else if (m.tag == FARI_TAG_TEXT) {
+        /* Liquid Glass tags inside Settings use soft pill capsules matching the mockup. */
+        uint32_t lf = (tone == TAG_TONE_PAID)
+                          ? p->paid_fill
+                          : ((tone == TAG_TONE_FREE) ? p->free_fill : p->btn_fill);
+        if ((lf >> 24U) == 0U) {
+            lf = p->btn_fill;
+        }
+        push_fill(d, box, 6.0f * s, lf, clip);
+        if (tone == TAG_TONE_WARN) {
+            push_border(d, box, 6.0f * s, 1.0f, p->warning, clip);
+        }
+    }
+    push_text_font(app, d, box, buf, app->skin->type.tag, fg, clip, 1, true);
+    return box.x - 6.0f * s;
+}
+
+static void draw_settings_reset_mark(const player_app *app, draw_ctx *d, fari_rect r, bool hovered, uint16_t clip) {
+    if (r.w <= 0.0f || r.h <= 0.0f) {
+        return;
+    }
+    const fari_palette *p = &app->pal;
+    float s = app->ui_scale;
+    if (hovered) {
+        push_fill(d, r, -1.0f, p->hover, clip);
+    }
+    uint32_t brd = ((p->tag_border >> 24U) > 0U) ? p->tag_border : p->divider;
+    push_border(d, r, -1.0f, 1.0f, hovered ? p->accent : brd, clip);
+    draw_icon_replay(d, r, s * 0.58f, p->accent, clip);
+}
+
+/* Draws the origin badge ("config.toml", "env", "flag") or the clickable reset mark when
+ * changed from config_value, right-aligned at RIGHT_X. Returns the new right boundary. */
+static float draw_settings_origin(const player_app *app, draw_ctx *d, float right_x, float cy,
+                                  fari_setting_origin origin, bool can_reset, fari_rect reset_rect,
+                                  fari_setting_key_id key_id, uint16_t clip) {
+    if (origin == FARI_ORIGIN_ENV) {
+        return draw_settings_tag_right(app, d, right_x, cy, "env", TAG_TONE_DEFAULT, clip);
+    }
+    if (origin == FARI_ORIGIN_CLI) {
+        return draw_settings_tag_right(app, d, right_x, cy, "flag", TAG_TONE_DEFAULT, clip);
+    }
+    if (origin == FARI_ORIGIN_CONFIG) {
+        return draw_settings_tag_right(app, d, right_x, cy, "config.toml", TAG_TONE_DEFAULT, clip);
+    }
+    if (can_reset && reset_rect.w > 0.0f) {
+        bool hov = (app->hover_hit.kind == FARI_HIT_SETTINGS_RESET && app->hover_hit.item_index == (int32_t)key_id);
+        draw_settings_reset_mark(app, d, reset_rect, hov, clip);
+        return reset_rect.x - 6.0f * app->ui_scale;
+    }
+    return right_x;
+}
+
+static void draw_settings_header(const player_app *app, draw_ctx *d, const fari_settings_header_layout *H,
+                                 const char *drill_title, const char *drill_sub) {
+    const fari_palette *p = &app->pal;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    float s = app->ui_scale;
+    static const char *const tab_labels_cap[FARI_SETTINGS_TAB_COUNT] = {"Appearance", "Prep", "Speech", "Privacy"};
+    static const char *const tab_labels_low[FARI_SETTINGS_TAB_COUNT] = {"appearance", "prep", "speech", "privacy"};
+    const char *const *labels = m.lowercase ? tab_labels_low : tab_labels_cap;
+
+    bool sheet_hdr = (m.header == FARI_HEADER_SHEET || app->skin->metrics.player == FARI_PLAYER_GLASS);
+    if (sheet_hdr) {
+        if (H->in_drill) {
+            draw_header_btn(app, d, H->btn_back, NULL, false, false, app->hover_hit.kind == FARI_HIT_BTN_BACK, 0U);
+            draw_icon_chevron_left(d, H->btn_back, s, p->hbtn_text, 0U);
+            draw_header_btn(app, d, H->btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
+            push_text_font(app, d, H->title, drill_title != NULL ? drill_title : "", app->skin->type.title,
+                           p->wordmark, 0U, 1, true);
+            if (drill_sub != NULL && drill_sub[0] != '\0') {
+                push_text_font(app, d, H->subtitle, drill_sub, app->skin->type.row_sub, p->text3, 0U, 1, true);
+            }
+        } else {
+            draw_header_btn(app, d, H->btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
+            float bar_r = 9.0f * s;
+            push_fill(d, H->tab_bar, bar_r, p->sw_track, 0U);
+            for (int i = 0; i < (int)FARI_SETTINGS_TAB_COUNT; ++i) {
+                bool on = ((fari_settings_tab)i == app->settings_tab);
+                bool hov = (app->hover_hit.kind == FARI_HIT_SETTINGS_TAB && app->hover_hit.item_index == i);
+                if (on) {
+                    push_shadow(d, H->tabs[i], 7.0f * s, 3.0f * s, 1.0f * s, pack_ui_rgba(0U, 0U, 0U, 0x20U), 0U);
+                    push_fill(d, H->tabs[i], 7.0f * s, p->btn_fill, 0U);
+                } else if (hov) {
+                    push_fill(d, H->tabs[i], 7.0f * s, p->hover, 0U);
+                }
+                push_text_font(app, d, H->tabs[i], labels[i], app->skin->type.hbtn, on ? p->text : p->text2, 0U, 1,
+                               true);
+            }
+        }
+        return;
+    }
+
+    if (m.header == FARI_HEADER_PROMPT) {
+        float fw = push_text_font(app, d, H->title, "fari", app->skin->type.wordmark, p->wordmark, 0U, 0, true);
+        if (H->in_drill) {
+            char path[180];
+            snprintf(path, sizeof path, " ~ prep / %.140s", drill_title != NULL ? drill_title : "");
+            push_text_font(app, d,
+                           (fari_rect){H->title.x + fw + 2.0f * s, H->title.y, fmaxf(10.0f, H->title.w - fw), H->title.h},
+                           path, app->skin->type.hbtn, p->wordmark2, 0U, 0, true);
+        } else {
+            push_text_font(app, d, (fari_rect){H->title.x + fw + 2.0f * s, H->title.y, 18.0f * s, H->title.h}, " ~",
+                           app->skin->type.hbtn, p->wordmark2, 0U, 0, true);
+            for (int i = 0; i < (int)FARI_SETTINGS_TAB_COUNT; ++i) {
+                bool on = ((fari_settings_tab)i == app->settings_tab);
+                bool hov = (app->hover_hit.kind == FARI_HIT_SETTINGS_TAB && app->hover_hit.item_index == i);
+                if (on) {
+                    fari_rect pill = {H->tabs[i].x, H->tabs[i].y + 2.0f * s, H->tabs[i].w,
+                                      fmaxf(12.0f, H->tabs[i].h - 4.0f * s)};
+                    push_fill(d, pill, 2.0f * s, p->accent, 0U);
+                    push_text_font(app, d, pill, labels[i], app->skin->type.hbtn, p->on_accent, 0U, 1, true);
+                } else {
+                    push_text_font(app, d, H->tabs[i], labels[i], app->skin->type.hbtn, hov ? p->text2 : p->text3, 0U,
+                                   1, true);
+                }
+            }
+        }
+        if (app->has_prev_mode || H->in_drill) {
+            draw_header_btn(app, d, H->btn_back, "back", false, false, app->hover_hit.kind == FARI_HIT_BTN_BACK, 0U);
+        }
+        draw_header_btn(app, d, H->btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
+        push_fill(d, (fari_rect){H->header.x, H->header.y + H->header.h + 7.0f * s, H->header.w, 1.0f}, 0.0f, p->divider,
+                  0U);
+        return;
+    }
+
+    /* Wordmark header (Studio, Reader) */
+    if (H->in_drill) {
+        push_text_font(app, d, H->title, drill_title != NULL ? drill_title : "", app->skin->type.title, p->wordmark, 0U,
+                       0, true);
+    } else {
+        bool studio = (m.select == FARI_SELECT_TALLY);
+        for (int i = 0; i < (int)FARI_SETTINGS_TAB_COUNT; ++i) {
+            bool on = ((fari_settings_tab)i == app->settings_tab);
+            bool hov = (app->hover_hit.kind == FARI_HIT_SETTINGS_TAB && app->hover_hit.item_index == i);
+            if (on) {
+                float drawn_w = push_text_font(app, d, H->tabs[i], labels[i], app->skin->type.title, p->wordmark, 0U, 0,
+                                               true);
+                if (studio) {
+                    float dsz = 6.0f * s;
+                    float dx = H->tabs[i].x + drawn_w + 6.0f * s;
+                    if (dx + dsz <= H->tabs[i].x + H->tabs[i].w + 2.0f * s) {
+                        fari_rect dot = {dx, H->tabs[i].y + (H->tabs[i].h - dsz) * 0.5f, dsz, dsz};
+                        push_shadow(d, dot, -1.0f, 5.0f * s, 0.0f, p->sel_mark, 0U);
+                        push_fill(d, dot, -1.0f, p->sel_mark, 0U);
+                    }
+                }
+            } else {
+                push_text_font(app, d, H->tabs[i], labels[i], app->skin->type.hbtn, hov ? p->text2 : p->text3, 0U, 0,
+                               true);
+            }
+        }
+    }
+    if (app->has_prev_mode || H->in_drill) {
+        draw_header_btn(app, d, H->btn_back, "Back", false, false, app->hover_hit.kind == FARI_HIT_BTN_BACK, 0U);
+    }
+    draw_header_btn(app, d, H->btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
+}
+
+static void draw_settings_appearance(const player_app *app, draw_ctx *d, float w, float h) {
     const fari_palette *p = &app->pal;
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     float s = app->ui_scale;
     fari_customize_layout L = fari_layout_customize(app->skin, s, w, h, app->has_prev_mode);
-
-    /* Header adapted to active skin */
-    if (m.header == FARI_HEADER_SHEET) {
-        if (app->has_prev_mode) {
-            draw_header_btn(app, d, L.btn_back, NULL, false, false, app->hover_hit.kind == FARI_HIT_BTN_BACK, 0U);
-            draw_icon_chevron_left(d, L.btn_back, s, p->hbtn_text, 0U);
-            draw_header_btn(app, d, L.btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
-        } else {
-            draw_header_btn(app, d, L.btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
-        }
-        push_text_font(app, d, L.title, "Appearance", app->skin->type.title, p->wordmark, 0U, 1, true);
-    } else if (m.header == FARI_HEADER_PROMPT) {
-        float fw = push_text_font(app, d, L.title, "fari", app->skin->type.wordmark, p->wordmark, 0U, 0, true);
-        push_text_font(app, d, (fari_rect){L.title.x + fw + 2.0f * s, L.title.y, fmaxf(10.0f, L.title.w - fw), L.title.h},
-                       " ~ skin", app->skin->type.hbtn, p->wordmark2, 0U, 0, true);
-        if (app->has_prev_mode) {
-            draw_header_btn(app, d, L.btn_back, "back", false, false, app->hover_hit.kind == FARI_HIT_BTN_BACK, 0U);
-        }
-        draw_header_btn(app, d, L.btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
-        push_fill(d, (fari_rect){L.header.x, L.header.y + L.header.h + 7.0f * s, L.header.w, 1.0f}, 0.0f, p->divider,
-                  0U);
-    } else {
-        push_text_font(app, d, L.title, "Appearance", app->skin->type.title, p->wordmark, 0U, 0, true);
-        if (app->has_prev_mode) {
-            draw_header_btn(app, d, L.btn_back, "Back", false, false, app->hover_hit.kind == FARI_HIT_BTN_BACK, 0U);
-        }
-        draw_header_btn(app, d, L.btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
-    }
 
     /* 5 miniature skin preview tiles */
     for (uint32_t i = 0U; i < (uint32_t)FARI_SKIN_COUNT; ++i) {
@@ -6746,7 +8035,7 @@ static void draw_customize_ui(player_app *app, draw_ctx *d, float w, float h) {
     char sc_buf[16];
     char rd_buf[16];
     snprintf(op_buf, sizeof op_buf, "%d%%", (int)lroundf(app->theme.opacity * 100.0f));
-    snprintf(sc_buf, sizeof sc_buf, "%.2f×", app->theme.scale);
+    snprintf(sc_buf, sizeof sc_buf, "%.2f\xC3\x97", app->theme.scale);
     snprintf(rd_buf, sizeof rd_buf, "%dpx", (int)lroundf(eff_rad));
 
     float op_frac = (app->theme.opacity - 0.65f) / 0.35f;
@@ -6775,6 +8064,28 @@ static void draw_customize_ui(player_app *app, draw_ctx *d, float w, float h) {
     draw_skin_button(app, d, L.btn_reset_defaults, m.btn_radius,
                      m.lowercase ? "reset to defaults" : "Reset to defaults", NULL, app->skin->type.button, false,
                      app->hover_hit.kind == FARI_HIT_BTN_RESET_DEFAULTS, false, 0U);
+}
+
+static void draw_settings_ui(player_app *app, draw_ctx *d, float w, float h) {
+    bool in_drill = (app->settings_sub != FARI_SETTINGS_SUB_NONE);
+    fari_settings_header_layout H = fari_layout_settings_header(app->skin, app->ui_scale, w, h, app->settings_tab,
+                                                                app->has_prev_mode, in_drill);
+    const char *drill_title = NULL;
+    const char *drill_sub = NULL;
+    if (app->settings_sub == FARI_SETTINGS_SUB_ENTRY) {
+        int32_t ei = fari_prep_entry_find(&app->catalog, app->settings_entry_id);
+        drill_title = (ei >= 0) ? app->catalog.prep_entries[ei].label : app->settings_entry_id;
+        drill_sub = "Prep model";
+    } else if (app->settings_sub == FARI_SETTINGS_SUB_ADD) {
+        drill_title = app->skin->metrics.lowercase ? "add a model" : "Add a model";
+        drill_sub = "Custom prep entry";
+    }
+    draw_settings_header(app, d, &H, drill_title, drill_sub);
+    (void)draw_settings_origin;
+
+    if (app->settings_tab == FARI_SETTINGS_TAB_APPEARANCE) {
+        draw_settings_appearance(app, d, w, h);
+    }
 }
 
 /* --- Cached out-of-process font list --- */
@@ -7708,8 +9019,8 @@ static void build_view_commands(player_app *app, draw_ctx *d, float w, float h) 
         draw_playback_ui(app, d, w, h);
     } else if (app->mode == FARI_MODE_NOWPLAYING) {
         draw_nowplaying_ui(app, d, w, h);
-    } else if (app->mode == FARI_MODE_CUSTOMIZE) {
-        draw_customize_ui(app, d, w, h);
+    } else if (app->mode == FARI_MODE_SETTINGS) {
+        draw_settings_ui(app, d, w, h);
     }
 
     /* Subtle corner resize grip indicator in Compose & Customize */
@@ -8327,7 +9638,7 @@ static int run_headless_self_check(player_app *app) {
 
     fari_geom pill_1080 = fari_default_geometry(FARI_MODE_PLAYBACK, 1920U, 1080U);
     fari_geom compose_1080 = fari_default_geometry(FARI_MODE_COMPOSE, 1920U, 1080U);
-    fari_geom custom_1080 = fari_default_geometry(FARI_MODE_CUSTOMIZE, 1920U, 1080U);
+    fari_geom custom_1080 = fari_default_geometry(FARI_MODE_SETTINGS, 1920U, 1080U);
     fari_geom compose_tiny = fari_clamp_geometry(FARI_MODE_COMPOSE,
                                                  (fari_geom){.margin_left = -50, .margin_top = 999, .width = 900U, .height = 800U},
                                                  400U, 300U);
@@ -8542,7 +9853,9 @@ int main(int argc, char **argv) {
         .ipc_lock_fd = -1,
         .job = {.pid = -1, .status_fd = -1, .pcm_fd = -1, .stderr_fd = -1},
         .refresh = {.pid = -1, .fd = -1},
-        .settings_writer = {.pid = -1},
+        .settings_writer = {.pid = -1, .stderr_fd = -1},
+        .providers = {.pid = -1, .stdout_fd = -1, .stderr_fd = -1},
+        .settings_add_backend = -1,
         .overlay_mode = true,
         .linger_seconds = 600.0,
         .speed = 1.0,
@@ -8580,8 +9893,8 @@ int main(int argc, char **argv) {
             } else if (strcmp(m, "resident") == 0) {
                 app.mode = FARI_MODE_COMPOSE;
                 app.start_hidden = true;
-            } else if (strcmp(m, "customize") == 0) {
-                app.mode = FARI_MODE_CUSTOMIZE;
+            } else if (strcmp(m, "customize") == 0 || strcmp(m, "settings") == 0) {
+                app.mode = FARI_MODE_SETTINGS;
             } else if (strcmp(m, "playback") == 0) {
                 app.mode = FARI_MODE_PLAYBACK;
             } else if (strcmp(m, "nowplaying") == 0) {
@@ -8730,7 +10043,7 @@ int main(int argc, char **argv) {
     }
 
     app.resident_mode = app.overlay_mode && !no_resident &&
-                        (app.start_hidden || app.mode == FARI_MODE_COMPOSE || app.mode == FARI_MODE_CUSTOMIZE);
+                        (app.start_hidden || app.mode == FARI_MODE_COMPOSE || app.mode == FARI_MODE_SETTINGS);
     if ((app.resident_mode || app.start_hidden) && app.ipc_path[0] == '\0') {
         if (!resolve_runtime_path(app.ipc_path, sizeof app.ipc_path, "ui.sock")) {
             fprintf(stderr, "fari-ui: cannot resolve control socket path under XDG_RUNTIME_DIR\n");
@@ -8894,7 +10207,7 @@ int main(int argc, char **argv) {
             }
         }
 
-        struct pollfd pfds[8];
+        struct pollfd pfds[16];
         nfds_t nfds = 0;
         int wl_idx = -1;
         bool prepared = false;
@@ -8929,6 +10242,15 @@ int main(int argc, char **argv) {
         if (app.refresh.fd >= 0) {
             pfds[nfds++] = (struct pollfd){.fd = app.refresh.fd, .events = POLLIN};
         }
+        if (app.settings_writer.stderr_fd >= 0) {
+            pfds[nfds++] = (struct pollfd){.fd = app.settings_writer.stderr_fd, .events = POLLIN};
+        }
+        if (app.providers.stdout_fd >= 0) {
+            pfds[nfds++] = (struct pollfd){.fd = app.providers.stdout_fd, .events = POLLIN};
+        }
+        if (app.providers.stderr_fd >= 0) {
+            pfds[nfds++] = (struct pollfd){.fd = app.providers.stderr_fd, .events = POLLIN};
+        }
 
         bool frame_busy = (app.surface != NULL && ush_layer_surface_frame_pending(app.surface));
         bool animating = overlay_is_animating(&app);
@@ -8949,7 +10271,7 @@ int main(int argc, char **argv) {
                 timeout_ms = 1000;
             }
         }
-        if ((app.job.pid > 0 || app.refresh.pid > 0 || app.settings_writer.pid > 0) &&
+        if ((app.job.pid > 0 || app.refresh.pid > 0 || app.settings_writer.pid > 0 || app.providers.pid > 0) &&
             (timeout_ms < 0 || timeout_ms > 50)) {
             timeout_ms = 50;
         }
@@ -9012,6 +10334,7 @@ int main(int argc, char **argv) {
 
         poll_supervised_job(&app);
         poll_settings_writer(&app);
+        poll_provider_fetch(&app);
         poll_catalog_refresh(&app);
 
         if (app.ipc_fd >= 0) {
@@ -9098,11 +10421,16 @@ int main(int argc, char **argv) {
 
     stop_supervised_job(&app);
     drain_settings_writer(&app);
+    stop_provider_fetch(&app);
     stop_catalog_refresh(&app);
     close_overlay_ui(&app);
     close_offscreen_renderer(&app);
     ush_text_area_close(app.editor);
     app.editor = NULL;
+    if (app.add_model_editor != NULL) {
+        ush_text_area_close(app.add_model_editor);
+        app.add_model_editor = NULL;
+    }
     if (app.ipc_fd >= 0) {
         close(app.ipc_fd);
         unlink(app.ipc_path);
