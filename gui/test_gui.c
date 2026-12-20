@@ -4158,6 +4158,226 @@ static void test_offscreen_settings_ipc_writes_resets_and_provider_pins(void) {
     rmdir(dir);
 }
 
+static size_t count_occurrences(const char *hay, const char *needle) {
+    size_t n = 0U;
+    size_t nlen = strlen(needle);
+    if (nlen == 0U) {
+        return 0U;
+    }
+    const char *p = hay;
+    while ((p = strstr(p, needle)) != NULL) {
+        ++n;
+        p += nlen;
+    }
+    return n;
+}
+
+static void test_ipc_open_prep_override_survives_refresh_and_does_not_persist(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+
+    char root[] = "/tmp/fari-ipc-prep-XXXXXX";
+    assert(mkdtemp(root) != NULL);
+
+    char cache_home[128];
+    char cache_fari[144];
+    char state_home[128];
+    char state_fari[144];
+    char cache_file[180];
+    char state_file[180];
+    char shim_path[180];
+    char log_path[180];
+    char sock_path[180];
+
+    snprintf(cache_home, sizeof cache_home, "%s/cache", root);
+    snprintf(cache_fari, sizeof cache_fari, "%s/cache/fari", root);
+    snprintf(state_home, sizeof state_home, "%s/state", root);
+    snprintf(state_fari, sizeof state_fari, "%s/state/fari", root);
+    assert(mkdir(cache_home, 0755) == 0);
+    assert(mkdir(cache_fari, 0755) == 0);
+    assert(mkdir(state_home, 0755) == 0);
+    assert(mkdir(state_fari, 0755) == 0);
+
+    snprintf(cache_file, sizeof cache_file, "%s/ui-catalog.json", cache_fari);
+    snprintf(state_file, sizeof state_file, "%s/ui-state.json", state_fari);
+    snprintf(log_path, sizeof log_path, "%s/fari-argv.log", root);
+    snprintf(shim_path, sizeof shim_path, "%s/fari-shim.sh", root);
+    snprintf(sock_path, sizeof sock_path, "%s/ipc-prep.sock", root);
+
+    const char *snap_json =
+        "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
+        "\"default_prep\":\"openrouter\",\"prep_on_backend\":\"openrouter\","
+        "\"prep_default_backend\":\"openrouter\",\"prep_default_model\":\"deepseek/flash\","
+        "\"prep_entry\":\"openrouter:deepseek/flash\","
+        "\"settings\":{\"prep.enabled\":{\"value\":true,\"origin\":\"config\",\"config_value\":true},"
+        "\"routing.zdr\":{\"value\":true,\"origin\":\"default\",\"config_value\":true}},"
+        "\"prep_items\":["
+        "{\"backend\":\"openrouter\",\"name\":\"DeepSeek Flash\",\"short\":\"DS Flash\","
+        "\"provider\":\"OpenRouter\",\"group\":\"API\",\"badge\":\"ZDR\",\"available\":true,"
+        "\"model\":\"deepseek/flash\",\"models\":[{\"id\":\"deepseek/flash\",\"name\":\"DeepSeek Flash\",\"short\":\"DS Flash\"}]},"
+        "{\"backend\":\"groq\",\"name\":\"GPT-OSS 20B\",\"short\":\"GPT-OSS\","
+        "\"provider\":\"Groq\",\"group\":\"API\",\"badge\":\"\",\"available\":false,"
+        "\"reason\":\"needs GROQ_API_KEY\",\"model\":\"openai/gpt-oss-20b\",\"models\":[]}"
+        "],"
+        "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]}\n";
+    FILE *cf = fopen(cache_file, "w");
+    assert(cf != NULL);
+    fputs(snap_json, cf);
+    fclose(cf);
+
+    FILE *sh = fopen(shim_path, "w");
+    assert(sh != NULL);
+    fprintf(sh,
+            "#!/bin/sh\n"
+            "printf '%%s\\n' \"$*\" >> '%s'\n"
+            "if [ \"$1\" = \"open\" ] && [ \"$2\" = \"--snapshot\" ]; then\n"
+            "  cat '%s'\n"
+            "fi\n",
+            log_path, cache_file);
+    fclose(sh);
+    assert(chmod(shim_path, 0755) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        setenv("XDG_CACHE_HOME", cache_home, 1);
+        setenv("XDG_STATE_HOME", state_home, 1);
+        setenv("XDG_RUNTIME_DIR", root, 1);
+        setenv("FARI_BIN", shim_path, 1);
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--mode", "open", "--no-window", "--control-socket", sock_path, (char *)NULL);
+        _exit(127);
+    }
+
+    char resp[4096] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(15);
+    }
+    assert(ready);
+    assert(strstr(resp, "\"prep_enabled\": true") != NULL);
+    assert(strstr(resp, "\"prep_backend\": \"openrouter\"") != NULL);
+
+    /* 1. IPC open with prep: "none" disables prep and survives a background catalog refresh. */
+    assert(send_ipc(sock_path, "{\"verb\": \"open\", \"prep\": \"none\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"prep_enabled\": false") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"settings_set\", \"arg\": \"routing.zdr\", \"value\": \"false\"}\n", resp,
+                    sizeof resp));
+    bool refreshed = false;
+    for (int i = 0; i < 100; ++i) {
+        FILE *lf = fopen(log_path, "r");
+        if (lf != NULL) {
+            char buf[4096] = "";
+            size_t got = fread(buf, 1U, sizeof buf - 1U, lf);
+            fclose(lf);
+            buf[got] = '\0';
+            if (count_occurrences(buf, "open --snapshot\n") >= 1U) {
+                refreshed = true;
+                break;
+            }
+        }
+        sleep_ms(15);
+    }
+    assert(refreshed);
+    sleep_ms(40);
+    assert(send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"prep_enabled\": false") != NULL);
+
+    /* 2. IPC open with an unavailable backend ("groq") survives a background catalog refresh. */
+    assert(send_ipc(sock_path, "{\"verb\": \"open\", \"prep\": \"groq\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"prep_enabled\": true") != NULL);
+    assert(strstr(resp, "\"prep_backend\": \"groq\"") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"settings_set\", \"arg\": \"routing.zdr\", \"value\": \"true\"}\n", resp,
+                    sizeof resp));
+    refreshed = false;
+    for (int i = 0; i < 100; ++i) {
+        FILE *lf = fopen(log_path, "r");
+        if (lf != NULL) {
+            char buf[4096] = "";
+            size_t got = fread(buf, 1U, sizeof buf - 1U, lf);
+            fclose(lf);
+            buf[got] = '\0';
+            if (count_occurrences(buf, "open --snapshot\n") >= 2U) {
+                refreshed = true;
+                break;
+            }
+        }
+        sleep_ms(15);
+    }
+    assert(refreshed);
+    sleep_ms(40);
+    assert(send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"prep_enabled\": true") != NULL);
+    assert(strstr(resp, "\"prep_backend\": \"groq\"") != NULL);
+
+    /* 3. IPC open with a backend absent from the snapshot ("unlisted") also survives refresh. */
+    assert(send_ipc(sock_path, "{\"verb\": \"open\", \"prep\": \"unlisted\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"prep_enabled\": true") != NULL);
+    assert(strstr(resp, "\"prep_backend\": \"unlisted\"") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"settings_set\", \"arg\": \"routing.zdr\", \"value\": \"false\"}\n", resp,
+                    sizeof resp));
+    refreshed = false;
+    for (int i = 0; i < 100; ++i) {
+        FILE *lf = fopen(log_path, "r");
+        if (lf != NULL) {
+            char buf[4096] = "";
+            size_t got = fread(buf, 1U, sizeof buf - 1U, lf);
+            fclose(lf);
+            buf[got] = '\0';
+            if (count_occurrences(buf, "open --snapshot\n") >= 3U) {
+                refreshed = true;
+                break;
+            }
+        }
+        sleep_ms(15);
+    }
+    assert(refreshed);
+    sleep_ms(40);
+    assert(send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"prep_enabled\": true") != NULL);
+    assert(strstr(resp, "\"prep_backend\": \"unlisted\"") != NULL);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    /* Never persisted to settings or ui-state. */
+    FILE *lf = fopen(log_path, "r");
+    assert(lf != NULL);
+    char log_buf[4096] = "";
+    size_t got = fread(log_buf, 1U, sizeof log_buf - 1U, lf);
+    fclose(lf);
+    log_buf[got] = '\0';
+    assert(strstr(log_buf, "settings set prep.") == NULL);
+    assert(strstr(log_buf, "settings unset prep.") == NULL);
+    assert(access(state_file, F_OK) != 0);
+
+    unlink(sock_path);
+    unlink(log_path);
+    unlink(shim_path);
+    unlink(cache_file);
+    rmdir(state_fari);
+    rmdir(state_home);
+    rmdir(cache_fari);
+    rmdir(cache_home);
+    rmdir(root);
+}
+
 int main(void) {
     setenv("FARI_DAEMON_ENABLED", "0", 1);
     test_pcm_stream_growable_peaks_cap_seek_and_cancel_wakeup();
@@ -4186,6 +4406,7 @@ int main(void) {
     test_widened_chip_gap_hit_testing();
     test_live_picker_bounds_catalog_shrink_and_reset();
     test_prep_choice_invokes_settings_cli_and_ignores_ui_state();
+    test_ipc_open_prep_override_survives_refresh_and_does_not_persist();
     test_run_notice_format_replace_clear_and_expiry();
     test_offscreen_run_notices_and_clear_on_new_run();
     test_settings_snapshot_prep_entries_providers_and_cost_step();

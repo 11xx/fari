@@ -686,6 +686,9 @@ static const fari_route_item *current_route_item(const player_app *app) {
 /* The prep backend a reading uses: a setup's own backend, then the effective backend from the
  * catalog snapshot (which reflects config.toml and settings.toml). */
 static const char *active_prep_backend(const player_app *app) {
+    if (app->explicit_prep && app->initial_prep[0] != '\0' && strcmp(app->initial_prep, "none") != 0) {
+        return app->initial_prep;
+    }
     const fari_route_item *item = current_route_item(app);
     if (item != NULL && item->prep_backend[0] != '\0' && strcmp(item->prep_backend, "none") != 0) {
         return item->prep_backend;
@@ -732,11 +735,13 @@ static const fari_prep_model *prep_item_model(const fari_prep_item *it, const ch
 
 /* Short name of the active prep model, for the small label under the prep switch. */
 static const char *active_prep_short(const player_app *app) {
-    const char *eid = (app->catalog.settings.prep_entry.value[0] != '\0') ? app->catalog.settings.prep_entry.value
-                                                                          : app->catalog.prep_entry;
-    int32_t ei = fari_prep_entry_find(&app->catalog, eid);
-    if (ei >= 0 && app->catalog.prep_entries[ei].short_name[0] != '\0') {
-        return app->catalog.prep_entries[ei].short_name;
+    if (!app->explicit_prep) {
+        const char *eid = (app->catalog.settings.prep_entry.value[0] != '\0') ? app->catalog.settings.prep_entry.value
+                                                                              : app->catalog.prep_entry;
+        int32_t ei = fari_prep_entry_find(&app->catalog, eid);
+        if (ei >= 0 && app->catalog.prep_entries[ei].short_name[0] != '\0') {
+            return app->catalog.prep_entries[ei].short_name;
+        }
     }
     const fari_prep_item *it = active_prep_item(app);
     const fari_prep_model *pm = prep_item_model(it, active_prep_model(app));
@@ -909,6 +914,9 @@ static void apply_catalog_selection(player_app *app, const char *preserve_route,
         app->prep_enabled = (strcmp(app->initial_prep, "none") != 0);
         if (app->prep_enabled) {
             snprintf(app->catalog.prep_on_backend, sizeof app->catalog.prep_on_backend, "%s", app->initial_prep);
+            snprintf(app->catalog.default_prep, sizeof app->catalog.default_prep, "%s", app->initial_prep);
+        } else {
+            snprintf(app->catalog.default_prep, sizeof app->catalog.default_prep, "none");
         }
     } else if (app->catalog.settings.prep_enabled.present) {
         app->prep_enabled = app->catalog.settings.prep_enabled.value && active_prep_backend(app) != NULL;
@@ -3778,6 +3786,10 @@ static void handle_open_or_customize_ipc(player_app *app, const char *req, fari_
     }
     if (has_output) {
         snprintf(app->requested_output, sizeof app->requested_output, "%s", opt_output);
+    }
+    if (has_prep) {
+        snprintf(app->initial_prep, sizeof app->initial_prep, "%s", opt_prep);
+        app->explicit_prep = true;
     }
 
     bool was_mapped = app->mapped;
