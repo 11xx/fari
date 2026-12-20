@@ -5302,11 +5302,12 @@ static void test_settings_expression_cast_and_voice_picker(void) {
         assert(hkore_n.kind == FARI_HIT_SETTINGS_VOICE_PICK && hkore_n.item_index == 2);
     }
 
-    /* 4. Null last_reading shows only pinned group and the empty-reading hint. */
+    /* 4. Single active family hides the family capsule; null last_reading shows empty hint and pins. */
     const char *snap_null_lr =
         "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
         "\"cast\":{"
-        "\"families\":[{\"id\":\"gemini\",\"label\":\"Gemini\",\"active\":true,\"voices\":[{\"id\":\"Puck\",\"label\":\"Puck\",\"description\":\"spirited\"}]}],"
+        "\"families\":[{\"id\":\"gemini\",\"label\":\"Gemini\",\"active\":true,\"voices\":[{\"id\":\"Puck\",\"label\":\"Puck\",\"description\":\"spirited\"}]},"
+        "{\"id\":\"kokoro\",\"label\":\"Kokoro\",\"active\":false,\"voices\":[{\"id\":\"af_heart\",\"label\":\"Heart\",\"description\":\"warm\"}]}],"
         "\"pins\":{\"Host\":{\"gemini\":\"Puck\"}},"
         "\"last_reading\":null,"
         "\"summary\":{\"gemini\":\"1 pinned\"},"
@@ -5317,13 +5318,35 @@ static void test_settings_expression_cast_and_voice_picker(void) {
     assert(cat_null != NULL);
     assert(fari_catalog_parse_json(snap_null_lr, cat_null));
     assert(!cat_null->cast.has_last_reading);
-    fari_settings_header_layout Hn = fari_layout_settings_header(fari_skin_get(FARI_SKIN_STUDIO), 1.0f, 460.0f, 420.0f,
-                                                                 FARI_SETTINGS_TAB_SPEECH, false, true);
-    fari_settings_cast_layout Cn =
-        fari_layout_settings_cast(fari_skin_get(FARI_SKIN_STUDIO), 1.0f, Hn.body, cat_null, 0);
-    assert(!Cn.has_last_reading && Cn.last_count == 0U);
-    assert(Cn.hint_rect.h > 0.0f);
-    assert(Cn.pinned_count == 1U);
+    assert(fari_cast_active_family_count(cat_null) == 1U);
+    for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+        fari_settings_header_layout Hn =
+            fari_layout_settings_header(sk, 1.0f, 460.0f, 420.0f, FARI_SETTINGS_TAB_SPEECH, false, true);
+        fari_settings_cast_layout Cn = fari_layout_settings_cast(sk, 1.0f, Hn.body, cat_null, 0);
+        assert(Cn.active_family_count == 1U);
+        assert(Cn.selected_family_idx == 0);
+        assert(Cn.selected_catalog_family == 0);
+        assert(Cn.fam_bar.w == 0.0f && Cn.fam_bar.h == 0.0f);
+        assert(Cn.fam_segs[0].w == 0.0f && Cn.fam_segs[0].h == 0.0f);
+        assert(Cn.list.y <= Hn.body.y + 4.0f);
+        assert(!Cn.has_last_reading && Cn.last_count == 0U);
+        assert(Cn.hint_rect.h > 0.0f);
+        assert(Cn.pinned_count == 1U);
+        fari_hit_ctx h1 = {
+            .mode = FARI_MODE_SETTINGS,
+            .skin = sk,
+            .scale = 1.0f,
+            .width = 460.0f,
+            .height = 420.0f,
+            .settings_tab = FARI_SETTINGS_TAB_SPEECH,
+            .settings_sub = FARI_SETTINGS_SUB_CAST,
+            .settings_cast_family = 0,
+            .catalog = cat_null,
+        };
+        fari_hit_result htop = fari_hit_test(&h1, Hn.body.x + 20.0f, Hn.body.y + 10.0f);
+        assert(htop.kind != FARI_HIT_SETTINGS_CAST_FAMILY);
+    }
     free(cat_null);
     free(cat);
 }

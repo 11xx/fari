@@ -9620,8 +9620,8 @@ static void draw_settings_cast(const player_app *app, draw_ctx *d, fari_rect bod
     fari_settings_cast_layout C =
         fari_layout_settings_cast(app->skin, s, body, &app->catalog, app->settings_cast_family);
 
-    /* Family segmented capsule (only active families). */
-    if (C.active_family_count > 0U) {
+    /* Family segmented capsule (shown only when more than one family is active). */
+    if (C.active_family_count > 1U) {
         const char *fam_labels[FARI_MAX_CAST_FAMILIES];
         for (size_t i = 0U; i < C.active_family_count; ++i) {
             const fari_cast_family *f = &app->catalog.cast.families[C.active_families[i]];

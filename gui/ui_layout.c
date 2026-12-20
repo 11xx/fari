@@ -1457,7 +1457,7 @@ fari_settings_cast_layout fari_layout_settings_cast(const fari_skin *skin, float
     }
 
     float y = body.y + 2.0f * s;
-    if (L.active_family_count > 0U) {
+    if (L.active_family_count > 1U) {
         float seg_h = 28.0f * s;
         float seg_inset = sheet ? 2.0f * s : 0.0f;
         float seg_gap = sheet ? 2.0f * s : 6.0f * s;
@@ -2073,9 +2073,11 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
             if (c->settings_sub == FARI_SETTINGS_SUB_CAST) {
                 fari_settings_cast_layout C =
                     fari_layout_settings_cast(c->skin, c->scale, H.body, c->catalog, c->settings_cast_family);
-                for (size_t i = 0U; i < C.active_family_count; ++i) {
-                    if (fari_rect_contains(C.fam_segs[i], px, py)) {
-                        return hit(FARI_HIT_SETTINGS_CAST_FAMILY, (int32_t)i);
+                if (C.active_family_count > 1U) {
+                    for (size_t i = 0U; i < C.active_family_count; ++i) {
+                        if (fari_rect_contains(C.fam_segs[i], px, py)) {
+                            return hit(FARI_HIT_SETTINGS_CAST_FAMILY, (int32_t)i);
+                        }
                     }
                 }
                 if (fari_rect_contains(C.list, px, py)) {
