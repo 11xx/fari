@@ -614,16 +614,12 @@ static void test_mode_state_catalog_and_persistence(void) {
     assert(player_reset_saved_speed());
     assert(fabs(player_load_saved_speed(1.0) - 1.0) < 0.001);
 
-    /* 3. Overlay choices (route/setup, prep on/off) + per-output size/position persistence & reset. */
+    /* 3. Overlay choices (route/setup) + per-output size/position persistence & reset. */
     fari_ui_state_store store = {0};
     store.has_choice_route = true;
     store.choice_is_setup = true;
     snprintf(store.choice_setup, sizeof store.choice_setup, "fast");
     snprintf(store.choice_route, sizeof store.choice_route, "local:kokoro");
-    store.has_choice_prep = true;
-    store.choice_prep_enabled = true;
-    snprintf(store.choice_prep_backend, sizeof store.choice_prep_backend, "openrouter");
-    snprintf(store.choice_prep_model, sizeof store.choice_prep_model, "openai/gpt-oss-20b");
     fari_output_state out_dp1 = {
         .output_name = "DP-1",
         .margin_left = 3200,
@@ -640,12 +636,44 @@ static void test_mode_state_catalog_and_persistence(void) {
     assert(reloaded.has_choice_route && reloaded.choice_is_setup);
     assert(strcmp(reloaded.choice_setup, "fast") == 0);
     assert(strcmp(reloaded.choice_route, "local:kokoro") == 0);
-    assert(reloaded.has_choice_prep && reloaded.choice_prep_enabled);
-    assert(strcmp(reloaded.choice_prep_backend, "openrouter") == 0);
-    assert(strcmp(reloaded.choice_prep_model, "openai/gpt-oss-20b") == 0);
     const fari_output_state *found = fari_ui_state_find(&reloaded, "DP-1");
     assert(found != NULL);
     assert(found->margin_left == 3200 && found->compose_w == 900U);
+
+    /* Legacy ui-state.json carrying old choice_prep_* fields loads cleanly and does not write them back. */
+    const char *state_home = getenv("XDG_STATE_HOME");
+    assert(state_home != NULL && state_home[0] != '\0');
+    char ui_state_file[512];
+    snprintf(ui_state_file, sizeof ui_state_file, "%s/fari/ui-state.json", state_home);
+    FILE *lfp = fopen(ui_state_file, "w");
+    assert(lfp != NULL);
+    fputs("{\n"
+          "  \"choice_route\": \"local:kokoro\",\n"
+          "  \"choice_setup\": \"fast\",\n"
+          "  \"choice_is_setup\": true,\n"
+          "  \"choice_prep_enabled\": true,\n"
+          "  \"choice_prep_backend\": \"openrouter\",\n"
+          "  \"choice_prep_model\": \"openai/gpt-oss-20b\",\n"
+          "  \"outputs\": [\n"
+          "    {\"output\": \"DP-1\", \"margin_left\": 3200, \"margin_top\": 2400, \"compose_w\": 900, \"compose_h\": 700}\n"
+          "  ]\n"
+          "}\n",
+          lfp);
+    fclose(lfp);
+
+    fari_ui_state_store from_legacy = {0};
+    fari_ui_state_load(&from_legacy);
+    assert(from_legacy.has_choice_route && from_legacy.choice_is_setup);
+    assert(strcmp(from_legacy.choice_setup, "fast") == 0);
+    assert(fari_ui_state_find(&from_legacy, "DP-1") != NULL);
+    assert(fari_ui_state_save(&from_legacy));
+    FILE *rfp = fopen(ui_state_file, "r");
+    assert(rfp != NULL);
+    char saved_buf[2048] = "";
+    size_t saved_n = fread(saved_buf, 1U, sizeof saved_buf - 1U, rfp);
+    fclose(rfp);
+    saved_buf[saved_n] = '\0';
+    assert(strstr(saved_buf, "choice_prep_") == NULL);
 
     /* Re-clamp loaded off-screen state onto a 1280x720 monitor */
     fari_geom restored = fari_clamp_geometry(
@@ -659,7 +687,7 @@ static void test_mode_state_catalog_and_persistence(void) {
     assert(fari_ui_state_reset(&reloaded));
     fari_ui_state_store empty_after_reset = {0};
     fari_ui_state_load(&empty_after_reset);
-    assert(!empty_after_reset.has_choice_route && !empty_after_reset.has_choice_prep);
+    assert(!empty_after_reset.has_choice_route);
     assert(empty_after_reset.count == 0U);
 }
 

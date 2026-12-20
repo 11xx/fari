@@ -3585,15 +3585,6 @@ void fari_ui_state_load(fari_ui_state_store *store) {
     if (extract_obj_bool(buf, top_end, "choice_is_setup", &is_setup_flag)) {
         store->choice_is_setup = is_setup_flag;
     }
-    bool prep_flag = false;
-    if (extract_obj_bool(buf, top_end, "choice_prep_enabled", &prep_flag)) {
-        store->has_choice_prep = true;
-        store->choice_prep_enabled = prep_flag;
-    }
-    (void)extract_obj_string(buf, top_end, "choice_prep_backend", store->choice_prep_backend,
-                             sizeof store->choice_prep_backend);
-    (void)extract_obj_string(buf, top_end, "choice_prep_model", store->choice_prep_model,
-                             sizeof store->choice_prep_model);
 
     if (outputs == NULL) {
         free(buf);
@@ -3690,16 +3681,6 @@ bool fari_ui_state_save(const fari_ui_state_store *store) {
         fputs(",\n  \"choice_setup\": ", fp);
         write_json_escaped(fp, store->choice_setup);
         fprintf(fp, ",\n  \"choice_is_setup\": %s,\n", store->choice_is_setup ? "true" : "false");
-    }
-    if (store->has_choice_prep) {
-        fprintf(fp, "  \"choice_prep_enabled\": %s,\n", store->choice_prep_enabled ? "true" : "false");
-    }
-    if (store->choice_prep_backend[0] != '\0') {
-        fputs("  \"choice_prep_backend\": ", fp);
-        write_json_escaped(fp, store->choice_prep_backend);
-        fputs(",\n  \"choice_prep_model\": ", fp);
-        write_json_escaped(fp, store->choice_prep_model);
-        fputs(",\n", fp);
     }
     fputs("  \"outputs\": [\n", fp);
     for (size_t i = 0U; i < store->count; ++i) {

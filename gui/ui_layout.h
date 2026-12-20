@@ -619,10 +619,6 @@ typedef struct fari_ui_state_store {
     bool choice_is_setup;
     char choice_route[96];
     char choice_setup[96];
-    bool has_choice_prep;
-    bool choice_prep_enabled;
-    char choice_prep_backend[32];
-    char choice_prep_model[96];
     fari_output_state entries[FARI_MAX_SAVED_OUTPUTS];
     size_t count;
 } fari_ui_state_store;
