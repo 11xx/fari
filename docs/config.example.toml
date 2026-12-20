@@ -51,7 +51,7 @@
 
 # Chunk sizes in characters: a small first chunk gets audio started quickly,
 # later chunks are larger.
-# first_chunk_chars = 600
+# first_chunk_chars = 300
 # chunk_chars = 2400
 
 # Preparation requests running at once, and chunks queued ahead of playback.

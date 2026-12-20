@@ -44,7 +44,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "fallback_entry": "",
         "unwrap": True,
         "chunk_chars": 2400,
-        "first_chunk_chars": 600,
+        "first_chunk_chars": 300,
         "concurrency": 3,
         "max_in_flight": 2,
         "timeout": 60.0,

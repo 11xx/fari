@@ -328,7 +328,7 @@ with its default; a short file looks like this:
 enabled = true
 entry = "openrouter:deepseek/deepseek-v4.1-flash-1214"
 fallback_entry = "groq:qwen/qwen3.8-27b"
-first_chunk_chars = 600
+first_chunk_chars = 300
 chunk_chars = 2400
 
 [prep_entries."claude:claude-opus-5-5"]
