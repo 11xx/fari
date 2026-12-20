@@ -15,7 +15,7 @@ import ssl
 import threading
 import time
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
@@ -43,6 +43,7 @@ from . import (
     telemetry,
     text as textlib,
     usage,
+    validate,
 )
 from .adapters.contract import Adapter, CancelToken, SynthesisRequest
 from .adapters.http_transport import (
@@ -1072,8 +1073,8 @@ class _PendingSegment:
 class _WindowSlot:
     """One cloud synthesis request tracked by the bounded render window."""
 
-    item: _PendingSegment
-    segment: script.Segment
+    items: tuple[_PendingSegment, ...]
+    segments: tuple[script.Segment, ...]
     request: SynthesisRequest
     state: _RouteState
     estimated_audio_s: float
@@ -1087,6 +1088,18 @@ class _WindowSlot:
     error: BaseException | None = None
     retry_at: float | None = None
     rate_limit_attempts: int = 0
+
+    @property
+    def first_seq_index(self) -> int:
+        return self.items[0].seq_index
+
+    @property
+    def last_seq_index(self) -> int:
+        return self.items[-1].seq_index
+
+    @property
+    def total_chars(self) -> int:
+        return sum(len(seg.text) for seg in self.segments)
 
 
 def _fetch_cloud_chunk(
@@ -1235,7 +1248,7 @@ def _speak(
         if (expressive_mode and not is_streaming and isinstance(stream_source, str))
         else None
     )
-    active_dialect = dialects.dialect_for_route(active.route)
+    active_dialect = dialects.dialect_for_route(active.route, active.spec)
 
     audio_path = _place(run, directory, "audio", audio.audio_filename(audio_format))
     speech_path = _place(run, directory, "speech", "speech.txt")
@@ -1694,14 +1707,12 @@ def _speak(
                     casters[cache_key] = caster
                 return family, caster
 
-            def _make_segment(
+            def _build_segment_for_item(
                 item: _PendingSegment,
-                state: _RouteState | None = None,
-            ) -> tuple[script.Segment, SynthesisRequest]:
-                st = active if state is None else state
+                st: _RouteState,
+                route_dialect: dialects.DialectProfile,
+            ) -> tuple[script.Segment, str, str]:
                 if item.prep_seg is None:
-                    prev_ctx = item.previous_text
-                    next_ctx = item.next_text
                     seg = script.Segment(
                         id=f"seg-{item.seq_index:04d}",
                         render_key=script.render_key(
@@ -1725,17 +1736,7 @@ def _speak(
                         source_span=item.source_span,
                         route=st.route,
                     )
-                    req = SynthesisRequest(
-                        segments=(seg,),
-                        voice=st.voice_name,
-                        lang=st.lang_code,
-                        speed=st.gen_speed,
-                        device=gen_device,
-                        style=style_text,
-                        previous_text=prev_ctx,
-                        next_text=next_ctx,
-                    )
-                    return seg, req
+                    return seg, st.voice_name, st.lang_code
 
                 _, caster = _caster_for_state(st)
                 canonical_speaker = run_brief.canonical_speaker(item.speaker)
@@ -1756,10 +1757,14 @@ def _speak(
                     if st.route == adapters.LOCAL_ROUTE
                     else st.lang_code
                 )
-                route_dialect = dialects.dialect_for_route(st.route)
                 allowed_cues = route_dialect.allowed_cues(expression)
                 effective_cues = tuple(
                     c for c in item.cues if c.cue in allowed_cues
+                )
+                seg_delivery = validate.lint_delivery(
+                    item.delivery,
+                    expression=expression,
+                    dialect=route_dialect,
                 )
                 seg = script.Segment(
                     id=f"seg-{item.seq_index:04d}",
@@ -1771,30 +1776,86 @@ def _speak(
                         lang=seg_lang,
                         voice_spec=seg_voice,
                         render_params=st.render_params,
-                        style=item.delivery,
+                        style=seg_delivery,
                         cues=effective_cues,
                         text=item.text,
                     ),
                     text=item.text,
                     speaker=canonical_speaker,
                     lang=seg_lang,
-                    style=item.delivery,
+                    style=seg_delivery,
                     cues=effective_cues,
                     kind=script.effective_kind(item.kind),
                     source_span=item.source_span,
                     route=st.route,
                 )
+                return seg, seg_voice, seg_lang
+
+            def _make_batch(
+                batch_items: Sequence[_PendingSegment],
+                state: _RouteState | None = None,
+            ) -> tuple[tuple[script.Segment, ...], SynthesisRequest]:
+                st = active if state is None else state
+                route_dialect = dialects.dialect_for_route(st.route, st.spec)
+                built_segs: list[script.Segment] = []
+                speaker_voices_map: dict[str, str] = {}
+                first_voice = st.voice_name
+                first_lang = st.lang_code
+                for idx, item in enumerate(batch_items):
+                    seg, seg_voice, seg_lang = _build_segment_for_item(item, st, route_dialect)
+                    built_segs.append(seg)
+                    if idx == 0:
+                        first_voice = seg_voice
+                        first_lang = seg_lang
+                    if seg.speaker and seg_voice and seg.speaker not in speaker_voices_map:
+                        speaker_voices_map[seg.speaker] = seg_voice
+                lexicon_pairs = (
+                    tuple(run_brief.lexicon.items())
+                    if (expressive_mode and run_brief.lexicon)
+                    else ()
+                )
                 req = SynthesisRequest(
-                    segments=(seg,),
-                    voice=seg_voice,
-                    lang=seg_lang,
+                    segments=tuple(built_segs),
+                    voice=first_voice,
+                    lang=first_lang,
                     speed=st.gen_speed,
                     device=gen_device,
                     style=style_text,
-                    previous_text=item.previous_text,
-                    next_text=item.next_text,
+                    previous_text=batch_items[0].previous_text,
+                    next_text=batch_items[-1].next_text,
+                    speaker_voices=tuple(speaker_voices_map.items()),
+                    lexicon=lexicon_pairs,
                 )
-                return seg, req
+                return tuple(built_segs), req
+
+            def _packing_limits(st: _RouteState) -> tuple[int, int] | None:
+                """Return ``(max_speakers, max_rendered_chars)`` for routes that pack runs, else ``None``."""
+                if st.spec.adapter == "gemini" and "multi_speaker_2" in st.spec.capabilities:
+                    return 2, st.spec.max_chars
+                if st.spec.adapter == "elevenlabs" and "multi_speaker_10" in st.spec.capabilities:
+                    return 10, min(st.spec.max_chars, 2000)
+                return None
+
+            def _rendered_item_len(
+                item: _PendingSegment,
+                route_dialect: dialects.DialectProfile,
+            ) -> int:
+                allowed_cues = route_dialect.allowed_cues(expression)
+                effective_cues = tuple(c for c in item.cues if c.cue in allowed_cues)
+                seg_delivery = validate.lint_delivery(
+                    item.delivery,
+                    expression=expression,
+                    dialect=route_dialect,
+                )
+                probe = script.Segment(
+                    id="",
+                    render_key="",
+                    text=item.text,
+                    speaker=item.speaker,
+                    style=seg_delivery,
+                    cues=effective_cues,
+                )
+                return len(dialects.render_segment_text(probe, route_dialect))
 
             def _emit_frames(
                 stream_frames: Iterable[bytes],
@@ -1861,36 +1922,70 @@ def _speak(
                 if resampler is not None:
                     _write_out(resampler.flush())
 
-            def _record_chunk_start(
-                item: _PendingSegment,
-                segment: script.Segment,
+            def _estimated_segment_ranges(
+                batch_segments: Sequence[script.Segment],
+                start_sample: int,
+                end_sample: int,
+            ) -> list[tuple[int, int]]:
+                total_samples = max(0, end_sample - start_sample)
+                if len(batch_segments) <= 1 or total_samples == 0:
+                    return [(start_sample, end_sample) for _ in batch_segments]
+                weights = [max(1, len(seg.text.strip())) for seg in batch_segments]
+                total_weight = sum(weights)
+                ranges: list[tuple[int, int]] = []
+                cursor = start_sample
+                cum_weight = 0
+                for idx, weight in enumerate(weights):
+                    cum_weight += weight
+                    if idx == len(batch_segments) - 1:
+                        seg_end = end_sample
+                    else:
+                        seg_end = start_sample + int(round(total_samples * (cum_weight / total_weight)))
+                        seg_end = max(cursor, min(end_sample, seg_end))
+                    ranges.append((cursor, seg_end))
+                    cursor = seg_end
+                return ranges
+
+            def _record_batch_start(
+                batch_items: Sequence[_PendingSegment],
+                batch_segments: Sequence[script.Segment],
+                *,
+                estimated_total_samples: int = 0,
             ) -> int:
-                if item.is_first_in_chunk:
-                    results.append(item.prepared)
-                text = segment.text.strip()
-                if text and speech_file is not None:
-                    speech_file.write(("\n\n" if any(spoken) else "") + text)
-                    speech_file.flush()
-                spoken.append(text)
-                segments.append(segment)
+                start_sample = frames_written // SAMPLE_WIDTH
+                est_ranges = (
+                    _estimated_segment_ranges(
+                        batch_segments, start_sample, start_sample + estimated_total_samples
+                    )
+                    if estimated_total_samples > 0 and len(batch_segments) > 1
+                    else [(start_sample, start_sample) for _ in batch_segments]
+                )
+                for item, segment, (seg_start, _) in zip(batch_items, batch_segments, est_ranges):
+                    if item.is_first_in_chunk:
+                        results.append(item.prepared)
+                    text = segment.text.strip()
+                    if text and speech_file is not None:
+                        speech_file.write(("\n\n" if any(spoken) else "") + text)
+                        speech_file.flush()
+                    spoken.append(text)
+                    segments.append(segment)
+                    if status is not None and text:
+                        # The player shows what is actually spoken (post-prep) and lights the
+                        # passage under the playhead, so each segment carries its first sample.
+                        status.emit(
+                            "text",
+                            index=item.seq_index,
+                            start_sample=seg_start,
+                            sample_rate=sample_rate,
+                            text=text[:TEXT_EVENT_CHARS],
+                            title=item.prepared.title if item.seq_index == 1 else None,
+                        )
                 if script_path is not None:
                     script.write_script(script_path, segments)
-                start_sample = frames_written // SAMPLE_WIDTH
-                if status is not None and text:
-                    # The player shows what is actually spoken (post-prep) and lights the
-                    # passage under the playhead, so each segment carries its first sample.
-                    status.emit(
-                        "text",
-                        index=item.seq_index,
-                        start_sample=start_sample,
-                        sample_rate=sample_rate,
-                        text=text[:TEXT_EVENT_CHARS],
-                        title=item.prepared.title if item.seq_index == 1 else None,
-                    )
                 return start_sample
 
-            def _finalize_chunk(
-                segment: script.Segment,
+            def _finalize_batch(
+                batch_segments: Sequence[script.Segment],
                 seg_state: _RouteState,
                 start_sample: int,
                 *,
@@ -1898,137 +1993,200 @@ def _speak(
                 cost_already_settled: bool,
             ) -> None:
                 end_sample = frames_written // SAMPLE_WIDTH
-                seg_seconds = (end_sample - start_sample) / sample_rate
+                batch_seconds = (end_sample - start_sample) / sample_rate
+                total_chars = sum(len(seg.text) for seg in batch_segments)
                 seg_state.chunks_rendered += 1
-                seg_state.chars_rendered += len(segment.text)
+                seg_state.chars_rendered += total_chars
                 if not cost_already_settled:
                     if chunk_cost is not None:
                         seg_state.cost_guard.record_actual(float(chunk_cost))
                     elif seg_state.adapter.cost_basis() == "metered":
                         seg_state.cost_guard.record_actual(
                             seg_state.spec.actual_usd(
-                                chars=len(segment.text), audio_seconds=seg_seconds
+                                chars=total_chars, audio_seconds=batch_seconds
                             )
                         )
                 if not seg_state.spec.is_local and not clip_hit and not run_cancel.is_cancelled:
+                    joined_text = "\n\n".join(seg.text for seg in batch_segments if seg.text)
                     policy.check_audio_plausibility(
-                        segment.text,
-                        seg_seconds,
+                        joined_text,
+                        batch_seconds,
                         seg_state.spec.chars_per_second,
                     )
                 if end_sample > start_sample:
-                    timeline_writer.append(
-                        script.TimelineEntry(
-                            segment_id=segment.id,
-                            render_key=segment.render_key,
-                            sample_rate=sample_rate,
-                            start_sample=start_sample,
-                            end_sample=end_sample,
-                            speaker=segment.speaker,
-                            kind=segment.kind,
-                            source_span=segment.source_span,
-                            route=segment.route,
+                    if len(batch_segments) == 1:
+                        seg = batch_segments[0]
+                        timeline_writer.append(
+                            script.TimelineEntry(
+                                segment_id=seg.id,
+                                render_key=seg.render_key,
+                                sample_rate=sample_rate,
+                                start_sample=start_sample,
+                                end_sample=end_sample,
+                                speaker=seg.speaker,
+                                kind=seg.kind,
+                                source_span=seg.source_span,
+                                route=seg.route,
+                            )
                         )
-                    )
+                    else:
+                        ranges = _estimated_segment_ranges(batch_segments, start_sample, end_sample)
+                        for seg, (seg_start, seg_end) in zip(batch_segments, ranges):
+                            timeline_writer.append(
+                                script.TimelineEntry(
+                                    segment_id=seg.id,
+                                    render_key=seg.render_key,
+                                    sample_rate=sample_rate,
+                                    start_sample=seg_start,
+                                    end_sample=seg_end,
+                                    speaker=seg.speaker,
+                                    kind=seg.kind,
+                                    source_span=seg.source_span,
+                                    route=seg.route,
+                                    extent="estimated",
+                                )
+                            )
 
             pending_segments: deque[_PendingSegment] = deque()
             prepared_exhausted = False
             pulled_chunk_index = 0
             next_seq_index = 0
-            last_pulled_text = ""
+            recent_spoken_tail = ""
 
-            def _pull_next_prepared() -> _PendingSegment | None:
-                nonlocal prepared_exhausted, pulled_chunk_index, next_seq_index, last_pulled_text, prep_emitted
-                if pending_segments:
-                    return pending_segments.popleft()
-                if prepared_exhausted:
-                    return None
-                if status is not None and not prep_emitted and prep_backend != "none":
-                    prep_emitted = True
-                    status.emit("prepping", route=active.route, prep_backend=prep_backend)
-                try:
-                    prepared = next(prepared_iter)
-                except StopIteration:
-                    prepared_exhausted = True
-                    return None
-                pulled_chunk_index += 1
-                if timings.first_prepared is None:
-                    timings.first_prepared = timings.mark()
-                    if warming is not None and not warming.result():
-                        active.adapter.use_daemon = False
-                if prepared.validation_notice:
-                    _emit_run_notice(prepared.validation_notice)
-                chunk_span = spans[pulled_chunk_index - 1] if pulled_chunk_index - 1 < len(spans) else None
-                chunk_next_text = (
-                    parts_list[pulled_chunk_index]
-                    if (not is_streaming and pulled_chunk_index < len(parts_list))
-                    else ""
-                )
-
-                if not expressive_mode:
-                    next_seq_index += 1
-                    prev_text = last_pulled_text
-                    last_pulled_text = prepared.text
-                    return _PendingSegment(
-                        seq_index=next_seq_index,
-                        chunk_index=pulled_chunk_index,
-                        is_first_in_chunk=True,
-                        prepared=prepared,
-                        prep_seg=None,
-                        speaker="narrator",
-                        delivery=style_text,
-                        kind=script.DEFAULT_KIND,
-                        text=prepared.text,
-                        cues=(),
-                        previous_text=prev_text,
-                        next_text=chunk_next_text,
-                        source_span=chunk_span,
+            def _ensure_pending_segments() -> bool:
+                nonlocal prepared_exhausted, pulled_chunk_index, next_seq_index, recent_spoken_tail, prep_emitted
+                while not pending_segments:
+                    if prepared_exhausted:
+                        return False
+                    if status is not None and not prep_emitted and prep_backend != "none":
+                        prep_emitted = True
+                        status.emit("prepping", route=active.route, prep_backend=prep_backend)
+                    try:
+                        prepared = next(prepared_iter)
+                    except StopIteration:
+                        prepared_exhausted = True
+                        return False
+                    pulled_chunk_index += 1
+                    if timings.first_prepared is None:
+                        timings.first_prepared = timings.mark()
+                        if warming is not None and not warming.result():
+                            active.adapter.use_daemon = False
+                    if prepared.validation_notice:
+                        _emit_run_notice(prepared.validation_notice)
+                    chunk_span = (
+                        spans[pulled_chunk_index - 1]
+                        if pulled_chunk_index - 1 < len(spans)
+                        else None
+                    )
+                    chunk_next_text = (
+                        parts_list[pulled_chunk_index]
+                        if (not is_streaming and pulled_chunk_index < len(parts_list))
+                        else ""
                     )
 
-                if prepared.brief is not None:
-                    run_brief.merge(prepared.brief)
-                chunk_segs = list(prepared.segments)
-                if not chunk_segs:
-                    cleaned_fallback = prepared.text.strip()
-                    if cleaned_fallback:
-                        chunk_segs = [
-                            prep.PreparedSegment(
+                    if not expressive_mode:
+                        next_seq_index += 1
+                        prev_text = recent_spoken_tail
+                        recent_spoken_tail = prepared.text[-200:] if prepared.text else recent_spoken_tail
+                        pending_segments.append(
+                            _PendingSegment(
+                                seq_index=next_seq_index,
+                                chunk_index=pulled_chunk_index,
+                                is_first_in_chunk=True,
+                                prepared=prepared,
+                                prep_seg=None,
                                 speaker="narrator",
-                                delivery="",
+                                delivery=style_text,
                                 kind=script.DEFAULT_KIND,
-                                text=cleaned_fallback,
+                                text=prepared.text,
                                 cues=(),
+                                previous_text=prev_text,
+                                next_text=chunk_next_text,
+                                source_span=chunk_span,
                             )
-                        ]
-                prep._ensure_brief_speakers(run_brief, chunk_segs)
-                if brief_path is not None:
-                    script.write_brief(brief_path, run_brief)
-
-                for pos, pseg in enumerate(chunk_segs):
-                    next_seq_index += 1
-                    prev_text = last_pulled_text
-                    seg_next = chunk_segs[pos + 1].text if pos + 1 < len(chunk_segs) else chunk_next_text
-                    last_pulled_text = pseg.text
-                    pending_segments.append(
-                        _PendingSegment(
-                            seq_index=next_seq_index,
-                            chunk_index=pulled_chunk_index,
-                            is_first_in_chunk=(pos == 0),
-                            prepared=prepared,
-                            prep_seg=pseg,
-                            speaker=pseg.speaker,
-                            delivery=pseg.delivery,
-                            kind=pseg.kind,
-                            text=pseg.text,
-                            cues=pseg.cues,
-                            previous_text=prev_text,
-                            next_text=seg_next,
-                            source_span=chunk_span,
                         )
-                    )
-                if not pending_segments:
-                    return _pull_next_prepared()
-                return pending_segments.popleft()
+                        return True
+
+                    if prepared.brief is not None:
+                        run_brief.merge(prepared.brief)
+                    chunk_segs = list(prepared.segments)
+                    if not chunk_segs:
+                        cleaned_fallback = prepared.text.strip()
+                        if cleaned_fallback:
+                            chunk_segs = [
+                                prep.PreparedSegment(
+                                    speaker="narrator",
+                                    delivery="",
+                                    kind=script.DEFAULT_KIND,
+                                    text=cleaned_fallback,
+                                    cues=(),
+                                )
+                            ]
+                    prep._ensure_brief_speakers(run_brief, chunk_segs)
+                    if brief_path is not None:
+                        script.write_brief(brief_path, run_brief)
+
+                    for pos, pseg in enumerate(chunk_segs):
+                        next_seq_index += 1
+                        prev_text = recent_spoken_tail
+                        upcoming_parts = [s.text for s in chunk_segs[pos + 1 :] if s.text]
+                        if chunk_next_text:
+                            upcoming_parts.append(chunk_next_text)
+                        seg_next = " ".join(upcoming_parts)[:200] if upcoming_parts else ""
+                        if pseg.text:
+                            combined_prev = f"{recent_spoken_tail} {pseg.text}".strip()
+                            recent_spoken_tail = combined_prev[-200:]
+                        pending_segments.append(
+                            _PendingSegment(
+                                seq_index=next_seq_index,
+                                chunk_index=pulled_chunk_index,
+                                is_first_in_chunk=(pos == 0),
+                                prepared=prepared,
+                                prep_seg=pseg,
+                                speaker=pseg.speaker,
+                                delivery=pseg.delivery,
+                                kind=pseg.kind,
+                                text=pseg.text,
+                                cues=pseg.cues,
+                                previous_text=prev_text,
+                                next_text=seg_next,
+                                source_span=chunk_span,
+                            )
+                        )
+                return bool(pending_segments)
+
+            def _pull_next_batch(state: _RouteState | None = None) -> list[_PendingSegment] | None:
+                if not _ensure_pending_segments():
+                    return None
+                st = active if state is None else state
+                first = pending_segments.popleft()
+                batch: list[_PendingSegment] = [first]
+                if first.prep_seg is None:
+                    return batch
+                limits = _packing_limits(st)
+                if limits is None:
+                    return batch
+                max_speakers, max_chars = limits
+                route_dialect = dialects.dialect_for_route(st.route, st.spec)
+                speakers = {run_brief.canonical_speaker(first.speaker).lower()}
+                total_chars = _rendered_item_len(first, route_dialect)
+                while pending_segments:
+                    nxt = pending_segments[0]
+                    if nxt.prep_seg is None:
+                        break
+                    nxt_speaker = run_brief.canonical_speaker(nxt.speaker).lower()
+                    new_speakers = speakers | {nxt_speaker}
+                    if len(new_speakers) > max_speakers:
+                        break
+                    nxt_len = _rendered_item_len(nxt, route_dialect)
+                    sep_len = 2 if len(new_speakers) == 1 else 0
+                    if total_chars + sep_len + nxt_len > max_chars:
+                        break
+                    pending_segments.popleft()
+                    batch.append(nxt)
+                    speakers = new_speakers
+                    total_chars += nxt_len
+                return batch
 
             def _estimate_chunk_audio_s(text: str, spec: catalog.RouteSpec) -> float:
                 cleaned = text.strip()
@@ -2044,7 +2202,7 @@ def _speak(
                         settled = float(chunk_cost)
                     elif slot.state.adapter.cost_basis() == "metered":
                         settled = slot.state.spec.actual_usd(
-                            chars=len(slot.segment.text),
+                            chars=slot.total_chars,
                             audio_seconds=actual_s,
                         )
                     else:
@@ -2066,7 +2224,7 @@ def _speak(
             retry_slots: dict[int, _WindowSlot] = {}
             next_emit_index = 1
             window_halted_by_error = False
-            cost_blocked: tuple[_PendingSegment, BaseException] | None = None
+            cost_blocked: tuple[tuple[_PendingSegment, ...], BaseException] | None = None
             done_event = threading.Event()
             window_cancel = CancelToken()
             run_cancel.register_closer(done_event.set)
@@ -2079,11 +2237,16 @@ def _speak(
                 window_cancel = CancelToken()
                 run_cancel.register_closer(window_cancel.cancel)
 
+            def _requeue_items(items_to_requeue: Iterable[_PendingSegment]) -> None:
+                by_seq = {it.seq_index: it for it in items_to_requeue}
+                for idx in sorted(by_seq, reverse=True):
+                    pending_segments.appendleft(by_seq[idx])
+
             def _discard_window(*, requeue: bool) -> None:
                 nonlocal window_halted_by_error, cost_blocked
                 _reset_window_cancel()
                 requeue_items: dict[int, _PendingSegment] = {}
-                for idx, slot in list(in_flight_slots.items()):
+                for slot in list(in_flight_slots.values()):
                     if slot.future is not None:
                         slot.future.cancel()
                         if (
@@ -2098,27 +2261,30 @@ def _speak(
                     else:
                         _release_slot_cost(slot)
                     if requeue:
-                        requeue_items[idx] = slot.item
+                        for it in slot.items:
+                            requeue_items[it.seq_index] = it
                 in_flight_slots.clear()
-                for idx, slot in list(retry_slots.items()):
+                for slot in list(retry_slots.values()):
                     _release_slot_cost(slot)
                     if requeue:
-                        requeue_items[idx] = slot.item
+                        for it in slot.items:
+                            requeue_items[it.seq_index] = it
                 retry_slots.clear()
-                for idx, slot in list(ready_slots.items()):
+                for slot in list(ready_slots.values()):
                     if slot.error is not None:
                         _release_slot_cost(slot)
                     if requeue:
-                        requeue_items[idx] = slot.item
+                        for it in slot.items:
+                            requeue_items[it.seq_index] = it
                 ready_slots.clear()
                 if cost_blocked is not None:
                     if requeue:
-                        requeue_items[cost_blocked[0].seq_index] = cost_blocked[0]
+                        for it in cost_blocked[0]:
+                            requeue_items[it.seq_index] = it
                     cost_blocked = None
                 window_halted_by_error = False
                 if requeue and requeue_items:
-                    for idx in sorted(requeue_items, reverse=True):
-                        pending_segments.appendleft(requeue_items[idx])
+                    _requeue_items(requeue_items.values())
 
             def _can_issue_under_horizon(next_est_s: float) -> bool:
                 if player is None or active.spec.is_local or horizon_seconds <= 0.0:
@@ -2162,7 +2328,7 @@ def _speak(
                 slot.dispatched_limit = max(1, cap)
                 fut = render_pool.submit(_fetch_cloud_chunk, slot.state.adapter, slot.request, window_cancel)
                 slot.future = fut
-                in_flight_slots[slot.item.seq_index] = slot
+                in_flight_slots[slot.first_seq_index] = slot
                 if len(in_flight_slots) > peak_in_flight:
                     peak_in_flight = len(in_flight_slots)
                 fut.add_done_callback(lambda _f: done_event.set())
@@ -2196,22 +2362,24 @@ def _speak(
                 ):
                     if run_cancel.is_cancelled or (player is not None and player.stopped):
                         break
-                    item = _pull_next_prepared()
-                    if item is None:
+                    batch = _pull_next_batch(active)
+                    if batch is None:
                         break
-                    est_s = _estimate_chunk_audio_s(item.text, active.spec)
+                    batch_text = "\n\n".join(it.text for it in batch if it.text)
+                    est_s = _estimate_chunk_audio_s(batch_text, active.spec)
                     if not _can_issue_under_horizon(est_s):
-                        pending_segments.appendleft(item)
+                        _requeue_items(batch)
                         break
-                    seg, req = _make_segment(item, state=active)
+                    batch_segments, req = _make_batch(batch, state=active)
+                    batch_chars = sum(len(s.text) for s in batch_segments)
                     try:
-                        reserved = active.cost_guard.reserve_synth_chunk(len(seg.text))
+                        reserved = active.cost_guard.reserve_synth_chunk(batch_chars)
                     except (policy.CostLimitError, policy.PrepayExhaustedError) as err:
-                        cost_blocked = (item, err)
+                        cost_blocked = (tuple(batch), err)
                         break
                     slot = _WindowSlot(
-                        item=item,
-                        segment=seg,
+                        items=tuple(batch),
+                        segments=batch_segments,
                         request=req,
                         state=active,
                         estimated_audio_s=est_s,
@@ -2300,9 +2468,9 @@ def _speak(
                                 avail_reason = _availability_failure_reason(slot.error)
                                 if avail_reason is not None:
                                     _discard_window(requeue=True)
-                                    pending_segments.appendleft(slot.item)
+                                    _requeue_items(slot.items)
                                     if _switch_to_fallback(
-                                        avail_reason, slot.item.chunk_index, slot.segment.text
+                                        avail_reason, slot.items[0].chunk_index, slot.request.text
                                     ):
                                         effective_limit = configured_max_in_flight
                                         consecutive_successes = 0
@@ -2312,21 +2480,26 @@ def _speak(
                                 _discard_window(requeue=False)
                                 raise slot.error
 
-                            start_sample = _record_chunk_start(slot.item, slot.segment)
                             assert slot.frames is not None
+                            slot_samples = sum(len(f) for f in slot.frames) // SAMPLE_WIDTH
+                            start_sample = _record_batch_start(
+                                slot.items,
+                                slot.segments,
+                                estimated_total_samples=slot_samples,
+                            )
                             _emit_frames(
                                 slot.frames,
                                 src_rate=slot.state.adapter.sample_rate,
                                 route_state=slot.state,
                             )
-                            _finalize_chunk(
-                                slot.segment,
+                            _finalize_batch(
+                                slot.segments,
                                 slot.state,
                                 start_sample,
                                 chunk_cost=slot.cost_usd,
                                 cost_already_settled=slot.cost_settled,
                             )
-                            next_emit_index += 1
+                            next_emit_index = slot.last_seq_index + 1
                             if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
                                 run_cancel.cancel()
                                 break
@@ -2339,15 +2512,15 @@ def _speak(
                         if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
                             break
 
-                        if cost_blocked is not None and next_emit_index == cost_blocked[0].seq_index:
-                            blocked_item, cost_err = cost_blocked
+                        if cost_blocked is not None and next_emit_index == cost_blocked[0][0].seq_index:
+                            blocked_items, cost_err = cost_blocked
                             cost_blocked = None
-                            pending_segments.appendleft(blocked_item)
+                            _requeue_items(blocked_items)
                             if isinstance(cost_err, policy.CostLimitError) and local_fallback:
                                 if _switch_to_fallback(
                                     "cost ceiling reached",
-                                    blocked_item.chunk_index,
-                                    blocked_item.text,
+                                    blocked_items[0].chunk_index,
+                                    "\n\n".join(it.text for it in blocked_items if it.text),
                                     local_only=True,
                                 ):
                                     continue
@@ -2388,30 +2561,43 @@ def _speak(
                         continue
 
                     # Sequential path: local Kokoro, fixtures, streaming inputs, and local fallback.
-                    item = _pull_next_prepared()
-                    if item is None:
+                    batch = _pull_next_batch(active)
+                    if batch is None:
                         break
-                    segment, request = _make_segment(item)
-                    start_sample = _record_chunk_start(item, segment)
+                    batch_segments, request = _make_batch(batch)
                     chunk_cost: float | None = None
                     chunk_cancelled = False
+                    switched_seq = False
+                    recorded = False
+                    start_sample = frames_written // SAMPLE_WIDTH
+                    if len(batch) == 1:
+                        start_sample = _record_batch_start(batch, batch_segments)
+                        recorded = True
 
                     while True:
                         _wait_synthesis_horizon()
                         if run_cancel.is_cancelled or (player is not None and player.stopped):
                             chunk_cancelled = True
                             break
+                        batch_chars = sum(len(s.text) for s in batch_segments)
                         try:
-                            active.cost_guard.check_before_chunk(len(segment.text))
+                            active.cost_guard.check_before_chunk(batch_chars)
                         except policy.CostLimitError:
                             if local_fallback and _switch_to_fallback(
-                                "cost ceiling reached", item.chunk_index, segment.text, local_only=True
+                                "cost ceiling reached",
+                                batch[0].chunk_index,
+                                request.text,
+                                local_only=True,
                             ):
-                                segment, request = _make_segment(item)
-                                segments[-1] = segment
-                                if script_path is not None:
-                                    script.write_script(script_path, segments)
-                                continue
+                                if len(batch) == 1:
+                                    batch_segments, request = _make_batch(batch)
+                                    segments[-1] = batch_segments[0]
+                                    if script_path is not None:
+                                        script.write_script(script_path, segments)
+                                    continue
+                                _requeue_items(batch)
+                                switched_seq = True
+                                break
                             raise
                         if status is not None and not synth_emitted:
                             synth_emitted = True
@@ -2420,11 +2606,24 @@ def _speak(
                             peak_in_flight = 1
                         try:
                             with active.adapter.frames(request, run_cancel) as stream:
+                                def _recording_stream() -> Iterator[bytes]:
+                                    nonlocal recorded, start_sample
+                                    for raw_frame in stream:
+                                        if not recorded:
+                                            start_sample = _record_batch_start(batch, batch_segments)
+                                            recorded = True
+                                        yield raw_frame
+
                                 _emit_frames(
-                                    stream,
+                                    _recording_stream(),
                                     src_rate=active.adapter.sample_rate,
                                     route_state=active,
                                 )
+                        except KeyboardInterrupt:
+                            if not recorded:
+                                start_sample = _record_batch_start(batch, batch_segments)
+                                recorded = True
+                            raise
                         except InterruptedError:
                             if not run_cancel.is_cancelled:
                                 raise
@@ -2432,27 +2631,37 @@ def _speak(
                             _drain_adapter_notices(active.adapter)
                             avail_reason = _availability_failure_reason(err)
                             if avail_reason is not None and _switch_to_fallback(
-                                avail_reason, item.chunk_index, segment.text
+                                avail_reason, batch[0].chunk_index, request.text
                             ):
-                                segment, request = _make_segment(item)
-                                segments[-1] = segment
-                                if script_path is not None:
-                                    script.write_script(script_path, segments)
-                                continue
+                                if len(batch) == 1:
+                                    batch_segments, request = _make_batch(batch)
+                                    segments[-1] = batch_segments[0]
+                                    if script_path is not None:
+                                        script.write_script(script_path, segments)
+                                    continue
+                                if not recorded:
+                                    _requeue_items(batch)
+                                    switched_seq = True
+                                    break
                             raise
+                        if not recorded:
+                            start_sample = _record_batch_start(batch, batch_segments)
+                            recorded = True
                         chunk_cost = getattr(active.adapter, "last_cost_usd", None)
                         break
 
+                    if switched_seq:
+                        continue
                     if chunk_cancelled:
                         break
-                    _finalize_chunk(
-                        segment,
+                    _finalize_batch(
+                        batch_segments,
                         active,
                         start_sample,
                         chunk_cost=chunk_cost,
                         cost_already_settled=False,
                     )
-                    next_emit_index = item.seq_index + 1
+                    next_emit_index = batch[-1].seq_index + 1
                     if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
                         break
                 completed_loop = True

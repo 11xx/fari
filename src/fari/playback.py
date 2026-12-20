@@ -20,7 +20,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import artifacts, casting, catalog, credentials, prep, script, telemetry
+from . import artifacts, casting, catalog, credentials, dialects, prep, script, telemetry
 from . import config as configlib
 from .protocol import CHANNELS, SAMPLE_RATE, SAMPLE_WIDTH
 
@@ -731,31 +731,81 @@ def _resolve_latest_run_dir(environ: dict[str, str] | None = None) -> Path | Non
     return candidates[-1] if candidates else None
 
 
+def _join_label_list(names: list[str]) -> str:
+    if len(names) == 1:
+        return names[0]
+    if len(names) == 2:
+        return f"{names[0]} and {names[1]}"
+    return ", ".join(names[:-1]) + f", and {names[-1]}"
+
+
 def _build_expression_hints(
     active_family: str,
     active_is_local: bool,
     fallback_families: list[str],
+    *,
+    active_route: str = "",
+    active_spec: catalog.RouteSpec | None = None,
+    fallback_routes: list[tuple[str, str, catalog.RouteSpec | None]] | None = None,
 ) -> dict[str, str]:
-    """Build honest, plain-English single-sentence hints for each expression level."""
-    active_label = casting.family_label(active_family)
-    fb_labels = [casting.family_label(f) for f in fallback_families if f != active_family]
+    """Build honest, plain-English hints describing what each active route honors."""
     clean_hint = "One voice reads everything straight through, with only light text cleanup."
-    all_names = [active_label, *fb_labels]
-    if len(all_names) == 1:
-        all_phrase = all_names[0]
-    elif len(all_names) == 2:
-        all_phrase = f"{all_names[0]} and {all_names[1]}"
-    else:
-        all_phrase = ", ".join(all_names[:-1]) + f", and {all_names[-1]}"
     speakers_hint = "Each speaker gets their own voice, read plainly."
-    if active_family == "kokoro" and active_is_local and not fb_labels:
+
+    route_entries: list[tuple[str, str, catalog.RouteSpec | None]] = [
+        (active_family, active_route, active_spec)
+    ]
+    if fallback_routes is not None:
+        route_entries.extend(fallback_routes)
+    else:
+        for fam in fallback_families:
+            route_entries.append((fam, "local:kokoro" if fam == "kokoro" else "", None))
+
+    expressive_labels: list[str] = []
+    plain_labels: list[str] = []
+    for fam, route_id, spec in route_entries:
+        if not fam or fam == "fixture":
+            continue
+        label = casting.family_label(fam)
+        if route_id or spec is not None:
+            prof = dialects.dialect_for_route(route_id, spec)
+            honors = prof.honors_delivery
+        else:
+            honors = fam in {"gemini", "openai", "elevenlabs"}
+        if honors:
+            if label not in expressive_labels:
+                expressive_labels.append(label)
+        else:
+            if label not in plain_labels and label not in expressive_labels:
+                plain_labels.append(label)
+    # Remove any label from plain_labels if another active route in that family honors delivery.
+    plain_labels = [lbl for lbl in plain_labels if lbl not in expressive_labels]
+
+    if expressive_labels and plain_labels:
+        exp_phrase = _join_label_list(expressive_labels)
+        plain_phrase = _join_label_list(plain_labels)
+        exp_verb = "plays" if len(expressive_labels) == 1 else "play"
+        keep_verb = "keeps" if len(plain_labels) == 1 else "keep"
+        read_verb = "reads" if len(plain_labels) == 1 else "read"
+        directed_hint = (
+            f"Each speaker gets their own voice, and {exp_phrase} {exp_verb} the mood of each line. "
+            f"{plain_phrase} {keep_verb} the voices and {read_verb} the mood plainly."
+        )
+    elif expressive_labels:
+        exp_phrase = _join_label_list(expressive_labels)
+        exp_verb = "plays" if len(expressive_labels) == 1 else "play"
+        directed_hint = f"Each speaker gets their own voice, and {exp_phrase} {exp_verb} the mood of each line."
+    elif active_family == "kokoro" and active_is_local and len(plain_labels) <= 1:
         directed_hint = (
             "Each speaker gets their own voice, with pauses where the scene needs them. "
             "Kokoro reads the mood plainly."
         )
     else:
-        verb = "reads" if len(all_names) == 1 else "read"
+        all_plain = plain_labels or [casting.family_label(active_family)]
+        all_phrase = _join_label_list(all_plain)
+        verb = "reads" if len(all_plain) == 1 else "read"
         directed_hint = f"Each speaker gets their own voice. {all_phrase} {verb} the mood plainly."
+
     return {
         "clean": clean_hint,
         "speakers": speakers_hint,
@@ -783,16 +833,19 @@ def _build_snapshot_cast(
 
     active_family_order: list[str] = []
     fallback_families: list[str] = []
+    fallback_route_entries: list[tuple[str, str, catalog.RouteSpec | None]] = []
     if active_family != "fixture":
         active_family_order.append(active_family)
     if not active_is_local:
         if fallback_route and fallback_route in loaded:
-            fb_fam = casting.route_family(loaded[fallback_route])
+            fb_spec = loaded[fallback_route]
+            fb_fam = casting.route_family(fb_spec)
             if fb_fam != "fixture":
                 if fb_fam not in active_family_order:
                     active_family_order.append(fb_fam)
                 if fb_fam != active_family and fb_fam not in fallback_families:
                     fallback_families.append(fb_fam)
+                fallback_route_entries.append((fb_fam, fallback_route, fb_spec))
         if local_fallback and "kokoro" in {
             casting.route_family(s) for s in loaded.values() if s.provider != "fixture"
         }:
@@ -800,6 +853,7 @@ def _build_snapshot_cast(
                 active_family_order.append("kokoro")
             if active_family != "kokoro" and "kokoro" not in fallback_families:
                 fallback_families.append("kokoro")
+            fallback_route_entries.append(("kokoro", "local:kokoro", loaded.get("local:kokoro")))
     active_families = set(active_family_order)
 
     by_family: dict[str, list[catalog.RouteSpec]] = {}
@@ -940,7 +994,12 @@ def _build_snapshot_cast(
         "last_reading": last_reading,
         "summary": summary_out,
         "expression_hints": _build_expression_hints(
-            active_family, active_is_local, fallback_families
+            active_family,
+            active_is_local,
+            fallback_families,
+            active_route=active_route,
+            active_spec=active_spec,
+            fallback_routes=fallback_route_entries,
         ),
     }
 
