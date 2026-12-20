@@ -247,6 +247,7 @@ def _request_conflicts(args: argparse.Namespace) -> list[str]:
         ("no_play", "--no-play", True),
         ("detach", "--detach", True),
         ("no_daemon", "--no-daemon", True),
+        ("no_pack", "--no-pack", False),
     )
     for attr, label, is_bool_flag in flag_checks:
         val = getattr(args, attr, None)
@@ -313,6 +314,7 @@ def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> in
             pcm_fd=getattr(args, "pcm_fd", None),
             root=getattr(args, "root", None),
             keep=getattr(args, "keep", None),
+            no_pack=getattr(args, "no_pack", None),
         )
     finally:
         if owned_emitter and emitter is not None:
@@ -339,13 +341,17 @@ def _duration(seconds: object) -> str:
 def init_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
     """Initialize a fari project root."""
     target = library.resolve_init_target(args.dir, getattr(args, "root", None))
-    manifest, created = library.init_root(target)
+    manifest, created = library.init_root(
+        target,
+        lossless=getattr(args, "lossless", None),
+    )
     if args.json:
         payload: dict[str, Any] = {
             "root": str(target),
             "project_id": manifest["project_id"],
             "created_at": manifest["created_at"],
             "created": created,
+            "settings": manifest.get("settings", {}),
         }
         if "keep" in manifest and manifest["keep"] is not None:
             payload["keep"] = manifest["keep"]
@@ -354,6 +360,88 @@ def init_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) ->
     verb = "initialized" if created else "already initialized"
     print(f"{verb} {manifest['project_id']} at {target}")
     return 0
+
+
+def _parse_project_setting_value(key: str, raw: str) -> Any:
+    if key in {"lossless", "no_pack"}:
+        low = raw.strip().lower()
+        if low in config.TRUE:
+            return True
+        if low in config.FALSE:
+            return False
+        raise errors.FariError(
+            errors.INVALID_REQUEST,
+            f"project setting {key!r} must be true or false, not {raw!r}",
+        )
+    if key == "sample_rate":
+        try:
+            val = int(raw.strip())
+        except ValueError as err:
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"project setting 'sample_rate' must be a positive integer, not {raw!r}",
+            ) from err
+        if val <= 0:
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"project setting 'sample_rate' must be positive, not {raw!r}",
+            )
+        return val
+    if key == "keep":
+        low = raw.strip().lower()
+        if low not in config.KEEP_LEVELS:
+            allowed = ", ".join(config.KEEP_LEVELS)
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"project setting 'keep' must be one of {allowed}, not {raw!r}",
+            )
+        return low
+    if key == "loudness":
+        spec = export_mod.parse_loudness(raw)
+        assert spec is not None
+        return raw.strip().lower() if spec.preset is not None else spec.target_lufs
+    return raw
+
+
+def project_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Inspect or edit project-local settings stored in ``fari.json``."""
+    resolved = library.resolve_root(getattr(args, "root", None))
+    if not (resolved.path / library.MARKER).is_file():
+        raise library.LibraryError(f"no initialized fari root at {resolved.path}; run 'fari init'")
+    action = args.project_action
+    if action == "show":
+        settings_map = library.load_project_settings(resolved.path)
+        if args.json:
+            cli_output.emit_success({"root": str(resolved.path), "settings": settings_map})
+            return 0
+        if not settings_map:
+            print(f"{resolved.path}: (no project settings)")
+            return 0
+        for key in sorted(settings_map):
+            print(f"{key} = {json.dumps(settings_map[key], ensure_ascii=False)}")
+        return 0
+    if action == "set":
+        key = str(args.key).strip()
+        if not key:
+            raise errors.FariError(errors.INVALID_REQUEST, "setting key must not be empty")
+        value = _parse_project_setting_value(key, str(args.value))
+        updated = library.save_project_settings(resolved.path, {key: value})
+        if args.json:
+            cli_output.emit_success({"root": str(resolved.path), "settings": updated})
+            return 0
+        print(f"{key} = {json.dumps(updated[key], ensure_ascii=False)}")
+        return 0
+    if action == "unset":
+        key = str(args.key).strip()
+        if not key:
+            raise errors.FariError(errors.INVALID_REQUEST, "setting key must not be empty")
+        updated = library.save_project_settings(resolved.path, {key: None})
+        if args.json:
+            cli_output.emit_success({"root": str(resolved.path), "settings": updated})
+            return 0
+        print(f"unset {key}")
+        return 0
+    raise ValueError(f"unknown project action: {action}")
 
 
 def readings_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
@@ -703,6 +791,10 @@ def export_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         trim_silence=bool(args.trim_silence),
         pad_ms=args.pad_ms,
         fade_ms=args.fade_ms,
+        chapters=bool(args.chapters),
+        chapters_out=args.chapters_out,
+        split=args.split,
+        strict_cuts=bool(args.strict_cuts),
     )
     if args.json:
         cli_output.emit_success(payload)
@@ -882,6 +974,7 @@ def _run_script_render(
             surface=getattr(args, "surface", None),
             pcm_fd=getattr(args, "pcm_fd", None),
             keep=getattr(args, "keep", None),
+            no_pack=getattr(args, "no_pack", None),
         )
     finally:
         if owned_emitter and emitter is not None:
@@ -2674,6 +2767,13 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         help="JSON fari.speak-request/1 file, or - for stdin (exclusive with text and speech/prep flags)",
     )
     say.add_argument("--source", default=None, help="label recorded in the manifest [text]")
+    say.add_argument(
+        "--no-pack",
+        dest="no_pack",
+        action="store_true",
+        default=None,
+        help="disable multi-speaker batch packing so every segment gets exact synthesis boundaries",
+    )
     say.add_argument("--json", action="store_true", help="emit one fari.result/1 JSON envelope")
     say.add_argument("--debug", action="store_true", default=argparse.SUPPRESS, help="show full Python tracebacks on errors")
     say.add_argument("--status-fd", type=int, default=None, help=argparse.SUPPRESS)
@@ -2699,8 +2799,47 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         metavar="DIR",
         help="directory to initialize [current directory]",
     )
+    init_parser.add_argument(
+        "--lossless",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="retain lossless audio.flac alongside audio.opus in project takes [true]",
+    )
     init_parser.add_argument("--json", action="store_true", help="emit project metadata as JSON")
     init_parser.set_defaults(handler=init_cmd, **_speech_defaults())
+
+    project_parser = subcommands.add_parser(
+        "project",
+        help="inspect or edit project-local settings in fari.json",
+        formatter_class=Help,
+    )
+    project_sub = project_parser.add_subparsers(dest="project_action", required=True)
+    proj_show = project_sub.add_parser(
+        "show",
+        help="show project settings from fari.json",
+        formatter_class=Help,
+    )
+    proj_show.add_argument("--json", action="store_true", help="emit project settings as JSON")
+    proj_show.set_defaults(handler=project_cmd, **_speech_defaults())
+
+    proj_set = project_sub.add_parser(
+        "set",
+        help="set one project setting in fari.json (e.g. lossless false, no_pack true)",
+        formatter_class=Help,
+    )
+    proj_set.add_argument("key", metavar="KEY", help="project setting name")
+    proj_set.add_argument("value", metavar="VALUE", help="setting value")
+    proj_set.add_argument("--json", action="store_true", help="emit updated settings as JSON")
+    proj_set.set_defaults(handler=project_cmd, **_speech_defaults())
+
+    proj_unset = project_sub.add_parser(
+        "unset",
+        help="remove one project setting from fari.json",
+        formatter_class=Help,
+    )
+    proj_unset.add_argument("key", metavar="KEY", help="project setting name")
+    proj_unset.add_argument("--json", action="store_true", help="emit updated settings as JSON")
+    proj_unset.set_defaults(handler=project_cmd, **_speech_defaults())
 
     listing = subcommands.add_parser(
         "readings",
@@ -2893,6 +3032,30 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
             "raised-cosine micro-fade in ms at trimmed edges "
             f"[{export_mod.DEFAULT_TRIM_FADE_MS:g} with --trim-silence, 0 otherwise]"
         ),
+    )
+    export_parser.add_argument(
+        "--chapters",
+        action="store_true",
+        default=False,
+        help="embed section chapters in FLAC/Opus output and write a fari.chapters/1 JSON sidecar",
+    )
+    export_parser.add_argument(
+        "--chapters-out",
+        default=None,
+        metavar="PATH",
+        help="write the fari.chapters/1 marker sidecar to PATH",
+    )
+    export_parser.add_argument(
+        "--split",
+        choices=export_mod.SPLIT_MODES,
+        default=None,
+        help="write one mastered clip per section or line with a fari.clips/1 manifest",
+    )
+    export_parser.add_argument(
+        "--strict-cuts",
+        action="store_true",
+        default=False,
+        help="fail instead of warning when --split lines encounters unaligned estimated packed segments",
     )
     export_parser.add_argument(
         "--force",
@@ -3201,6 +3364,13 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         action="store_true",
         help="render the new script version into a new take immediately after saving",
     )
+    s_edit.add_argument(
+        "--no-pack",
+        dest="no_pack",
+        action="store_true",
+        default=None,
+        help="disable multi-speaker batch packing when rendering",
+    )
     s_edit.add_argument("--json", action="store_true", help="emit one fari.result/1 JSON envelope")
     s_edit.add_argument("--status-fd", type=int, default=None, help=argparse.SUPPRESS)
     s_edit.add_argument("--pcm-fd", type=int, default=None, help=argparse.SUPPRESS)
@@ -3230,6 +3400,13 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         default=None,
         metavar="SCRIPT_ID",
         help="select a specific script version from the reading [newest]",
+    )
+    s_render.add_argument(
+        "--no-pack",
+        dest="no_pack",
+        action="store_true",
+        default=None,
+        help="disable multi-speaker batch packing so every segment gets exact synthesis boundaries",
     )
     s_render.add_argument("--json", action="store_true", help="emit one fari.result/1 JSON envelope")
     s_render.add_argument("--status-fd", type=int, default=None, help=argparse.SUPPRESS)
@@ -3639,7 +3816,7 @@ def _speech_defaults() -> dict[str, Any]:
         "allow_subscription_prep": False, "public_preview": False,
         "keep": None, "opus_bitrate": None,
         "no_play": False, "detach": False, "no_daemon": False,
-        "request": None,
+        "request": None, "no_pack": None,
     }  # fmt: skip
 
 
@@ -3729,6 +3906,7 @@ def main() -> None:
                 "stop",
                 "status",
                 "init",
+                "project",
                 "library",
                 "readings",
                 "cache",

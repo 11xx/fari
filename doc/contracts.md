@@ -44,7 +44,7 @@ Covered by the v1 contract:
 - `fari.speak-request/1` and the speak result payload;
 - request digests and caller/operation-key replay semantics, including the concurrency guarantee;
 - the Python API `fari.api` (the names listed under Python API below);
-- the export result payload and the `fari.stems/1` manifest;
+- the export result payload and the `fari.stems/1`, `fari.chapters/1`, and `fari.clips/1` manifests;
 - the `fari.lipsync/1` lip-sync payload and `fari lipsync` CLI (additive);
 - the subtitles result payload and the `fari.subtitles/1` document;
 - `fari readings --caller NAME` and the `caller` and `tags` fields of `fari readings --json` entries.
@@ -215,7 +215,7 @@ conflict.
 
 ## Export Result
 
-`fari export [REF] [--format opus|wav|flac] [--out PATH] [--stems] [--bitrate KBPS] [--loudness PRESET|LUFS] [--true-peak DBTP] [--sample-rate HZ] [--bit-depth 16|24] [--trim-silence] [--pad-ms MS] [--fade-ms MS] [--force] [--json]`
+`fari export [REF] [--format opus|wav|flac] [--out PATH] [--stems] [--bitrate KBPS] [--loudness PRESET|LUFS] [--true-peak DBTP] [--sample-rate HZ] [--bit-depth 16|24] [--trim-silence] [--pad-ms MS] [--fade-ms MS] [--chapters] [--chapters-out PATH] [--split sections|lines] [--strict-cuts] [--force] [--json]`
 returns the following object inside the `fari.result/1` envelope `result`:
 
 - `take_id`: exported take TypeID.
@@ -242,6 +242,8 @@ returns the following object inside the `fari.result/1` envelope `result`:
   - `trimmed_head_samples`: head samples removed, expressed in the output `sample_rate`.
   - `trimmed_tail_samples`: tail samples removed, expressed in the output `sample_rate`.
 - `stems` (present only when `--stems` is requested): the `fari.stems/1` manifest object described below plus `directory` (absolute path to `<out stem>.stems`).
+- `chapters` (present only when `--chapters`, `--chapters-out`, or `--split sections` is requested): the `fari.chapters/1` marker sidecar object described below plus `path` (absolute path to the written JSON sidecar) and `embedded` (boolean indicating whether chapter metadata was embedded in the audio container).
+- `clips` (present only when `--split sections|lines` is requested): the `fari.clips/1` manifest object described below plus `directory` (absolute path to `<out stem>.sections` or `<out stem>.lines`).
 
 Named `--loudness` presets (case-insensitive) are `streaming` / `video`
 (`-14.0` LUFS), `podcast` (`-16.0` LUFS), and `broadcast` (`-23.0` LUFS), each
@@ -465,3 +467,136 @@ formatted subtitle text):
 
 Validation errors (unsupported format/style, invalid limits or `--fps`, or
 existing `--out` without `--force`) fail with `invalid_request` (exit 2).
+
+## Chapters Sidecar (`fari.chapters/1`)
+
+Sections are derived from ordered contiguous runs of `group` in
+`timeline.jsonl` (enriched from `script.json` when present). Each chapter
+title uses the group's explicit `group_title` (from `--- Section Title` in
+`fari-script/1`), then the first `kind: "heading"` segment text in that group,
+then `"Section N"`.
+
+When `--chapters` is passed, FLAC and Opus exports embed chapter metadata via
+`ffmpeg` FFMETADATA Xiph `CHAPTERNNN`/`CHAPTERNNNNAME` tags (`-map_metadata 1`)
+and write `<out stem>.chapters.json` (or `--chapters-out PATH`). WAV exports
+write the sidecar and emit a notice because WAV does not carry standard embedded
+chapter metadata. When `--split sections` is used without `--chapters-out`,
+the sidecar is written to `<out stem>.sections/chapters.json`.
+
+```json
+{
+  "schema": "fari.chapters/1",
+  "take_id": "take_...",
+  "sample_rate": 48000,
+  "total_samples": 192000,
+  "chapters": [
+    {
+      "index": 1,
+      "group": 1,
+      "title": "Opening",
+      "start_sample": 0,
+      "end_sample": 96000,
+      "start_seconds": 0.0,
+      "end_seconds": 2.0,
+      "duration_seconds": 2.0,
+      "start_timecode": "00:00:00.000",
+      "end_timecode": "00:00:02.000",
+      "segment_ids": ["seg-0001"],
+      "line_ids": ["line_..."],
+      "aliases": ["narrator-01"],
+      "speakers": ["narrator"],
+      "estimated": false
+    }
+  ]
+}
+```
+
+## Split Clips Manifest (`fari.clips/1`)
+
+When `--split sections` or `--split lines` is requested, `fari export` writes
+one mastered clip per section or per line under `<out stem>.sections/` or
+`<out stem>.lines/` together with `clips.json`:
+
+- Section filenames follow `<NNN>-<title-slug>.<ext>`.
+- Line filenames follow `<NNN>-<alias-or-speaker-slug>-<line_id>.<ext>` (using
+  the segment ID when legacy takes lack a `line_` TypeID).
+- Pass-1 programme loudness is measured once on the master mix and the same
+  linear gain and true-peak limiter are applied to every clip.
+- When `--trim-silence` is enabled, each split clip is trimmed independently
+  with `--pad-ms` and `--fade-ms`, and `timeline_start_sample`,
+  `timeline_end_sample`, `trimmed_head_samples`, `trimmed_tail_samples`,
+  `placement_start_sample`, and `output_samples` record exact coordinates in
+  the output `sample_rate` so editors preserve timeline sync.
+- On packed multi-speaker batches carrying `extent: "estimated"`, `--split lines`
+  checks `timing.jsonl` (computing it via `timing.compute_take_timing` if absent)
+  and cuts at aligned non-estimated word boundaries when present. If aligned
+  timings are unavailable or still marked `estimated: true`, export emits a
+  notice (or fails with `invalid_request` when `--strict-cuts` is set). Callers
+  generating dialogue clips for animation may pass `--no-pack` to
+  `fari speak` or `fari script render` to disable multi-speaker batch packing.
+
+```json
+{
+  "schema": "fari.clips/1",
+  "mode": "lines",
+  "take_id": "take_...",
+  "sample_rate": 48000,
+  "total_samples": 192000,
+  "source": "lossless-cache",
+  "mastering": {
+    "sample_rate": 48000,
+    "bit_depth": 16,
+    "loudness_target_lufs": -14.0,
+    "true_peak_dbtp": -1.0,
+    "measured_input_lufs": -18.2,
+    "measured_input_tp": -4.1,
+    "applied": true,
+    "reason": null,
+    "applied_gain_db": 4.2,
+    "trim_silence": false,
+    "pad_ms": 0.0,
+    "fade_ms": 0.0,
+    "trimmed_head_samples": 0,
+    "trimmed_tail_samples": 0
+  },
+  "clips": [
+    {
+      "index": 1,
+      "segment_id": "seg-0001",
+      "line_id": "line_...",
+      "alias": "alice-01",
+      "speaker": "Alice",
+      "kind": "dialogue",
+      "group": 1,
+      "group_title": "Opening",
+      "text": "Are you awake?",
+      "file": "001-alice-01-line_....wav",
+      "timeline_start_sample": 0,
+      "timeline_end_sample": 48000,
+      "trimmed_head_samples": 0,
+      "trimmed_tail_samples": 0,
+      "placement_start_sample": 0,
+      "output_samples": 48000,
+      "start_seconds": 0.0,
+      "end_seconds": 1.0,
+      "duration_seconds": 1.0,
+      "boundary_source": "timeline",
+      "estimated": false
+    }
+  ]
+}
+```
+
+## Project Settings and Lossless Retention
+
+Initialized project roots (`fari init`) store a `settings` object in `fari.json`
+defaulting to `{"lossless": true}`. When `lossless` is true and a project take
+retains audio (`keep: "everything"`), synthesis writes lossless `audio.flac`
+alongside `audio.opus` and records `artifacts.lossless_audio: "audio.flac"` in
+`take.json`. Export and timing decode from `audio.flac` whenever the audio
+cache does not hold complete batches, avoiding lossy Opus fallback.
+
+The default library root keeps `settings.lossless: false` (24 kbps `audio.opus`
+plus the LRU audio cache). Project roots can override settings with
+`fari init --no-lossless` or `fari project set <key> <value>` (for example
+`lossless false` or `no_pack true`).

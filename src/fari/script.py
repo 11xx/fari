@@ -11,10 +11,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from . import ids
 
 SCRIPT_SCHEMA = "fari/script-2"
 BRIEF_SCHEMA = "fari/brief-1"
@@ -22,10 +25,81 @@ TIMELINE_SCHEMA = "fari/timeline-1"
 KEY_VERSION = "fari/render-key-2"
 
 _SENTENCE_BOUNDARY = re.compile(r"[.!?]+[\"')\]]*(?=[ \t\r\n])")
+_ALIAS_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$")
 
 DEFAULT_KIND = "prose"
 KNOWN_KINDS = frozenset({"prose", "dialogue", "heading", "verse", "footnote", "code"})
 KNOWN_CUES = frozenset({"pause", "long_pause", "sigh", "gasp", "laugh", "chuckle", "cough", "breath"})
+
+
+def normalize_alias(value: str) -> str:
+    """Validate and normalize a short human-readable line alias."""
+    cleaned = str(value).strip().lower()
+    if not cleaned:
+        return ""
+    if not _ALIAS_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"invalid line alias {value!r}; expected 1-64 lowercase letters, digits, '.', '_', or '-'"
+        )
+    return cleaned
+
+
+def _slugify_alias(value: str, *, max_len: int = 20, fallback: str = "line") -> str:
+    normalized = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^a-z0-9]+", "-", normalized.lower()).strip("-")
+    if len(slug) > max_len:
+        slug = slug[:max_len].rstrip("-")
+    return slug or fallback
+
+
+def derive_line_alias(
+    speaker: str,
+    index: int,
+    *,
+    existing: set[str] | None = None,
+) -> str:
+    """Derive a unique short human-readable alias such as ``alice-01``."""
+    base_slug = _slugify_alias(speaker, max_len=20, fallback="line")
+    candidate = f"{base_slug}-{max(1, int(index)):02d}"
+    if existing is None:
+        return candidate
+    if candidate not in existing:
+        existing.add(candidate)
+        return candidate
+    counter = 2
+    while f"{candidate}-{counter}" in existing:
+        counter += 1
+    unique = f"{candidate}-{counter}"
+    existing.add(unique)
+    return unique
+
+
+def derive_group_titles(segments: Sequence[Segment | Mapping[str, Any]]) -> dict[int, str]:
+    """Derive ordered section titles per group from explicit ``group_title`` or headings."""
+    explicit: dict[int, str] = {}
+    headings: dict[int, str] = {}
+    for seg in segments:
+        if isinstance(seg, Mapping):
+            raw_group = seg.get("group", 1)
+            group = int(raw_group) if raw_group is not None and not isinstance(raw_group, bool) else 1
+            title = " ".join(str(seg.get("group_title", "") or "").split()).strip()
+            kind = str(seg.get("kind", DEFAULT_KIND) or DEFAULT_KIND).strip().lower()
+            text = str(seg.get("text", "") or "")
+        else:
+            group = int(seg.group)
+            title = " ".join(seg.group_title.split()).strip()
+            kind = seg.kind.strip().lower()
+            text = seg.text
+        if title and group not in explicit:
+            explicit[group] = title
+        elif kind == "heading" and group not in headings:
+            first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+            cleaned = " ".join(first_line.split()).strip()
+            if cleaned:
+                headings[group] = cleaned
+    out: dict[int, str] = dict(headings)
+    out.update(explicit)
+    return out
 
 
 @dataclass(frozen=True)
@@ -272,12 +346,23 @@ class Segment:
     source_span: tuple[int, int] | None = None
     route: str = ""
     group: int = 1
+    line_id: str = ""
+    alias: str = ""
+    group_title: str = ""
 
     def __post_init__(self) -> None:
         if self.cues:
             object.__setattr__(self, "cues", normalize_cues(self.cues))
         if isinstance(self.group, bool) or not isinstance(self.group, int) or self.group < 0:
             raise ValueError(f"segment group must be a non-negative int, got {self.group!r}")
+        if self.line_id:
+            cleaned_lid = str(self.line_id).strip()
+            ids.parse_id(cleaned_lid, prefix="line")
+            object.__setattr__(self, "line_id", cleaned_lid)
+        if self.alias:
+            object.__setattr__(self, "alias", normalize_alias(self.alias))
+        if self.group_title:
+            object.__setattr__(self, "group_title", " ".join(str(self.group_title).split()).strip())
 
     def to_dict(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -291,6 +376,12 @@ class Segment:
             "kind": self.kind,
             "group": int(self.group),
         }
+        if self.line_id:
+            record["line_id"] = self.line_id
+        if self.alias:
+            record["alias"] = self.alias
+        if self.group_title:
+            record["group_title"] = self.group_title
         if self.route:
             record["route"] = self.route
         if self.source_span is not None:
@@ -326,6 +417,9 @@ class Segment:
             source_span=span,
             route=str(data.get("route", "")),
             group=group_val,
+            line_id=str(data.get("line_id", "") or ""),
+            alias=str(data.get("alias", "") or ""),
+            group_title=str(data.get("group_title", "") or ""),
         )
 
 
@@ -597,6 +691,10 @@ class TimelineEntry:
     route: str = ""
     extent: str = ""
     partial: bool = False
+    line_id: str = ""
+    alias: str = ""
+    group: int | None = None
+    group_title: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -611,6 +709,14 @@ class TimelineEntry:
             "speaker": self.speaker,
             "kind": self.kind,
         }
+        if self.line_id:
+            record["line_id"] = self.line_id
+        if self.alias:
+            record["alias"] = self.alias
+        if self.group is not None:
+            record["group"] = int(self.group)
+        if self.group_title:
+            record["group_title"] = self.group_title
         if self.route:
             record["route"] = self.route
         if self.extent:

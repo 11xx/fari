@@ -2796,6 +2796,10 @@ def compute_take_timing(
         if lossless is not None:
             decoded_take_pcm = lossless
             return decoded_take_pcm
+        lossless_file = take.lossless_audio
+        if lossless_file is not None and lossless_file.is_file():
+            decoded_take_pcm = export_mod.decode_pcm(lossless_file, sample_rate)
+            return decoded_take_pcm
         audio_file = take.audio
         if audio_file is not None and audio_file.is_file():
             decoded_take_pcm = export_mod.decode_pcm(audio_file, sample_rate)

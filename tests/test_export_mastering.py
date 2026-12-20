@@ -165,10 +165,11 @@ def _seed_take_with_chunks(
     speakers: list[str] | None = None,
     sample_rate: int = 24000,
     keep: str = "everything",
+    lossless: bool = True,
 ) -> tuple[Path, library.Take]:
     proj = tmp_path / "proj"
     if not (proj / library.MARKER).exists():
-        library.init_root(proj)
+        library.init_root(proj, lossless=lossless)
 
     speaker_list = speakers if speakers is not None else ["narrator"] * len(chunks)
     assert len(speaker_list) == len(chunks)
@@ -656,7 +657,7 @@ def test_measure_loudness_skips_below_silence_floor(monkeypatch):
 
 def test_opus_fallback_with_loudness_reencodes_instead_of_byte_copy(monkeypatch, tmp_path):
     pcm = _speech_like_pcm(24000, 2.5, amplitude=0.06)
-    proj, take = _seed_take_with_chunks(monkeypatch, tmp_path, [pcm])
+    proj, take = _seed_take_with_chunks(monkeypatch, tmp_path, [pcm], lossless=False)
     assert take.audio is not None and take.audio.name == "audio.opus"
     orig_opus_bytes = take.audio.read_bytes()
     cache.clear_cache(audio=True, prep=False)

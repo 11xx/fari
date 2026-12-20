@@ -86,6 +86,58 @@ class OpusSink:
             raise subprocess.CalledProcessError(result, self.command)
 
 
+class FlacSink:
+    """Encode lossless FLAC straight from the PCM stream."""
+
+    def __init__(self, path: Path, sample_rate: int = SAMPLE_RATE) -> None:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise FileNotFoundError("ffmpeg is required for FLAC artifacts")
+        self.sample_rate = sample_rate
+        self.path = path
+        self.command = [
+            ffmpeg, "-v", "error",
+            "-f", "s16le", "-ar", str(sample_rate), "-ac", str(CHANNELS), "-i", "pipe:0",
+            "-c:a", "flac", "-f", "flac", "-y", str(path),
+        ]
+        self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE)
+
+    def write(self, chunk: bytes) -> None:
+        if self.process.stdin is None:
+            raise BrokenPipeError("FLAC encoder input is closed")
+        if chunk:
+            self.process.stdin.write(chunk)
+
+    def close(self) -> None:
+        if self.process.stdin is not None and not self.process.stdin.closed:
+            self.process.stdin.close()
+        result = self.process.wait()
+        if result:
+            raise subprocess.CalledProcessError(result, self.command)
+
+
+class MultiSink:
+    """Fan out PCM writes across multiple sinks and close every sink."""
+
+    def __init__(self, *sinks: Sink) -> None:
+        self.sinks = tuple(sinks)
+
+    def write(self, chunk: bytes) -> None:
+        for sink in self.sinks:
+            sink.write(chunk)
+
+    def close(self) -> None:
+        first_err: BaseException | None = None
+        for sink in self.sinks:
+            try:
+                sink.close()
+            except BaseException as err:
+                if first_err is None:
+                    first_err = err
+        if first_err is not None:
+            raise first_err
+
+
 def encode_opus(source: Path, target: Path, bitrate: int) -> None:
     subprocess.run(opus_command(["-i", str(source)], target, bitrate), check=True)
 
@@ -542,6 +594,8 @@ def open_sink(
         return WaveSink(path, sample_rate=sample_rate)
     if audio_format == "opus":
         return OpusSink(path, opus_bitrate, sample_rate=sample_rate)
+    if audio_format == "flac":
+        return FlacSink(path, sample_rate=sample_rate)
     raise ValueError(f"unsupported audio format: {audio_format}")
 
 
@@ -553,6 +607,6 @@ def retained_format(requested: str) -> tuple[str, str | None]:
 
 
 def audio_filename(audio_format: str) -> str:
-    if audio_format not in {"wav", "opus"}:
+    if audio_format not in {"wav", "opus", "flac"}:
         raise ValueError(f"unsupported audio format: {audio_format}")
     return f"audio.{audio_format}"

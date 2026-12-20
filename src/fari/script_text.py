@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from . import script
+from . import ids, script
 
 SCRIPT_TEXT_SCHEMA = "fari-script/1"
 
@@ -53,12 +53,23 @@ class ParsedSegment:
     text: str = ""
     cues: tuple[script.PointCue, ...] = ()
     group: int = 1
+    line_id: str = ""
+    alias: str = ""
+    group_title: str = ""
 
     def __post_init__(self) -> None:
         if self.cues:
             object.__setattr__(self, "cues", script.normalize_cues(self.cues))
         if isinstance(self.group, bool) or not isinstance(self.group, int) or self.group < 0:
             raise ValueError(f"segment group must be a non-negative int, got {self.group!r}")
+        if self.line_id:
+            cleaned_lid = str(self.line_id).strip()
+            ids.parse_id(cleaned_lid, prefix="line")
+            object.__setattr__(self, "line_id", cleaned_lid)
+        if self.alias:
+            object.__setattr__(self, "alias", script.normalize_alias(self.alias))
+        if self.group_title:
+            object.__setattr__(self, "group_title", " ".join(str(self.group_title).split()).strip())
 
     @property
     def style(self) -> str:
@@ -74,6 +85,9 @@ class ParsedSegment:
             text=seg.text,
             cues=seg.cues,
             group=seg.group,
+            line_id=seg.line_id,
+            alias=seg.alias,
+            group_title=seg.group_title,
         )
 
 
@@ -82,9 +96,33 @@ def to_segments(
     *,
     lang: str = "a",
 ) -> list[script.Segment]:
-    """Convert parsed segments into ``fari/script-2`` records with fresh ids and empty render keys."""
+    """Convert parsed segments into ``fari/script-2`` records with stable ``line_`` IDs.
+
+    Surviving segments keep their ``line_id`` and ``alias``; newly inserted or
+    duplicated lines receive fresh ``line_`` TypeIDs and unique aliases.
+    """
     out: list[script.Segment] = []
+    seen_line_ids: set[str] = set()
+    used_aliases: set[str] = set()
     for idx, item in enumerate(parsed, start=1):
+        lid = item.line_id
+        if not lid or lid in seen_line_ids:
+            lid = ids.new_id("line")
+        seen_line_ids.add(lid)
+
+        alias = item.alias
+        if not alias:
+            alias = script.derive_line_alias(item.speaker, idx, existing=used_aliases)
+        elif alias in used_aliases:
+            counter = 2
+            base = alias[:58].rstrip("-")
+            while f"{base}-{counter}" in used_aliases:
+                counter += 1
+            alias = f"{base}-{counter}"
+            used_aliases.add(alias)
+        else:
+            used_aliases.add(alias)
+
         out.append(
             script.Segment(
                 id=f"seg-{idx:04d}",
@@ -98,6 +136,9 @@ def to_segments(
                 source_span=None,
                 route="",
                 group=item.group,
+                line_id=lid,
+                alias=alias,
+                group_title=item.group_title,
             )
         )
     return out
@@ -159,14 +200,19 @@ def _format_segment_body(text: str, cues: Sequence[script.PointCue]) -> str:
     return "".join(pieces)
 
 
-def _segment_fields(seg: Any) -> tuple[str, str, str, str, tuple[script.PointCue, ...], int]:
+def _segment_fields(
+    seg: Any,
+) -> tuple[str, str, str, str, tuple[script.PointCue, ...], int, str, str, str]:
     speaker = str(getattr(seg, "speaker", "narrator"))
     delivery = str(getattr(seg, "delivery", getattr(seg, "style", "")))
     kind = str(getattr(seg, "kind", script.DEFAULT_KIND))
     text = str(getattr(seg, "text", ""))
     cues = script.normalize_cues(getattr(seg, "cues", ()))
     group = int(getattr(seg, "group", 1))
-    return speaker, delivery, kind, text, cues, group
+    line_id = str(getattr(seg, "line_id", "") or "").strip()
+    alias = str(getattr(seg, "alias", "") or "").strip()
+    group_title = " ".join(str(getattr(seg, "group_title", "") or "").split()).strip()
+    return speaker, delivery, kind, text, cues, group, line_id, alias, group_title
 
 
 def to_text(
@@ -187,7 +233,8 @@ def to_text(
     header_lines = [
         "  ".join(first_parts),
         '# Comment lines start with "#". A line "[Speaker]" or "[Speaker | delivery]" starts a segment;',
-        '# the text below it, up to the next header or "---", is that segment. "---" starts a new group.',
+        '# the text below it, up to the next header or "---", is that segment. "---" or "--- Title" starts a new section.',
+        '# Optional "@alias" and "#line_..." tags after "]" preserve stable line aliases and TypeIDs across edits.',
         f"# Cues sit inline as {{pause}}, {{laugh}}, ... (known: {known_list}).",
         '# A heading or other non-prose segment adds "kind=<kind>": "[Narrator | kind=heading]".',
         '# Write "{{" and "}}" for literal braces.',
@@ -206,8 +253,15 @@ def to_text(
 
     blocks: list[str] = ["\n".join(header_lines)]
     prev_group: int | None = None
+    group_explicit_titles: dict[int, str] = {}
     for seg in segments:
-        speaker, delivery, kind, text, cues, group = _segment_fields(seg)
+        fields = _segment_fields(seg)
+        grp, gtitle = fields[5], fields[8]
+        if gtitle and grp not in group_explicit_titles:
+            group_explicit_titles[grp] = gtitle
+
+    for seg in segments:
+        speaker, delivery, kind, text, cues, group, line_id, alias, _ = _segment_fields(seg)
         speaker_clean = speaker.strip()
         delivery_clean = delivery.strip()
         kind_clean = kind.strip().lower()
@@ -224,21 +278,75 @@ def to_text(
         if kind_clean != script.DEFAULT_KIND or delivery_clean.startswith("kind="):
             header_fields.append(f"kind={kind_clean}")
         seg_header = "[" + " | ".join(header_fields) + "]"
+        trailing_meta: list[str] = []
+        if alias:
+            trailing_meta.append(f"@{script.normalize_alias(alias)}")
+        if line_id:
+            ids.parse_id(line_id, prefix="line")
+            trailing_meta.append(f"#{line_id}")
+        if trailing_meta:
+            seg_header = seg_header + " " + " ".join(trailing_meta)
         seg_body = _format_segment_body(text, cues)
 
-        if prev_group is not None and group != prev_group:
-            blocks.append("---")
+        if prev_group is None:
+            first_title = group_explicit_titles.get(group, "")
+            if first_title:
+                blocks.append(f"--- {first_title}")
+        elif group != prev_group:
+            next_title = group_explicit_titles.get(group, "")
+            blocks.append(f"--- {next_title}" if next_title else "---")
         blocks.append(f"{seg_header}\n{seg_body}")
         prev_group = group
 
     return "\n\n".join(blocks) + "\n"
 
 
-def _classify_header_line(stripped: str, line_no: int) -> str | None:
-    """Return the header inner text if ``stripped`` is a segment header, else ``None``.
+def _parse_trailing_header_meta(tail: str, line_no: int) -> tuple[str, str] | None:
+    """Parse optional trailing ``@alias`` and ``#line_...`` tokens after ``]``.
+
+    Returns ``(alias, line_id)`` when ``tail`` consists strictly of valid
+    metadata tags, or ``None`` if the line looks like ordinary prose (such as
+    ``[note] text``).
+    """
+    stripped = tail.strip()
+    if not stripped:
+        return "", ""
+    tokens = stripped.split()
+    alias = ""
+    line_id = ""
+    for tok in tokens:
+        if tok.startswith("@"):
+            raw_alias = tok[1:]
+            if alias:
+                raise ScriptParseError(line_no, "duplicate '@alias' in segment header")
+            try:
+                alias = script.normalize_alias(raw_alias)
+            except ValueError as err:
+                raise ScriptParseError(line_no, str(err)) from err
+            if not alias:
+                raise ScriptParseError(line_no, "empty '@alias' in segment header")
+        elif tok.startswith("#"):
+            raw_id = tok[1:]
+            if line_id:
+                raise ScriptParseError(line_no, "duplicate '#line_' id in segment header")
+            if not raw_id.startswith("line_"):
+                return None
+            try:
+                ids.parse_id(raw_id, prefix="line")
+            except ValueError as err:
+                raise ScriptParseError(line_no, f"invalid line id {raw_id!r}: {err}") from err
+            line_id = raw_id
+        else:
+            return None
+    return alias, line_id
+
+
+def _classify_header_line(stripped: str, line_no: int) -> tuple[str, str, str] | None:
+    """Return ``(header_inner, alias, line_id)`` for a segment header, else ``None``.
 
     Raises ``ScriptParseError`` if a line starts with ``[`` and has no closing
-    ``]`` at all (likely a malformed segment header).
+    ``]`` at all (likely a malformed segment header), or carries invalid
+    ``@alias`` / ``#line_...`` tags after ``]``.
     """
     if not stripped.startswith("["):
         return None
@@ -253,10 +361,15 @@ def _classify_header_line(stripped: str, line_no: int) -> str | None:
             # An unescaped '[' inside indicates prose rather than a header.
             return None
         if ch == "]":
-            if i == n - 1:
-                return stripped[1:-1]
-            # Closed before end of line (e.g. "[note] text" or "[a] and [b]").
-            return None
+            inner = stripped[1:i]
+            tail = stripped[i + 1 :]
+            if not tail.strip():
+                return inner, "", ""
+            parsed_meta = _parse_trailing_header_meta(tail, line_no)
+            if parsed_meta is None:
+                # Closed before ordinary prose (e.g. "[note] text" or "[a] and [b]").
+                return None
+            return inner, parsed_meta[0], parsed_meta[1]
         i += 1
     raise ScriptParseError(line_no, "unclosed segment header (missing ']')")
 
@@ -400,22 +513,33 @@ def _parse_body_lines(
     return cue_free_text, script.normalize_cues(cues)
 
 
+def _parse_divider_line(stripped: str) -> tuple[bool, str]:
+    """Return ``(is_divider, title)`` for ``---`` or ``--- Section Title``."""
+    if stripped == "---":
+        return True, ""
+    if stripped.startswith("--- ") or stripped.startswith("---\t"):
+        title = " ".join(stripped[3:].split()).strip()
+        return True, title
+    return False, ""
+
+
 def from_text(text: str) -> list[ParsedSegment]:
     """Parse a ``fari-script/1`` plain-text script into ordered ``ParsedSegment`` records."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.split("\n")
 
     segments: list[ParsedSegment] = []
-    current_header: tuple[int, str, str, str] | None = None
+    current_header: tuple[int, str, str, str, str, str] | None = None
     body_lines: list[tuple[int, str]] = []
     group = 1
+    current_group_title = ""
     group_has_segment = False
     pending_separator_line: int | None = None
 
     def _flush() -> None:
         nonlocal current_header, body_lines, group_has_segment
         assert current_header is not None
-        header_line_no, speaker, delivery, kind = current_header
+        header_line_no, speaker, delivery, kind, alias, line_id = current_header
         body_text, body_cues = _parse_body_lines(body_lines, header_line_no)
         segments.append(
             ParsedSegment(
@@ -425,6 +549,9 @@ def from_text(text: str) -> list[ParsedSegment]:
                 text=body_text,
                 cues=body_cues,
                 group=group,
+                line_id=line_id,
+                alias=alias,
+                group_title=current_group_title,
             )
         )
         group_has_segment = True
@@ -435,30 +562,42 @@ def from_text(text: str) -> list[ParsedSegment]:
         if raw_line.lstrip().startswith("#"):
             continue
         stripped = raw_line.strip()
-        if stripped == "---":
+        is_divider, divider_title = _parse_divider_line(stripped)
+        if is_divider:
             if current_header is not None:
                 _flush()
             if not segments:
-                raise ScriptParseError(
-                    line_no,
-                    "unexpected group separator '---' before any segment",
-                )
+                if not divider_title:
+                    raise ScriptParseError(
+                        line_no,
+                        "unexpected group separator '---' before any segment",
+                    )
+                if pending_separator_line is not None:
+                    raise ScriptParseError(
+                        line_no,
+                        "empty group between '---' separators",
+                    )
+                current_group_title = divider_title
+                pending_separator_line = line_no
+                continue
             if not group_has_segment:
                 raise ScriptParseError(
                     line_no,
                     "empty group between '---' separators",
                 )
             group += 1
+            current_group_title = divider_title
             group_has_segment = False
             pending_separator_line = line_no
             continue
 
-        header_inner = _classify_header_line(stripped, line_no)
-        if header_inner is not None:
+        header_info = _classify_header_line(stripped, line_no)
+        if header_info is not None:
+            header_inner, alias, line_id = header_info
             if current_header is not None:
                 _flush()
             speaker, delivery, kind = _parse_header(header_inner, line_no)
-            current_header = (line_no, speaker, delivery, kind)
+            current_header = (line_no, speaker, delivery, kind, alias, line_id)
             pending_separator_line = None
             continue
 

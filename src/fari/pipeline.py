@@ -1042,6 +1042,8 @@ def speak(
     operation_key: str | None = None,
     tags: dict[str, str] | None = None,
     request_digest: str | None = None,
+    no_pack: bool | None = None,
+    lossless: bool | None = None,
 ) -> Result:
     """Speak ``source_text`` (string or stream), returning once synthesis completes.
 
@@ -1059,7 +1061,10 @@ def speak(
     pcm_fd_handed_off = False
     lib_root: Path | None = None
     project_lexicon: dict[str, str] = {}
+    project_settings: dict[str, Any] = {}
     resolved_keep = str(resolved_cfg.get("library", {}).get("keep", "everything"))
+    resolved_lossless = False
+    resolved_no_pack = bool(no_pack) if no_pack is not None else False
     try:
         setup_name = str(resolved_cfg.get("routing", {}).get("setup", "")).strip()
         if setup_name:
@@ -1079,17 +1084,25 @@ def speak(
                     resolved_cfg.get("cast"), project_cast
                 )
             project_lexicon = library.load_project_lexicon(lib_root)
+            project_settings = library.load_project_settings(lib_root)
             resolved_keep = library.effective_keep(
                 lib_root,
                 str(resolved_cfg.get("library", {}).get("keep", "everything")),
                 explicit_keep=keep,
             )
+            resolved_lossless = library.effective_lossless(
+                lib_root,
+                explicit_lossless=lossless,
+            )
+            if no_pack is None and isinstance(project_settings.get("no_pack"), bool):
+                resolved_no_pack = project_settings["no_pack"]
         elif keep is not None:
             norm_keep = str(keep).strip().lower()
             if norm_keep not in library.KEEP_LEVELS:
                 allowed = ", ".join(library.KEEP_LEVELS)
                 raise ValueError(f"keep must be one of {allowed}, not {keep!r}")
             resolved_keep = norm_keep
+            resolved_lossless = bool(lossless) if lossless is not None else False
 
         clip = textlib.parse_clip(str(resolved_cfg["speech"].get("clip", "")))
         now_date = date.today() if today is None else today
@@ -1317,6 +1330,8 @@ def speak(
                 request_digest=request_digest,
                 project_lexicon=project_lexicon,
                 keep_logs=keep_logs,
+                no_pack=resolved_no_pack,
+                lossless=resolved_lossless,
             )
     finally:
         preconnect_cancel.cancel()
@@ -1348,6 +1363,8 @@ def render_script(
     surface: str | None = None,
     pcm_fd: int | None = None,
     keep: str | None = None,
+    no_pack: bool | None = None,
+    lossless: bool | None = None,
 ) -> Result:
     """Render an existing script version into a new take on ``reading`` without prep."""
     timings = Timings(started=time.monotonic())
@@ -1358,7 +1375,10 @@ def render_script(
     pcm_fd_handed_off = False
     lib_root = reading.root
     project_lexicon: dict[str, str] = {}
+    project_settings: dict[str, Any] = {}
     resolved_keep = str(resolved_cfg.get("library", {}).get("keep", "everything"))
+    resolved_lossless = False
+    resolved_no_pack = bool(no_pack) if no_pack is not None else False
     try:
         setup_name = str(resolved_cfg.get("routing", {}).get("setup", "")).strip()
         if setup_name:
@@ -1372,11 +1392,18 @@ def render_script(
                 resolved_cfg.get("cast"), project_cast
             )
         project_lexicon = library.load_project_lexicon(lib_root)
+        project_settings = library.load_project_settings(lib_root)
         resolved_keep = library.effective_keep(
             lib_root,
             str(resolved_cfg.get("library", {}).get("keep", "everything")),
             explicit_keep=keep,
         )
+        resolved_lossless = library.effective_lossless(
+            lib_root,
+            explicit_lossless=lossless,
+        )
+        if no_pack is None and isinstance(project_settings.get("no_pack"), bool):
+            resolved_no_pack = project_settings["no_pack"]
 
         sdir = reading.script_dir(script_id)
         script_file = sdir / "script.json"
@@ -1561,6 +1588,8 @@ def render_script(
                 existing_reading=reading,
                 project_lexicon=project_lexicon,
                 keep_logs=keep_logs,
+                no_pack=resolved_no_pack,
+                lossless=resolved_lossless,
                 prebuilt_script=_PrebuiltScript(
                     reading=reading,
                     script_id=script_id,
@@ -1653,6 +1682,9 @@ class _PendingSegment:
     previous_text: str
     next_text: str
     source_span: tuple[int, int] | None
+    line_id: str = ""
+    alias: str = ""
+    group_title: str = ""
 
 
 @dataclass
@@ -1765,6 +1797,8 @@ def _speak(
     request_digest: str | None = None,
     project_lexicon: dict[str, str] | None = None,
     keep_logs: bool = True,
+    no_pack: bool = False,
+    lossless: bool = False,
     prebuilt_script: _PrebuiltScript | None = None,
 ) -> Result:
     prep_config = configuration["prep"]
@@ -2379,7 +2413,7 @@ def _speak(
                     )
             for pf_from, pf_to, pf_reason in preflight_switches:
                 _record_switch(pf_from, pf_to, pf_reason, 0)
-            sink = (
+            primary_sink = (
                 audio.open_sink(
                     audio_path,
                     audio_format,
@@ -2389,6 +2423,22 @@ def _speak(
                 if (audio_path is not None and audio_format is not None)
                 else None
             )
+            lossless_audio_path: Path | None = None
+            sink: audio.Sink | None = primary_sink
+            if (
+                lossless
+                and destination is None
+                and resolved_keep == "everything"
+                and isinstance(run, library.Take)
+                and audio_path is not None
+                and audio_format is not None
+            ):
+                if audio_format == "opus":
+                    lossless_audio_path = run.path / audio.audio_filename("flac")
+                    flac_sink = audio.FlacSink(lossless_audio_path, sample_rate=sample_rate)
+                    sink = audio.MultiSink(primary_sink, flac_sink) if primary_sink is not None else flac_sink
+                elif audio_format == "wav":
+                    lossless_audio_path = audio_path
             if sink is not None:
                 stack.callback(sink.close)
 
@@ -2626,6 +2676,29 @@ def _speak(
                     casters[cache_key] = caster
                 return family, caster
 
+            used_line_aliases: set[str] = set()
+            assigned_line_meta: dict[int, tuple[str, str]] = {}
+
+            def _resolve_line_identity(item: _PendingSegment, speaker: str) -> tuple[str, str]:
+                cached_meta = assigned_line_meta.get(item.seq_index)
+                if cached_meta is not None:
+                    return cached_meta
+                lid = item.line_id or ids.new_id("line")
+                alias = item.alias
+                if not alias:
+                    alias = script.derive_line_alias(speaker, item.seq_index, existing=used_line_aliases)
+                elif alias in used_line_aliases:
+                    counter = 2
+                    base = alias[:58].rstrip("-")
+                    while f"{base}-{counter}" in used_line_aliases:
+                        counter += 1
+                    alias = f"{base}-{counter}"
+                    used_line_aliases.add(alias)
+                else:
+                    used_line_aliases.add(alias)
+                assigned_line_meta[item.seq_index] = (lid, alias)
+                return lid, alias
+
             def _build_segment_for_item(
                 item: _PendingSegment,
                 st: _RouteState,
@@ -2634,6 +2707,7 @@ def _speak(
                 lexicon: dict[str, str] | None = None,
             ) -> tuple[script.Segment, str, str]:
                 if item.prep_seg is None:
+                    line_id, line_alias = _resolve_line_identity(item, "narrator")
                     seg = script.Segment(
                         id=f"seg-{item.seq_index:04d}",
                         render_key=script.render_key(
@@ -2658,6 +2732,9 @@ def _speak(
                         source_span=item.source_span,
                         route=st.route,
                         group=item.chunk_index,
+                        line_id=line_id,
+                        alias=line_alias,
+                        group_title=item.group_title,
                     )
                     frozen_cast["narrator"] = {
                         "family": casting.route_family(st.spec),
@@ -2697,6 +2774,7 @@ def _speak(
                     expression=expression,
                     dialect=route_dialect,
                 )
+                line_id, line_alias = _resolve_line_identity(item, canonical_speaker)
                 seg = script.Segment(
                     id=f"seg-{item.seq_index:04d}",
                     render_key=script.render_key(
@@ -2721,6 +2799,9 @@ def _speak(
                     source_span=item.source_span,
                     route=st.route,
                     group=item.chunk_index,
+                    line_id=line_id,
+                    alias=line_alias,
+                    group_title=item.group_title,
                 )
                 return seg, seg_voice, seg_lang
 
@@ -2765,6 +2846,8 @@ def _speak(
 
             def _packing_limits(st: _RouteState) -> tuple[int, int] | None:
                 """Return ``(max_speakers, max_rendered_chars)`` for routes that pack runs, else ``None``."""
+                if no_pack:
+                    return None
                 if st.spec.adapter in {"gemini", "fixture"} and "multi_speaker_2" in st.spec.capabilities:
                     return 2, st.spec.max_chars
                 if st.spec.adapter in {"elevenlabs", "fixture"} and "multi_speaker_10" in st.spec.capabilities:
@@ -3039,6 +3122,10 @@ def _speak(
                             source_span=seg.source_span,
                             route=seg.route,
                             partial=True,
+                            line_id=seg.line_id,
+                            alias=seg.alias,
+                            group=seg.group,
+                            group_title=seg.group_title,
                         )
                     )
                 else:
@@ -3057,6 +3144,10 @@ def _speak(
                                 route=seg.route,
                                 extent="estimated",
                                 partial=True,
+                                line_id=seg.line_id,
+                                alias=seg.alias,
+                                group=seg.group,
+                                group_title=seg.group_title,
                             )
                         )
                 _record_batch(
@@ -3141,6 +3232,10 @@ def _speak(
                                 source_span=seg.source_span,
                                 route=seg.route,
                                 partial=partial,
+                                line_id=seg.line_id,
+                                alias=seg.alias,
+                                group=seg.group,
+                                group_title=seg.group_title,
                             )
                         )
                     else:
@@ -3159,6 +3254,10 @@ def _speak(
                                     route=seg.route,
                                     extent="estimated",
                                     partial=partial,
+                                    line_id=seg.line_id,
+                                    alias=seg.alias,
+                                    group=seg.group,
+                                    group_title=seg.group_title,
                                 )
                             )
                 if (
@@ -3239,21 +3338,21 @@ def _speak(
                             break
                     raw_prebuilt = clipped_prebuilt
 
-                expanded_prebuilt: list[tuple[script.Segment, str, tuple[script.PointCue, ...]]] = []
+                expanded_prebuilt: list[tuple[script.Segment, str, tuple[script.PointCue, ...], int]] = []
                 for seg in raw_prebuilt:
                     if route_max_chars > 0 and len(seg.text) > route_max_chars:
-                        for p_text, p_cues in script.split_text_with_cues(
-                            seg.text, seg.cues, route_max_chars
+                        for piece_idx, (p_text, p_cues) in enumerate(
+                            script.split_text_with_cues(seg.text, seg.cues, route_max_chars)
                         ):
-                            expanded_prebuilt.append((seg, p_text, p_cues))
+                            expanded_prebuilt.append((seg, p_text, p_cues, piece_idx))
                     else:
-                        expanded_prebuilt.append((seg, seg.text, seg.cues))
+                        expanded_prebuilt.append((seg, seg.text, seg.cues, 0))
 
                 prev_group_seen: int | None = None
-                for pos, (seg, p_text, p_cues) in enumerate(expanded_prebuilt):
+                for pos, (seg, p_text, p_cues, piece_idx) in enumerate(expanded_prebuilt):
                     next_seq_index += 1
                     prev_text = recent_spoken_tail
-                    upcoming_parts = [pt for _, pt, _ in expanded_prebuilt[pos + 1 :] if pt]
+                    upcoming_parts = [pt for _, pt, _, _ in expanded_prebuilt[pos + 1 :] if pt]
                     seg_next = " ".join(upcoming_parts)[:200] if upcoming_parts else ""
                     if p_text:
                         combined_prev = f"{recent_spoken_tail} {p_text}".strip()
@@ -3271,6 +3370,12 @@ def _speak(
                         if expressive_mode
                         else None
                     )
+                    piece_line_id = seg.line_id if piece_idx == 0 else ""
+                    piece_alias = (
+                        seg.alias
+                        if piece_idx == 0
+                        else (f"{seg.alias}-p{piece_idx + 1}" if seg.alias else "")
+                    )
                     pending_segments.append(
                         _PendingSegment(
                             seq_index=next_seq_index,
@@ -3286,6 +3391,9 @@ def _speak(
                             previous_text=prev_text,
                             next_text=seg_next,
                             source_span=seg.source_span,
+                            line_id=piece_line_id,
+                            alias=piece_alias,
+                            group_title=seg.group_title,
                         )
                     )
 
@@ -3316,6 +3424,9 @@ def _speak(
                                 previous_text=it.previous_text,
                                 next_text=it.next_text,
                                 source_span=it.source_span,
+                                line_id=it.line_id,
+                                alias=it.alias,
+                                group_title=it.group_title,
                             )
                         )
                         cursor_seq += 1
@@ -3353,6 +3464,13 @@ def _speak(
                                 previous_text=prev_ctx,
                                 next_text=next_ctx,
                                 source_span=it.source_span,
+                                line_id=it.line_id if p_idx == 0 else "",
+                                alias=(
+                                    it.alias
+                                    if p_idx == 0
+                                    else (f"{it.alias}-p{p_idx + 1}" if it.alias else "")
+                                ),
+                                group_title=it.group_title,
                             )
                         )
                         if p_text:
@@ -4622,6 +4740,11 @@ def _speak(
     actual_audio_path = (
         audio_path if (audio_path is not None and audio_path.is_file()) else None
     )
+    if isinstance(run, library.Take) and lossless_audio_path is not None:
+        if frames_written > 0 and lossless_audio_path.is_file() and lossless_audio_path.stat().st_size > 0:
+            run.artifact("lossless_audio", lossless_audio_path.name)
+        elif lossless_audio_path != audio_path and lossless_audio_path.exists():
+            lossless_audio_path.unlink(missing_ok=True)
     if (
         isinstance(run, library.Take)
         and resolved_keep != "nothing"

@@ -282,6 +282,39 @@ def _check_mixed_markers(directory: Path) -> None:
         raise LibraryError(f"{directory}: conflicting root markers: {MARKER} and {others}")
 
 
+def _validate_project_settings(raw: Any, root: Path) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise LibraryError(f"{root}: invalid settings in {MARKER}: expected a JSON object")
+    out: dict[str, Any] = dict(raw)
+    for bool_key in ("lossless", "no_pack"):
+        if bool_key in out and out[bool_key] is not None:
+            if not isinstance(out[bool_key], bool):
+                raise LibraryError(
+                    f"{root}: invalid settings.{bool_key} in {MARKER}: expected a boolean"
+                )
+    if "keep" in out and out["keep"] is not None:
+        keep_val = str(out["keep"]).strip().lower()
+        if keep_val not in KEEP_LEVELS:
+            allowed = ", ".join(KEEP_LEVELS)
+            raise LibraryError(
+                f"{root}: invalid settings.keep {out['keep']!r} in {MARKER}; expected {allowed}"
+            )
+        out["keep"] = keep_val
+    if "sample_rate" in out and out["sample_rate"] is not None:
+        sr = out["sample_rate"]
+        if isinstance(sr, bool) or not isinstance(sr, int) or sr <= 0:
+            raise LibraryError(
+                f"{root}: invalid settings.sample_rate in {MARKER}: expected a positive integer"
+            )
+    if "loudness" in out and out["loudness"] is not None:
+        val = out["loudness"]
+        if isinstance(val, bool) or not isinstance(val, (str, int, float)):
+            raise LibraryError(
+                f"{root}: invalid settings.loudness in {MARKER}: expected a preset string or number"
+            )
+    return out
+
+
 def read_project_manifest(root: Path) -> dict[str, Any]:
     """Read and validate ``fari.json`` in ``root``."""
     _check_mixed_markers(root)
@@ -313,6 +346,8 @@ def read_project_manifest(root: Path) -> dict[str, Any]:
             allowed = ", ".join(KEEP_LEVELS)
             raise LibraryError(f"{root}: invalid keep {doc['keep']!r} in {MARKER}; expected {allowed}")
         doc["keep"] = keep_val
+    if "settings" in doc and doc["settings"] is not None:
+        doc["settings"] = _validate_project_settings(doc["settings"], root)
     return doc
 
 
@@ -429,8 +464,14 @@ def init_root(
     target: Path | str,
     *,
     clock: Callable[[], datetime] | None = None,
+    lossless: bool | None = None,
+    settings: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Initialize a fari project root idempotently under an exclusive ``fari.lock``."""
+    """Initialize a fari project root idempotently under an exclusive ``fari.lock``.
+
+    Newly initialized project roots default to ``settings.lossless = true`` so
+    project takes retain lossless ``audio.flac`` safe from LRU cache eviction.
+    """
     root = _absolute(target)
     _check_init_target_type(root)
     _check_init_boundaries(root)
@@ -454,10 +495,17 @@ def init_root(
             if os.path.lexists(root / MARKER):
                 return read_project_manifest(root), False
             moment = clock() if clock is not None else datetime.now(UTC)
-            manifest = {
+            init_settings: dict[str, Any] = dict(settings) if settings else {}
+            if lossless is not None:
+                init_settings["lossless"] = bool(lossless)
+            elif "lossless" not in init_settings:
+                init_settings["lossless"] = True
+            validated_settings = _validate_project_settings(init_settings, root)
+            manifest: dict[str, Any] = {
                 "schema": PROJECT_SCHEMA,
                 "project_id": ids.new_id("project", at=moment if clock is not None else None),
                 "created_at": utc_iso(moment),
+                "settings": validated_settings,
             }
             write_json_atomic(root / MARKER, manifest, durable=True)
             return manifest, True
@@ -465,6 +513,48 @@ def init_root(
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+def load_project_settings(root: Path) -> dict[str, Any]:
+    """Load the validated ``settings`` table from ``<root>/fari.json`` (or ``{}`` if absent)."""
+    if not os.path.lexists(root / MARKER):
+        return {}
+    doc = read_project_manifest(root)
+    raw = doc.get("settings")
+    if isinstance(raw, dict):
+        return dict(raw)
+    return {}
+
+
+def save_project_settings(
+    root: Path,
+    updates: Mapping[str, Any],
+    *,
+    replace: bool = False,
+) -> dict[str, Any]:
+    """Update ``settings`` in an initialized project root's ``fari.json`` atomically.
+
+    Keys mapped to ``None`` are removed when merging (``replace=False``).
+    """
+    resolved = _absolute(root)
+    if not os.path.lexists(resolved / MARKER):
+        raise LibraryError(f"no initialized fari root at {resolved}; run 'fari init'")
+    with root_lock(resolved):
+        doc = read_project_manifest(resolved)
+        if replace:
+            next_settings = {k: v for k, v in updates.items() if v is not None}
+        else:
+            existing = doc.get("settings")
+            next_settings = dict(existing) if isinstance(existing, dict) else {}
+            for key, value in updates.items():
+                if value is None:
+                    next_settings.pop(key, None)
+                else:
+                    next_settings[key] = value
+        validated = _validate_project_settings(next_settings, resolved)
+        doc["settings"] = validated
+        write_json_atomic(resolved / MARKER, doc, durable=True)
+        return dict(validated)
 
 
 def ensure_initialized(
@@ -476,7 +566,7 @@ def ensure_initialized(
     if os.path.lexists(root / MARKER):
         return read_project_manifest(root)
     if _same_path(root, default_root(environ)):
-        manifest, _ = init_root(root)
+        manifest, _ = init_root(root, lossless=False)
         return manifest
     raise LibraryError(f"no initialized fari root at {root}; run 'fari init'")
 
@@ -498,11 +588,35 @@ def effective_keep(
         doc = read_project_manifest(root)
         if doc.get("keep") is not None:
             return str(doc["keep"])
+        proj_settings = doc.get("settings")
+        if isinstance(proj_settings, Mapping) and proj_settings.get("keep") is not None:
+            return str(proj_settings["keep"])
     norm_cfg = str(configured_keep).strip().lower()
     if norm_cfg not in KEEP_LEVELS:
         allowed = ", ".join(KEEP_LEVELS)
         raise ValueError(f"library.keep must be one of {allowed}, not {configured_keep!r}")
     return norm_cfg
+
+
+def effective_lossless(
+    root: Path,
+    *,
+    explicit_lossless: bool | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Resolve lossless audio retention: flag > project ``fari.json`` > root default.
+
+    Initialized project roots default to ``True`` while the default library
+    keeps ``False`` (24 kbps Opus + LRU cache) unless overridden in ``fari.json``.
+    """
+    if explicit_lossless is not None:
+        return bool(explicit_lossless)
+    if os.path.lexists(root / MARKER):
+        doc = read_project_manifest(root)
+        proj_settings = doc.get("settings")
+        if isinstance(proj_settings, Mapping) and isinstance(proj_settings.get("lossless"), bool):
+            return proj_settings["lossless"]
+    return not is_default_root(root, environ=environ)
 
 
 def load_project_cast(root: Path) -> dict[str, dict[str, dict[str, str]]]:
@@ -902,6 +1016,22 @@ class Take:
             candidate = self.path / fallback
             if candidate.is_file():
                 return candidate
+        return None
+
+    @property
+    def lossless_audio(self) -> Path | None:
+        artifacts = self.manifest.get("artifacts") or {}
+        filename = artifacts.get("lossless_audio")
+        if isinstance(filename, str) and filename.strip():
+            candidate = self.path / filename
+            if candidate.is_file():
+                return candidate
+        flac = self.path / "audio.flac"
+        if flac.is_file():
+            return flac
+        audio_file = self.audio
+        if audio_file is not None and audio_file.suffix.lower() == ".wav":
+            return audio_file
         return None
 
     @property

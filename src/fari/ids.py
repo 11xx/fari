@@ -15,7 +15,7 @@ import time
 import uuid
 from datetime import UTC, datetime, timedelta
 
-PREFIXES: frozenset[str] = frozenset({"project", "reading", "script", "take"})
+PREFIXES: frozenset[str] = frozenset({"line", "project", "reading", "script", "take"})
 
 ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
 _DECODE_MAP: dict[str, int] = {ch: idx for idx, ch in enumerate(ALPHABET)}

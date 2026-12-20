@@ -170,6 +170,7 @@ def test_init_creates_marker_is_idempotent_allows_non_empty_and_json_shape(tmp_p
         "schema": "fari.project/1",
         "project_id": first["project_id"],
         "created_at": first["created_at"],
+        "settings": {"lossless": True},
     }
 
     # Idempotent second call via --root.

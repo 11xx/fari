@@ -192,10 +192,11 @@ def _seed_two_speaker_take(
     fail_on_call: int | None = None,
     partial_before_fail: bool = False,
     samples_per_batch: int = 4800,
+    lossless: bool = True,
 ) -> tuple[Path, library.Take, _DeterministicFixtureAdapter, dict[str, catalog.RouteSpec]]:
     proj = tmp_path / "proj"
     if not (proj / library.MARKER).exists():
-        library.init_root(proj)
+        library.init_root(proj, lossless=lossless)
 
     caps = ("style", "multi_speaker_2") if packed else ("style",)
     route_name = "fixture:export-packed" if packed else "fixture:export-unpacked"
@@ -445,7 +446,7 @@ def test_lossless_export_wav_flac_opus_and_batch_manifest(monkeypatch, tmp_path,
 
 
 def test_export_after_clearing_cache_falls_back_to_take_audio(monkeypatch, tmp_path, capsys):
-    proj, take, _, _ = _seed_two_speaker_take(monkeypatch, tmp_path, packed=False)
+    proj, take, _, _ = _seed_two_speaker_take(monkeypatch, tmp_path, packed=False, lossless=False)
     assert take.audio is not None and take.audio.name == "audio.opus"
     take_opus_bytes = take.audio.read_bytes()
 
@@ -940,6 +941,7 @@ def test_clipped_batch_marks_complete_false_and_forces_take_audio(monkeypatch, t
         packed=False,
         clip="0.3s",
         samples_per_batch=4800,
+        lossless=False,
     )
 
     batches = take.manifest["batches"]
@@ -967,6 +969,7 @@ def test_partial_failed_batch_marks_complete_false_and_forces_take_audio(monkeyp
         fail_on_call=2,
         partial_before_fail=True,
         samples_per_batch=4800,
+        lossless=False,
     )
 
     batches = take.manifest["batches"]
