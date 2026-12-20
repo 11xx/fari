@@ -646,6 +646,68 @@ def _fallback_notice(to_route: str, reason: str) -> str:
     return f"Continuing on {to_route}: {reason}"
 
 
+def _route_short_name(route_id: str, spec: catalog.RouteSpec | None = None) -> str:
+    """Return a concise route name matching the playback notice formatter."""
+    if route_id == adapters.LOCAL_ROUTE:
+        return "Kokoro"
+    display = ""
+    if spec is not None:
+        display_fn = getattr(playback_mod, "_route_display_name", None)
+        if callable(display_fn):
+            display = str(display_fn(spec) or "").strip()
+    if not display:
+        display = route_id.split(":", 1)[1] if ":" in route_id else route_id
+    if display.startswith("Kokoro"):
+        return "Kokoro"
+    if ":" in display:
+        tail = display.split(":", 1)[1]
+        if tail:
+            return tail
+    if len(display) > 4 and display.endswith(" TTS"):
+        return display[:-4]
+    return display or route_id
+
+
+def _notice_short_reason(reason: str) -> str:
+    """Return a concise cause-first label for narrow playback pill notices."""
+    cleaned = " ".join(str(reason or "").split())
+    if not cleaned:
+        return "Voice failed"
+    low = cleaned.lower()
+    if "cost ceiling" in low or "cost limit" in low:
+        return "Cost limit"
+    if "rejected api key" in low:
+        return "Key rejected"
+    if "missing api key" in low or "no api key" in low or "missing key permission" in low:
+        return "Key missing"
+    if "quota" in low:
+        return "Quota hit"
+    if "rate limit" in low:
+        return "Rate limited"
+    if "timed out" in low or "timeout" in low:
+        return "Timed out"
+    if "network error" in low:
+        return "Network error"
+    if "provider error" in low or "unavailable" in low:
+        return "Voice failed"
+    head = cleaned.split("(", 1)[0].strip()
+    if not head:
+        return "Voice failed"
+    return head[0].upper() + head[1:]
+
+
+def _midstream_fallback_notice(to_route: str, spec: catalog.RouteSpec | None = None) -> str:
+    return f"Voice failed mid-sentence, repeating on {_route_short_name(to_route, spec)}"
+
+
+def _midstream_fallback_short_notice(
+    to_route: str,
+    reason: str,
+    spec: catalog.RouteSpec | None = None,
+) -> str:
+    return f"{_notice_short_reason(reason)}, repeating on {_route_short_name(to_route, spec)}"
+
+
 def _safe_record_fallback_telemetry(
     *,
     surface: str,
@@ -1224,19 +1286,24 @@ def _fetch_cloud_chunk(
     cancel: CancelToken,
     *,
     on_frame: Callable[[bytes], None] | None = None,
+    on_cost: Callable[[float | None], None] | None = None,
 ) -> tuple[list[bytes], float | None]:
     """Fetch one cloud chunk's PCM frames for the bounded render window."""
     if cancel.is_cancelled:
         raise InterruptedError("cancelled before synthesis")
     frames: list[bytes] = []
-    with adapter.frames(request, cancel) as stream:
-        for frame in stream:
-            if cancel.is_cancelled:
-                raise InterruptedError("cancelled during synthesis")
-            if frame:
-                frames.append(frame)
-                if on_frame is not None:
-                    on_frame(frame)
+    try:
+        with adapter.frames(request, cancel) as stream:
+            for frame in stream:
+                if cancel.is_cancelled:
+                    raise InterruptedError("cancelled during synthesis")
+                if frame:
+                    frames.append(frame)
+                    if on_frame is not None:
+                        on_frame(frame)
+    finally:
+        if on_cost is not None:
+            on_cost(getattr(adapter, "last_cost_usd", None))
     return frames, getattr(adapter, "last_cost_usd", None)
 
 
@@ -1471,8 +1538,21 @@ def _speak(
 
     run_id_early = run.manifest.get("id") if isinstance(run, artifacts.Run) else None
 
-    def _record_switch(from_route: str, to_route: str, reason: str, chunk_index: int) -> None:
-        notice = _fallback_notice(to_route, reason)
+    def _record_switch(
+        from_route: str,
+        to_route: str,
+        reason: str,
+        chunk_index: int,
+        *,
+        to_spec: catalog.RouteSpec | None = None,
+        mid_stream: bool = False,
+    ) -> None:
+        if mid_stream:
+            notice = _midstream_fallback_notice(to_route, to_spec)
+            short_notice = _midstream_fallback_short_notice(to_route, reason, to_spec)
+        else:
+            notice = _fallback_notice(to_route, reason)
+            short_notice = None
         notices.append(notice)
         speech_fallbacks.append(
             {
@@ -1483,14 +1563,24 @@ def _speak(
             }
         )
         if status is not None:
-            status.emit(
-                "notice",
-                route=to_route,
-                from_route=from_route,
-                reason=reason,
-                message=notice,
-                chunk_index=chunk_index,
-            )
+            if mid_stream:
+                status.emit(
+                    "notice",
+                    route=to_route,
+                    from_route=from_route,
+                    message=notice,
+                    short=short_notice,
+                    chunk_index=chunk_index,
+                )
+            else:
+                status.emit(
+                    "notice",
+                    route=to_route,
+                    from_route=from_route,
+                    reason=reason,
+                    message=notice,
+                    chunk_index=chunk_index,
+                )
         _safe_record_fallback_telemetry(
             surface=surface,
             from_route=from_route,
@@ -1693,7 +1783,10 @@ def _speak(
                 return len(current_text)
 
             def _spent_usd_total() -> float:
-                synth_spent = sum(st.cost_guard.actual_synth_usd for st in used_routes)
+                synth_spent = sum(
+                    st.cost_guard.actual_synth_usd + st.cost_guard.reserved_synth_usd
+                    for st in used_routes
+                )
                 return synth_spent + cost_guard.actual_prep_usd + cost_guard.reserved_prep_usd
 
             def _switch_to_fallback(
@@ -1702,6 +1795,7 @@ def _speak(
                 current_text: str,
                 *,
                 local_only: bool = False,
+                mid_stream: bool = False,
             ) -> bool:
                 nonlocal active, use_render_window, retry_warm_adapter, retry_warm_future, local_daemon_warmed
                 if active.spec.is_local:
@@ -1785,7 +1879,14 @@ def _speak(
                     if new_state.spec.is_local:
                         use_render_window = False
                     notices.extend(route_notices)
-                    _record_switch(from_route, new_state.route, reason, chunk_index)
+                    _record_switch(
+                        from_route,
+                        new_state.route,
+                        reason,
+                        chunk_index,
+                        to_spec=new_state.spec,
+                        mid_stream=mid_stream,
+                    )
                     return True
                 return False
 
@@ -2043,14 +2144,21 @@ def _speak(
                     if src_rate != sample_rate
                     else None
                 )
-                for raw_frame in stream_frames:
-                    out = resampler.process(raw_frame) if resampler is not None else raw_frame
-                    if _write_out_frame(out, route_state):
-                        return
-                    if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
-                        return
-                if resampler is not None:
-                    _write_out_frame(resampler.flush(), route_state)
+                try:
+                    for raw_frame in stream_frames:
+                        out = resampler.process(raw_frame) if resampler is not None else raw_frame
+                        if _write_out_frame(out, route_state):
+                            return
+                        if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
+                            return
+                finally:
+                    if (
+                        resampler is not None
+                        and not clip_hit
+                        and not run_cancel.is_cancelled
+                        and not (player is not None and player.stopped)
+                    ):
+                        _write_out_frame(resampler.flush(), route_state)
 
             def _estimated_segment_ranges(
                 batch_segments: Sequence[script.Segment],
@@ -2076,6 +2184,20 @@ def _speak(
                     cursor = seg_end
                 return ranges
 
+            recorded_seq_indices: set[int] = set()
+            recorded_chunk_indices: set[int] = set()
+            segment_pos_by_id: dict[str, int] = {}
+
+            def _replace_recorded_segments(batch_segments: Sequence[script.Segment]) -> None:
+                changed = False
+                for segment in batch_segments:
+                    pos = segment_pos_by_id.get(segment.id)
+                    if pos is not None:
+                        segments[pos] = segment
+                        changed = True
+                if changed and script_path is not None:
+                    script.write_script(script_path, segments)
+
             def _record_batch_start(
                 batch_items: Sequence[_PendingSegment],
                 batch_segments: Sequence[script.Segment],
@@ -2091,13 +2213,21 @@ def _speak(
                     else [(start_sample, start_sample) for _ in batch_segments]
                 )
                 for item, segment, (seg_start, _) in zip(batch_items, batch_segments, est_ranges):
-                    if item.is_first_in_chunk:
+                    if item.is_first_in_chunk and item.chunk_index not in recorded_chunk_indices:
                         results.append(item.prepared)
+                        recorded_chunk_indices.add(item.chunk_index)
+                    if item.seq_index in recorded_seq_indices:
+                        pos = segment_pos_by_id.get(segment.id)
+                        if pos is not None:
+                            segments[pos] = segment
+                        continue
+                    recorded_seq_indices.add(item.seq_index)
                     text = segment.text.strip()
                     if text and speech_file is not None:
                         speech_file.write(("\n\n" if any(spoken) else "") + text)
                         speech_file.flush()
                     spoken.append(text)
+                    segment_pos_by_id[segment.id] = len(segments)
                     segments.append(segment)
                     if status is not None and text:
                         # The player shows what is actually spoken (post-prep) and lights the
@@ -2113,6 +2243,48 @@ def _speak(
                 if script_path is not None:
                     script.write_script(script_path, segments)
                 return start_sample
+
+            def _close_partial_batch(
+                batch_segments: Sequence[script.Segment],
+                start_sample: int,
+            ) -> None:
+                end_sample = frames_written // SAMPLE_WIDTH
+                if end_sample <= start_sample:
+                    return
+                if len(batch_segments) == 1:
+                    seg = batch_segments[0]
+                    timeline_writer.append(
+                        script.TimelineEntry(
+                            segment_id=seg.id,
+                            render_key=seg.render_key,
+                            sample_rate=sample_rate,
+                            start_sample=start_sample,
+                            end_sample=end_sample,
+                            speaker=seg.speaker,
+                            kind=seg.kind,
+                            source_span=seg.source_span,
+                            route=seg.route,
+                            partial=True,
+                        )
+                    )
+                else:
+                    ranges = _estimated_segment_ranges(batch_segments, start_sample, end_sample)
+                    for seg, (seg_start, seg_end) in zip(batch_segments, ranges):
+                        timeline_writer.append(
+                            script.TimelineEntry(
+                                segment_id=seg.id,
+                                render_key=seg.render_key,
+                                sample_rate=sample_rate,
+                                start_sample=seg_start,
+                                end_sample=seg_end,
+                                speaker=seg.speaker,
+                                kind=seg.kind,
+                                source_span=seg.source_span,
+                                route=seg.route,
+                                extent="estimated",
+                                partial=True,
+                            )
+                        )
 
             def _finalize_batch(
                 batch_segments: Sequence[script.Segment],
@@ -2351,6 +2523,16 @@ def _speak(
                     slot.state.cost_guard.release_synth_chunk(slot.reserved_usd)
                     slot.cost_settled = True
 
+            def _settle_partial_slot_cost(slot: _WindowSlot) -> None:
+                """Settle a failed partial request's known cost, or retain its reservation."""
+                if slot.cost_settled:
+                    return
+                if slot.cost_usd is not None:
+                    slot.state.cost_guard.settle_synth_chunk(
+                        slot.reserved_usd, float(slot.cost_usd)
+                    )
+                slot.cost_settled = True
+
             # Bounded render window state for non-local, non-streaming cloud routes.
             effective_limit = configured_max_in_flight
             consecutive_successes = 0
@@ -2391,8 +2573,12 @@ def _speak(
                         ):
                             p_frames, p_cost = slot.future.result()
                             _settle_slot_cost(slot, p_frames, p_cost)
+                        elif slot.stream_started:
+                            _settle_partial_slot_cost(slot)
                         else:
                             _release_slot_cost(slot)
+                    elif slot.stream_started:
+                        _settle_partial_slot_cost(slot)
                     else:
                         _release_slot_cost(slot)
                     if requeue:
@@ -2407,7 +2593,10 @@ def _speak(
                 retry_slots.clear()
                 for slot in list(ready_slots.values()):
                     if slot.error is not None:
-                        _release_slot_cost(slot)
+                        if slot.stream_started:
+                            _settle_partial_slot_cost(slot)
+                        else:
+                            _release_slot_cost(slot)
                     if requeue:
                         for it in slot.items:
                             requeue_items[it.seq_index] = it
@@ -2474,12 +2663,16 @@ def _speak(
                         s.pending_frames.append(frame)
                     done_event.set()
 
+                def _on_cost(cost: float | None, s: _WindowSlot = slot) -> None:
+                    s.cost_usd = cost
+
                 fut = render_pool.submit(
                     _fetch_cloud_chunk,
                     slot.state.adapter,
                     slot.request,
                     window_cancel,
                     on_frame=_on_frame,
+                    on_cost=_on_cost,
                 )
                 slot.future = fut
                 in_flight_slots[slot.first_seq_index] = slot
@@ -2587,14 +2780,28 @@ def _speak(
                     try:
                         frames, chunk_cost = slot.future.result()
                     except InterruptedError as err:
-                        _release_slot_cost(slot)
                         if run_cancel.is_cancelled or window_cancel.is_cancelled:
+                            if slot.stream_started:
+                                _settle_partial_slot_cost(slot)
+                            else:
+                                _release_slot_cost(slot)
                             continue
+                        if idx == next_emit_index and not slot.stream_started:
+                            _drain_slot_frames(slot)
+                        if not slot.stream_started:
+                            _release_slot_cost(slot)
                         slot.error = err
                         ready_slots[idx] = slot
                         window_halted_by_error = True
                     except RateLimitError as err:
                         _drain_adapter_notices(slot.state.adapter)
+                        if (
+                            idx == next_emit_index
+                            and not slot.stream_started
+                            and not run_cancel.is_cancelled
+                            and not window_cancel.is_cancelled
+                        ):
+                            _drain_slot_frames(slot)
                         if (
                             not slot.stream_started
                             and slot.dispatched_limit > 1
@@ -2617,13 +2824,22 @@ def _speak(
                             slot.future = None
                             retry_slots[idx] = slot
                         else:
-                            _release_slot_cost(slot)
+                            if not slot.stream_started:
+                                _release_slot_cost(slot)
                             slot.error = err
                             ready_slots[idx] = slot
                             window_halted_by_error = True
                     except BaseException as err:
                         _drain_adapter_notices(slot.state.adapter)
-                        _release_slot_cost(slot)
+                        if (
+                            idx == next_emit_index
+                            and not slot.stream_started
+                            and not run_cancel.is_cancelled
+                            and not window_cancel.is_cancelled
+                        ):
+                            _drain_slot_frames(slot)
+                        if not slot.stream_started:
+                            _release_slot_cost(slot)
                         slot.error = err
                         ready_slots[idx] = slot
                         window_halted_by_error = True
@@ -2655,12 +2871,34 @@ def _speak(
                         while next_emit_index in ready_slots:
                             slot = ready_slots.pop(next_emit_index)
                             if slot.error is not None:
+                                if slot.stream_started:
+                                    _drain_slot_frames(slot)
+                                    if (
+                                        slot.resampler is not None
+                                        and not clip_hit
+                                        and not run_cancel.is_cancelled
+                                        and not (player is not None and player.stopped)
+                                    ):
+                                        _write_out_frame(slot.resampler.flush(), slot.state)
+                                    _close_partial_batch(slot.segments, slot.start_sample)
+                                    _settle_partial_slot_cost(slot)
+                                    if (
+                                        clip_hit
+                                        or run_cancel.is_cancelled
+                                        or (player is not None and player.stopped)
+                                    ):
+                                        _discard_window(requeue=False)
+                                        run_cancel.cancel()
+                                        break
                                 avail_reason = _availability_failure_reason(slot.error)
-                                if not slot.stream_started and avail_reason is not None:
+                                if avail_reason is not None:
                                     _discard_window(requeue=True)
                                     _requeue_items(slot.items)
                                     if _switch_to_fallback(
-                                        avail_reason, slot.items[0].chunk_index, slot.request.text
+                                        avail_reason,
+                                        slot.items[0].chunk_index,
+                                        slot.request.text,
+                                        mid_stream=slot.stream_started,
                                     ):
                                         effective_limit = configured_max_in_flight
                                         consecutive_successes = 0
@@ -2817,7 +3055,7 @@ def _speak(
                             break
                         batch_chars = sum(len(s.text) for s in batch_segments)
                         try:
-                            active.cost_guard.check_before_chunk(batch_chars)
+                            reserved_usd = active.cost_guard.reserve_synth_chunk(batch_chars)
                         except policy.CostLimitError:
                             if local_fallback and _switch_to_fallback(
                                 "cost ceiling reached",
@@ -2827,9 +3065,7 @@ def _speak(
                             ):
                                 if len(batch) == 1:
                                     batch_segments, request = _make_batch(batch)
-                                    segments[-1] = batch_segments[0]
-                                    if script_path is not None:
-                                        script.write_script(script_path, segments)
+                                    _replace_recorded_segments(batch_segments)
                                     continue
                                 _requeue_items(batch)
                                 switched_seq = True
@@ -2840,6 +3076,7 @@ def _speak(
                             status.emit("synthesizing", route=active.route, prep_backend=prep_backend)
                         if peak_in_flight < 1:
                             peak_in_flight = 1
+                        attempt_start_sample = frames_written // SAMPLE_WIDTH
                         try:
                             with active.adapter.frames(request, run_cancel) as stream:
                                 def _recording_stream() -> Iterator[bytes]:
@@ -2859,21 +3096,60 @@ def _speak(
                             if not recorded:
                                 start_sample = _record_batch_start(batch, batch_segments)
                                 recorded = True
+                            partial_written = (frames_written // SAMPLE_WIDTH) > attempt_start_sample
+                            if partial_written:
+                                _close_partial_batch(batch_segments, attempt_start_sample)
+                                partial_cost = getattr(active.adapter, "last_cost_usd", None)
+                                if partial_cost is not None:
+                                    active.cost_guard.settle_synth_chunk(
+                                        reserved_usd, float(partial_cost)
+                                    )
+                            else:
+                                active.cost_guard.release_synth_chunk(reserved_usd)
                             raise
                         except InterruptedError:
+                            partial_written = (frames_written // SAMPLE_WIDTH) > attempt_start_sample
                             if not run_cancel.is_cancelled:
+                                if partial_written:
+                                    _close_partial_batch(batch_segments, attempt_start_sample)
+                                    partial_cost = getattr(active.adapter, "last_cost_usd", None)
+                                    if partial_cost is not None:
+                                        active.cost_guard.settle_synth_chunk(
+                                            reserved_usd, float(partial_cost)
+                                        )
+                                else:
+                                    active.cost_guard.release_synth_chunk(reserved_usd)
                                 raise
+                            if not partial_written:
+                                active.cost_guard.release_synth_chunk(reserved_usd)
+                                chunk_cancelled = True
+                                break
                         except BaseException as err:
                             _drain_adapter_notices(active.adapter)
+                            partial_written = (frames_written // SAMPLE_WIDTH) > attempt_start_sample
+                            if partial_written:
+                                _close_partial_batch(batch_segments, attempt_start_sample)
+                                partial_cost = getattr(active.adapter, "last_cost_usd", None)
+                                if partial_cost is not None:
+                                    active.cost_guard.settle_synth_chunk(
+                                        reserved_usd, float(partial_cost)
+                                    )
+                            else:
+                                active.cost_guard.release_synth_chunk(reserved_usd)
                             avail_reason = _availability_failure_reason(err)
                             if avail_reason is not None and _switch_to_fallback(
-                                avail_reason, batch[0].chunk_index, request.text
+                                avail_reason,
+                                batch[0].chunk_index,
+                                request.text,
+                                mid_stream=partial_written,
                             ):
+                                if partial_written:
+                                    _requeue_items(batch)
+                                    switched_seq = True
+                                    break
                                 if len(batch) == 1:
                                     batch_segments, request = _make_batch(batch)
-                                    segments[-1] = batch_segments[0]
-                                    if script_path is not None:
-                                        script.write_script(script_path, segments)
+                                    _replace_recorded_segments(batch_segments)
                                     continue
                                 if not recorded:
                                     _requeue_items(batch)
@@ -2884,6 +3160,17 @@ def _speak(
                             start_sample = _record_batch_start(batch, batch_segments)
                             recorded = True
                         chunk_cost = getattr(active.adapter, "last_cost_usd", None)
+                        end_sample = frames_written // SAMPLE_WIDTH
+                        batch_seconds = (end_sample - start_sample) / sample_rate
+                        if chunk_cost is not None:
+                            settled = float(chunk_cost)
+                        elif active.adapter.cost_basis() == "metered":
+                            settled = active.spec.actual_usd(
+                                chars=batch_chars, audio_seconds=batch_seconds
+                            )
+                        else:
+                            settled = 0.0
+                        active.cost_guard.settle_synth_chunk(reserved_usd, settled)
                         break
 
                     if switched_seq:
@@ -2895,7 +3182,7 @@ def _speak(
                         active,
                         start_sample,
                         chunk_cost=chunk_cost,
-                        cost_already_settled=False,
+                        cost_already_settled=True,
                     )
                     next_emit_index = batch[-1].seq_index + 1
                     if clip_hit or (player is not None and player.stopped) or run_cancel.is_cancelled:
@@ -2942,11 +3229,15 @@ def _speak(
             if st.chunks_rendered > 0
             or st.audio_bytes_rendered > 0
             or st.cost_guard.actual_synth_usd > 0.0
+            or st.cost_guard.reserved_synth_usd > 0.0
         ]
         if not receipt_states:
             receipt_states = [active]
         for st in receipt_states:
             st_seconds = _seconds(st.audio_bytes_rendered, sample_rate)
+            st_actual_usd = (
+                st.cost_guard.actual_synth_usd + st.cost_guard.reserved_synth_usd
+            )
             key_fp_fn = getattr(st.adapter, "key_fingerprint", None)
             cred_src_fn = getattr(st.adapter, "credential_source", None)
             receipt = usage.Receipt(
@@ -2967,7 +3258,7 @@ def _speak(
                     "audio_seconds": round(st_seconds, 3),
                 },
                 estimated_usd=round(st.cost_guard.estimated_synth_usd, 6),
-                actual_usd=round(st.cost_guard.actual_synth_usd, 6),
+                actual_usd=round(st_actual_usd, 6),
                 run_id=run_id,
                 ephemeral=directory is None,
                 outcome=outcome,

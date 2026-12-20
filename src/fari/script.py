@@ -444,6 +444,7 @@ class TimelineEntry:
     source_span: tuple[int, int] | None = None
     route: str = ""
     extent: str = ""
+    partial: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -462,6 +463,8 @@ class TimelineEntry:
             record["route"] = self.route
         if self.extent:
             record["extent"] = self.extent
+        if self.partial:
+            record["partial"] = True
         if self.source_span is not None:
             record["source_span"] = [self.source_span[0], self.source_span[1]]
         return record
