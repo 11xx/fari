@@ -433,6 +433,26 @@ def test_start_is_idempotent_and_warms_synth_when_enabled(tmp_path, isolated_run
     assert sum(1 for ev in _read_jsonl(synth_log) if ev.get("event") == "spawn") == 1
 
 
+def test_start_synth_only_leaves_overlay_alone(tmp_path, isolated_runtime):
+    stub, argv_log, _ = _make_stub_overlay(tmp_path)
+    fake_synth, synth_log = _make_fake_synth_python(tmp_path)
+    env = _isolated_cli_env(
+        tmp_path,
+        isolated_runtime,
+        stub_ui=stub,
+        daemon_enabled=True,
+        synth_python=fake_synth,
+    )
+
+    result = _run_fari(["start", "--synth-only", "--json"], env)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["resident"]["action"] == "skipped"
+    assert payload["synth"]["action"] == "started"
+    assert _read_jsonl(argv_log) == []
+    assert any(ev.get("command") == "ping" for ev in _read_jsonl(synth_log))
+
+
 def test_stop_refuses_when_playing_or_job_running_unless_forced(tmp_path, isolated_runtime):
     stub, _, _ = _make_stub_overlay(tmp_path)
     fake_synth, _ = _make_fake_synth_python(tmp_path)

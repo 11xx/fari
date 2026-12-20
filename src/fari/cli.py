@@ -283,7 +283,11 @@ def show_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
 
 def start_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
     """Start the resident overlay hidden and warm the synthesizer when enabled."""
-    resident_res = playback_mod.start_resident_ui(configured)
+    if getattr(args, "synth_only", False):
+        sock = playback_mod.ui_socket_path()
+        resident_res = {"action": "skipped", "socket": str(sock)}
+    else:
+        resident_res = playback_mod.start_resident_ui(configured)
 
     synth_path = synth.socket_path()
     daemon_cfg = configured["daemon"]
@@ -326,7 +330,7 @@ def start_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -
         )
         return 0
 
-    r_label = "already running" if resident_res["action"] == "already_running" else "started"
+    r_label = {"already_running": "already running", "skipped": "left alone"}.get(resident_res["action"], "started")
     print(f"resident: {r_label} ({resident_res['socket']})")
     if not synth_res["enabled"]:
         print("synth: disabled")
@@ -1809,6 +1813,11 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
             "for login autostart."
         ),
         formatter_class=Help,
+    )
+    start_parser.add_argument(
+        "--synth-only",
+        action="store_true",
+        help="warm only the synthesizer and leave the overlay alone",
     )
     start_parser.add_argument("--json", action="store_true", help="emit startup status as JSON")
     start_parser.set_defaults(handler=start_cmd, **_speech_defaults())

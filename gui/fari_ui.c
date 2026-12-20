@@ -789,7 +789,8 @@ static void maybe_warm_kokoro_daemon(player_app *app) {
         char bin_buf[256];
         snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
         char arg1[] = "start";
-        char *argv[] = {bin_buf, arg1, NULL};
+        char arg2[] = "--synth-only";
+        char *argv[] = {bin_buf, arg1, arg2, NULL};
         (void)spawn_detached(argv, -1);
     }
 }

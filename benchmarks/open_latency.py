@@ -1,7 +1,7 @@
 """Reproducible end-to-end open-latency and idle-memory benchmark for the fari Wayland overlay.
 
 Measures monotonic time from launching the open command (e.g. ``fari-ui --mode open``
-or ``fari open``) to the first presented Wayland frame reported by ``fari-ui`` via
+or bare ``fari``) to the first presented Wayland frame reported by ``fari-ui`` via
 ``FARI_UI_FIRST_FRAME_LOG``, across every post-login state:
 
 - ``first_after_login``: first open after starting ``fari-ui --mode resident --hidden``;
