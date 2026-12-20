@@ -2759,6 +2759,8 @@ def build_openai_body(
         ],
     }
     if effort_supported("openai", model):
+        # OpenAI reasoning models accept only the default temperature and reject 0.
+        body.pop("temperature", None)
         body["reasoning_effort"] = _HTTP_EFFORT_MAP[validate_effort(effort)]
     return body
 

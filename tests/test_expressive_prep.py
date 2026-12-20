@@ -244,3 +244,9 @@ def test_prepare_stream_waits_for_chunk1_brief_and_merges_chunk3_speaker(monkeyp
     assert final_brief.voice_hint_for("Torin") == "male, deep"
     assert final_brief.lexicon == {"Oakhaven": "OAK-hay-ven", "Vael": "VAYL"}
     assert results[0].title == "Harbour Watch"
+
+
+def test_openai_reasoning_models_omit_temperature():
+    body = prep.build_openai_body("Some text.", "gpt-6-luna")
+    assert "temperature" not in body
+    assert "reasoning_effort" in body
