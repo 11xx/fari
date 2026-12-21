@@ -584,8 +584,25 @@ def _privacy_badge(spec: catalog.RouteSpec, today: date) -> str:
 _PROVIDER_GROUP_ORDER = {
     "local": 0,
     "gemini": 1,
-    "openrouter": 2,
-    "openai": 3,
+    "openai": 2,
+    "elevenlabs": 3,
+    "openrouter": 4,
+}
+
+_PROVIDER_GROUP_NAMES = {
+    "local": "On this computer",
+    "gemini": "Google (direct)",
+    "openai": "OpenAI (direct)",
+    "elevenlabs": "ElevenLabs (direct)",
+    "openrouter": "OpenRouter",
+}
+
+_SOURCE_KIND_LABELS = {
+    "keyring": "keyring",
+    "pass": "pass",
+    "rbw": "rbw",
+    "env": "env",
+    "authinfo": "legacy authinfo",
 }
 
 _ROUTE_DISPLAY_NAMES = {
@@ -634,8 +651,10 @@ def _route_subtitle(spec: catalog.RouteSpec) -> str:
         parts.append("two speakers")
     elif "style" in caps:
         parts.append("style prompts")
-    elif not parts and "streaming" in caps:
+    if not parts and "streaming" in caps:
         parts.append("streaming")
+    if spec.provider == "openrouter":
+        parts.append("via OpenRouter")
     return ", ".join(parts)
 
 
@@ -661,34 +680,64 @@ def _declared_provider_tier(
     return raw or "unknown"
 
 
+def _provider_group_name(provider: str) -> str:
+    low = (provider or "").strip().lower()
+    known = _PROVIDER_GROUP_NAMES.get(low)
+    if known:
+        return known
+    if low:
+        return f"{provider.capitalize()} (direct)"
+    return "Models"
+
+
 def _provider_group_meta(
     configured: dict[str, Any],
     spec: catalog.RouteSpec,
     *,
     state_keys: Mapping[str, Any] | None = None,
+    key_records: Mapping[str, Mapping[str, Any]] | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> tuple[str, str, str]:
-    """Return ``(group, group_note, tier)`` for ``spec``."""
+    """Return ``(group, group_note, tier)`` for ``spec`` without decrypting secrets."""
     if spec.is_local or spec.provider == "local":
         return "On this computer", "private", "free"
     declared = _declared_provider_tier(configured, spec, state_keys=state_keys)
+    group = _provider_group_name(spec.provider)
     if spec.provider == "gemini":
         if declared == "free":
-            return "Gemini", "your key, free tier", "free tier"
-        if declared in {"paid", "zdr_enterprise"}:
-            return "Gemini", "your key, paid", "paid"
-        tier = "free tier" if spec.free_tier_privacy is not None else "paid"
-        note = "your key, free tier" if tier == "free tier" else "your key"
-        return "Gemini", note, tier
+            tier = "free tier"
+        elif declared in {"paid", "zdr_enterprise"}:
+            tier = "paid"
+        else:
+            tier = "free tier" if spec.free_tier_privacy is not None else "paid"
+    elif spec.provider == "openrouter":
+        tier = "paid" if spec.is_metered else "free"
+    elif not spec.is_metered:
+        tier = "free"
+    elif declared == "free":
+        tier = "free tier"
+    else:
+        tier = "paid"
+
+    rec: Mapping[str, Any] | None = None
+    if key_records is not None:
+        rec = key_records.get(spec.provider.strip().lower())
+    else:
+        snaps = credentials.snapshot_keys(configured, environ=environ)
+        for item in snaps:
+            if str(item.get("provider", "")).strip().lower() == spec.provider.strip().lower():
+                rec = item
+                break
+
+    src_lbl = ""
+    if isinstance(rec, Mapping) and rec.get("configured"):
+        src_lbl = _SOURCE_KIND_LABELS.get(str(rec.get("source_kind", "")).strip().lower(), "")
+
+    if not src_lbl:
+        return group, "no key set", tier
     if spec.provider == "openrouter":
-        return "OpenRouter", "paid", "paid" if spec.is_metered else "free"
-    if spec.provider == "openai":
-        return "OpenAI", "paid", "paid" if spec.is_metered else "free"
-    group = spec.provider.capitalize() if spec.provider else "Models"
-    if not spec.is_metered:
-        return group, "free", "free"
-    if declared == "free":
-        return group, "free tier", "free tier"
-    return group, "paid", "paid"
+        return group, f"via OpenRouter, {src_lbl}", tier
+    return group, f"{src_lbl}, {tier}", tier
 
 
 def _median_first_audio_ms_by_route() -> dict[str, int]:
@@ -1075,6 +1124,12 @@ def build_ui_snapshot(
     )
     first_audio_ms = _median_first_audio_ms_by_route()
     state_keys = credentials.read_keys_state(environ=environ)
+    key_items = credentials.snapshot_keys(configured, route_catalog=loaded, environ=environ)
+    key_records_by_provider: dict[str, Mapping[str, Any]] = {}
+    for rec in key_items:
+        pkey = str(rec.get("provider", "")).strip().lower()
+        if pkey and (pkey not in key_records_by_provider or rec.get("configured")):
+            key_records_by_provider[pkey] = rec
     keys_map = configured.get("keys")
     cfg_keys = keys_map if isinstance(keys_map, dict) else None
 
@@ -1111,7 +1166,13 @@ def build_ui_snapshot(
             badge = _privacy_badge(spec, now) if spec is not None else "cloud"
             price = round(spec.estimate_usd(1000, today=now, use_standard_only=True), 5) if spec is not None else 0.0
             tier = (
-                _provider_group_meta(configured, spec, state_keys=state_keys)[2]
+                _provider_group_meta(
+                    configured,
+                    spec,
+                    state_keys=state_keys,
+                    key_records=key_records_by_provider,
+                    environ=environ,
+                )[2]
                 if spec is not None
                 else ("paid" if price > 0.0 else "free")
             )
@@ -1138,7 +1199,13 @@ def build_ui_snapshot(
             items.append(item)
 
     for spec in grouped_routes:
-        group, group_note, tier = _provider_group_meta(configured, spec, state_keys=state_keys)
+        group, group_note, tier = _provider_group_meta(
+            configured,
+            spec,
+            state_keys=state_keys,
+            key_records=key_records_by_provider,
+            environ=environ,
+        )
         item = {
             "kind": "route",
             "id": spec.route,
@@ -1217,7 +1284,7 @@ def build_ui_snapshot(
             "error": prep_error,
             "errors": prep_errors,
         },
-        "keys": credentials.snapshot_keys(configured, route_catalog=loaded, environ=environ),
+        "keys": key_items,
         "settings": _build_snapshot_settings(
             configured,
             explained=explained,

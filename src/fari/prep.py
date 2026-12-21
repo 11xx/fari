@@ -3060,15 +3060,11 @@ def available(backend: str) -> bool:
         return False
     if spec.kind == "cli":
         return shutil.which(spec.command) is not None
-    try:
-        credentials.resolve_credential(
-            spec.name,
-            auth_host=spec.auth_host,
-            env_vars=spec.env_vars,
-        )
-        return True
-    except (OSError, ValueError):
-        return False
+    return credentials.has_credential_configured(
+        spec.name,
+        auth_host=spec.auth_host,
+        env_vars=spec.env_vars,
+    )
 
 
 def _call_corrector(

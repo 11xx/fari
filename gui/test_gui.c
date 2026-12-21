@@ -336,20 +336,24 @@ static void test_hit_testing_and_cursor_routing(void) {
         "\"subtitle\":\"54 voices\",\"group\":\"On this computer\",\"group_note\":\"private\","
         "\"tier\":\"free\",\"first_audio_ms\":800},"
         "{\"kind\":\"route\",\"id\":\"gemini:flash-lite\",\"route\":\"gemini:flash-lite\",\"name\":\"Gemini 3.8 Flash Lite\","
-        "\"subtitle\":\"30 voices, style prompts\",\"group\":\"Gemini\",\"group_note\":\"your key, free tier\","
+        "\"subtitle\":\"30 voices, style prompts\",\"group\":\"Google (direct)\",\"group_note\":\"keyring, free tier\","
         "\"tier\":\"free tier\",\"first_audio_ms\":2500},"
         "{\"kind\":\"route\",\"id\":\"openai:gpt-4o-mini-tts\",\"route\":\"openai:gpt-4o-mini-tts\",\"name\":\"GPT-4o mini TTS\","
-        "\"subtitle\":\"11 voices\",\"group\":\"OpenAI\",\"group_note\":\"paid\",\"tier\":\"paid\"}"
+        "\"subtitle\":\"11 voices\",\"group\":\"OpenAI (direct)\",\"group_note\":\"env, paid\",\"tier\":\"paid\"},"
+        "{\"kind\":\"route\",\"id\":\"elevenlabs:eleven-v4\",\"route\":\"elevenlabs:eleven-v4\",\"name\":\"Eleven v4\","
+        "\"subtitle\":\"streaming\",\"group\":\"ElevenLabs (direct)\",\"group_note\":\"pass, paid\",\"tier\":\"paid\"},"
+        "{\"kind\":\"route\",\"id\":\"openrouter:gemini-flash\",\"route\":\"openrouter:gemini-flash\",\"name\":\"Gemini 3.8 Flash\","
+        "\"subtitle\":\"30 voices, via OpenRouter\",\"group\":\"OpenRouter\",\"group_note\":\"via OpenRouter, keyring\",\"tier\":\"paid\"}"
         "]}";
     assert(fari_catalog_parse_json(pjson, &pcat));
-    assert(pcat.count == 3U);
+    assert(pcat.count == 5U);
     assert(pcat.items[0].first_audio_ms == 800);
     assert(pcat.items[2].first_audio_ms == -1);
 
     fari_picker_model pmodel = {0};
     fari_picker_build(&pcat, "", studio, 1.0f, &pmodel);
-    assert(pmodel.item_count == 3U);
-    assert(pmodel.count == 6U); /* 3 group headers + 3 items */
+    assert(pmodel.item_count == 5U);
+    assert(pmodel.count == 10U); /* 5 group headers + 5 items */
     /* Anchored to the chip row, the dropdown hangs flush off it: above with room there, else below. */
     fari_compose_layout pcl = fari_layout_compose(studio, 1.0f, 460.0f, 240.0f, false);
     fari_rect row = {pcl.route_picker.x, pcl.route_picker.y,
@@ -376,12 +380,22 @@ static void test_hit_testing_and_cursor_routing(void) {
     h = fari_hit_test(&ctx, playout.list.x + 20.0f, playout.list.y + pmodel.entries[1].y + 10.0f);
     assert(h.kind == FARI_HIT_ROUTE_ITEM && h.item_index == 0);
 
-    /* Type-to-filter narrows groups and items */
+    /* Type-to-filter narrows groups and items cleanly across name, group, and subtitle */
     fari_picker_model pfilt = {0};
     fari_picker_build(&pcat, "gemini", studio, 1.0f, &pfilt);
+    assert(pfilt.item_count == 2U); /* Google (direct) + OpenRouter */
+    assert(pfilt.count == 4U);
+    fari_picker_build(&pcat, "google", studio, 1.0f, &pfilt);
     assert(pfilt.item_count == 1U);
-    assert(pfilt.count == 2U); /* 1 group + 1 item */
     assert(pfilt.entries[1].index == 1U);
+    fari_picker_build(&pcat, "direct", studio, 1.0f, &pfilt);
+    assert(pfilt.item_count == 3U); /* Google, OpenAI, ElevenLabs */
+    fari_picker_build(&pcat, "openrouter", studio, 1.0f, &pfilt);
+    assert(pfilt.item_count == 1U);
+    assert(pfilt.entries[1].index == 4U);
+    fari_picker_build(&pcat, "elevenlabs", studio, 1.0f, &pfilt);
+    assert(pfilt.item_count == 1U);
+    assert(pfilt.entries[1].index == 3U);
 
     /* Playback pill hit routing across Studio and Liquid skins */
     uint32_t pw = 0U, ph = 0U;
@@ -4486,14 +4500,16 @@ static void test_settings_snapshot_prep_entries_providers_and_cost_step(void) {
         "  {\"id\":\"openrouter:deepseek/deepseek-v4.1-flash-1214\",\"backend\":\"openrouter\","
         "   \"model\":\"deepseek/deepseek-v4.1-flash-1214\",\"effort\":\"lowest\","
         "   \"label\":\"DeepSeek V4.1 Flash\",\"short\":\"DeepSeek Flash\",\"provider\":\"OpenRouter\","
-        "   \"group\":\"API\",\"origin\":\"curated\",\"enabled\":true,\"hidden\":false,\"available\":true,"
+        "   \"group\":\"API\",\"origin\":\"curated\",\"enabled\":true,\"default_enabled\":true,"
+        "   \"hidden\":false,\"available\":true,\"note\":\"Fast, zero retention\","
         "   \"badge\":\"ZDR\",\"effort_supported\":true,"
         "   \"pin\":{\"tag\":\"modal/fast\",\"prompt_usd_per_mtok\":0.14,\"completion_usd_per_mtok\":0.28,"
         "            \"discount\":0.5,\"set_at\":\"2026-12-19\",\"state\":\"active\"}},"
         "  {\"id\":\"claude:claude-opus-5-5#low\",\"backend\":\"claude\",\"model\":\"claude-opus-5-5\","
         "   \"effort\":\"low\",\"label\":\"Claude Opus\",\"short\":\"Opus\",\"provider\":\"Claude Code\","
-        "   \"group\":\"Subscription CLI\",\"origin\":\"custom\",\"enabled\":true,\"hidden\":false,"
-        "   \"available\":true,\"badge\":\"\",\"effort_supported\":true,\"pin\":null}"
+        "   \"group\":\"Subscription CLI\",\"origin\":\"custom\",\"enabled\":false,\"default_enabled\":false,"
+        "   \"hidden\":false,\"available\":true,\"note\":\"Direct API, metered\","
+        "   \"badge\":\"\",\"effort_supported\":true,\"pin\":null}"
         "],"
         "\"settings\":{"
         "  \"prep.enabled\":{\"value\":true,\"origin\":\"settings\",\"config_value\":false},"
@@ -4521,6 +4537,10 @@ static void test_settings_snapshot_prep_entries_providers_and_cost_step(void) {
     assert(strcmp(cat.prep_entries[0].pin.state, "active") == 0);
     assert(strcmp(cat.prep_entries[1].origin, "custom") == 0);
     assert(!cat.prep_entries[1].pin.active);
+    assert(cat.prep_entries[0].default_enabled);
+    assert(strcmp(cat.prep_entries[0].note, "Fast, zero retention") == 0);
+    assert(!cat.prep_entries[1].enabled && !cat.prep_entries[1].default_enabled);
+    assert(strcmp(cat.prep_entries[1].note, "Direct API, metered") == 0);
     assert(fari_prep_entry_find(&cat, "claude:claude-opus-5-5#low") == 1);
     assert(fari_prep_entry_find(&cat, "missing") == -1);
 
@@ -4698,7 +4718,8 @@ static void test_settings_view_layouts_and_hit_testing(void) {
         assert(E.prov_note.y >= E.prov_list.y + E.prov_list.h);
         assert(E.effort_group.y >= E.prov_note.y + E.prov_note.h);
         assert(E.effort_segs[0].y >= E.effort_group.y + E.effort_group.h);
-        assert(E.sw_fallback.y >= E.effort_segs[0].y + E.effort_segs[0].h);
+        assert(E.sw_enabled.y >= E.effort_segs[0].y + E.effort_segs[0].h);
+        assert(E.sw_fallback.y >= E.sw_enabled.y + E.sw_enabled.h);
         assert(E.sw_hide.y >= E.sw_fallback.y + E.sw_fallback.h);
         assert(E.sw_hide.y + E.sw_hide.h <= Hd.body.y + Hd.body.h + 0.5f);
 
@@ -4710,7 +4731,8 @@ static void test_settings_view_layouts_and_hit_testing(void) {
         assert(E_tall.prov_note.y >= E_tall.prov_list.y + E_tall.prov_list.h);
         assert(E_tall.effort_group.y >= E_tall.prov_note.y + E_tall.prov_note.h);
         assert(E_tall.effort_segs[0].y >= E_tall.effort_group.y + E_tall.effort_group.h);
-        assert(E_tall.sw_fallback.y >= E_tall.effort_segs[0].y + E_tall.effort_segs[0].h);
+        assert(E_tall.sw_enabled.y >= E_tall.effort_segs[0].y + E_tall.effort_segs[0].h);
+        assert(E_tall.sw_fallback.y >= E_tall.sw_enabled.y + E_tall.sw_enabled.h);
         assert(E_tall.sw_hide.y >= E_tall.sw_fallback.y + E_tall.sw_fallback.h);
         assert(E_tall.sw_hide.y + E_tall.sw_hide.h <= Hd_tall.body.y + Hd_tall.body.h + 0.5f);
 
@@ -4730,9 +4752,46 @@ static void test_settings_view_layouts_and_hit_testing(void) {
         assert(hp.kind == FARI_HIT_SETTINGS_PROVIDER && hp.item_index == -1);
         hp = fari_hit_test(&ctx, E.effort_segs[1].x + 8.0f, E.effort_segs[1].y + 8.0f);
         assert(hp.kind == FARI_HIT_SETTINGS_EFFORT && hp.item_index == 1);
+        assert(fari_hit_test(&ctx, E.sw_enabled.x + 20.0f, E.sw_enabled.y + 8.0f).kind ==
+               FARI_HIT_SETTINGS_ENTRY_ENABLED);
         assert(fari_hit_test(&ctx, E.sw_fallback.x + 20.0f, E.sw_fallback.y + 8.0f).kind ==
                FARI_HIT_SETTINGS_USE_FALLBACK);
         assert(fari_hit_test(&ctx, E.sw_hide.x + 20.0f, E.sw_hide.y + 8.0f).kind == FARI_HIT_SETTINGS_HIDE_ENTRY);
+
+        /* Add model: 9 backends laid out in 3 columns with model_input ALWAYS enabled for API backends. */
+        fari_route_catalog add_cat = {0};
+        const char *be_ids[9] = {"openrouter", "groq", "gemini", "openai", "antigravity",
+                                 "codex", "claude", "pi", "opencode"};
+        for (size_t bi = 0U; bi < 9U; ++bi) {
+            snprintf(add_cat.prep_items[bi].backend, sizeof add_cat.prep_items[bi].backend, "%s", be_ids[bi]);
+            snprintf(add_cat.prep_items[bi].provider, sizeof add_cat.prep_items[bi].provider, "%s", be_ids[bi]);
+            snprintf(add_cat.prep_items[bi].group, sizeof add_cat.prep_items[bi].group, "%s",
+                     bi < 4U ? "API" : "Subscription CLI");
+            add_cat.prep_items[bi].available = true;
+            add_cat.prep_items[bi].model_count = 2U;
+        }
+        add_cat.prep_count = 9U;
+        fari_settings_add_layout A = fari_layout_settings_add(sk, 1.0f, Hd.body, &add_cat, 0);
+        assert(A.avail_count == 9U);
+        assert(A.backend_cols == 3U);
+        assert(A.model_input.w > 80.0f && A.model_input.h >= 24.0f);
+        assert(A.model_list.y >= A.model_input.y + A.model_input.h);
+        fari_hit_ctx actx = {
+            .mode = FARI_MODE_SETTINGS,
+            .skin = sk,
+            .scale = 1.0f,
+            .width = w,
+            .height = h,
+            .settings_tab = FARI_SETTINGS_TAB_PREP,
+            .settings_sub = FARI_SETTINGS_SUB_ADD,
+            .settings_add_backend = 0,
+            .catalog = &add_cat,
+        };
+        assert(fari_hit_test(&actx, A.model_input.x + 20.0f, A.model_input.y + 10.0f).kind ==
+               FARI_HIT_SETTINGS_ADD_MODEL_INPUT);
+        fari_hit_result hb = fari_hit_test(&actx, A.backend_list.x + A.backend_list.w - 20.0f,
+                                           A.backend_list.y + A.backend_list.h - 10.0f);
+        assert(hb.kind == FARI_HIT_SETTINGS_ADD_BACKEND && hb.item_index == 8); /* opencode reachable! */
 
         /* Speech tab: route chip, fallback picker (None + cloud routes), Kokoro switch + reset. */
         ctx.settings_tab = FARI_SETTINGS_TAB_SPEECH;
@@ -5237,22 +5296,25 @@ static void test_settings_privacy_keys_parsing_and_layout(void) {
         "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
         "\"keys\":["
         "{\"host\":\"openrouter.ai\",\"provider\":\"openrouter\",\"tier\":\"paid\","
-        "\"source\":\"env:OPENROUTER_API_KEY\",\"secret\":\"sk-or-secret-value\","
+        "\"source\":\"env:OPENROUTER_API_KEY\",\"source_kind\":\"env\",\"fingerprint_short\":\"088518ab\","
+        "\"secret\":\"sk-or-secret-value\",\"warning\":\"env shadows keyring\","
         "\"fingerprint\":\"sha256:0123456789abcdef\",\"configured\":true,"
         "\"capabilities\":[],\"missing_permissions\":[],\"disabled_features\":[],\"allowance\":null},"
         "{\"host\":\"generativelanguage.googleapis.com\",\"provider\":\"gemini\",\"tier\":\"free\","
-        "\"source\":\"authinfo:generativelanguage.googleapis.com\",\"configured\":true,"
+        "\"source\":\"authinfo:generativelanguage.googleapis.com\",\"source_kind\":\"authinfo\","
+        "\"fingerprint_short\":\"d6639b11\",\"configured\":true,"
         "\"capabilities\":[],\"missing_permissions\":[],\"disabled_features\":[],\"allowance\":null},"
         "{\"host\":\"api.elevenlabs.io\",\"provider\":\"elevenlabs\",\"tier\":\"free\","
-        "\"source\":\"pass:api/elevenlabs\",\"configured\":true,"
+        "\"source\":\"pass:api/elevenlabs\",\"source_kind\":\"pass\","
+        "\"fingerprint_short\":\"12345678\",\"configured\":true,"
         "\"capabilities\":[\"tts\",\"sfx\"],"
         "\"missing_permissions\":[\"voices_read\"],\"disabled_features\":[\"voices_read\"],"
         "\"allowance\":{\"character_count\":0,\"character_limit\":10000,\"remaining\":10000}},"
         "{\"host\":\"api.groq.com\",\"provider\":\"groq\",\"tier\":\"paid\","
-        "\"source\":\"env:GROQ_API_KEY\",\"configured\":true,"
+        "\"source\":\"env:GROQ_API_KEY\",\"source_kind\":\"env\",\"configured\":true,"
         "\"capabilities\":[],\"missing_permissions\":[],\"disabled_features\":[],\"allowance\":null},"
         "{\"host\":\"api.openai.com\",\"provider\":\"openai\",\"tier\":\"paid\","
-        "\"source\":\"env:OPENAI_API_KEY\",\"configured\":true,"
+        "\"source\":\"env:OPENAI_API_KEY\",\"source_kind\":\"env\",\"configured\":true,"
         "\"capabilities\":[],\"missing_permissions\":[\"models_read\"],\"disabled_features\":[\"models\"],"
         "\"allowance\":{\"character_count\":500,\"character_limit\":10000,\"remaining\":9500}},"
         "{\"host\":\"extra.example.com\",\"provider\":\"elevenlabs\",\"tier\":\"paid\","
@@ -5312,11 +5374,27 @@ static void test_settings_privacy_keys_parsing_and_layout(void) {
     fari_key_format_can_do(&cat, &cat.keys[5], can_do, sizeof can_do);
     assert(strcmp(can_do, "speech") == 0);
 
-    /* No secret, source string, or fingerprint is stored in any fari_key_record. */
+    /* Safe provenance IS parsed, while raw secrets and full fingerprints are NEVER stored. */
+    char pbuf[192] = "";
+    assert(strcmp(cat.keys[0].source, "env:OPENROUTER_API_KEY") == 0);
+    assert(strcmp(cat.keys[0].source_kind, "env") == 0);
+    assert(strcmp(cat.keys[0].fingerprint_short, "088518ab") == 0);
+    assert(strcmp(cat.keys[0].warning, "env shadows keyring") == 0);
+    fari_key_format_provenance(&cat.keys[0], false, pbuf, sizeof pbuf);
+    assert(strcmp(pbuf, "env:OPENROUTER_API_KEY #088518ab") == 0);
+    fari_key_format_provenance(&cat.keys[1], false, pbuf, sizeof pbuf);
+    assert(strcmp(pbuf, "legacy authinfo #d6639b11") == 0);
+    fari_key_format_provenance(&cat.keys[2], false, pbuf, sizeof pbuf);
+    assert(strcmp(pbuf, "pass:api/elevenlabs #12345678") == 0);
+    assert(!fari_key_can_unbind(&cat.keys[0]));
+    assert(fari_key_can_unbind(&cat.keys[2]));
+    fari_key_record unset_k = {.provider = "openai", .configured = false};
+    fari_key_format_provenance(&unset_k, false, pbuf, sizeof pbuf);
+    assert(strcmp(pbuf, "Not set") == 0);
+
     const unsigned char *raw_keys = (const unsigned char *)cat.keys;
     size_t raw_len = sizeof cat.keys;
-    const char *forbidden[] = {"sk-or-secret-value", "OPENROUTER_API_KEY", "sha256:0123456789abcdef",
-                               "pass:api/elevenlabs", "authinfo:"};
+    const char *forbidden[] = {"sk-or-secret-value", "sha256:0123456789abcdef"};
     for (size_t fi = 0U; fi < sizeof forbidden / sizeof forbidden[0]; ++fi) {
         size_t flen = strlen(forbidden[fi]);
         for (size_t off = 0U; off + flen <= raw_len; ++off) {
@@ -5324,7 +5402,29 @@ static void test_settings_privacy_keys_parsing_and_layout(void) {
         }
     }
 
-    /* Layout across all five skins: valid columns, taller note rows, overflow triggers scrolling, read-only hits. */
+    /* Browse JSON parsing: pass entries, rbw unlocked objects, and locked status. */
+    fari_key_browse_entry bentries[8] = {0};
+    size_t bcount = 0U;
+    char bstatus[32] = "";
+    char berr[128] = "";
+    assert(fari_key_browse_parse_json(
+        "{\"schema\":\"fari.result/1\",\"ok\":true,\"result\":{\"backend\":\"pass\",\"status\":\"available\","
+        "\"entries\":[\"api/gemini\",\"api/elevenlabs\"]}}",
+        bstatus, sizeof bstatus, bentries, 8U, &bcount, berr, sizeof berr));
+    assert(strcmp(bstatus, "available") == 0 && bcount == 2U);
+    assert(strcmp(bentries[0].id, "api/gemini") == 0);
+    assert(fari_key_browse_parse_json(
+        "{\"schema\":\"fari.result/1\",\"ok\":true,\"result\":{\"backend\":\"rbw\",\"status\":\"unlocked\","
+        "\"entries\":[{\"id\":\"uuid-1\",\"name\":\"Gemini\",\"folder\":\"AI\"}]}}",
+        bstatus, sizeof bstatus, bentries, 8U, &bcount, berr, sizeof berr));
+    assert(strcmp(bstatus, "unlocked") == 0 && bcount == 1U);
+    assert(strcmp(bentries[0].id, "uuid-1") == 0 && strcmp(bentries[0].label, "AI/Gemini") == 0);
+    assert(fari_key_browse_parse_json(
+        "{\"schema\":\"fari.result/1\",\"ok\":true,\"result\":{\"backend\":\"rbw\",\"status\":\"locked\",\"entries\":[]}}",
+        bstatus, sizeof bstatus, bentries, 8U, &bcount, berr, sizeof berr));
+    assert(strcmp(bstatus, "locked") == 0 && bcount == 0U);
+
+    /* Layout across all five skins: clickable key rows, taller note rows, scrolling, and Key detail hit tests. */
     for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
         const fari_skin *sk = fari_skin_get((fari_skin_id)si);
         fari_settings_header_layout H =
@@ -5336,7 +5436,8 @@ static void test_settings_privacy_keys_parsing_and_layout(void) {
         assert(V.keys_list.y >= V.keys_cols.y + V.keys_cols.h);
         assert(V.keys_list.h >= 36.0f);
         assert(V.keys_col_host_w > 80.0f && V.keys_col_tier_w > 40.0f && V.keys_col_cando_w > 120.0f);
-        assert(V.keys_row_h[2] > V.keys_row_h[0]); /* row with missing_permissions note is taller */
+        assert(V.keys_row_h[2] > V.keys_row_h[1]); /* row with missing_permissions note is taller */
+        assert(V.keys_row_h[0] > V.keys_row_h[1]); /* row with warning note is taller */
         assert(V.keys_content_h > V.keys_list.h);  /* 6 keys overflow the card and scroll inside keys_list */
 
         fari_hit_ctx hc = {
@@ -5348,7 +5449,51 @@ static void test_settings_privacy_keys_parsing_and_layout(void) {
             .settings_tab = FARI_SETTINGS_TAB_PRIVACY,
             .catalog = &cat,
         };
-        assert(fari_hit_test(&hc, V.keys_list.x + 20.0f, V.keys_list.y + 10.0f).kind == FARI_HIT_DRAG);
+        fari_hit_result hrow = fari_hit_test(&hc, V.keys_list.x + 20.0f, V.keys_list.y + 10.0f);
+        assert(hrow.kind == FARI_HIT_SETTINGS_KEY_ROW && hrow.item_index == 0);
+
+        /* Key detail subview layout + hit-testing at 1.0x, 1.2x, 1.25x. */
+        static const float scales[3] = {1.0f, 1.2f, 1.25f};
+        for (int sci = 0; sci < 3; ++sci) {
+            float sc = scales[sci];
+            fari_settings_header_layout Hk = fari_layout_settings_header(
+                sk, sc, 460.0f * sc, 420.0f * sc, FARI_SETTINGS_TAB_PRIVACY, true, true);
+            fari_settings_key_layout K = fari_layout_settings_key(sk, sc, Hk.body, &cat.keys[2], true, 3U);
+            assert(K.btn_paste.y >= K.status_card.y + K.status_card.h);
+            assert(K.tier_segs[0].y >= K.btn_paste.y + K.btn_paste.h);
+            assert(K.store_tabs[0].y >= K.tier_segs[0].y + K.tier_segs[0].h);
+            assert(K.store_list.y >= K.store_tabs[0].y + K.store_tabs[0].h);
+            assert(K.can_unbind && K.btn_unbind.y >= K.store_list.y + K.store_list.h - 0.01f);
+            assert(K.status_msg.y >= K.btn_unbind.y + K.btn_unbind.h);
+            /* Also verify zero overlap even on a tight 340x336 output-clamped card. */
+            fari_settings_header_layout Htight = fari_layout_settings_header(
+                sk, sc, 340.0f * sc, 336.0f * sc, FARI_SETTINGS_TAB_PRIVACY, true, true);
+            fari_settings_key_layout Ktight = fari_layout_settings_key(sk, sc, Htight.body, &cat.keys[2], true, 3U);
+            assert(Ktight.btn_unbind.y >= Ktight.store_list.y + Ktight.store_list.h - 0.01f);
+            fari_hit_ctx kc = {
+                .mode = FARI_MODE_SETTINGS,
+                .skin = sk,
+                .scale = sc,
+                .width = 460.0f * sc,
+                .height = 420.0f * sc,
+                .settings_tab = FARI_SETTINGS_TAB_PRIVACY,
+                .settings_sub = FARI_SETTINGS_SUB_KEY_DETAIL,
+                .settings_key_idx = 2,
+                .settings_key_show_rbw = true,
+                .settings_key_store_tab = FARI_KEY_STORE_PASS,
+                .settings_key_store_count = 3U,
+                .catalog = &cat,
+            };
+            assert(fari_hit_test(&kc, K.btn_paste.x + 10.0f, K.btn_paste.y + 8.0f).kind == FARI_HIT_SETTINGS_KEY_PASTE);
+            assert(fari_hit_test(&kc, K.tier_segs[1].x + 8.0f, K.tier_segs[1].y + 8.0f).kind ==
+                   FARI_HIT_SETTINGS_KEY_TIER);
+            assert(fari_hit_test(&kc, K.store_tabs[1].x + 8.0f, K.store_tabs[1].y + 8.0f).kind ==
+                   FARI_HIT_SETTINGS_KEY_STORE_TAB);
+            assert(fari_hit_test(&kc, K.store_list.x + 12.0f, K.store_list.y + 8.0f).kind ==
+                   FARI_HIT_SETTINGS_KEY_STORE_ENTRY);
+            assert(fari_hit_test(&kc, K.btn_unbind.x + 12.0f, K.btn_unbind.y + 8.0f).kind ==
+                   FARI_HIT_SETTINGS_KEY_UNBIND);
+        }
     }
 }
 

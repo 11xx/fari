@@ -130,6 +130,33 @@ def test_available_reports_a_missing_credential(tmp_path, monkeypatch):
     assert not prep.available("groq")
 
 
+def test_available_is_passive_and_never_decrypts_secrets(tmp_path, monkeypatch):
+    keys_state = tmp_path / "keys.json"
+    keys_state.write_text(
+        json.dumps(
+            {
+                "schema": "fari/keys-state-1",
+                "keys": {
+                    "gemini": {"secret": "pass:api/gemini", "tier": "paid"},
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("FARI_KEYS_STATE", str(keys_state))
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(
+        prep.credentials,
+        "resolve_credential",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not call resolve_credential")),
+    )
+    monkeypatch.setattr(
+        prep.credentials,
+        "pass_credential",
+        lambda entry: (_ for _ in ()).throw(AssertionError("must not decrypt pass")),
+    )
+    assert prep.available("gemini") is True
+
+
 @pytest.fixture
 def pi_cli(tmp_path, monkeypatch):
     executable = tmp_path / "pi"

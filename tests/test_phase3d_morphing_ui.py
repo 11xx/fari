@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from fari import api, audio, cli, playback, prep, region
+from fari import api, audio, cli, credentials, playback, prep, region
 
 
 def _start_mock_fari_ui_ipc(sock_path: Path):
@@ -333,7 +333,13 @@ def test_open_snapshot_groups_providers_with_names_subtitles_tiers_and_telemetry
     for it in routes:
         if not groups_in_order or groups_in_order[-1] != it["group"]:
             groups_in_order.append(it["group"])
-    assert groups_in_order[:4] == ["On this computer", "Gemini", "OpenRouter", "OpenAI"]
+    assert groups_in_order[:5] == [
+        "On this computer",
+        "Google (direct)",
+        "OpenAI (direct)",
+        "ElevenLabs (direct)",
+        "OpenRouter",
+    ]
 
     kokoro = next(it for it in routes if it["id"] == "local:kokoro")
     assert kokoro["name"] == "Kokoro"
@@ -343,15 +349,45 @@ def test_open_snapshot_groups_providers_with_names_subtitles_tiers_and_telemetry
     assert kokoro["first_audio_ms"] == 800
 
     gem = next(it for it in routes if it["id"] == "gemini:gemini-3.8-flash-lite-tts")
-    assert gem["group"] == "Gemini"
-    assert gem["group_note"] == "your key, free tier"
+    assert gem["group"] == "Google (direct)"
+    assert gem["group_note"] == "no key set"
     assert gem["tier"] == "free tier"
     assert gem["first_audio_ms"] == 2500
 
+    or_gem = next(it for it in routes if it["id"] == "openrouter:gemini-3.8-flash-lite-tts")
+    assert or_gem["group"] == "OpenRouter"
+    assert "via OpenRouter" in or_gem["subtitle"]
+
     unmeasured = next(it for it in routes if it["id"] == "openai:gpt-4o-mini-tts")
-    assert unmeasured["group"] == "OpenAI"
+    assert unmeasured["group"] == "OpenAI (direct)"
     assert unmeasured["tier"] == "paid"
     assert "first_audio_ms" not in unmeasured
+
+
+def test_snapshot_provider_group_notes_show_passive_key_source(monkeypatch):
+    cfg = api.default_config()
+    cfg.setdefault("keys", {})["gemini"] = {"tier": "free"}
+    env = {
+        "GEMINI_API_KEY": "test-gem-key",
+        "OPENROUTER_API_KEY": "test-or-key",
+    }
+    monkeypatch.setattr(
+        credentials,
+        "pass_credential",
+        lambda entry: (_ for _ in ()).throw(AssertionError("must not decrypt pass")),
+    )
+    snap = playback.build_ui_snapshot(cfg, environ=env)
+    routes = [it for it in snap["items"] if it["kind"] == "route"]
+    gem = next(it for it in routes if it["id"] == "gemini:gemini-3.8-flash-lite-tts")
+    assert gem["group"] == "Google (direct)"
+    assert gem["group_note"] == "env, free tier"
+    or_item = next(it for it in routes if it["id"] == "openrouter:gemini-3.8-flash-lite-tts")
+    assert or_item["group"] == "OpenRouter"
+    assert or_item["group_note"] == "via OpenRouter, env"
+    assert "via OpenRouter" in or_item["subtitle"]
+    oai = next(it for it in routes if it["id"] == "openai:gpt-4o-mini-tts")
+    assert oai["group"] == "OpenAI (direct)"
+    assert oai["group_note"] == "no key set"
 
 
 def test_region_speech_opens_the_overlay_player_by_default():

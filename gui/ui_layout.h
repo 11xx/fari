@@ -56,7 +56,28 @@ typedef enum fari_settings_sub {
     FARI_SETTINGS_SUB_ADD,
     FARI_SETTINGS_SUB_CAST,
     FARI_SETTINGS_SUB_VOICE,
+    FARI_SETTINGS_SUB_KEY_DETAIL,
 } fari_settings_sub;
+
+typedef enum fari_key_store_kind {
+    FARI_KEY_STORE_PASS = 0,
+    FARI_KEY_STORE_RBW = 1,
+} fari_key_store_kind;
+
+typedef enum fari_key_browse_state {
+    FARI_KEY_BROWSE_IDLE = 0,
+    FARI_KEY_BROWSE_LOADING,
+    FARI_KEY_BROWSE_AVAILABLE,
+    FARI_KEY_BROWSE_UNLOCKED,
+    FARI_KEY_BROWSE_LOCKED,
+    FARI_KEY_BROWSE_ABSENT,
+    FARI_KEY_BROWSE_ERROR,
+} fari_key_browse_state;
+
+typedef struct fari_key_browse_entry {
+    char id[128];
+    char label[160];
+} fari_key_browse_entry;
 
 typedef enum fari_setting_key_id {
     FARI_SETKEY_NONE = -1,
@@ -197,6 +218,7 @@ typedef enum fari_hit_kind {
     FARI_HIT_SETTINGS_SHOW_HIDDEN,
     FARI_HIT_SETTINGS_PROVIDER,
     FARI_HIT_SETTINGS_EFFORT,
+    FARI_HIT_SETTINGS_ENTRY_ENABLED,
     FARI_HIT_SETTINGS_USE_FALLBACK,
     FARI_HIT_SETTINGS_HIDE_ENTRY,
     FARI_HIT_SETTINGS_REMOVE_ENTRY,
@@ -225,6 +247,12 @@ typedef enum fari_hit_kind {
     FARI_HIT_SETTINGS_TRAINING,
     FARI_HIT_SETTINGS_COST_DEC,
     FARI_HIT_SETTINGS_COST_INC,
+    FARI_HIT_SETTINGS_KEY_ROW,
+    FARI_HIT_SETTINGS_KEY_PASTE,
+    FARI_HIT_SETTINGS_KEY_TIER,
+    FARI_HIT_SETTINGS_KEY_STORE_TAB,
+    FARI_HIT_SETTINGS_KEY_STORE_ENTRY,
+    FARI_HIT_SETTINGS_KEY_UNBIND,
     FARI_HIT_SETTINGS_KEEP,
     FARI_HIT_SETTINGS_LOGS_KEEP,
     FARI_HIT_SETTINGS_CLEAR_AUDIO,
@@ -488,6 +516,7 @@ typedef struct fari_settings_entry_layout {
     float prov_content_h;
     fari_rect effort_group;
     fari_rect effort_segs[3];
+    fari_rect sw_enabled;
     fari_rect sw_fallback;
     fari_rect sw_fallback_reset;
     fari_rect sw_hide;
@@ -501,6 +530,7 @@ typedef struct fari_settings_add_layout {
     fari_rect backend_list;
     int32_t avail_backends[FARI_MAX_PREP_ITEMS];
     size_t avail_count;
+    size_t backend_cols;
     float backend_row_h;
     fari_rect model_group;
     fari_rect model_list;
@@ -609,9 +639,28 @@ typedef struct fari_settings_privacy_layout {
     float keys_row_y[FARI_MAX_KEYS];
     float keys_row_h[FARI_MAX_KEYS];
     float keys_content_h;
+    float chevron_w;
     size_t keys_count;
     fari_rect kbd_hint;
 } fari_settings_privacy_layout;
+
+typedef struct fari_settings_key_layout {
+    fari_rect status_card;
+    fari_rect btn_paste;
+    fari_rect tier_group;
+    fari_rect tier_segs[3];
+    fari_rect store_group;
+    fari_rect store_tabs[2];
+    bool show_rbw_tab;
+    fari_rect store_list;
+    float store_row_h;
+    float store_content_h;
+    fari_rect btn_unbind;
+    bool can_unbind;
+    bool configured;
+    bool has_warning;
+    fari_rect status_msg;
+} fari_settings_key_layout;
 
 typedef enum fari_clear_target {
     FARI_CLEAR_NONE = 0,
@@ -714,6 +763,11 @@ typedef struct fari_hit_ctx {
     size_t settings_prov_count;
     int32_t settings_cast_family;
     const char *settings_cast_speaker;
+    int32_t settings_key_idx;
+    bool settings_key_show_rbw;
+    fari_key_store_kind settings_key_store_tab;
+    size_t settings_key_store_count;
+    float settings_key_store_scroll;
     fari_clear_target settings_clear_armed;
     const struct fari_route_catalog *catalog;
 } fari_hit_ctx;
@@ -831,7 +885,9 @@ typedef struct fari_prep_entry {
     char origin[16];
     char badge[24];
     char reason[64];
+    char note[96];
     bool enabled;
+    bool default_enabled;
     bool hidden;
     bool available;
     bool effort_supported;
@@ -855,7 +911,11 @@ typedef struct fari_or_provider {
 typedef struct fari_key_record {
     char host[96];
     char provider[32];
+    char source[128];
+    char source_kind[16];
+    char fingerprint_short[16];
     char tier[24];
+    char warning[192];
     bool configured;
     char capabilities[FARI_MAX_KEY_ITEMS][24];
     size_t capability_count;
@@ -1052,6 +1112,9 @@ fari_rect fari_settings_voice_preview_rect(const fari_settings_voice_layout *L, 
                                            size_t voice_idx, float scroll);
 fari_settings_privacy_layout fari_layout_settings_privacy(const fari_skin *skin, float s, fari_rect body,
                                                           const fari_route_catalog *cat);
+fari_settings_key_layout fari_layout_settings_key(const fari_skin *skin, float s, fari_rect body,
+                                                  const fari_key_record *key, bool show_rbw_tab,
+                                                  size_t store_entry_count);
 fari_settings_storage_layout fari_layout_settings_storage(const fari_skin *skin, float s, fari_rect body,
                                                           const fari_route_catalog *cat, fari_clear_target armed);
 /* Preferred playback pill size for SKIN at scale S. */
@@ -1216,6 +1279,12 @@ bool fari_key_may_train(const fari_key_record *key);
 void fari_key_format_can_do(const fari_route_catalog *cat, const fari_key_record *key, char *out, size_t cap);
 void fari_key_format_allowance(const fari_key_record *key, char *out, size_t cap);
 void fari_key_format_note(const fari_key_record *key, bool lowercase, char *out, size_t cap);
+const char *fari_key_provider_display_name(const fari_key_record *key);
+void fari_key_format_provenance(const fari_key_record *key, bool lowercase, char *out, size_t cap);
+bool fari_key_can_unbind(const fari_key_record *key);
+bool fari_key_browse_parse_json(const char *json, char *status_out, size_t status_cap,
+                                fari_key_browse_entry *entries, size_t cap, size_t *out_count,
+                                char *err_out, size_t err_cap);
 
 /* Cast settings helpers */
 bool fari_cast_pin_key(const char *speaker, const char *family, char *out, size_t cap);

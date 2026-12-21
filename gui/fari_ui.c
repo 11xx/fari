@@ -257,6 +257,41 @@ typedef struct provider_fetch {
     size_t count;
 } provider_fetch;
 
+enum {
+    FARI_MAX_KEY_BROWSE_ENTRIES = 128,
+};
+
+typedef struct key_browse_fetch {
+    pid_t pid;
+    int stdout_fd;
+    int stderr_fd;
+    char *buf;
+    size_t len;
+    size_t cap;
+    char err_buf[256];
+    size_t err_len;
+    fari_key_browse_state state;
+    fari_key_browse_entry entries[FARI_MAX_KEY_BROWSE_ENTRIES];
+    size_t count;
+} key_browse_fetch;
+
+typedef struct key_action_job {
+    pid_t pid;
+    int stdin_fd;
+    int stdout_fd;
+    int stderr_fd;
+    char *stdin_buf;
+    size_t stdin_len;
+    size_t stdin_off;
+    char *buf;
+    size_t len;
+    size_t cap;
+    char err_buf[256];
+    size_t err_len;
+    char ok_msg[96];
+    char provider[32];
+} key_action_job;
+
 typedef enum storage_state {
     STORAGE_IDLE = 0,
     STORAGE_LOADING,
@@ -572,6 +607,14 @@ typedef struct player_app {
     int32_t settings_cast_family;
     char settings_cast_speaker[64];
     int32_t settings_voice_cursor;
+    int32_t settings_key_idx;
+    char settings_key_provider[32];
+    fari_key_store_kind settings_key_store_tab;
+    float settings_key_store_scroll;
+    key_browse_fetch key_browse[2];
+    key_action_job key_action;
+    char key_status_msg[192];
+    bool key_status_is_error;
     provider_fetch providers;
     storage_fetch storage;
     recent_fetch recent_fetch;
@@ -1873,6 +1916,646 @@ static void poll_provider_fetch(player_app *app) {
     }
 }
 
+static void key_set_status(player_app *app, const char *msg, bool is_error) {
+    snprintf(app->key_status_msg, sizeof app->key_status_msg, "%s", (msg != NULL) ? msg : "");
+    app->key_status_is_error = is_error;
+    app->needs_redraw = true;
+}
+
+static void stop_key_browse_slot(key_browse_fetch *kb) {
+    if (kb->pid > 0) {
+        (void)kill(kb->pid, SIGTERM);
+        int st = 0;
+        while (waitpid(kb->pid, &st, 0) < 0 && errno == EINTR) {
+        }
+        kb->pid = -1;
+    }
+    if (kb->stdout_fd >= 0) {
+        close(kb->stdout_fd);
+        kb->stdout_fd = -1;
+    }
+    if (kb->stderr_fd >= 0) {
+        close(kb->stderr_fd);
+        kb->stderr_fd = -1;
+    }
+    free(kb->buf);
+    kb->buf = NULL;
+    kb->len = 0U;
+    kb->cap = 0U;
+    kb->err_len = 0U;
+    kb->err_buf[0] = '\0';
+}
+
+static void stop_key_browse_all(player_app *app) {
+    for (int i = 0; i < 2; ++i) {
+        stop_key_browse_slot(&app->key_browse[i]);
+        app->key_browse[i].state = FARI_KEY_BROWSE_IDLE;
+        app->key_browse[i].count = 0U;
+    }
+}
+
+static void start_key_browse_slot(player_app *app, fari_key_store_kind kind) {
+    key_browse_fetch *kb = &app->key_browse[kind == FARI_KEY_STORE_RBW ? 1 : 0];
+    stop_key_browse_slot(kb);
+    kb->count = 0U;
+    int outp[2] = {-1, -1};
+    int errp[2] = {-1, -1};
+    if (pipe2(outp, O_CLOEXEC) != 0) {
+        kb->state = FARI_KEY_BROWSE_ERROR;
+        snprintf(kb->err_buf, sizeof kb->err_buf, "Could not start store lookup");
+        return;
+    }
+    if (pipe2(errp, O_CLOEXEC) != 0) {
+        close(outp[0]);
+        close(outp[1]);
+        kb->state = FARI_KEY_BROWSE_ERROR;
+        snprintf(kb->err_buf, sizeof kb->err_buf, "Could not start store lookup");
+        return;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(outp[0]);
+        close(outp[1]);
+        close(errp[0]);
+        close(errp[1]);
+        kb->state = FARI_KEY_BROWSE_ERROR;
+        snprintf(kb->err_buf, sizeof kb->err_buf, "Could not start store lookup");
+        return;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            if (devnull > 2) {
+                close(devnull);
+            }
+        }
+        close(outp[0]);
+        close(errp[0]);
+        (void)dup2(outp[1], STDOUT_FILENO);
+        (void)dup2(errp[1], STDERR_FILENO);
+        if (outp[1] > 2) {
+            close(outp[1]);
+        }
+        if (errp[1] > 2) {
+            close(errp[1]);
+        }
+        char bin_buf[256];
+        snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
+        char a1[] = "keys";
+        char a2[] = "browse";
+        char a3[16];
+        snprintf(a3, sizeof a3, "%s", (kind == FARI_KEY_STORE_RBW) ? "rbw" : "pass");
+        char a4[] = "--json";
+        char *argv[] = {bin_buf, a1, a2, a3, a4, NULL};
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(outp[1]);
+    close(errp[1]);
+    set_fd_nonblock(outp[0]);
+    set_fd_nonblock(errp[0]);
+    kb->pid = pid;
+    kb->stdout_fd = outp[0];
+    kb->stderr_fd = errp[0];
+    kb->state = FARI_KEY_BROWSE_LOADING;
+    app->needs_redraw = true;
+}
+
+static void start_key_browse_all(player_app *app) {
+    start_key_browse_slot(app, FARI_KEY_STORE_PASS);
+    start_key_browse_slot(app, FARI_KEY_STORE_RBW);
+}
+
+static void append_grow_buf(char **buf, size_t *len, size_t *cap, const char *data, size_t n, size_t max_cap) {
+    if (*len + n + 1U > *cap) {
+        size_t nc = (*cap == 0U) ? 8192U : (*cap * 2U);
+        while (nc < *len + n + 1U) {
+            nc *= 2U;
+        }
+        if (nc <= max_cap) {
+            char *nb = realloc(*buf, nc);
+            if (nb != NULL) {
+                *buf = nb;
+                *cap = nc;
+            }
+        }
+    }
+    if (*buf != NULL && *len + n + 1U <= *cap) {
+        memcpy(*buf + *len, data, n);
+        *len += n;
+        (*buf)[*len] = '\0';
+    }
+}
+
+static void poll_key_browse(player_app *app) {
+    for (int i = 0; i < 2; ++i) {
+        key_browse_fetch *kb = &app->key_browse[i];
+        if (kb->stdout_fd >= 0) {
+            char tmp[2048];
+            for (;;) {
+                ssize_t r = read(kb->stdout_fd, tmp, sizeof tmp);
+                if (r > 0) {
+                    append_grow_buf(&kb->buf, &kb->len, &kb->cap, tmp, (size_t)r, 512U * 1024U);
+                    continue;
+                }
+                if (r == 0) {
+                    close(kb->stdout_fd);
+                    kb->stdout_fd = -1;
+                }
+                break;
+            }
+        }
+        if (kb->stderr_fd >= 0) {
+            for (;;) {
+                size_t rem = sizeof kb->err_buf - 1U - kb->err_len;
+                if (rem == 0U) {
+                    char discard[128];
+                    ssize_t r = read(kb->stderr_fd, discard, sizeof discard);
+                    if (r <= 0) {
+                        if (r == 0) {
+                            close(kb->stderr_fd);
+                            kb->stderr_fd = -1;
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                ssize_t r = read(kb->stderr_fd, kb->err_buf + kb->err_len, rem);
+                if (r > 0) {
+                    kb->err_len += (size_t)r;
+                    kb->err_buf[kb->err_len] = '\0';
+                    continue;
+                }
+                if (r == 0) {
+                    close(kb->stderr_fd);
+                    kb->stderr_fd = -1;
+                }
+                break;
+            }
+        }
+        if (kb->pid > 0) {
+            int st = 0;
+            pid_t want = kb->pid;
+            pid_t r = waitpid(want, &st, WNOHANG);
+            if (r == want || (r < 0 && errno != EINTR)) {
+                kb->pid = -1;
+                if (kb->stdout_fd >= 0) {
+                    char tmp[2048];
+                    for (;;) {
+                        ssize_t rd = read(kb->stdout_fd, tmp, sizeof tmp);
+                        if (rd <= 0) {
+                            break;
+                        }
+                        append_grow_buf(&kb->buf, &kb->len, &kb->cap, tmp, (size_t)rd, 512U * 1024U);
+                    }
+                    close(kb->stdout_fd);
+                    kb->stdout_fd = -1;
+                }
+                if (kb->stderr_fd >= 0) {
+                    close(kb->stderr_fd);
+                    kb->stderr_fd = -1;
+                }
+                char status_str[32] = "";
+                char perr[192] = "";
+                if (r == want && WIFEXITED(st) && WEXITSTATUS(st) == 0 && kb->buf != NULL &&
+                    fari_key_browse_parse_json(kb->buf, status_str, sizeof status_str, kb->entries,
+                                               (size_t)FARI_MAX_KEY_BROWSE_ENTRIES, &kb->count, perr, sizeof perr)) {
+                    if (strcmp(status_str, "absent") == 0) {
+                        kb->state = FARI_KEY_BROWSE_ABSENT;
+                        if (i == 1 && app->settings_key_store_tab == FARI_KEY_STORE_RBW) {
+                            app->settings_key_store_tab = FARI_KEY_STORE_PASS;
+                            app->settings_key_store_scroll = 0.0f;
+                        }
+                    } else if (strcmp(status_str, "locked") == 0) {
+                        kb->state = FARI_KEY_BROWSE_LOCKED;
+                    } else if (strcmp(status_str, "unlocked") == 0) {
+                        kb->state = FARI_KEY_BROWSE_UNLOCKED;
+                    } else if (strcmp(status_str, "error") == 0) {
+                        kb->state = FARI_KEY_BROWSE_ERROR;
+                        snprintf(kb->err_buf, sizeof kb->err_buf, "%s",
+                                 perr[0] != '\0' ? perr : "Store unavailable");
+                    } else {
+                        kb->state = FARI_KEY_BROWSE_AVAILABLE;
+                    }
+                } else {
+                    kb->state = FARI_KEY_BROWSE_ERROR;
+                    char clean[256] = "";
+                    trim_error_line(clean, sizeof clean, kb->err_buf, kb->err_len);
+                    snprintf(kb->err_buf, sizeof kb->err_buf, "%s",
+                             clean[0] != '\0' ? clean : (perr[0] != '\0' ? perr : "Could not list store entries"));
+                }
+                free(kb->buf);
+                kb->buf = NULL;
+                kb->len = 0U;
+                kb->cap = 0U;
+                app->needs_redraw = true;
+            }
+        }
+    }
+}
+
+static void key_action_wipe_stdin(key_action_job *ka) {
+    if (ka->stdin_buf != NULL) {
+        ush_secure_zero(ka->stdin_buf, ka->stdin_len);
+        free(ka->stdin_buf);
+        ka->stdin_buf = NULL;
+    }
+    ka->stdin_len = 0U;
+    ka->stdin_off = 0U;
+    if (ka->stdin_fd >= 0) {
+        close(ka->stdin_fd);
+        ka->stdin_fd = -1;
+    }
+}
+
+static void stop_key_action(player_app *app) {
+    key_action_job *ka = &app->key_action;
+    key_action_wipe_stdin(ka);
+    if (ka->pid > 0) {
+        (void)kill(ka->pid, SIGTERM);
+        int st = 0;
+        while (waitpid(ka->pid, &st, 0) < 0 && errno == EINTR) {
+        }
+        ka->pid = -1;
+    }
+    if (ka->stdout_fd >= 0) {
+        close(ka->stdout_fd);
+        ka->stdout_fd = -1;
+    }
+    if (ka->stderr_fd >= 0) {
+        close(ka->stderr_fd);
+        ka->stderr_fd = -1;
+    }
+    free(ka->buf);
+    ka->buf = NULL;
+    ka->len = 0U;
+    ka->cap = 0U;
+    ka->err_len = 0U;
+    ka->err_buf[0] = '\0';
+}
+
+static void flush_key_action_stdin(key_action_job *ka) {
+    while (ka->stdin_fd >= 0 && ka->stdin_buf != NULL && ka->stdin_off < ka->stdin_len) {
+        ssize_t nw = write(ka->stdin_fd, ka->stdin_buf + ka->stdin_off, ka->stdin_len - ka->stdin_off);
+        if (nw > 0) {
+            ka->stdin_off += (size_t)nw;
+            continue;
+        }
+        if (nw < 0 && errno == EINTR) {
+            continue;
+        }
+        if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return;
+        }
+        key_action_wipe_stdin(ka);
+        return;
+    }
+    if (ka->stdin_fd >= 0 && ka->stdin_off >= ka->stdin_len) {
+        key_action_wipe_stdin(ka);
+    }
+}
+
+static void start_key_action_argv(player_app *app, char *const argv[], const char *provider, const char *ok_msg,
+                                  char *stdin_secret, size_t stdin_len) {
+    key_action_job *ka = &app->key_action;
+    if (ka->pid > 0) {
+        if (stdin_secret != NULL) {
+            ush_secure_zero(stdin_secret, stdin_len);
+            free(stdin_secret);
+        }
+        key_set_status(app, "Please wait for the previous key update", true);
+        return;
+    }
+    stop_key_action(app);
+    int inp[2] = {-1, -1};
+    int outp[2] = {-1, -1};
+    int errp[2] = {-1, -1};
+    if (stdin_secret != NULL && pipe2(inp, O_CLOEXEC) != 0) {
+        ush_secure_zero(stdin_secret, stdin_len);
+        free(stdin_secret);
+        key_set_status(app, "Could not open secret pipe", true);
+        return;
+    }
+    if (pipe2(outp, O_CLOEXEC) != 0 || pipe2(errp, O_CLOEXEC) != 0) {
+        if (inp[0] >= 0) {
+            close(inp[0]);
+            close(inp[1]);
+        }
+        if (outp[0] >= 0) {
+            close(outp[0]);
+            close(outp[1]);
+        }
+        if (errp[0] >= 0) {
+            close(errp[0]);
+            close(errp[1]);
+        }
+        if (stdin_secret != NULL) {
+            ush_secure_zero(stdin_secret, stdin_len);
+            free(stdin_secret);
+        }
+        key_set_status(app, "Could not start fari keys command", true);
+        return;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (inp[0] >= 0) {
+            close(inp[0]);
+            close(inp[1]);
+        }
+        close(outp[0]);
+        close(outp[1]);
+        close(errp[0]);
+        close(errp[1]);
+        if (stdin_secret != NULL) {
+            ush_secure_zero(stdin_secret, stdin_len);
+            free(stdin_secret);
+        }
+        key_set_status(app, "Could not start fari keys command", true);
+        return;
+    }
+    if (pid == 0) {
+        if (inp[0] >= 0) {
+            close(inp[1]);
+            (void)dup2(inp[0], STDIN_FILENO);
+            if (inp[0] > 2) {
+                close(inp[0]);
+            }
+        } else {
+            int devnull = open("/dev/null", O_RDONLY);
+            if (devnull >= 0) {
+                (void)dup2(devnull, STDIN_FILENO);
+                if (devnull > 2) {
+                    close(devnull);
+                }
+            }
+        }
+        close(outp[0]);
+        close(errp[0]);
+        (void)dup2(outp[1], STDOUT_FILENO);
+        (void)dup2(errp[1], STDERR_FILENO);
+        if (outp[1] > 2) {
+            close(outp[1]);
+        }
+        if (errp[1] > 2) {
+            close(errp[1]);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    if (inp[0] >= 0) {
+        close(inp[0]);
+        set_fd_nonblock(inp[1]);
+        ka->stdin_fd = inp[1];
+        ka->stdin_buf = stdin_secret;
+        ka->stdin_len = stdin_len;
+        ka->stdin_off = 0U;
+    } else if (stdin_secret != NULL) {
+        ush_secure_zero(stdin_secret, stdin_len);
+        free(stdin_secret);
+    }
+    close(outp[1]);
+    close(errp[1]);
+    set_fd_nonblock(outp[0]);
+    set_fd_nonblock(errp[0]);
+    ka->pid = pid;
+    ka->stdout_fd = outp[0];
+    ka->stderr_fd = errp[0];
+    snprintf(ka->provider, sizeof ka->provider, "%s", (provider != NULL) ? provider : "");
+    snprintf(ka->ok_msg, sizeof ka->ok_msg, "%s", (ok_msg != NULL) ? ok_msg : "Updated key");
+    key_set_status(app, "Updating...", false);
+    flush_key_action_stdin(ka);
+}
+
+static void key_action_paste_keyring(player_app *app) {
+    if (app->settings_key_idx < 0 || (size_t)app->settings_key_idx >= app->catalog.key_count) {
+        return;
+    }
+    if (app->clip_ops.get_text == NULL) {
+        key_set_status(app, "Clipboard is unavailable", true);
+        return;
+    }
+    char *clip = NULL;
+    size_t clip_len = 0U;
+    ush_status st = app->clip_ops.get_text(app->clip_ops.userdata, &clip, &clip_len);
+    if (st != USH_OK || clip == NULL) {
+        if (clip != NULL) {
+            ush_secure_zero(clip, clip_len);
+            if (app->clip_ops.free_text != NULL) {
+                app->clip_ops.free_text(app->clip_ops.userdata, clip);
+            }
+        }
+        key_set_status(app, "Clipboard is empty", true);
+        return;
+    }
+    size_t start = 0U;
+    size_t end = clip_len;
+    while (start < end && (clip[start] == ' ' || clip[start] == '\t' || clip[start] == '\r' || clip[start] == '\n')) {
+        ++start;
+    }
+    while (end > start &&
+           (clip[end - 1U] == ' ' || clip[end - 1U] == '\t' || clip[end - 1U] == '\r' || clip[end - 1U] == '\n')) {
+        --end;
+    }
+    size_t tlen = end - start;
+    if (tlen == 0U || tlen > 16384U) {
+        ush_secure_zero(clip, clip_len);
+        if (app->clip_ops.free_text != NULL) {
+            app->clip_ops.free_text(app->clip_ops.userdata, clip);
+        }
+        key_set_status(app, tlen == 0U ? "Clipboard is empty" : "Clipboard text is too long", true);
+        return;
+    }
+    char *secret = malloc(tlen + 1U);
+    if (secret == NULL) {
+        ush_secure_zero(clip, clip_len);
+        if (app->clip_ops.free_text != NULL) {
+            app->clip_ops.free_text(app->clip_ops.userdata, clip);
+        }
+        key_set_status(app, "Out of memory", true);
+        return;
+    }
+    memcpy(secret, clip + start, tlen);
+    secret[tlen] = '\n';
+    ush_secure_zero(clip, clip_len);
+    if (app->clip_ops.free_text != NULL) {
+        app->clip_ops.free_text(app->clip_ops.userdata, clip);
+    }
+    char bin_buf[256];
+    snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
+    char a1[] = "keys";
+    char a2[] = "set";
+    char prov[32];
+    snprintf(prov, sizeof prov, "%s", app->catalog.keys[app->settings_key_idx].provider);
+    char a4[] = "--keyring";
+    char a5[] = "--stdin";
+    char a6[] = "--json";
+    char *argv[] = {bin_buf, a1, a2, prov, a4, a5, a6, NULL};
+    start_key_action_argv(app, argv, prov, "Saved to keyring", secret, tlen + 1U);
+}
+
+static void key_action_bind_store_entry(player_app *app, fari_key_store_kind kind, const char *entry_id) {
+    if (app->settings_key_idx < 0 || (size_t)app->settings_key_idx >= app->catalog.key_count || entry_id == NULL ||
+        entry_id[0] == '\0') {
+        return;
+    }
+    char bin_buf[256];
+    snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
+    char a1[] = "keys";
+    char a2[] = "set";
+    char prov[32];
+    snprintf(prov, sizeof prov, "%s", app->catalog.keys[app->settings_key_idx].provider);
+    char flag[16];
+    snprintf(flag, sizeof flag, "%s", (kind == FARI_KEY_STORE_RBW) ? "--rbw" : "--pass");
+    char id_buf[128];
+    snprintf(id_buf, sizeof id_buf, "%s", entry_id);
+    char a6[] = "--json";
+    char *argv[] = {bin_buf, a1, a2, prov, flag, id_buf, a6, NULL};
+    start_key_action_argv(app, argv, prov, (kind == FARI_KEY_STORE_RBW) ? "Bound Bitwarden entry" : "Bound pass entry",
+                          NULL, 0U);
+}
+
+static void key_action_set_tier(player_app *app, int32_t tier_idx) {
+    if (app->settings_key_idx < 0 || (size_t)app->settings_key_idx >= app->catalog.key_count || tier_idx < 0 ||
+        tier_idx >= 3) {
+        return;
+    }
+    static const char *const tier_vals[3] = {"free", "paid", "zdr_enterprise"};
+    char bin_buf[256];
+    snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
+    char a1[] = "keys";
+    char a2[] = "tier";
+    char prov[32];
+    snprintf(prov, sizeof prov, "%s", app->catalog.keys[app->settings_key_idx].provider);
+    char tier_buf[24];
+    snprintf(tier_buf, sizeof tier_buf, "%s", tier_vals[tier_idx]);
+    char a5[] = "--json";
+    char *argv[] = {bin_buf, a1, a2, prov, tier_buf, a5, NULL};
+    start_key_action_argv(app, argv, prov, "Updated tier", NULL, 0U);
+}
+
+static void key_action_unbind(player_app *app) {
+    if (app->settings_key_idx < 0 || (size_t)app->settings_key_idx >= app->catalog.key_count) {
+        return;
+    }
+    const fari_key_record *key = &app->catalog.keys[app->settings_key_idx];
+    if (!fari_key_can_unbind(key)) {
+        return;
+    }
+    bool del_kr = (strcmp(key->source_kind, "keyring") == 0);
+    char bin_buf[256];
+    snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
+    char a1[] = "keys";
+    char a2[] = "unset";
+    char prov[32];
+    snprintf(prov, sizeof prov, "%s", key->provider);
+    char a4[] = "--delete-keyring";
+    char a5[] = "--json";
+    char *argv_del[] = {bin_buf, a1, a2, prov, a4, a5, NULL};
+    char *argv_keep[] = {bin_buf, a1, a2, prov, a5, NULL};
+    start_key_action_argv(app, del_kr ? argv_del : argv_keep, prov,
+                          del_kr ? "Deleted from keyring and unbound" : "Unbound key", NULL, 0U);
+}
+
+static void poll_key_action(player_app *app) {
+    key_action_job *ka = &app->key_action;
+    if (ka->stdin_fd >= 0) {
+        flush_key_action_stdin(ka);
+    }
+    if (ka->stdout_fd >= 0) {
+        char tmp[1024];
+        for (;;) {
+            ssize_t r = read(ka->stdout_fd, tmp, sizeof tmp);
+            if (r > 0) {
+                append_grow_buf(&ka->buf, &ka->len, &ka->cap, tmp, (size_t)r, 128U * 1024U);
+                continue;
+            }
+            if (r == 0) {
+                close(ka->stdout_fd);
+                ka->stdout_fd = -1;
+            }
+            break;
+        }
+    }
+    if (ka->stderr_fd >= 0) {
+        for (;;) {
+            size_t rem = sizeof ka->err_buf - 1U - ka->err_len;
+            if (rem == 0U) {
+                char discard[128];
+                ssize_t r = read(ka->stderr_fd, discard, sizeof discard);
+                if (r <= 0) {
+                    if (r == 0) {
+                        close(ka->stderr_fd);
+                        ka->stderr_fd = -1;
+                    }
+                    break;
+                }
+                continue;
+            }
+            ssize_t r = read(ka->stderr_fd, ka->err_buf + ka->err_len, rem);
+            if (r > 0) {
+                ka->err_len += (size_t)r;
+                ka->err_buf[ka->err_len] = '\0';
+                continue;
+            }
+            if (r == 0) {
+                close(ka->stderr_fd);
+                ka->stderr_fd = -1;
+            }
+            break;
+        }
+    }
+    if (ka->pid > 0) {
+        int st = 0;
+        pid_t want = ka->pid;
+        pid_t r = waitpid(want, &st, WNOHANG);
+        if (r == want || (r < 0 && errno != EINTR)) {
+            ka->pid = -1;
+            key_action_wipe_stdin(ka);
+            if (ka->stdout_fd >= 0) {
+                char tmp[1024];
+                for (;;) {
+                    ssize_t rd = read(ka->stdout_fd, tmp, sizeof tmp);
+                    if (rd <= 0) {
+                        break;
+                    }
+                    append_grow_buf(&ka->buf, &ka->len, &ka->cap, tmp, (size_t)rd, 128U * 1024U);
+                }
+                close(ka->stdout_fd);
+                ka->stdout_fd = -1;
+            }
+            if (ka->stderr_fd >= 0) {
+                close(ka->stderr_fd);
+                ka->stderr_fd = -1;
+            }
+            if (r == want && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+                key_set_status(app, ka->ok_msg, false);
+                app->last_catalog_refresh_ms = mono_ms();
+                start_catalog_refresh(app);
+            } else {
+                char emsg[192] = "";
+                if (ka->buf != NULL && ka->len > 0U) {
+                    char perr[192] = "";
+                    (void)fari_key_browse_parse_json(ka->buf, NULL, 0U, NULL, 0U, NULL, perr, sizeof perr);
+                    if (perr[0] != '\0') {
+                        snprintf(emsg, sizeof emsg, "%s", perr);
+                    }
+                }
+                if (emsg[0] == '\0') {
+                    trim_error_line(emsg, sizeof emsg, ka->err_buf, ka->err_len);
+                }
+                key_set_status(app, emsg[0] != '\0' ? emsg : "Could not update key", true);
+            }
+            free(ka->buf);
+            ka->buf = NULL;
+            ka->len = 0U;
+            ka->cap = 0U;
+            ka->err_len = 0U;
+            ka->err_buf[0] = '\0';
+        }
+    }
+}
+
 static const char *providers_state_name(providers_state st) {
     switch (st) {
     case PROVIDERS_IDLE:
@@ -2626,6 +3309,13 @@ static void settings_switch_tab(player_app *app, fari_settings_tab tab) {
     app->storage_arm_from_pointer = false;
     stop_provider_fetch(app);
     stop_voice_preview(app);
+    stop_key_browse_all(app);
+    app->settings_key_idx = -1;
+    app->settings_key_provider[0] = '\0';
+    app->settings_key_store_tab = FARI_KEY_STORE_PASS;
+    app->settings_key_store_scroll = 0.0f;
+    app->key_status_msg[0] = '\0';
+    app->key_status_is_error = false;
     app->providers.state = PROVIDERS_IDLE;
     app->providers.count = 0U;
     if (tab == FARI_SETTINGS_TAB_STORAGE) {
@@ -2895,8 +3585,41 @@ static void settings_go_back_drill(player_app *app) {
         app->needs_redraw = true;
     } else if (app->settings_sub == FARI_SETTINGS_SUB_CAST) {
         settings_switch_tab(app, FARI_SETTINGS_TAB_SPEECH);
+    } else if (app->settings_sub == FARI_SETTINGS_SUB_KEY_DETAIL) {
+        settings_switch_tab(app, FARI_SETTINGS_TAB_PRIVACY);
     } else {
         settings_switch_tab(app, FARI_SETTINGS_TAB_PREP);
+    }
+}
+
+static void settings_open_key_detail(player_app *app, int32_t key_idx) {
+    if (key_idx < 0 || (size_t)key_idx >= app->catalog.key_count) {
+        return;
+    }
+    app->settings_tab = FARI_SETTINGS_TAB_PRIVACY;
+    app->settings_sub = FARI_SETTINGS_SUB_KEY_DETAIL;
+    app->settings_key_idx = key_idx;
+    snprintf(app->settings_key_provider, sizeof app->settings_key_provider, "%s", app->catalog.keys[key_idx].provider);
+    app->settings_key_store_tab = FARI_KEY_STORE_PASS;
+    app->settings_key_store_scroll = 0.0f;
+    app->key_status_msg[0] = '\0';
+    app->key_status_is_error = false;
+    stop_provider_fetch(app);
+    stop_voice_preview(app);
+    start_key_browse_all(app);
+    app->needs_redraw = true;
+}
+
+static void settings_open_key_detail_by_provider(player_app *app, const char *provider) {
+    if (provider == NULL || provider[0] == '\0') {
+        return;
+    }
+    for (size_t i = 0U; i < app->catalog.key_count; ++i) {
+        if (strcasecmp(app->catalog.keys[i].provider, provider) == 0 ||
+            strcasecmp(app->catalog.keys[i].host, provider) == 0) {
+            settings_open_key_detail(app, (int32_t)i);
+            return;
+        }
     }
 }
 
@@ -2995,10 +3718,7 @@ static void settings_open_add_model(player_app *app) {
     }
     if (app->add_model_editor != NULL) {
         (void)ush_text_area_set_text(app->add_model_editor, "", 0U);
-        bool is_cli = (app->settings_add_backend >= 0 &&
-                       (size_t)app->settings_add_backend < app->catalog.prep_count &&
-                       strcmp(app->catalog.prep_items[app->settings_add_backend].group, "Subscription CLI") == 0);
-        ush_text_area_set_focused(app->add_model_editor, is_cli, mono_ms());
+        ush_text_area_set_focused(app->add_model_editor, true, mono_ms());
     }
     app->needs_redraw = true;
 }
@@ -3288,9 +4008,8 @@ static void settings_submit_add_model(player_app *app) {
         return;
     }
     const fari_prep_item *be = &app->catalog.prep_items[app->settings_add_backend];
-    bool is_cli = (strcmp(be->group, "Subscription CLI") == 0);
     char model_buf[96] = "";
-    if (is_cli && app->add_model_editor != NULL) {
+    if (app->add_model_editor != NULL) {
         ush_text_view tv = ush_text_area_text(app->add_model_editor);
         size_t len = tv.len;
         while (len > 0U && (tv.data[len - 1U] == ' ' || tv.data[len - 1U] == '\n' || tv.data[len - 1U] == '\r')) {
@@ -6254,6 +6973,32 @@ static void handle_ipc_client(player_app *app, int fd) {
         } else {
             settings_open_entry_detail(app, "");
         }
+    } else if (strcmp(verb, "settings_open_add_model") == 0) {
+        if (app->mode != FARI_MODE_SETTINGS) {
+            morph_to_mode(app, FARI_MODE_SETTINGS);
+        }
+        settings_open_add_model(app);
+        if (has_arg && arg[0] != '\0') {
+            int32_t bi = fari_prep_find(&app->catalog, arg);
+            if (bi >= 0) {
+                app->settings_add_backend = bi;
+                app->settings_add_suggestion = 0;
+            }
+        }
+        app->needs_redraw = true;
+    } else if (strcmp(verb, "settings_open_key") == 0 && has_arg) {
+        if (app->mode != FARI_MODE_SETTINGS) {
+            morph_to_mode(app, FARI_MODE_SETTINGS);
+        }
+        settings_open_key_detail_by_provider(app, arg);
+    } else if (strcmp(verb, "settings_key_store_tab") == 0 && has_arg) {
+        if (strcmp(arg, "rbw") == 0 || strcmp(arg, "bitwarden") == 0) {
+            app->settings_key_store_tab = FARI_KEY_STORE_RBW;
+        } else {
+            app->settings_key_store_tab = FARI_KEY_STORE_PASS;
+        }
+        app->settings_key_store_scroll = 0.0f;
+        app->needs_redraw = true;
     } else if (strcmp(verb, "settings_pin") == 0 && has_arg) {
         char tag[128] = "";
         if (!extract_json_string(req, "tag", tag, sizeof tag)) {
@@ -6511,6 +7256,8 @@ static void handle_ipc_client(player_app *app, int fd) {
         raw_sub = "cast";
     } else if (app->settings_sub == FARI_SETTINGS_SUB_VOICE) {
         raw_sub = "voice";
+    } else if (app->settings_sub == FARI_SETTINGS_SUB_KEY_DETAIL) {
+        raw_sub = app->settings_key_provider;
     }
     escape_json_str(raw_sub, esc_settings_sub, sizeof esc_settings_sub);
     const fari_cast_family *cast_fam = fari_cast_active_family(&app->catalog, app->settings_cast_family);
@@ -6944,9 +7691,39 @@ static bool playback_showing_job_status(const player_app *app) {
             app->job.state == FARI_JOB_REFUSED || app->job.state == FARI_JOB_FAILED);
 }
 
+static bool key_detail_show_rbw(const player_app *app) {
+    return (app->key_browse[1].state == FARI_KEY_BROWSE_LOCKED ||
+            app->key_browse[1].state == FARI_KEY_BROWSE_UNLOCKED ||
+            app->key_browse[1].state == FARI_KEY_BROWSE_AVAILABLE);
+}
+
+static size_t key_detail_active_store_count(const player_app *app) {
+    const key_browse_fetch *kb = &app->key_browse[app->settings_key_store_tab == FARI_KEY_STORE_RBW ? 1 : 0];
+    if (kb->state == FARI_KEY_BROWSE_AVAILABLE || kb->state == FARI_KEY_BROWSE_UNLOCKED) {
+        return kb->count;
+    }
+    return 0U;
+}
+
+static int32_t resolve_settings_key_idx(const player_app *app) {
+    if (app->settings_key_provider[0] != '\0') {
+        for (size_t i = 0U; i < app->catalog.key_count; ++i) {
+            if (strcasecmp(app->catalog.keys[i].provider, app->settings_key_provider) == 0) {
+                return (int32_t)i;
+            }
+        }
+    }
+    if (app->settings_key_idx >= 0 && (size_t)app->settings_key_idx < app->catalog.key_count) {
+        return app->settings_key_idx;
+    }
+    return -1;
+}
+
 static fari_hit_result hit_test_app(const player_app *app, float w, float h, float px, float py) {
     int32_t entry_idx =
         (app->settings_sub == FARI_SETTINGS_SUB_ENTRY) ? fari_prep_entry_find(&app->catalog, app->settings_entry_id) : -1;
+    int32_t key_idx =
+        (app->settings_sub == FARI_SETTINGS_SUB_KEY_DETAIL) ? resolve_settings_key_idx(app) : -1;
     fari_hit_ctx ctx = {
         .mode = app->mode,
         .skin = app->skin,
@@ -6974,6 +7751,11 @@ static fari_hit_result hit_test_app(const player_app *app, float w, float h, flo
         .settings_prov_count = app->providers.count,
         .settings_cast_family = app->settings_cast_family,
         .settings_cast_speaker = app->settings_cast_speaker,
+        .settings_key_idx = key_idx,
+        .settings_key_show_rbw = key_detail_show_rbw(app),
+        .settings_key_store_tab = app->settings_key_store_tab,
+        .settings_key_store_count = key_detail_active_store_count(app),
+        .settings_key_store_scroll = app->settings_key_store_scroll,
         .settings_clear_armed = fari_clear_arm_is_armed(&app->storage_clear_arm, app->storage_clear_arm.armed,
                                                         mono_ms())
                                     ? app->storage_clear_arm.armed
@@ -7226,12 +8008,25 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                     }
                 }
             } else if (app->settings_tab == FARI_SETTINGS_TAB_PRIVACY) {
-                fari_settings_privacy_layout V =
-                    fari_layout_settings_privacy(app->skin, app->ui_scale, H.body, &app->catalog);
-                if (fari_rect_contains(V.keys_list, px, py) && V.keys_content_h > V.keys_list.h + 1.0f) {
-                    float max_s = fmaxf(0.0f, V.keys_content_h - V.keys_list.h);
-                    app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll + delta));
-                    app->needs_redraw = true;
+                if (app->settings_sub == FARI_SETTINGS_SUB_KEY_DETAIL) {
+                    int32_t ki = resolve_settings_key_idx(app);
+                    const fari_key_record *key = (ki >= 0) ? &app->catalog.keys[ki] : NULL;
+                    fari_settings_key_layout K = fari_layout_settings_key(
+                        app->skin, app->ui_scale, H.body, key, key_detail_show_rbw(app),
+                        key_detail_active_store_count(app));
+                    if (fari_rect_contains(K.store_list, px, py) && K.store_content_h > K.store_list.h + 1.0f) {
+                        float max_s = fmaxf(0.0f, K.store_content_h - K.store_list.h);
+                        app->settings_key_store_scroll = fmaxf(0.0f, fminf(max_s, app->settings_key_store_scroll + delta));
+                        app->needs_redraw = true;
+                    }
+                } else {
+                    fari_settings_privacy_layout V =
+                        fari_layout_settings_privacy(app->skin, app->ui_scale, H.body, &app->catalog);
+                    if (fari_rect_contains(V.keys_list, px, py) && V.keys_content_h > V.keys_list.h + 1.0f) {
+                        float max_s = fmaxf(0.0f, V.keys_content_h - V.keys_list.h);
+                        app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll + delta));
+                        app->needs_redraw = true;
+                    }
                 }
             } else if (app->settings_tab == FARI_SETTINGS_TAB_STORAGE) {
                 fari_clear_target armed_t =
@@ -7727,10 +8522,12 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             }
             break;
         case FARI_HIT_SETTINGS_ENTRY_SELECT:
-            if (!fari_setting_origin_readonly(app->catalog.settings.prep_entry.origin) && hit.item_index >= 0 &&
-                (size_t)hit.item_index < app->catalog.prep_entry_count) {
+            if (hit.item_index >= 0 && (size_t)hit.item_index < app->catalog.prep_entry_count) {
                 const fari_prep_entry *e = &app->catalog.prep_entries[hit.item_index];
-                if (!e->hidden && e->available) {
+                if (!e->enabled) {
+                    settings_open_entry_detail(app, e->id);
+                } else if (!fari_setting_origin_readonly(app->catalog.settings.prep_entry.origin) && !e->hidden &&
+                           e->available) {
                     settings_do_set(app, "prep.entry", e->id);
                 }
             }
@@ -7775,6 +8572,16 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 }
             }
             break;
+        case FARI_HIT_SETTINGS_ENTRY_ENABLED:
+            if (app->settings_sub == FARI_SETTINGS_SUB_ENTRY) {
+                int32_t ei = fari_prep_entry_find(&app->catalog, app->settings_entry_id);
+                if (ei >= 0) {
+                    char key[192];
+                    snprintf(key, sizeof key, "prep_entries.%s.enabled", app->catalog.prep_entries[ei].id);
+                    settings_do_set(app, key, app->catalog.prep_entries[ei].enabled ? "false" : "true");
+                }
+            }
+            break;
         case FARI_HIT_SETTINGS_USE_FALLBACK:
             if (app->settings_sub == FARI_SETTINGS_SUB_ENTRY &&
                 !fari_setting_origin_readonly(app->catalog.settings.prep_fallback_entry.origin)) {
@@ -7813,8 +8620,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 app->settings_scroll = 0.0f;
                 if (app->add_model_editor != NULL) {
                     (void)ush_text_area_set_text(app->add_model_editor, "", 0U);
-                    bool is_cli = strcmp(app->catalog.prep_items[hit.item_index].group, "Subscription CLI") == 0;
-                    ush_text_area_set_focused(app->add_model_editor, is_cli, mono_ms());
+                    ush_text_area_set_focused(app->add_model_editor, true, mono_ms());
                 }
                 app->needs_redraw = true;
             }
@@ -7825,7 +8631,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 const fari_prep_item *be = &app->catalog.prep_items[app->settings_add_backend];
                 if ((size_t)hit.item_index < be->model_count) {
                     app->settings_add_suggestion = hit.item_index;
-                    if (app->add_model_editor != NULL && strcmp(be->group, "Subscription CLI") == 0) {
+                    if (app->add_model_editor != NULL) {
                         const char *mid = be->models[hit.item_index].id;
                         (void)ush_text_area_set_text(app->add_model_editor, mid, strlen(mid));
                     }
@@ -7965,6 +8771,37 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 snprintf(buf, sizeof buf, "%.2f", next);
                 settings_do_set(app, "routing.max_cost_usd", buf);
             }
+            break;
+        case FARI_HIT_SETTINGS_KEY_ROW:
+            if (hit.item_index >= 0 && (size_t)hit.item_index < app->catalog.key_count) {
+                settings_open_key_detail(app, hit.item_index);
+            }
+            break;
+        case FARI_HIT_SETTINGS_KEY_PASTE:
+            app->settings_key_idx = resolve_settings_key_idx(app);
+            key_action_paste_keyring(app);
+            break;
+        case FARI_HIT_SETTINGS_KEY_TIER:
+            app->settings_key_idx = resolve_settings_key_idx(app);
+            key_action_set_tier(app, hit.item_index);
+            break;
+        case FARI_HIT_SETTINGS_KEY_STORE_TAB:
+            app->settings_key_store_tab = (hit.item_index == 1) ? FARI_KEY_STORE_RBW : FARI_KEY_STORE_PASS;
+            app->settings_key_store_scroll = 0.0f;
+            app->needs_redraw = true;
+            break;
+        case FARI_HIT_SETTINGS_KEY_STORE_ENTRY: {
+            app->settings_key_idx = resolve_settings_key_idx(app);
+            const key_browse_fetch *kb =
+                &app->key_browse[app->settings_key_store_tab == FARI_KEY_STORE_RBW ? 1 : 0];
+            if (hit.item_index >= 0 && (size_t)hit.item_index < kb->count) {
+                key_action_bind_store_entry(app, app->settings_key_store_tab, kb->entries[hit.item_index].id);
+            }
+            break;
+        }
+        case FARI_HIT_SETTINGS_KEY_UNBIND:
+            app->settings_key_idx = resolve_settings_key_idx(app);
+            key_action_unbind(app);
             break;
         case FARI_HIT_SETTINGS_KEEP:
             if (!fari_setting_origin_readonly(app->catalog.settings.library_keep.origin) && hit.item_index >= 0 &&
@@ -9464,6 +10301,14 @@ static void draw_route_chip(player_app *app, draw_ctx *d, const fari_compose_lay
     if (sel != NULL) {
         if (strcmp(sel->group, "On this computer") == 0) {
             rsub = (app->theme.skin == FARI_SKIN_LIQUID) ? "On device" : "on device";
+        } else if (strcmp(sel->group, "Google (direct)") == 0) {
+            rsub = "Google direct";
+        } else if (strcmp(sel->group, "OpenAI (direct)") == 0) {
+            rsub = "OpenAI direct";
+        } else if (strcmp(sel->group, "ElevenLabs (direct)") == 0) {
+            rsub = "ElevenLabs direct";
+        } else if (strcmp(sel->group, "OpenRouter") == 0) {
+            rsub = "via OpenRouter";
         } else {
             rsub = sel->group;
         }
@@ -10891,11 +11736,6 @@ static float draw_settings_tag_right(const player_app *app, draw_ctx *d, float r
     return draw_settings_tag_at(app, d, right_x, false, cy, text, tone, clip);
 }
 
-static float draw_settings_tag_left(const player_app *app, draw_ctx *d, float left_x, float cy, const char *text,
-                                    settings_tag_tone tone, uint16_t clip) {
-    return draw_settings_tag_at(app, d, left_x, true, cy, text, tone, clip);
-}
-
 static void draw_settings_reset_mark(const player_app *app, draw_ctx *d, fari_rect r, bool hovered, uint16_t clip) {
     if (r.w <= 0.0f || r.h <= 0.0f) {
         return;
@@ -11439,12 +12279,14 @@ static void draw_settings_prep(const player_app *app, draw_ctx *d, fari_rect bod
                                    : app->catalog.prep_fallback_entry;
     bool needs_scroll = P.content_h > P.list.h + 1.0f;
     float right_inset = needs_scroll ? 8.0f * s : 0.0f;
+    float max_scroll = fmaxf(0.0f, P.content_h - P.list.h);
+    float scroll = fmaxf(0.0f, fminf(max_scroll, app->settings_scroll));
     bool entry_ro = fari_setting_origin_readonly(app->catalog.settings.prep_entry.origin);
 
     for (size_t vi = 0U; vi < P.visible_count; ++vi) {
         int32_t ei = P.visible_indices[vi];
         const fari_prep_entry *e = &app->catalog.prep_entries[ei];
-        float ry = P.list.y + (float)vi * P.row_h - app->settings_scroll;
+        float ry = P.list.y + (float)vi * P.row_h - scroll;
         if (ry + P.row_h < P.list.y || ry > P.list.y + P.list.h) {
             continue;
         }
@@ -11490,7 +12332,9 @@ static void draw_settings_prep(const player_app *app, draw_ctx *d, fari_rect bod
         if (fallback_eid[0] != '\0' && strcmp(e->id, fallback_eid) == 0) {
             right = draw_settings_tag_right(app, d, right, rcy, "fallback", TAG_TONE_DEFAULT, list_clip);
         }
-        if (strcmp(e->origin, "custom") == 0) {
+        if (!e->enabled) {
+            right = draw_settings_tag_right(app, d, right, rcy, "off", TAG_TONE_DEFAULT, list_clip);
+        } else if (strcmp(e->origin, "custom") == 0) {
             right = draw_settings_tag_right(app, d, right, rcy, "custom", TAG_TONE_DEFAULT, list_clip);
         } else if (!e->pin.active && e->badge[0] != '\0' && (fallback_eid[0] == '\0' || strcmp(e->id, fallback_eid) != 0)) {
             settings_tag_tone bt =
@@ -11498,7 +12342,7 @@ static void draw_settings_prep(const player_app *app, draw_ctx *d, fari_rect bod
             right = draw_settings_tag_right(app, d, right, rcy, e->badge, bt, list_clip);
         }
 
-        bool dim = e->hidden || !e->available;
+        bool dim = e->hidden || !e->available || !e->enabled;
         uint32_t ncol = dim ? p->text3 : p->row_name;
         uint32_t scol = dim ? blend_alpha(p->text3, 180U) : p->row_sub;
         float avail_w = fmaxf(20.0f, right - tx);
@@ -11514,7 +12358,7 @@ static void draw_settings_prep(const player_app *app, draw_ctx *d, fari_rect bod
                 push_fill(d, dot, -1.0f, p->sel_mark, list_clip);
             }
         }
-        char sub[160] = "";
+        char sub[192] = "";
         const char *prov = (e->provider[0] != '\0') ? e->provider : e->backend;
         if (e->pin.active && strcmp(e->pin.state, "promo_ended") == 0) {
             snprintf(sub, sizeof sub, "%s, pin promotion ended", prov);
@@ -11524,6 +12368,8 @@ static void draw_settings_prep(const player_app *app, draw_ctx *d, fari_rect bod
             snprintf(sub, sizeof sub, "%s, added by you", prov);
         } else if (!e->available && e->reason[0] != '\0') {
             snprintf(sub, sizeof sub, "%s, %s", prov, e->reason);
+        } else if (e->note[0] != '\0') {
+            snprintf(sub, sizeof sub, "%s, %s", prov, e->note);
         } else {
             snprintf(sub, sizeof sub, "%s", prov);
         }
@@ -11535,8 +12381,8 @@ static void draw_settings_prep(const player_app *app, draw_ctx *d, fari_rect bod
     if (needs_scroll) {
         float track_h = P.list.h - 4.0f * s;
         float thumb_h = fmaxf(20.0f * s, track_h * (P.list.h / P.content_h));
-        float max_s = fmaxf(1.0f, P.content_h - P.list.h);
-        float thumb_y = P.list.y + 2.0f * s + (app->settings_scroll / max_s) * (track_h - thumb_h);
+        float max_s = fmaxf(1.0f, max_scroll);
+        float thumb_y = P.list.y + 2.0f * s + (scroll / max_s) * (track_h - thumb_h);
         push_fill(d, (fari_rect){P.list.x + P.list.w - 4.0f * s, thumb_y, 3.0f * s, thumb_h}, -1.0f,
                   blend_alpha(p->text2, 110U), list_clip);
     }
@@ -11688,24 +12534,32 @@ static void draw_settings_entry_detail(const player_app *app, draw_ctx *d, fari_
     draw_settings_segmented(app, d, E.effort_segs, m.lowercase ? eff_low : eff_cap, eff_idx, !E.is_custom,
                             FARI_HIT_SETTINGS_EFFORT, 0U);
 
-    /* Fallback switch + Hide switch (curated) or Remove button (custom) */
+    /* Enabled, Fallback, and Hide switches (curated) or Remove button (custom) */
     const char *cur_fb = (app->catalog.settings.prep_fallback_entry.present)
                              ? app->catalog.settings.prep_fallback_entry.value
                              : app->catalog.prep_fallback_entry;
     bool is_fb = (strcmp(cur_fb, e->id) == 0);
     bool fb_ro = fari_setting_origin_readonly(app->catalog.settings.prep_fallback_entry.origin);
 
-    if (sheet && !E.is_custom) {
-        fari_rect grp = {E.sw_fallback.x, E.sw_fallback.y, E.sw_fallback.w,
-                         (E.sw_hide.y + E.sw_hide.h) - E.sw_fallback.y};
+    if (sheet) {
+        float grp_bot = E.is_custom ? (E.sw_fallback.y + E.sw_fallback.h) : (E.sw_hide.y + E.sw_hide.h);
+        fari_rect grp = {E.sw_enabled.x, E.sw_enabled.y, E.sw_enabled.w, grp_bot - E.sw_enabled.y};
         uint32_t bg = ((p->field_fill >> 24U) > 0U) ? p->field_fill : p->chip_fill;
         push_fill(d, grp, m.row_radius, bg, 0U);
-        push_fill(d, (fari_rect){grp.x + 12.0f * s, E.sw_hide.y - 1.0f, fmaxf(10.0f, grp.w - 24.0f * s), 1.0f}, 0.0f,
-                  p->divider, 0U);
+        push_fill(d, (fari_rect){grp.x + 12.0f * s, E.sw_fallback.y - 1.0f, fmaxf(10.0f, grp.w - 24.0f * s), 1.0f},
+                  0.0f, p->divider, 0U);
+        if (!E.is_custom) {
+            push_fill(d, (fari_rect){grp.x + 12.0f * s, E.sw_hide.y - 1.0f, fmaxf(10.0f, grp.w - 24.0f * s), 1.0f},
+                      0.0f, p->divider, 0U);
+        }
     }
     draw_settings_switch_row(
+        app, d, E.sw_enabled, m.lowercase ? "enabled" : "Enabled", NULL, false, e->enabled, false,
+        app->hover_hit.kind == FARI_HIT_SETTINGS_ENTRY_ENABLED, sheet, FARI_ORIGIN_DEFAULT, false, (fari_rect){0},
+        FARI_SETKEY_NONE, 0U);
+    draw_settings_switch_row(
         app, d, E.sw_fallback, m.lowercase ? "use as fallback" : "Use as fallback", NULL, false, is_fb, fb_ro,
-        app->hover_hit.kind == FARI_HIT_SETTINGS_USE_FALLBACK, sheet && !E.is_custom,
+        app->hover_hit.kind == FARI_HIT_SETTINGS_USE_FALLBACK, sheet,
         app->catalog.settings.prep_fallback_entry.origin,
         fari_setting_str_can_reset(&app->catalog.settings.prep_fallback_entry), E.sw_fallback_reset,
         FARI_SETKEY_PREP_FALLBACK, 0U);
@@ -11736,12 +12590,13 @@ static void draw_settings_add_model(player_app *app, draw_ctx *d, fari_rect body
     push_text_font(app, d, A.backend_group, m.lowercase ? "backend" : "Backend", app->skin->type.group, p->group, 0U, 0,
                    true);
     float bgap = 6.0f * s;
-    float col_w = (A.backend_list.w - bgap) * 0.5f;
-    for (size_t i = 0U; i < A.avail_count && i < 6U; ++i) {
+    size_t bcols = (A.backend_cols > 0U) ? A.backend_cols : 2U;
+    float col_w = (A.backend_list.w - bgap * (float)(bcols - 1U)) / (float)bcols;
+    for (size_t i = 0U; i < A.avail_count; ++i) {
         int32_t bi = A.avail_backends[i];
         const fari_prep_item *be = &app->catalog.prep_items[bi];
-        size_t row = i / 2U;
-        size_t col = i % 2U;
+        size_t row = i / bcols;
+        size_t col = i % bcols;
         fari_rect br = {A.backend_list.x + (float)col * (col_w + bgap),
                         A.backend_list.y + (float)row * (A.backend_row_h + 4.0f * s), col_w, A.backend_row_h};
         bool sel = (bi == app->settings_add_backend);
@@ -11751,40 +12606,43 @@ static void draw_settings_add_model(player_app *app, draw_ctx *d, fari_rect body
     }
 
     push_text_font(app, d, A.model_group, m.lowercase ? "model" : "Model", app->skin->type.group, p->group, 0U, 0, true);
-    if (A.is_cli) {
-        push_fill(d, A.model_input, m.field_radius > 0.0f ? m.field_radius : 6.0f * s, p->field_fill, 0U);
-        bool focused = (app->add_model_editor != NULL && ush_text_area_is_focused(app->add_model_editor));
-        push_border(d, A.model_input, m.field_radius > 0.0f ? m.field_radius : 6.0f * s, 1.0f,
-                    focused ? p->accent : p->field_border, 0U);
-        uint16_t iclip = push_clip(d, A.model_input_inner);
-        ush_text_view tv = (app->add_model_editor != NULL) ? ush_text_area_text(app->add_model_editor)
-                                                           : (ush_text_view){0};
-        if (tv.len == 0U) {
-            push_text_font(app, d, A.model_input_inner,
-                           m.lowercase ? "type a model id..." : "Type a model id...", app->skin->type.search,
-                           p->placeholder, iclip, 0, true);
-        } else {
-            char tmp[128];
-            size_t n = (tv.len < sizeof tmp - 1U) ? tv.len : (sizeof tmp - 1U);
-            memcpy(tmp, tv.data, n);
-            tmp[n] = '\0';
-            float tw = push_text_font(app, d, A.model_input_inner, tmp, app->skin->type.search, p->field_text, iclip,
-                                      0, true);
-            if (focused) {
-                push_fill(d,
-                          (fari_rect){A.model_input_inner.x + tw + 1.5f * s, A.model_input_inner.y + 3.0f * s,
-                                      1.5f * s, fmaxf(10.0f, A.model_input_inner.h - 6.0f * s)},
-                          0.0f, p->caret, iclip);
-            }
+    bool is_openrouter = (app->settings_add_backend >= 0 &&
+                          (size_t)app->settings_add_backend < app->catalog.prep_count &&
+                          strcmp(app->catalog.prep_items[app->settings_add_backend].backend, "openrouter") == 0);
+    push_fill(d, A.model_input, m.field_radius > 0.0f ? m.field_radius : 6.0f * s, p->field_fill, 0U);
+    bool focused = (app->add_model_editor != NULL && ush_text_area_is_focused(app->add_model_editor));
+    push_border(d, A.model_input, m.field_radius > 0.0f ? m.field_radius : 6.0f * s, 1.0f,
+                focused ? p->accent : p->field_border, 0U);
+    uint16_t iclip = push_clip(d, A.model_input_inner);
+    ush_text_view tv = (app->add_model_editor != NULL) ? ush_text_area_text(app->add_model_editor)
+                                                       : (ush_text_view){0};
+    if (tv.len == 0U) {
+        const char *ph = is_openrouter ? "e.g. z-ai/glm-5.3:free"
+                                       : (m.lowercase ? "type a model id..." : "Type a model id...");
+        push_text_font(app, d, A.model_input_inner, ph, app->skin->type.search, p->placeholder, iclip, 0, true);
+    } else {
+        char tmp[128];
+        size_t n = (tv.len < sizeof tmp - 1U) ? tv.len : (sizeof tmp - 1U);
+        memcpy(tmp, tv.data, n);
+        tmp[n] = '\0';
+        float tw = push_text_font(app, d, A.model_input_inner, tmp, app->skin->type.search, p->field_text, iclip, 0,
+                                  true);
+        if (focused) {
+            push_fill(d,
+                      (fari_rect){A.model_input_inner.x + tw + 1.5f * s, A.model_input_inner.y + 3.0f * s, 1.5f * s,
+                                  fmaxf(10.0f, A.model_input_inner.h - 6.0f * s)},
+                      0.0f, p->caret, iclip);
         }
     }
 
     if (A.model_list.h >= 20.0f * s && app->settings_add_backend >= 0 &&
         (size_t)app->settings_add_backend < app->catalog.prep_count) {
         const fari_prep_item *be = &app->catalog.prep_items[app->settings_add_backend];
+        float max_mscroll = fmaxf(0.0f, (float)be->model_count * A.model_row_h - A.model_list.h);
+        float mscroll = fmaxf(0.0f, fminf(max_mscroll, app->settings_scroll));
         uint16_t mclip = push_clip(d, A.model_list);
         for (size_t i = 0U; i < be->model_count; ++i) {
-            float ry = A.model_list.y + (float)i * A.model_row_h - app->settings_scroll;
+            float ry = A.model_list.y + (float)i * A.model_row_h - mscroll;
             if (ry + A.model_row_h < A.model_list.y || ry > A.model_list.y + A.model_list.h) {
                 continue;
             }
@@ -12551,9 +13409,10 @@ static void draw_settings_privacy(const player_app *app, draw_ctx *d, fari_rect 
         push_text_font(app, d, eb, app->settings_err_msg, app->skin->type.group_note, p->error, 0U, 0, true);
     }
 
-    /* Keys section (read-only capability table; secrets, sources, and fingerprints are never shown). */
+    /* Keys section: clickable provider rows with safe provenance, tier badge, and chevron. */
     const char *keys_title = m.lowercase ? "keys" : "Keys";
-    const char *keys_note = m.lowercase ? "secrets are never shown" : "Secrets are never shown";
+    const char *keys_note =
+        m.lowercase ? "select to manage, secrets never shown" : "Select to manage, secrets never shown";
     float kt_w = push_text_font(app, d, (fari_rect){V.keys_group.x, V.keys_group.y, 70.0f * s, V.keys_group.h},
                                 keys_title, app->skin->type.group, p->group, 0U, 0, true);
     push_text_font(app, d,
@@ -12561,20 +13420,13 @@ static void draw_settings_privacy(const player_app *app, draw_ctx *d, fari_rect 
                                fmaxf(20.0f, V.keys_group.w - kt_w - 8.0f * s), V.keys_group.h},
                    keys_note, app->skin->type.group_note, p->group_note, 0U, 0, true);
 
-    float kpad_x = sheet ? 10.0f * s : 2.0f * s;
+    float kpad_x = sheet ? 10.0f * s : 4.0f * s;
     float host_x = V.keys_list.x + kpad_x;
     if (V.keys_count == 0U) {
-        push_text_font(app, d, (fari_rect){host_x, V.keys_cols.y, fmaxf(40.0f, V.keys_cols.w - 2.0f * kpad_x), 20.0f * s},
+        push_text_font(app, d, (fari_rect){host_x, V.keys_list.y, fmaxf(40.0f, V.keys_list.w - 2.0f * kpad_x), 20.0f * s},
                        m.lowercase ? "no api keys configured" : "No API keys configured",
                        app->skin->type.group_note, p->text3, 0U, 0, true);
     } else {
-        push_text_font(app, d, (fari_rect){host_x, V.keys_cols.y, V.keys_col_host_w, V.keys_cols.h},
-                       m.lowercase ? "host" : "Host", app->skin->type.group_note, p->text3, 0U, 0, true);
-        push_text_font(app, d, (fari_rect){V.keys_col_tier_x, V.keys_cols.y, V.keys_col_tier_w, V.keys_cols.h},
-                       m.lowercase ? "tier" : "Tier", app->skin->type.group_note, p->text3, 0U, 0, true);
-        push_text_font(app, d, (fari_rect){V.keys_col_cando_x, V.keys_cols.y, V.keys_col_cando_w, V.keys_cols.h},
-                       m.lowercase ? "can do" : "Can do", app->skin->type.group_note, p->text3, 0U, 0, true);
-
         if (sheet) {
             uint32_t kbg = ((p->field_fill >> 24U) > 0U) ? p->field_fill : p->chip_fill;
             push_fill(d, V.keys_list, m.row_radius, kbg, 0U);
@@ -12582,8 +13434,8 @@ static void draw_settings_privacy(const player_app *app, draw_ctx *d, fari_rect 
 
         uint16_t kclip = push_clip(d, V.keys_list);
         bool needs_scroll = V.keys_content_h > V.keys_list.h + 1.0f;
-        float base_rh = sheet ? 30.0f * s : 28.0f * s;
-        float row_right = V.keys_list.x + V.keys_list.w - kpad_x - (needs_scroll ? 8.0f * s : 0.0f);
+        float base_rh = sheet ? 40.0f * s : 38.0f * s;
+        float right_inset = needs_scroll ? 8.0f * s : 0.0f;
         float max_scroll = fmaxf(0.0f, V.keys_content_h - V.keys_list.h);
         float scroll = fmaxf(0.0f, fminf(max_scroll, app->settings_scroll));
 
@@ -12594,50 +13446,63 @@ static void draw_settings_privacy(const player_app *app, draw_ctx *d, fari_rect 
             if (ry + rh < V.keys_list.y || ry > V.keys_list.y + V.keys_list.h) {
                 continue;
             }
+            fari_rect row = {V.keys_list.x, ry, fmaxf(20.0f, V.keys_list.w - right_inset), rh};
+            bool is_hov = (app->hover_hit.kind == FARI_HIT_SETTINGS_KEY_ROW &&
+                           app->hover_hit.item_index == (int32_t)i);
+            if (is_hov) {
+                push_fill(d, row, sheet ? 0.0f : m.row_radius, p->hover, kclip);
+            }
             if (sheet && i > 0U) {
                 push_fill(d, (fari_rect){V.keys_list.x + 10.0f * s, ry, fmaxf(10.0f, V.keys_list.w - 20.0f * s), 1.0f},
                           0.0f, p->divider, kclip);
             }
-            float cy = ry + base_rh * 0.5f;
-            const char *host_lbl = (k->host[0] != '\0') ? k->host : k->provider;
-            push_text_font(app, d, (fari_rect){host_x, ry, V.keys_col_host_w, base_rh}, host_lbl,
-                           app->skin->type.label, p->text, kclip, 0, true);
 
-            const char *tier_lbl = (k->tier[0] != '\0') ? k->tier : "unknown";
-            settings_tag_tone tier_tone = TAG_TONE_DEFAULT;
-            if (strcasecmp(tier_lbl, "free") == 0) {
-                tier_tone = TAG_TONE_FREE;
-            } else if (strcasecmp(tier_lbl, "paid") == 0 || strcasecmp(tier_lbl, "zdr_enterprise") == 0) {
-                tier_tone = TAG_TONE_PAID;
-            }
-            (void)draw_settings_tag_left(app, d, V.keys_col_tier_x, cy, tier_lbl, tier_tone, kclip);
+            float line1_h = 18.0f * s;
+            float rcy = ry + 3.0f * s + line1_h * 0.5f;
+            float right = row.x + row.w - 4.0f * s;
+            fari_rect chev_box = {right - V.chevron_w, ry + 1.0f * s, V.chevron_w, base_rh - 2.0f * s};
+            draw_icon_chevron_right(d, chev_box, s * 0.85f, is_hov ? p->accent : p->text3, kclip);
+            right = chev_box.x - 4.0f * s;
 
-            float cx = V.keys_col_cando_x;
-            char can_do[96] = "";
-            fari_key_format_can_do(&app->catalog, k, can_do, sizeof can_do);
-            if (can_do[0] != '\0' && cx < row_right) {
-                float cw = push_text_font(app, d, (fari_rect){cx, ry, fmaxf(12.0f, row_right - cx), base_rh}, can_do,
-                                          app->skin->type.label, p->text2, kclip, 0, true);
-                cx += cw + 6.0f * s;
-            }
-            if (fari_key_may_train(k) && cx < row_right) {
-                cx = draw_settings_tag_left(app, d, cx, cy, "may train", TAG_TONE_WARN, kclip);
-            }
-            if (k->has_allowance && cx < row_right) {
-                char allow[32] = "";
-                fari_key_format_allowance(k, allow, sizeof allow);
-                if (allow[0] != '\0') {
-                    push_text_font(app, d, (fari_rect){cx, ry, fmaxf(12.0f, row_right - cx), base_rh}, allow,
-                                   app->skin->type.group_note, p->text3, kclip, 0, true);
+            if (k->configured && k->tier[0] != '\0' && strcmp(k->tier, "unknown") != 0) {
+                const char *tier_lbl =
+                    (strcasecmp(k->tier, "zdr_enterprise") == 0) ? "zdr" : k->tier;
+                settings_tag_tone tier_tone = TAG_TONE_DEFAULT;
+                if (strcasecmp(tier_lbl, "free") == 0) {
+                    tier_tone = TAG_TONE_FREE;
+                } else if (strcasecmp(tier_lbl, "paid") == 0 || strcasecmp(tier_lbl, "zdr") == 0) {
+                    tier_tone = TAG_TONE_PAID;
                 }
+                right = draw_settings_tag_right(app, d, right, rcy, tier_lbl, tier_tone, kclip);
+            }
+            if (k->configured && fari_key_may_train(k)) {
+                right = draw_settings_tag_right(app, d, right, rcy, "may train", TAG_TONE_WARN, kclip);
             }
 
-            char knote[160] = "";
-            fari_key_format_note(k, m.lowercase, knote, sizeof knote);
+            const char *pname = fari_key_provider_display_name(k);
+            float avail_w = fmaxf(20.0f, right - host_x);
+            push_text_font(app, d, (fari_rect){host_x, ry + 3.0f * s, avail_w, line1_h}, pname,
+                           app->skin->type.row_name, k->configured ? p->row_name : p->text3, kclip, 0, true);
+
+            char prov_sub[192] = "";
+            fari_key_format_provenance(k, m.lowercase, prov_sub, sizeof prov_sub);
+            push_text_font(app, d,
+                           (fari_rect){host_x, ry + 22.0f * s, fmaxf(20.0f, chev_box.x - 4.0f * s - host_x),
+                                       15.0f * s},
+                           prov_sub, app->skin->type.row_sub, k->configured ? p->row_sub : p->text3, kclip, 0, true);
+
+            char knote[224] = "";
+            if (k->warning[0] != '\0') {
+                snprintf(knote, sizeof knote, "%s", k->warning);
+            } else {
+                fari_key_format_note(k, m.lowercase, knote, sizeof knote);
+            }
             if (knote[0] != '\0') {
                 push_text_font(app, d,
-                               (fari_rect){host_x, ry + base_rh - 2.0f * s, fmaxf(20.0f, row_right - host_x), 15.0f * s},
-                               knote, app->skin->type.group_note, p->text3, kclip, 0, true);
+                               (fari_rect){host_x, ry + base_rh - 2.0f * s,
+                                           fmaxf(20.0f, row.x + row.w - kpad_x - host_x), 14.0f * s},
+                               knote, app->skin->type.group_note,
+                               (k->warning[0] != '\0') ? p->warning : p->text3, kclip, 0, true);
             }
         }
         if (needs_scroll) {
@@ -12652,6 +13517,169 @@ static void draw_settings_privacy(const player_app *app, draw_ctx *d, fari_rect 
     if (V.kbd_hint.w > 40.0f) {
         const char *kh = m.lowercase ? "ctrl 1-5 tab  esc back" : "Ctrl 1 to 5 switch tabs";
         push_text_font(app, d, V.kbd_hint, kh, app->skin->type.kbd, p->text3, 0U, 0, true);
+    }
+}
+
+static void draw_settings_key_detail(const player_app *app, draw_ctx *d, fari_rect body) {
+    const fari_palette *p = &app->pal;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    float s = app->ui_scale;
+    bool sheet = (m.header == FARI_HEADER_SHEET || app->skin->metrics.player == FARI_PLAYER_GLASS);
+    int32_t ki = resolve_settings_key_idx(app);
+    if (ki < 0) {
+        push_text_font(app, d, body, "Provider not found", app->skin->type.row_sub, p->text3, 0U, 1, true);
+        return;
+    }
+    const fari_key_record *k = &app->catalog.keys[ki];
+    bool show_rbw = key_detail_show_rbw(app);
+    size_t store_count = key_detail_active_store_count(app);
+    fari_settings_key_layout K = fari_layout_settings_key(app->skin, s, body, k, show_rbw, store_count);
+    uint32_t card_bg = ((p->field_fill >> 24U) > 0U) ? p->field_fill : p->chip_fill;
+
+    /* Status summary card */
+    push_fill(d, K.status_card, m.row_radius, card_bg, 0U);
+    if (!sheet) {
+        push_border(d, K.status_card, m.row_radius, 1.0f, p->divider, 0U);
+    }
+    float pad_x = sheet ? 12.0f * s : 8.0f * s;
+    float sright = K.status_card.x + K.status_card.w - pad_x;
+    float scy = K.status_card.y + 17.0f * s;
+    if (K.configured && k->tier[0] != '\0' && strcmp(k->tier, "unknown") != 0) {
+        const char *tl = (strcasecmp(k->tier, "zdr_enterprise") == 0) ? "zdr" : k->tier;
+        settings_tag_tone tt = (strcasecmp(tl, "free") == 0) ? TAG_TONE_FREE
+                               : ((strcasecmp(tl, "paid") == 0 || strcasecmp(tl, "zdr") == 0) ? TAG_TONE_PAID
+                                                                                              : TAG_TONE_DEFAULT);
+        sright = draw_settings_tag_right(app, d, sright, scy, tl, tt, 0U);
+    }
+    char prov_buf[192] = "";
+    fari_key_format_provenance(k, m.lowercase, prov_buf, sizeof prov_buf);
+    push_text_font(app, d,
+                   (fari_rect){K.status_card.x + pad_x, K.status_card.y + 4.0f * s,
+                               fmaxf(20.0f, sright - (K.status_card.x + pad_x)), 26.0f * s},
+                   prov_buf, app->skin->type.row_name, K.configured ? p->text : p->text3, 0U, 0, true);
+    if (K.has_warning) {
+        char wbuf[224] = "";
+        if (k->warning[0] != '\0') {
+            snprintf(wbuf, sizeof wbuf, "%s", k->warning);
+        } else {
+            fari_key_format_note(k, m.lowercase, wbuf, sizeof wbuf);
+        }
+        push_text_font(app, d,
+                       (fari_rect){K.status_card.x + pad_x, K.status_card.y + 29.0f * s,
+                                   fmaxf(20.0f, K.status_card.w - 2.0f * pad_x), 18.0f * s},
+                       wbuf, app->skin->type.group_note, p->warning, 0U, 0, true);
+    }
+
+    /* Row 1: Paste key into Keyring button */
+    bool busy = (app->key_action.pid > 0);
+    draw_skin_button(app, d, K.btn_paste, m.btn_radius,
+                     m.lowercase ? "paste key into keyring" : "Paste key into Keyring", NULL,
+                     app->skin->type.button_pri, !busy,
+                     !busy && app->hover_hit.kind == FARI_HIT_SETTINGS_KEY_PASTE, busy, 0U);
+
+    /* Row 2: Tier segmented control */
+    push_text_font(app, d, K.tier_group, m.lowercase ? "tier" : "Tier", app->skin->type.group, p->group, 0U, 0, true);
+    static const char *const tier_cap[3] = {"Free", "Paid", "ZDR"};
+    static const char *const tier_low[3] = {"free", "paid", "zdr"};
+    int tier_idx = -1;
+    if (strcasecmp(k->tier, "free") == 0) {
+        tier_idx = 0;
+    } else if (strcasecmp(k->tier, "paid") == 0) {
+        tier_idx = 1;
+    } else if (strcasecmp(k->tier, "zdr_enterprise") == 0) {
+        tier_idx = 2;
+    }
+    draw_settings_segmented_n(app, d, K.tier_segs, m.lowercase ? tier_low : tier_cap, 3U, tier_idx, false,
+                              !K.configured || busy, FARI_HIT_SETTINGS_KEY_TIER, 0U);
+
+    /* Row 3: Secret store picker (pass and optional Bitwarden/rbw) */
+    push_text_font(app, d, K.store_group, m.lowercase ? "secret store" : "Secret store", app->skin->type.group,
+                   p->group, 0U, 0, true);
+    if (K.show_rbw_tab) {
+        static const char *const st_cap[2] = {"pass", "Bitwarden"};
+        static const char *const st_low[2] = {"pass", "bitwarden"};
+        draw_settings_segmented_n(app, d, K.store_tabs, m.lowercase ? st_low : st_cap, 2U,
+                                  app->settings_key_store_tab == FARI_KEY_STORE_RBW ? 1 : 0, false, false,
+                                  FARI_HIT_SETTINGS_KEY_STORE_TAB, 0U);
+    }
+
+    if (K.store_list.h >= 18.0f * s) {
+    push_fill(d, K.store_list, m.row_radius, card_bg, 0U);
+    if (!sheet) {
+        push_border(d, K.store_list, m.row_radius, 1.0f, p->divider, 0U);
+    }
+    const key_browse_fetch *kb = &app->key_browse[app->settings_key_store_tab == FARI_KEY_STORE_RBW ? 1 : 0];
+    uint16_t sclip = push_clip(d, K.store_list);
+    fari_rect msg_rect = {K.store_list.x + pad_x, K.store_list.y + 8.0f * s,
+                          fmaxf(20.0f, K.store_list.w - 2.0f * pad_x), 24.0f * s};
+    if (kb->state == FARI_KEY_BROWSE_LOADING) {
+        push_text_font(app, d, msg_rect, "Loading entries...", app->skin->type.row_sub, p->text3, sclip, 0, true);
+    } else if (kb->state == FARI_KEY_BROWSE_LOCKED) {
+        push_text_font(app, d, msg_rect, "Bitwarden locked (run rbw unlock)", app->skin->type.row_sub, p->warning,
+                       sclip, 0, true);
+    } else if (kb->state == FARI_KEY_BROWSE_ABSENT) {
+        push_text_font(app, d, msg_rect,
+                       app->settings_key_store_tab == FARI_KEY_STORE_RBW ? "Bitwarden (rbw) is not installed"
+                                                                         : "No password store found",
+                       app->skin->type.row_sub, p->text3, sclip, 0, true);
+    } else if (kb->state == FARI_KEY_BROWSE_ERROR) {
+        push_text_font(app, d, msg_rect, kb->err_buf[0] != '\0' ? kb->err_buf : "Could not list store entries",
+                       app->skin->type.row_sub, p->error, sclip, 0, true);
+    } else if (store_count == 0U) {
+        push_text_font(app, d, msg_rect,
+                       app->settings_key_store_tab == FARI_KEY_STORE_RBW ? "No Bitwarden entries found"
+                                                                         : "No pass entries found",
+                       app->skin->type.row_sub, p->text3, sclip, 0, true);
+    } else {
+        bool needs_scroll = K.store_content_h > K.store_list.h + 1.0f;
+        float right_inset = needs_scroll ? 8.0f * s : 0.0f;
+        float max_s = fmaxf(0.0f, K.store_content_h - K.store_list.h);
+        float scroll = fmaxf(0.0f, fminf(max_s, app->settings_key_store_scroll));
+        const char *scheme = (app->settings_key_store_tab == FARI_KEY_STORE_RBW) ? "rbw:" : "pass:";
+        size_t scheme_len = strlen(scheme);
+        for (size_t i = 0U; i < store_count; ++i) {
+            float ry = K.store_list.y + (float)i * K.store_row_h - scroll;
+            if (ry + K.store_row_h < K.store_list.y || ry > K.store_list.y + K.store_list.h) {
+                continue;
+            }
+            if (sheet && i > 0U) {
+                push_fill(d, (fari_rect){K.store_list.x + 10.0f * s, ry, fmaxf(10.0f, K.store_list.w - 20.0f * s), 1.0f},
+                          0.0f, p->divider, sclip);
+            }
+            fari_rect row = {K.store_list.x, ry + 1.0f, fmaxf(20.0f, K.store_list.w - right_inset),
+                             fmaxf(14.0f, K.store_row_h - 2.0f)};
+            bool is_sel = (strncmp(k->source, scheme, scheme_len) == 0 &&
+                           strcmp(k->source + scheme_len, kb->entries[i].id) == 0);
+            bool is_hov = (!busy && app->hover_hit.kind == FARI_HIT_SETTINGS_KEY_STORE_ENTRY &&
+                           app->hover_hit.item_index == (int32_t)i);
+            float tx = row.x + m.row_pad_x;
+            draw_settings_select_row(app, d, row, is_sel, is_hov, sclip, &tx);
+            push_text_font(app, d, (fari_rect){tx, row.y, fmaxf(20.0f, row.x + row.w - tx - 8.0f * s), row.h},
+                           kb->entries[i].label, app->skin->type.row_sub, is_sel ? p->text : p->row_name, sclip, 0,
+                           true);
+        }
+        if (needs_scroll) {
+            float track_h = K.store_list.h - 4.0f * s;
+            float thumb_h = fmaxf(18.0f * s, track_h * (K.store_list.h / K.store_content_h));
+            float thumb_y = K.store_list.y + 2.0f * s + (scroll / fmaxf(1.0f, max_s)) * (track_h - thumb_h);
+            push_fill(d, (fari_rect){K.store_list.x + K.store_list.w - 4.0f * s, thumb_y, 3.0f * s, thumb_h}, -1.0f,
+                      blend_alpha(p->text2, 110U), sclip);
+        }
+    }
+    }
+
+    /* Row 4: Unbind / Delete button */
+    if (K.can_unbind) {
+        bool del_kr = (strcmp(k->source_kind, "keyring") == 0);
+        const char *ub_lbl = del_kr ? (m.lowercase ? "delete and unbind" : "Delete and unbind")
+                                    : (m.lowercase ? "unbind" : "Unbind");
+        draw_skin_button(app, d, K.btn_unbind, m.btn_radius, ub_lbl, NULL, app->skin->type.button, false,
+                         !busy && app->hover_hit.kind == FARI_HIT_SETTINGS_KEY_UNBIND, busy, 0U);
+    }
+
+    if (app->key_status_msg[0] != '\0') {
+        uint32_t scol = app->key_status_is_error ? p->error : p->free_text;
+        push_text_font(app, d, K.status_msg, app->key_status_msg, app->skin->type.group_note, scol, 0U, 0, true);
     }
 }
 
@@ -13103,10 +14131,19 @@ static void draw_settings_ui(player_app *app, draw_ctx *d, float w, float h) {
     const char *drill_sub = NULL;
     const char *prompt_prefix = NULL;
     char voice_sub_buf[64] = "";
+    char entry_sub_buf[160] = "";
     if (app->settings_sub == FARI_SETTINGS_SUB_ENTRY) {
         int32_t ei = fari_prep_entry_find(&app->catalog, app->settings_entry_id);
         drill_title = (ei >= 0) ? app->catalog.prep_entries[ei].label : app->settings_entry_id;
-        drill_sub = "Prep model";
+        if (ei >= 0 && app->catalog.prep_entries[ei].note[0] != '\0') {
+            const char *pv = (app->catalog.prep_entries[ei].provider[0] != '\0')
+                                 ? app->catalog.prep_entries[ei].provider
+                                 : app->catalog.prep_entries[ei].backend;
+            snprintf(entry_sub_buf, sizeof entry_sub_buf, "%s, %s", pv, app->catalog.prep_entries[ei].note);
+            drill_sub = entry_sub_buf;
+        } else {
+            drill_sub = "Prep model";
+        }
         prompt_prefix = " ~ prep / ";
     } else if (app->settings_sub == FARI_SETTINGS_SUB_ADD) {
         drill_title = app->skin->metrics.lowercase ? "add a model" : "Add a model";
@@ -13126,6 +14163,16 @@ static void draw_settings_ui(player_app *app, draw_ctx *d, float w, float h) {
             drill_sub = "Voice";
         }
         prompt_prefix = " ~ speech / cast / ";
+    } else if (app->settings_sub == FARI_SETTINGS_SUB_KEY_DETAIL) {
+        int32_t ki = resolve_settings_key_idx(app);
+        if (ki >= 0) {
+            drill_title = fari_key_provider_display_name(&app->catalog.keys[ki]);
+            drill_sub = (app->catalog.keys[ki].host[0] != '\0') ? app->catalog.keys[ki].host : "API key";
+        } else {
+            drill_title = app->settings_key_provider;
+            drill_sub = "API key";
+        }
+        prompt_prefix = " ~ privacy / keys / ";
     }
     draw_settings_header(app, d, &H, drill_title, drill_sub, prompt_prefix);
 
@@ -13148,7 +14195,11 @@ static void draw_settings_ui(player_app *app, draw_ctx *d, float w, float h) {
             draw_settings_speech(app, d, H.body);
         }
     } else if (app->settings_tab == FARI_SETTINGS_TAB_PRIVACY) {
-        draw_settings_privacy(app, d, H.body);
+        if (app->settings_sub == FARI_SETTINGS_SUB_KEY_DETAIL) {
+            draw_settings_key_detail(app, d, H.body);
+        } else {
+            draw_settings_privacy(app, d, H.body);
+        }
     } else if (app->settings_tab == FARI_SETTINGS_TAB_STORAGE) {
         draw_settings_storage(app, d, H.body);
     }
@@ -14968,6 +16019,9 @@ int main(int argc, char **argv) {
         .settings_writer = {.pid = -1, .stderr_fd = -1},
         .voice_preview = {.pid = -1, .stderr_fd = -1},
         .providers = {.pid = -1, .stdout_fd = -1, .stderr_fd = -1},
+        .key_browse = {{.pid = -1, .stdout_fd = -1, .stderr_fd = -1}, {.pid = -1, .stdout_fd = -1, .stderr_fd = -1}},
+        .key_action = {.pid = -1, .stdin_fd = -1, .stdout_fd = -1, .stderr_fd = -1},
+        .settings_key_idx = -1,
         .storage = {.pid = -1, .stdout_fd = -1, .stderr_fd = -1},
         .recent_fetch = {.pid = -1, .stdout_fd = -1, .stderr_fd = -1},
         .recent_focus = -1,
@@ -15432,7 +16486,8 @@ int main(int argc, char **argv) {
             timeout_ms = 250;
         }
         if ((app.job.pid > 0 || app.refresh.pid > 0 || app.settings_writer.pid > 0 || app.voice_preview.pid > 0 ||
-             app.providers.pid > 0 || app.storage.pid > 0 || app.recent_fetch.pid > 0 || app.cache_clear.pid > 0) &&
+             app.providers.pid > 0 || app.storage.pid > 0 || app.recent_fetch.pid > 0 || app.cache_clear.pid > 0 ||
+             app.key_browse[0].pid > 0 || app.key_browse[1].pid > 0 || app.key_action.pid > 0) &&
             (timeout_ms < 0 || timeout_ms > 50)) {
             timeout_ms = 50;
         }
@@ -15521,6 +16576,8 @@ int main(int argc, char **argv) {
         poll_settings_writer(&app);
         poll_voice_preview(&app);
         poll_provider_fetch(&app);
+        poll_key_browse(&app);
+        poll_key_action(&app);
         poll_storage_fetch(&app);
         poll_recent_fetch(&app);
         poll_cache_clear(&app);
@@ -15621,6 +16678,8 @@ int main(int argc, char **argv) {
     drain_settings_writer(&app);
     drain_voice_preview(&app);
     stop_provider_fetch(&app);
+    stop_key_browse_all(&app);
+    stop_key_action(&app);
     stop_storage_fetch(&app);
     stop_recent_fetch(&app);
     stop_cache_clear(&app);
