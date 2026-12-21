@@ -366,6 +366,40 @@ fari_geom fari_drawer_toggle_geometry(fari_geom current, fari_ui_mode target_mod
     return clamped;
 }
 
+fari_geom fari_compose_resize_geometry(fari_geom current, uint32_t target_w, uint32_t target_h, uint32_t output_w,
+                                       uint32_t output_h, bool *in_out_shifted, int32_t *in_out_saved_top) {
+    resolve_output_dims(&output_w, &output_h);
+    fari_size_bounds b = fari_mode_bounds(FARI_MODE_COMPOSE, output_w, output_h);
+    uint32_t w = (target_w > 0U) ? u32_clamp(target_w, b.min_w, b.max_w) : b.default_w;
+    uint32_t h = (target_h > 0U) ? u32_clamp(target_h, b.min_h, b.max_h) : b.default_h;
+
+    int32_t center_x = current.margin_left + (int32_t)(current.width / 2U);
+    int32_t want_top = current.margin_top;
+    bool restoring = false;
+    if (h < current.height && in_out_shifted != NULL && *in_out_shifted && in_out_saved_top != NULL) {
+        want_top = *in_out_saved_top;
+        restoring = true;
+    }
+    fari_geom next = {
+        .margin_left = center_x - (int32_t)(w / 2U),
+        .margin_top = want_top,
+        .width = w,
+        .height = h,
+    };
+    fari_geom clamped = fari_clamp_geometry(FARI_MODE_COMPOSE, next, output_w, output_h);
+    if (in_out_shifted != NULL && in_out_saved_top != NULL) {
+        if (h > current.height) {
+            if (clamped.margin_top != current.margin_top && !*in_out_shifted) {
+                *in_out_shifted = true;
+                *in_out_saved_top = current.margin_top;
+            }
+        } else if (restoring && clamped.margin_top == *in_out_saved_top) {
+            *in_out_shifted = false;
+        }
+    }
+    return clamped;
+}
+
 void fari_morph_start(fari_morph *m, fari_geom from, fari_geom to, uint64_t now_ms, bool reduced_motion) {
     if (m == NULL) {
         return;
@@ -1366,6 +1400,7 @@ static float settings_tab_slot_w(const fari_skin *skin, float s, fari_settings_t
 
 fari_settings_header_layout fari_layout_settings_header(const fari_skin *skin, float s, float width, float height,
                                                         fari_settings_tab active_tab, bool has_back, bool in_drill) {
+    (void)has_back;
     skin = skin_or_default(skin);
     fari_skin_metrics m = metrics_for(skin, s);
     fari_settings_header_layout L = {0};
@@ -1381,21 +1416,20 @@ fari_settings_header_layout fari_layout_settings_header(const fari_skin *skin, f
             float btn_y = m.pad_top + (drill_h - d) * 0.5f;
             L.header.h = drill_h;
             L.btn_back = (fari_rect){m.pad_x, btn_y, d, d};
-            L.btn_close = (fari_rect){width - m.pad_x - d, btn_y, d, d};
             float tx = m.pad_x + d + gap;
             float tw = fmaxf(20.0f, inner_w - 2.0f * (d + gap));
             L.title = (fari_rect){tx, m.pad_top - 1.0f * s, tw, drill_h * 0.58f};
             L.subtitle = (fari_rect){tx, m.pad_top + drill_h * 0.54f, tw, drill_h * 0.46f};
         } else {
-            /* Sheet top level: close circle on the left, capsule tab switch beside it. */
-            L.btn_close = (fari_rect){m.pad_x, m.pad_top, d, d};
-            float after_close = L.btn_close.x + d + 6.0f * s;
-            float max_bar_w = fmaxf(120.0f * s, (m.pad_x + inner_w) - after_close);
+            /* Sheet top level: back circle on the left, capsule tab switch beside it. */
+            L.btn_back = (fari_rect){m.pad_x, m.pad_top, d, d};
+            float after_back = L.btn_back.x + d + 6.0f * s;
+            float max_bar_w = fmaxf(120.0f * s, (m.pad_x + inner_w) - after_back);
             float bar_w = fminf(392.0f * s, max_bar_w);
             float bar_h = fminf(d, 30.0f * s);
             float bar_x = m.pad_x + (inner_w - bar_w) * 0.5f;
-            if (bar_x < after_close) {
-                bar_x = after_close;
+            if (bar_x < after_back) {
+                bar_x = after_back;
                 bar_w = fmaxf(100.0f, (m.pad_x + inner_w) - bar_x);
             }
             L.tab_bar = (fari_rect){bar_x, m.pad_top + (d - bar_h) * 0.5f, bar_w, bar_h};
@@ -1411,15 +1445,10 @@ fari_settings_header_layout fari_layout_settings_header(const fari_skin *skin, f
         }
     } else {
         bool prompt = (m.header == FARI_HEADER_PROMPT);
-        float close_w = prompt ? 22.0f * s : m.header_h;
-        L.btn_close = (fari_rect){width - m.pad_x - close_w, m.pad_top, close_w, m.header_h};
-        float right = L.btn_close.x;
-        if (has_back || in_drill) {
-            float em = prompt ? 0.68f : 0.58f;
-            float back_w = skin->type.hbtn.size * s * em * 4.0f + 2.0f * m.hbtn_pad_x + 2.0f * s;
-            L.btn_back = (fari_rect){L.btn_close.x - gap - back_w, m.pad_top, back_w, m.header_h};
-            right = L.btn_back.x;
-        }
+        float em = prompt ? 0.68f : 0.58f;
+        float back_w = skin->type.hbtn.size * s * em * 4.0f + 2.0f * m.hbtn_pad_x + 2.0f * s;
+        L.btn_back = (fari_rect){width - m.pad_x - back_w, m.pad_top, back_w, m.header_h};
+        float right = L.btn_back.x;
         float left_w = fmaxf(40.0f, right - m.pad_x - gap);
         L.title = (fari_rect){m.pad_x, m.pad_top, left_w, m.header_h};
         if (!in_drill) {
@@ -1538,6 +1567,13 @@ fari_settings_entry_layout fari_layout_settings_entry(const fari_skin *skin, flo
     bool sheet = settings_uses_sheet_header(skin);
     fari_skin_metrics m = metrics_for(skin, s);
 
+    float note_h = 32.0f * s;
+    float effort_grp_h = 18.0f * s;
+    float effort_gap = 5.0f * s;
+    float seg_h = 28.0f * s;
+    float seg_after_gap = 10.0f * s;
+    float row_h = sheet ? 36.0f * s : 32.0f * s;
+    float row_gap = sheet ? 2.0f * s : 6.0f * s;
     float y = body.y;
     if (L.has_providers) {
         L.prov_group = (fari_rect){body.x, y, body.w, 18.0f * s};
@@ -1545,31 +1581,31 @@ fari_settings_entry_layout fari_layout_settings_entry(const fari_skin *skin, flo
         L.prov_row_h = 40.0f * s;
         size_t rows = prov_count + 1U; /* providers + "Fastest available" */
         L.prov_content_h = (float)rows * L.prov_row_h;
-        float max_list_h = fminf(122.0f * s, fmaxf(44.0f * s, body.h - 202.0f * s));
-        L.prov_list = (fari_rect){body.x, y, body.w, max_list_h};
+        float below_h = 6.0f * s + note_h + 6.0f * s + effort_grp_h + effort_gap + seg_h + seg_after_gap +
+                        row_h + row_gap + row_h;
+        float avail_list_h = fmaxf(44.0f * s, (body.y + body.h) - y - below_h);
+        L.prov_list = (fari_rect){body.x, y, body.w, avail_list_h};
         y += L.prov_list.h + 6.0f * s;
-        L.prov_note = (fari_rect){body.x, y, body.w, 32.0f * s};
+        L.prov_note = (fari_rect){body.x, y, body.w, note_h};
         y += L.prov_note.h + 6.0f * s;
     }
 
-    L.effort_group = (fari_rect){body.x, y, body.w, 18.0f * s};
-    y += L.effort_group.h + 5.0f * s;
-    float seg_h = 28.0f * s;
+    L.effort_group = (fari_rect){body.x, y, body.w, effort_grp_h};
+    y += L.effort_group.h + effort_gap;
     float seg_gap = sheet ? 2.0f * s : 6.0f * s;
     float seg_w = (body.w - 2.0f * seg_gap) / 3.0f;
     for (int i = 0; i < 3; ++i) {
         L.effort_segs[i] = (fari_rect){body.x + (float)i * (seg_w + seg_gap), y, seg_w, seg_h};
     }
-    y += seg_h + 10.0f * s;
+    y += seg_h + seg_after_gap;
 
-    float row_h = sheet ? 36.0f * s : 32.0f * s;
     L.sw_fallback = (fari_rect){body.x, y, body.w, row_h};
     if (cat != NULL && fari_setting_str_can_reset(&cat->settings.prep_fallback_entry)) {
         float rsz = 20.0f * s;
         float rx = settings_switch_reset_x(skin, m, L.sw_fallback, rsz, s);
         L.sw_fallback_reset = (fari_rect){rx, L.sw_fallback.y + (row_h - rsz) * 0.5f, rsz, rsz};
     }
-    y += row_h + (sheet ? 2.0f * s : 6.0f * s);
+    y += row_h + row_gap;
     if (L.is_custom) {
         L.btn_remove = (fari_rect){body.x, y, fminf(120.0f * s, body.w), row_h};
     } else {
@@ -2575,10 +2611,7 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
         bool in_drill = (c->settings_sub != FARI_SETTINGS_SUB_NONE);
         fari_settings_header_layout H = fari_layout_settings_header(c->skin, c->scale, width, height, c->settings_tab,
                                                                     c->has_back, in_drill);
-        if (fari_rect_contains(H.btn_close, px, py)) {
-            return hit(FARI_HIT_BTN_CLOSE, -1);
-        }
-        if ((c->has_back || in_drill) && fari_rect_contains(H.btn_back, px, py)) {
+        if (fari_rect_contains(H.btn_back, px, py)) {
             return hit(FARI_HIT_BTN_BACK, -1);
         }
         if (!in_drill) {

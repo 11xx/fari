@@ -234,11 +234,42 @@ static void test_viewport_clamping_and_taste_bounds(void) {
     bot_back = fari_drawer_toggle_geometry(bot_exp, FARI_MODE_PLAYBACK, 470U, 66U, 2560U, 1440U, &shifted, &saved_top);
     assert(bot_back.margin_top == 520 && bot_back.height == 66U);
 
-    /* Compose retains its own bottom-anchored upward-growth rule. */
+    /* Compose retains its own bottom-anchored rule for mode morphs. */
     fari_geom comp_base = {.margin_left = 700, .margin_top = 500, .width = 460U, .height = 240U};
     fari_geom comp_grown = fari_morph_target_geometry(comp_base, FARI_MODE_COMPOSE, 460U, 320U, 2560U, 1440U);
     assert(comp_grown.margin_top + (int32_t)comp_grown.height == comp_base.margin_top + (int32_t)comp_base.height);
     assert(comp_grown.margin_top == 420);
+
+    /* Compose drawer/height resize anchors the top edge, clamps at the bottom, and restores on collapse. */
+    bool cshifted = false;
+    int32_t csaved_top = 0;
+    fari_geom ce1 = fari_compose_resize_geometry(comp_base, 460U, 360U, 2560U, 1440U, &cshifted, &csaved_top);
+    assert(ce1.margin_top == 500 && ce1.height == 360U && !cshifted);
+    fari_geom cc1 = fari_compose_resize_geometry(ce1, 460U, 240U, 2560U, 1440U, &cshifted, &csaved_top);
+    assert(cc1.margin_top == 500 && cc1.height == 240U && !cshifted);
+
+    /* Near bottom edge of 2560x1440: expand shifts up minimally, further growth preserves saved_top,
+     * partial shrink steps toward saved_top, and full collapse restores saved_top exactly. */
+    fari_geom bot_comp = {.margin_left = 1045, .margin_top = 1140, .width = 460U, .height = 240U};
+    fari_geom be1 = fari_compose_resize_geometry(bot_comp, 460U, 340U, 2560U, 1440U, &cshifted, &csaved_top);
+    assert(be1.margin_top == 1440 - FARI_VIEWPORT_MARGIN - 340);
+    assert(be1.height == 340U && cshifted && csaved_top == 1140);
+    fari_geom be2 = fari_compose_resize_geometry(be1, 460U, 420U, 2560U, 1440U, &cshifted, &csaved_top);
+    assert(be2.margin_top == 1440 - FARI_VIEWPORT_MARGIN - 420);
+    assert(be2.height == 420U && cshifted && csaved_top == 1140);
+    fari_geom bs1 = fari_compose_resize_geometry(be2, 460U, 310U, 2560U, 1440U, &cshifted, &csaved_top);
+    assert(bs1.margin_top == 1440 - FARI_VIEWPORT_MARGIN - 310);
+    assert(bs1.height == 310U && cshifted && csaved_top == 1140);
+    fari_geom bs2 = fari_compose_resize_geometry(bs1, 460U, 240U, 2560U, 1440U, &cshifted, &csaved_top);
+    assert(bs2.margin_top == 1140 && bs2.height == 240U && !cshifted);
+
+    /* Manual drag clears shifted state so collapse keeps the user's new top edge. */
+    be1 = fari_compose_resize_geometry(bot_comp, 460U, 360U, 2560U, 1440U, &cshifted, &csaved_top);
+    assert(cshifted);
+    be1.margin_top = 480;
+    cshifted = false;
+    bs2 = fari_compose_resize_geometry(be1, 460U, 240U, 2560U, 1440U, &cshifted, &csaved_top);
+    assert(bs2.margin_top == 480 && bs2.height == 240U && !cshifted);
 }
 
 static void test_hit_testing_and_cursor_routing(void) {
@@ -4611,9 +4642,11 @@ static void test_settings_view_layouts_and_hit_testing(void) {
         float w = (sk->metrics.select == FARI_SELECT_TALLY) ? 484.0f : 460.0f;
         float h = 420.0f;
 
-        /* Header tabs hit test cleanly in every skin. */
+        /* Header tabs and Back button hit test cleanly in every skin, with no Close X. */
         fari_settings_header_layout H =
             fari_layout_settings_header(sk, 1.0f, w, h, FARI_SETTINGS_TAB_PREP, true, false);
+        assert(H.btn_close.w == 0.0f && H.btn_close.h == 0.0f);
+        assert(H.btn_back.w > 0.0f && H.btn_back.h > 0.0f);
         fari_hit_ctx ctx = {
             .mode = FARI_MODE_SETTINGS,
             .skin = sk,
@@ -4624,6 +4657,12 @@ static void test_settings_view_layouts_and_hit_testing(void) {
             .settings_tab = FARI_SETTINGS_TAB_PREP,
             .catalog = &cat,
         };
+        assert(fari_hit_test(&ctx, H.btn_back.x + H.btn_back.w * 0.5f, H.btn_back.y + H.btn_back.h * 0.5f).kind ==
+               FARI_HIT_BTN_BACK);
+        ctx.has_back = false;
+        assert(fari_hit_test(&ctx, H.btn_back.x + H.btn_back.w * 0.5f, H.btn_back.y + H.btn_back.h * 0.5f).kind ==
+               FARI_HIT_BTN_BACK);
+        ctx.has_back = true;
         for (int t = 0; t < (int)FARI_SETTINGS_TAB_COUNT; ++t) {
             fari_hit_result r =
                 fari_hit_test(&ctx, H.tabs[t].x + H.tabs[t].w * 0.5f, H.tabs[t].y + H.tabs[t].h * 0.5f);
@@ -4644,14 +4683,47 @@ static void test_settings_view_layouts_and_hit_testing(void) {
         assert(fari_hit_test(&ctx, P.btn_hidden.x + 12.0f, P.btn_hidden.y + 8.0f).kind ==
                FARI_HIT_SETTINGS_SHOW_HIDDEN);
 
-        /* Prep detail: providers, Fastest available, effort, fallback, hide. */
+        /* Prep detail: drill-down has Back and no Close X; provider list grows with body.h without collision. */
         ctx.settings_sub = FARI_SETTINGS_SUB_ENTRY;
         ctx.settings_entry_idx = 0;
         ctx.settings_prov_count = 2U;
         fari_settings_header_layout Hd =
             fari_layout_settings_header(sk, 1.0f, w, h, FARI_SETTINGS_TAB_PREP, true, true);
+        assert(Hd.btn_close.w == 0.0f && Hd.btn_close.h == 0.0f);
+        assert(Hd.btn_back.w > 0.0f && Hd.btn_back.h > 0.0f);
+        assert(fari_hit_test(&ctx, Hd.btn_back.x + Hd.btn_back.w * 0.5f, Hd.btn_back.y + Hd.btn_back.h * 0.5f).kind ==
+               FARI_HIT_BTN_BACK);
         fari_settings_entry_layout E = fari_layout_settings_entry(sk, 1.0f, Hd.body, &cat, 0, 2U);
         assert(E.has_providers && !E.is_custom);
+        assert(E.prov_note.y >= E.prov_list.y + E.prov_list.h);
+        assert(E.effort_group.y >= E.prov_note.y + E.prov_note.h);
+        assert(E.effort_segs[0].y >= E.effort_group.y + E.effort_group.h);
+        assert(E.sw_fallback.y >= E.effort_segs[0].y + E.effort_segs[0].h);
+        assert(E.sw_hide.y >= E.sw_fallback.y + E.sw_fallback.h);
+        assert(E.sw_hide.y + E.sw_hide.h <= Hd.body.y + Hd.body.h + 0.5f);
+
+        fari_settings_header_layout Hd_tall =
+            fari_layout_settings_header(sk, 1.0f, w, 560.0f, FARI_SETTINGS_TAB_PREP, true, true);
+        fari_settings_entry_layout E_tall = fari_layout_settings_entry(sk, 1.0f, Hd_tall.body, &cat, 0, 10U);
+        assert(fabsf((E_tall.prov_list.h - E.prov_list.h) - (Hd_tall.body.h - Hd.body.h)) < 0.01f);
+        assert(E_tall.prov_list.h >= 6.5f * E_tall.prov_row_h);
+        assert(E_tall.prov_note.y >= E_tall.prov_list.y + E_tall.prov_list.h);
+        assert(E_tall.effort_group.y >= E_tall.prov_note.y + E_tall.prov_note.h);
+        assert(E_tall.effort_segs[0].y >= E_tall.effort_group.y + E_tall.effort_group.h);
+        assert(E_tall.sw_fallback.y >= E_tall.effort_segs[0].y + E_tall.effort_segs[0].h);
+        assert(E_tall.sw_hide.y >= E_tall.sw_fallback.y + E_tall.sw_fallback.h);
+        assert(E_tall.sw_hide.y + E_tall.sw_hide.h <= Hd_tall.body.y + Hd_tall.body.h + 0.5f);
+
+        fari_settings_header_layout Hd_600 =
+            fari_layout_settings_header(sk, 1.0f, w, 600.0f, FARI_SETTINGS_TAB_PREP, true, true);
+        fari_settings_entry_layout E_600 = fari_layout_settings_entry(sk, 1.0f, Hd_600.body, &cat, 0, 10U);
+        assert(fabsf((E_600.prov_list.h - E.prov_list.h) - (Hd_600.body.h - Hd.body.h)) < 0.01f);
+        assert(E_600.prov_list.h >= 7.5f * E_600.prov_row_h);
+
+        fari_settings_header_layout Hd_tiny =
+            fari_layout_settings_header(sk, 1.0f, w, 240.0f, FARI_SETTINGS_TAB_PREP, true, true);
+        fari_settings_entry_layout E_tiny = fari_layout_settings_entry(sk, 1.0f, Hd_tiny.body, &cat, 0, 10U);
+        assert(fabsf(E_tiny.prov_list.h - 44.0f) < 0.01f);
         fari_hit_result hp = fari_hit_test(&ctx, E.prov_list.x + 30.0f, E.prov_list.y + E.prov_row_h * 0.5f);
         assert(hp.kind == FARI_HIT_SETTINGS_PROVIDER && hp.item_index == 0);
         hp = fari_hit_test(&ctx, E.prov_list.x + 30.0f, E.prov_list.y + E.prov_row_h * 2.5f);

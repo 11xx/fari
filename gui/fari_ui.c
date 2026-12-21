@@ -549,6 +549,8 @@ typedef struct player_app {
     uint32_t compose_floor_h;
     bool drawer_shifted;
     int32_t drawer_saved_top;
+    bool compose_drawer_shifted;
+    int32_t compose_drawer_saved_top;
     bool state_restored;
     float text_scale;
 
@@ -3629,8 +3631,8 @@ static void compose_fit_height(player_app *app, bool animate) {
     if (target_h == base.height) {
         return;
     }
-    fari_geom target =
-        fari_morph_target_geometry(base, FARI_MODE_COMPOSE, base.width, target_h, app->output_w, app->output_h);
+    fari_geom target = fari_compose_resize_geometry(base, base.width, target_h, app->output_w, app->output_h,
+                                                    &app->compose_drawer_shifted, &app->compose_drawer_saved_top);
     if (animate && !app->theme.reduced_motion && app->surface != NULL) {
         fari_morph_start(&app->morph, app->geom, target, mono_ms(), false);
     } else {
@@ -4152,10 +4154,12 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
     fari_geom target = {0};
     if ((old_mode == FARI_MODE_PLAYBACK && next_mode == FARI_MODE_NOWPLAYING) ||
         (old_mode == FARI_MODE_NOWPLAYING && next_mode == FARI_MODE_PLAYBACK)) {
+        app->compose_drawer_shifted = false;
         target = fari_drawer_toggle_geometry(app->geom, next_mode, tw, th, app->output_w, app->output_h,
                                              &app->drawer_shifted, &app->drawer_saved_top);
     } else {
         app->drawer_shifted = false;
+        app->compose_drawer_shifted = false;
         target = fari_morph_target_geometry(app->geom, next_mode, tw, th, app->output_w, app->output_h);
     }
     fari_morph_start(&app->morph, app->geom, target, mono_ms(), app->theme.reduced_motion);
@@ -4507,6 +4511,7 @@ static void reset_overlay_defaults(player_app *app) {
     app->saved_playback_w = 0U;
     app->saved_playback_h = 0U;
     app->drawer_shifted = false;
+    app->compose_drawer_shifted = false;
 
     if (app->surface != NULL) {
         refresh_output_metrics(app);
@@ -6955,7 +6960,7 @@ static fari_hit_result hit_test_app(const player_app *app, float w, float h, flo
         .picker = app->picker_open ? &app->picker_layout : NULL,
         .model = app->picker_open ? &app->picker_model : NULL,
         .picker_scroll = app->picker_scroll,
-        .chip_widened = app->picker_open && app->menu_surface != NULL,
+        .chip_widened = app->picker_open,
         .recent_count = app->recent.count,
         .recent_expanded = app->recent_expanded,
         .settings_tab = app->settings_tab,
@@ -7333,6 +7338,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             app->geom = fari_clamp_geometry(app->mode, req, app->output_w, app->output_h);
             app->morph.active = false;
             app->drawer_shifted = false;
+            app->compose_drawer_shifted = false;
             if (app->picker_open) {
                 picker_rebuild(app, false);
             }
@@ -8415,11 +8421,10 @@ static uint32_t mix_argb(uint32_t a, uint32_t b, float t) {
     return out;
 }
 
-/* The dropdown's child surface gets no compositor blur behind it, so its fill is kept nearly
- * opaque to stay legible over anything. */
+/* The dropdown's child surface gets no compositor blur behind it, so its fill is opaque to keep
+ * the expanded chip (over the card) and the dropdown panel (over the backdrop) identical. */
 static uint32_t menu_solid_fill(uint32_t fill) {
-    uint32_t a = (fill >> 24U) & 0xFFU;
-    return (a >= 250U) ? fill : ((fill & 0x00FFFFFFU) | (250U << 24U));
+    return (fill & 0x00FFFFFFU) | 0xFF000000U;
 }
 
 static uint32_t brighten_hover(uint32_t fill, bool dark) {
@@ -9077,6 +9082,74 @@ static void format_latency(int32_t ms, char *out, size_t cap) {
     }
 }
 
+static uint32_t menu_border_colour(const player_app *app) {
+    if (app->theme.skin == FARI_SKIN_LIQUID && app->theme.dark_theme) {
+        return pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0x24U);
+    }
+    return app->pal.card_border;
+}
+
+static float menu_border_width(fari_skin_metrics m) {
+    return (m.border_w > 0.0f) ? m.border_w : 1.0f;
+}
+
+/* Clip rect covering a half of the joined chip+dropdown silhouette plus a gutter on its three
+ * free sides, stopping flush on the shared join edge. */
+static fari_rect menu_join_clip_rect(fari_rect r, bool is_top_half, float pad) {
+    if (is_top_half) {
+        return (fari_rect){r.x - pad, r.y - pad, r.w + 2.0f * pad, r.h + pad};
+    }
+    return (fari_rect){r.x - pad, r.y, r.w + 2.0f * pad, r.h + pad};
+}
+
+static fari_rect menu_join_extended_rect(fari_rect r, bool is_top_half, float ext) {
+    if (is_top_half) {
+        return (fari_rect){r.x, r.y, r.w, r.h + ext};
+    }
+    return (fari_rect){r.x, r.y - ext, r.w, r.h + ext};
+}
+
+static void draw_menu_join_card_half(const player_app *app, draw_ctx *d, fari_rect r, float radius, uint32_t fill,
+                                     uint32_t border, float bw, bool is_top_half, bool draw_shadow, bool draw_fill,
+                                     bool draw_highlights, bool draw_border) {
+    const fari_palette *p = &app->pal;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    float cr = resolve_rad(r, radius);
+    float ext = fmaxf(cr, 2.0f) + 2.0f;
+    float pad = (float)FARI_SHADOW_GUTTER;
+    fari_rect body = menu_join_extended_rect(r, is_top_half, ext);
+    uint16_t jclip = push_clip(d, menu_join_clip_rect(r, is_top_half, pad));
+
+    if (draw_shadow && (p->shadow >> 24U) > 0U && m.shadow_blur > 0.0f) {
+        push_shadow(d, body, cr, m.shadow_blur, m.shadow_y, p->shadow, jclip);
+    }
+    if (draw_fill) {
+        push_fill(d, body, cr, fill, jclip);
+    }
+    if (draw_highlights && app->theme.skin != FARI_SKIN_LIQUID) {
+        float inset = fminf(cr, r.w * 0.25f);
+        if (is_top_half && (p->card_hi >> 24U) > 0U) {
+            push_fill(d, (fari_rect){r.x + inset, r.y + 1.0f, fmaxf(2.0f, r.w - 2.0f * inset), 1.0f}, 0.0f, p->card_hi,
+                      jclip);
+        }
+        if (!is_top_half && (p->card_lo >> 24U) > 0U) {
+            push_fill(d, (fari_rect){r.x + inset, r.y + r.h - 2.0f, fmaxf(2.0f, r.w - 2.0f * inset), 1.0f}, 0.0f,
+                      p->card_lo, jclip);
+        }
+    }
+    if (draw_border) {
+        push_border(d, body, cr, bw, border, jclip);
+    }
+}
+
+static void draw_unified_picker_panel(const player_app *app, draw_ctx *d, fari_rect grown, bool above) {
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    uint32_t fill = menu_solid_fill(app->pal.menu_fill);
+    uint32_t border = menu_border_colour(app);
+    float bw = menu_border_width(m);
+    draw_menu_join_card_half(app, d, grown, m.menu_radius, fill, border, bw, above, true, true, true, true);
+}
+
 static void draw_picker_panel(const player_app *app, draw_ctx *d, bool with_card) {
     if (app->picker_layout.panel.h <= 0.0f) {
         return;
@@ -9089,7 +9162,7 @@ static void draw_picker_panel(const player_app *app, draw_ctx *d, bool with_card
     fari_rect list = app->picker_layout.list;
 
     if (with_card) {
-        draw_surface_card(app, d, panel, m.menu_radius, p->menu_fill, p->menu_fill, 0U, 0U);
+        draw_unified_picker_panel(app, d, panel, app->picker_layout.above);
     }
 
     /* Search field: it holds keyboard focus while the dropdown is open, so it shows a focus ring
@@ -9331,23 +9404,35 @@ static void draw_picker_panel(const player_app *app, draw_ctx *d, bool with_card
     }
 }
 
-/* Fill of a chip while its dropdown morphs out of it: the colour moves to the solid menu fill
- * and the corners facing the list card square off as the card grows. */
+/* Fill and border of a chip while its dropdown joins to it: colour moves to the solid menu fill
+ * and matching outer border, corners facing the list square off, and the shared edge has no
+ * border stroke or inner highlight. */
 static void push_morph_chip(const player_app *app, draw_ctx *d, fari_rect chip, float chip_radius, float widen,
                             float grow) {
     const fari_palette *p = &app->pal;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     uint32_t fill = mix_argb(p->chip_open_fill, menu_solid_fill(p->menu_fill), widen);
+    uint32_t border = mix_argb(p->chip_open_border, menu_border_colour(app), widen);
+    float bw = menu_border_width(m);
     float cr = resolve_rad(chip, chip_radius);
-    float jr = cr * (1.0f - grow);
-    float radii[4] = {cr, cr, cr, cr};
-    if (app->picker_layout.above) {
-        radii[0] = jr;
-        radii[1] = jr;
-    } else {
-        radii[2] = jr;
-        radii[3] = jr;
+    if (grow > 0.001f) {
+        bool is_top_half = !app->picker_layout.above;
+        float jr = cr * (1.0f - grow);
+        float radii[4] = {cr, cr, cr, cr};
+        if (is_top_half) {
+            radii[2] = jr;
+            radii[3] = jr;
+        } else {
+            radii[0] = jr;
+            radii[1] = jr;
+        }
+        draw_menu_join_card_half(app, d, chip, cr, fill, border, bw, is_top_half, true, false, false, false);
+        push_fill_radii(d, chip, radii, fill, 0U);
+        draw_menu_join_card_half(app, d, chip, cr, fill, border, bw, is_top_half, false, false, true, true);
+        return;
     }
-    push_fill_radii(d, chip, radii, fill, 0U);
+    push_fill(d, chip, cr, fill, 0U);
+    push_border(d, chip, cr, bw, border, 0U);
 }
 
 static void draw_route_chip(player_app *app, draw_ctx *d, const fari_compose_layout *L, fari_rect chip, bool morph,
@@ -9899,7 +9984,7 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
 
     /* Chip row. When the route dropdown is open, the model chip widens right over the prep chip
      * and squares the corners it shares with the list card so chip and card read as one shape. */
-    bool morphing = (app->menu_surface != NULL && app->picker_t > 0.0f);
+    bool morphing = (app->picker_t > 0.0f);
     float widen = morphing ? picker_widen(app->picker_t) : 0.0f;
     float grow = morphing ? picker_grow(app->picker_t) : 0.0f;
     /* The covered chip is left out once the widening chip hides it, so its text never shows
@@ -10865,14 +10950,14 @@ static void draw_settings_header(const player_app *app, draw_ctx *d, const fari_
         if (H->in_drill) {
             draw_header_btn(app, d, H->btn_back, NULL, false, false, app->hover_hit.kind == FARI_HIT_BTN_BACK, 0U);
             draw_icon_chevron_left(d, H->btn_back, s, p->hbtn_text, 0U);
-            draw_header_btn(app, d, H->btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
             push_text_font(app, d, H->title, drill_title != NULL ? drill_title : "", app->skin->type.title,
                            p->wordmark, 0U, 1, true);
             if (drill_sub != NULL && drill_sub[0] != '\0') {
                 push_text_font(app, d, H->subtitle, drill_sub, app->skin->type.row_sub, p->text3, 0U, 1, true);
             }
         } else {
-            draw_header_btn(app, d, H->btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
+            draw_header_btn(app, d, H->btn_back, NULL, false, false, app->hover_hit.kind == FARI_HIT_BTN_BACK, 0U);
+            draw_icon_chevron_left(d, H->btn_back, s, p->hbtn_text, 0U);
             float bar_r = 9.0f * s;
             push_fill(d, H->tab_bar, bar_r, p->sw_track, 0U);
             for (int i = 0; i < (int)FARI_SETTINGS_TAB_COUNT; ++i) {
@@ -10922,10 +11007,7 @@ static void draw_settings_header(const player_app *app, draw_ctx *d, const fari_
                 }
             }
         }
-        if (app->has_prev_mode || H->in_drill) {
-            draw_header_btn(app, d, H->btn_back, "back", false, false, app->hover_hit.kind == FARI_HIT_BTN_BACK, 0U);
-        }
-        draw_header_btn(app, d, H->btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
+        draw_header_btn(app, d, H->btn_back, "back", false, false, app->hover_hit.kind == FARI_HIT_BTN_BACK, 0U);
         push_fill(d, (fari_rect){H->header.x, H->header.y + H->header.h + 7.0f * s, H->header.w, 1.0f}, 0.0f, p->divider,
                   0U);
         return;
@@ -10958,10 +11040,7 @@ static void draw_settings_header(const player_app *app, draw_ctx *d, const fari_
             }
         }
     }
-    if (app->has_prev_mode || H->in_drill) {
-        draw_header_btn(app, d, H->btn_back, "Back", false, false, app->hover_hit.kind == FARI_HIT_BTN_BACK, 0U);
-    }
-    draw_header_btn(app, d, H->btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
+    draw_header_btn(app, d, H->btn_back, "Back", false, false, app->hover_hit.kind == FARI_HIT_BTN_BACK, 0U);
 }
 
 static void draw_settings_appearance(const player_app *app, draw_ctx *d, float w, float h) {
@@ -13439,13 +13518,11 @@ static void menu_open(player_app *app) {
 /* Draws the list card into the child surface. The surface spans the grown part of the card plus
  * a shadow gutter on the three free sides; its edge on the chip side cuts the card's corners
  * there, so the card meets the chip square. Its commit shows with the overlay's next commit. */
-static bool draw_menu_frame(player_app *app) {
+static bool draw_menu_frame(player_app *app, float draw_ox, float draw_oy) {
     if (app->menu_surface == NULL || app->menu_target == NULL || app->menu_ctx == NULL ||
         app->picker_layout.panel.h <= 0.0f) {
         return false;
     }
-    const fari_palette *p = &app->pal;
-    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     fari_rect panel = app->picker_layout.panel;
     bool above = app->picker_layout.above;
     float gh = fmaxf(1.0f, panel.h * picker_grow(app->picker_t));
@@ -13456,10 +13533,10 @@ static bool draw_menu_frame(player_app *app) {
     float x1 = grown.x + grown.w + gut;
     float y0 = above ? grown.y - gut : grown.y;
     float y1 = above ? grown.y + grown.h : grown.y + grown.h + gut;
-    int32_t sx = (int32_t)floorf(app->card_ox + x0);
-    int32_t sy = (int32_t)floorf(app->card_oy + y0);
-    uint32_t sw = (uint32_t)fmaxf(1.0f, ceilf(app->card_ox + x1) - (float)sx);
-    uint32_t sh = (uint32_t)fmaxf(1.0f, ceilf(app->card_oy + y1) - (float)sy);
+    int32_t sx = (int32_t)floorf(draw_ox + x0);
+    int32_t sy = (int32_t)floorf(draw_oy + y0);
+    uint32_t sw = (uint32_t)fmaxf(1.0f, ceilf(draw_ox + x1) - (float)sx);
+    uint32_t sh = (uint32_t)fmaxf(1.0f, ceilf(draw_oy + y1) - (float)sy);
     (void)ush_layer_surface_request_geometry(app->menu_surface, sx, sy, sw, sh);
 
     uint32_t scale = ush_layer_surface_scale_num(app->menu_surface);
@@ -13477,18 +13554,11 @@ static bool draw_menu_frame(player_app *app) {
     d->scale_x = (float)pw / (float)sw;
     d->scale_y = (float)ph / (float)sh;
     d->text_scale = app->text_scale;
-    d->ox = app->card_ox - (float)sx;
-    d->oy = app->card_oy - (float)sy;
+    d->ox = draw_ox - (float)sx;
+    d->oy = draw_oy - (float)sy;
     d->g = app_measure_core(app);
 
-    float jr = resolve_rad(grown, m.menu_radius) + 2.0f;
-    fari_rect body = grown;
-    body.h += jr;
-    if (!above) {
-        body.y -= jr;
-    }
-    uint32_t fill = menu_solid_fill(p->menu_fill);
-    draw_surface_card(app, d, body, m.menu_radius, fill, fill, 0U, 0U);
+    draw_unified_picker_panel(app, d, grown, above);
     draw_picker_panel(app, d, false);
 
     umber_frame frame = {
@@ -13743,6 +13813,7 @@ static void hide_overlay_surface(player_app *app) {
     app->drag_dirty = false;
     app->left_button_held = false;
     app->drawer_shifted = false;
+    app->compose_drawer_shifted = false;
     app->hover_hit = (fari_hit_result){.kind = FARI_HIT_NONE, .item_index = -1};
     app->pointer_inside = false;
     app->pointer_x = 0.0;
@@ -13846,6 +13917,7 @@ static bool retarget_overlay_output(player_app *app, const fari_output_rect *dst
     app->surface_h = sh;
     app->drawn_scale = 0U;
     app->drawer_shifted = false;
+    app->compose_drawer_shifted = false;
 
     const fari_output_state *saved = fari_ui_state_find(&app->state_store, dst->name);
     if (saved != NULL) {
@@ -13929,6 +14001,7 @@ static void apply_drag_move(player_app *app) {
             app->geom.margin_left = next.margin_left;
             app->geom.margin_top = next.margin_top;
             app->drawer_shifted = false;
+            app->compose_drawer_shifted = false;
             int32_t sleft = 0;
             int32_t stop = 0;
             uint32_t sw = 0U;
@@ -14184,7 +14257,7 @@ static void draw_overlay_frame(player_app *app) {
         }
     }
     /* The dropdown's child surface commits first; the overlay's commit below makes both visible. */
-    bool menu_drawn = draw_menu_frame(app);
+    bool menu_drawn = draw_menu_frame(app, draw_ox, draw_oy);
     ush_layer_cpu_stats before_st = {0};
     ush_layer_cpu_target_stats(app->cpu_target, &before_st);
     bool presented = (ush_layer_cpu_target_draw(app->cpu_target, &frame) == USH_OK);

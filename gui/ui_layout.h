@@ -987,6 +987,11 @@ fari_geom fari_morph_target_geometry(fari_geom current, fari_ui_mode target_mode
 fari_geom fari_drawer_toggle_geometry(fari_geom current, fari_ui_mode target_mode, uint32_t target_w,
                                       uint32_t target_h, uint32_t output_w, uint32_t output_h, bool *in_out_shifted,
                                       int32_t *in_out_saved_top);
+/* Resizes the compose card keeping the top edge (header and Recent toggle row) fixed.
+ * Shifts up by the minimum needed when growing near the bottom edge, and restores the saved
+ * top edge on shrink while the user has not moved the card manually. */
+fari_geom fari_compose_resize_geometry(fari_geom current, uint32_t target_w, uint32_t target_h, uint32_t output_w,
+                                       uint32_t output_h, bool *in_out_shifted, int32_t *in_out_saved_top);
 
 /* Smooth cubic ease-out morph interpolation with per-frame viewport clamping */
 void fari_morph_start(fari_morph *m, fari_geom from, fari_geom to, uint64_t now_ms, bool reduced_motion);
