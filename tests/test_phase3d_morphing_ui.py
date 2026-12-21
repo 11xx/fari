@@ -335,9 +335,9 @@ def test_open_snapshot_groups_providers_with_names_subtitles_tiers_and_telemetry
             groups_in_order.append(it["group"])
     assert groups_in_order[:5] == [
         "On this computer",
-        "Google (direct)",
-        "OpenAI (direct)",
-        "ElevenLabs (direct)",
+        "Google",
+        "OpenAI",
+        "ElevenLabs",
         "OpenRouter",
     ]
 
@@ -349,7 +349,7 @@ def test_open_snapshot_groups_providers_with_names_subtitles_tiers_and_telemetry
     assert kokoro["first_audio_ms"] == 800
 
     gem = next(it for it in routes if it["id"] == "gemini:gemini-3.8-flash-lite-tts")
-    assert gem["group"] == "Google (direct)"
+    assert gem["group"] == "Google"
     assert gem["group_note"] == "no key set"
     assert gem["tier"] == "free tier"
     assert gem["first_audio_ms"] == 2500
@@ -359,7 +359,7 @@ def test_open_snapshot_groups_providers_with_names_subtitles_tiers_and_telemetry
     assert "via OpenRouter" in or_gem["subtitle"]
 
     unmeasured = next(it for it in routes if it["id"] == "openai:gpt-4o-mini-tts")
-    assert unmeasured["group"] == "OpenAI (direct)"
+    assert unmeasured["group"] == "OpenAI"
     assert unmeasured["tier"] == "paid"
     assert "first_audio_ms" not in unmeasured
 
@@ -379,14 +379,14 @@ def test_snapshot_provider_group_notes_show_passive_key_source(monkeypatch):
     snap = playback.build_ui_snapshot(cfg, environ=env)
     routes = [it for it in snap["items"] if it["kind"] == "route"]
     gem = next(it for it in routes if it["id"] == "gemini:gemini-3.8-flash-lite-tts")
-    assert gem["group"] == "Google (direct)"
+    assert gem["group"] == "Google"
     assert gem["group_note"] == "env, free tier"
     or_item = next(it for it in routes if it["id"] == "openrouter:gemini-3.8-flash-lite-tts")
     assert or_item["group"] == "OpenRouter"
-    assert or_item["group_note"] == "via OpenRouter, env"
+    assert or_item["group_note"] == "env, paid"
     assert "via OpenRouter" in or_item["subtitle"]
     oai = next(it for it in routes if it["id"] == "openai:gpt-4o-mini-tts")
-    assert oai["group"] == "OpenAI (direct)"
+    assert oai["group"] == "OpenAI"
     assert oai["group_note"] == "no key set"
 
 

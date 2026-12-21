@@ -4246,13 +4246,13 @@ void fari_catalog_fill_display(fari_route_item *item) {
         } else if (strcmp(provider, "local") == 0) {
             snprintf(item->group, sizeof item->group, "On this computer");
         } else if (strcmp(provider, "gemini") == 0) {
-            snprintf(item->group, sizeof item->group, "Google (direct)");
+            snprintf(item->group, sizeof item->group, "Google");
         } else if (strcmp(provider, "openrouter") == 0) {
             snprintf(item->group, sizeof item->group, "OpenRouter");
         } else if (strcmp(provider, "openai") == 0) {
-            snprintf(item->group, sizeof item->group, "OpenAI (direct)");
+            snprintf(item->group, sizeof item->group, "OpenAI");
         } else if (strcmp(provider, "elevenlabs") == 0) {
-            snprintf(item->group, sizeof item->group, "ElevenLabs (direct)");
+            snprintf(item->group, sizeof item->group, "ElevenLabs");
         } else if (provider[0] != '\0') {
             snprintf(item->group, sizeof item->group, "%c%s", toupper((unsigned char)provider[0]), provider + 1);
         } else {

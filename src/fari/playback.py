@@ -591,9 +591,9 @@ _PROVIDER_GROUP_ORDER = {
 
 _PROVIDER_GROUP_NAMES = {
     "local": "On this computer",
-    "gemini": "Google (direct)",
-    "openai": "OpenAI (direct)",
-    "elevenlabs": "ElevenLabs (direct)",
+    "gemini": "Google",
+    "openai": "OpenAI",
+    "elevenlabs": "ElevenLabs",
     "openrouter": "OpenRouter",
 }
 
@@ -686,7 +686,7 @@ def _provider_group_name(provider: str) -> str:
     if known:
         return known
     if low:
-        return f"{provider.capitalize()} (direct)"
+        return provider.capitalize()
     return "Models"
 
 
@@ -735,8 +735,6 @@ def _provider_group_meta(
 
     if not src_lbl:
         return group, "no key set", tier
-    if spec.provider == "openrouter":
-        return group, f"via OpenRouter, {src_lbl}", tier
     return group, f"{src_lbl}, {tier}", tier
 
 

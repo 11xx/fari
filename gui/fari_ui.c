@@ -10301,14 +10301,6 @@ static void draw_route_chip(player_app *app, draw_ctx *d, const fari_compose_lay
     if (sel != NULL) {
         if (strcmp(sel->group, "On this computer") == 0) {
             rsub = (app->theme.skin == FARI_SKIN_LIQUID) ? "On device" : "on device";
-        } else if (strcmp(sel->group, "Google (direct)") == 0) {
-            rsub = "Google direct";
-        } else if (strcmp(sel->group, "OpenAI (direct)") == 0) {
-            rsub = "OpenAI direct";
-        } else if (strcmp(sel->group, "ElevenLabs (direct)") == 0) {
-            rsub = "ElevenLabs direct";
-        } else if (strcmp(sel->group, "OpenRouter") == 0) {
-            rsub = "via OpenRouter";
         } else {
             rsub = sel->group;
         }

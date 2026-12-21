@@ -336,14 +336,14 @@ static void test_hit_testing_and_cursor_routing(void) {
         "\"subtitle\":\"54 voices\",\"group\":\"On this computer\",\"group_note\":\"private\","
         "\"tier\":\"free\",\"first_audio_ms\":800},"
         "{\"kind\":\"route\",\"id\":\"gemini:flash-lite\",\"route\":\"gemini:flash-lite\",\"name\":\"Gemini 3.8 Flash Lite\","
-        "\"subtitle\":\"30 voices, style prompts\",\"group\":\"Google (direct)\",\"group_note\":\"keyring, free tier\","
+        "\"subtitle\":\"30 voices, style prompts\",\"group\":\"Google\",\"group_note\":\"keyring, free tier\","
         "\"tier\":\"free tier\",\"first_audio_ms\":2500},"
         "{\"kind\":\"route\",\"id\":\"openai:gpt-4o-mini-tts\",\"route\":\"openai:gpt-4o-mini-tts\",\"name\":\"GPT-4o mini TTS\","
-        "\"subtitle\":\"11 voices\",\"group\":\"OpenAI (direct)\",\"group_note\":\"env, paid\",\"tier\":\"paid\"},"
+        "\"subtitle\":\"11 voices\",\"group\":\"OpenAI\",\"group_note\":\"env, paid\",\"tier\":\"paid\"},"
         "{\"kind\":\"route\",\"id\":\"elevenlabs:eleven-v4\",\"route\":\"elevenlabs:eleven-v4\",\"name\":\"Eleven v4\","
-        "\"subtitle\":\"streaming\",\"group\":\"ElevenLabs (direct)\",\"group_note\":\"pass, paid\",\"tier\":\"paid\"},"
+        "\"subtitle\":\"streaming\",\"group\":\"ElevenLabs\",\"group_note\":\"pass, paid\",\"tier\":\"paid\"},"
         "{\"kind\":\"route\",\"id\":\"openrouter:gemini-flash\",\"route\":\"openrouter:gemini-flash\",\"name\":\"Gemini 3.8 Flash\","
-        "\"subtitle\":\"30 voices, via OpenRouter\",\"group\":\"OpenRouter\",\"group_note\":\"via OpenRouter, keyring\",\"tier\":\"paid\"}"
+        "\"subtitle\":\"30 voices, via OpenRouter\",\"group\":\"OpenRouter\",\"group_note\":\"keyring, paid\",\"tier\":\"paid\"}"
         "]}";
     assert(fari_catalog_parse_json(pjson, &pcat));
     assert(pcat.count == 5U);
@@ -383,13 +383,14 @@ static void test_hit_testing_and_cursor_routing(void) {
     /* Type-to-filter narrows groups and items cleanly across name, group, and subtitle */
     fari_picker_model pfilt = {0};
     fari_picker_build(&pcat, "gemini", studio, 1.0f, &pfilt);
-    assert(pfilt.item_count == 2U); /* Google (direct) + OpenRouter */
+    assert(pfilt.item_count == 2U); /* Google + OpenRouter */
     assert(pfilt.count == 4U);
     fari_picker_build(&pcat, "google", studio, 1.0f, &pfilt);
     assert(pfilt.item_count == 1U);
     assert(pfilt.entries[1].index == 1U);
-    fari_picker_build(&pcat, "direct", studio, 1.0f, &pfilt);
-    assert(pfilt.item_count == 3U); /* Google, OpenAI, ElevenLabs */
+    fari_picker_build(&pcat, "openai", studio, 1.0f, &pfilt);
+    assert(pfilt.item_count == 1U);
+    assert(pfilt.entries[1].index == 2U);
     fari_picker_build(&pcat, "openrouter", studio, 1.0f, &pfilt);
     assert(pfilt.item_count == 1U);
     assert(pfilt.entries[1].index == 4U);
