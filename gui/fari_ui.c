@@ -494,6 +494,8 @@ typedef struct player_app {
     char initial_setup[96];
     char initial_prep[32];
     char catalog_json_path[512];
+    int64_t catalog_file_mtime_ns;
+    int64_t catalog_file_size;
     bool picker_open;
     ush_layer_surface *menu_surface; /* model dropdown drawn in a child surface of the overlay */
     ush_layer_cpu_target *menu_target;
@@ -1091,27 +1093,76 @@ static void reconcile_picker_after_catalog(player_app *app) {
     }
 }
 
+static bool catalog_file_stamp(const char *path, int64_t *out_mtime_ns, int64_t *out_size) {
+    if (path == NULL || path[0] == '\0') {
+        return false;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return false;
+    }
+    if (out_mtime_ns != NULL) {
+        *out_mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+    }
+    if (out_size != NULL) {
+        *out_size = (int64_t)st.st_size;
+    }
+    return true;
+}
+
+static void apply_reloaded_catalog(player_app *app, const fari_route_catalog *next) {
+    char prev_route[96] = "";
+    char prev_setup[96] = "";
+    const fari_route_item *cur = current_route_item(app);
+    if (cur != NULL && cur->id[0] != '\0') {
+        if (cur->is_setup) {
+            snprintf(prev_setup, sizeof prev_setup, "%s", cur->id);
+        } else {
+            snprintf(prev_route, sizeof prev_route, "%s", cur->route);
+        }
+    }
+    app->catalog = *next;
+    apply_catalog_selection(app, prev_route, prev_setup);
+    reconcile_picker_after_catalog(app);
+    app->needs_redraw = true;
+}
+
 static void load_app_catalog(player_app *app) {
     fari_catalog_init_fallback(&app->catalog);
+    app->catalog_file_mtime_ns = 0;
+    app->catalog_file_size = -1;
     const char *env_path = getenv("FARI_UI_CATALOG_JSON");
     const char *path = (app->catalog_json_path[0] != '\0') ? app->catalog_json_path : env_path;
     bool loaded = false;
+    const char *loaded_path = NULL;
+    char cache_snap[512] = "";
+    char runtime_snap[512] = "";
     if (path != NULL && path[0] != '\0') {
         loaded = fari_catalog_load_file(path, &app->catalog);
+        if (loaded) {
+            loaded_path = path;
+        }
     }
     if (!loaded) {
-        char cache_snap[512];
         if (resolve_cache_path(cache_snap, sizeof cache_snap, "/ui-catalog.json")) {
             loaded = fari_catalog_load_file(cache_snap, &app->catalog);
+            if (loaded) {
+                loaded_path = cache_snap;
+            }
         }
     }
     if (!loaded) {
         const char *rt = getenv("XDG_RUNTIME_DIR");
         if (rt != NULL && rt[0] != '\0') {
-            char runtime_snap[512];
             snprintf(runtime_snap, sizeof runtime_snap, "%s/fari/ui-catalog.json", rt);
             loaded = fari_catalog_load_file(runtime_snap, &app->catalog);
+            if (loaded) {
+                loaded_path = runtime_snap;
+            }
         }
+    }
+    if (loaded_path != NULL) {
+        (void)catalog_file_stamp(loaded_path, &app->catalog_file_mtime_ns, &app->catalog_file_size);
     }
     apply_catalog_selection(app, NULL, NULL);
     reconcile_picker_after_catalog(app);
@@ -1148,23 +1199,43 @@ static void stop_catalog_refresh(player_app *app) {
     app->refresh.cap = 0U;
 }
 
-static void start_catalog_refresh(player_app *app) {
-    if (app->refresh.pid > 0 || app->catalog_json_path[0] != '\0') {
-        return;
+static bool start_catalog_refresh(player_app *app, bool force) {
+    if (app->refresh.pid > 0) {
+        return false;
     }
     const char *env_path = getenv("FARI_UI_CATALOG_JSON");
-    if (env_path != NULL && env_path[0] != '\0') {
-        return;
+    const char *file_path =
+        (app->catalog_json_path[0] != '\0')
+            ? app->catalog_json_path
+            : ((env_path != NULL && env_path[0] != '\0') ? env_path : NULL);
+    if (file_path != NULL) {
+        app->refresh.started_once = true;
+        int64_t mtime_ns = 0;
+        int64_t fsize = -1;
+        bool has_stamp = catalog_file_stamp(file_path, &mtime_ns, &fsize);
+        if (!force && has_stamp && mtime_ns == app->catalog_file_mtime_ns && fsize == app->catalog_file_size) {
+            return false;
+        }
+        fari_route_catalog next = {0};
+        if (fari_catalog_load_file(file_path, &next)) {
+            if (has_stamp) {
+                app->catalog_file_mtime_ns = mtime_ns;
+                app->catalog_file_size = fsize;
+            }
+            apply_reloaded_catalog(app, &next);
+            return true;
+        }
+        return false;
     }
     int pfd[2] = {-1, -1};
     if (pipe2(pfd, O_CLOEXEC) != 0) {
-        return;
+        return false;
     }
     pid_t pid = fork();
     if (pid < 0) {
         close(pfd[0]);
         close(pfd[1]);
-        return;
+        return false;
     }
     if (pid == 0) {
         int devnull = open("/dev/null", O_RDWR);
@@ -1192,6 +1263,7 @@ static void start_catalog_refresh(player_app *app) {
     app->refresh.fd = pfd[0];
     app->refresh.len = 0U;
     app->refresh.started_once = true;
+    return false;
 }
 
 static void poll_catalog_refresh(player_app *app) {
@@ -1243,20 +1315,7 @@ static void poll_catalog_refresh(player_app *app) {
             if (r > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0 && app->refresh.buf != NULL && app->refresh.len > 0U) {
                 fari_route_catalog next = {0};
                 if (fari_catalog_parse_json(app->refresh.buf, &next)) {
-                    char prev_route[96] = "";
-                    char prev_setup[96] = "";
-                    const fari_route_item *cur = current_route_item(app);
-                    if (cur != NULL && cur->id[0] != '\0') {
-                        if (cur->is_setup) {
-                            snprintf(prev_setup, sizeof prev_setup, "%s", cur->id);
-                        } else {
-                            snprintf(prev_route, sizeof prev_route, "%s", cur->route);
-                        }
-                    }
-                    app->catalog = next;
-                    apply_catalog_selection(app, prev_route, prev_setup);
-                    reconcile_picker_after_catalog(app);
-                    app->needs_redraw = true;
+                    apply_reloaded_catalog(app, &next);
                 }
             }
             free(app->refresh.buf);
@@ -1495,7 +1554,7 @@ static void poll_settings_writer(player_app *app) {
         } else if (app->settings_writer.need_refresh) {
             app->settings_writer.need_refresh = false;
             app->last_catalog_refresh_ms = mono_ms();
-            start_catalog_refresh(app);
+            (void)start_catalog_refresh(app, true);
         }
     }
 }
@@ -2531,7 +2590,7 @@ static void poll_key_action(player_app *app) {
             if (r == want && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
                 key_set_status(app, ka->ok_msg, false);
                 app->last_catalog_refresh_ms = mono_ms();
-                start_catalog_refresh(app);
+                (void)start_catalog_refresh(app, true);
             } else {
                 char emsg[192] = "";
                 if (ka->buf != NULL && ka->len > 0U) {
@@ -15340,13 +15399,14 @@ static void draw_overlay_frame(player_app *app) {
         maybe_warm_kokoro_daemon(app);
     }
     uint64_t now_ms = mono_ms();
+    bool catalog_reloaded = false;
     if (presented && app->settings_writer.pid <= 0 && app->settings_writer.count == 0U &&
         (!app->refresh.started_once || (now_ms - app->last_catalog_refresh_ms) >= 30000U)) {
         app->last_catalog_refresh_ms = now_ms;
-        start_catalog_refresh(app);
+        catalog_reloaded = start_catalog_refresh(app, false);
     }
     ush_layer_surface_clear_dirty(app->surface);
-    app->needs_redraw = !presented;
+    app->needs_redraw = !presented || catalog_reloaded;
     app->last_drawn_time_pos = frame_playhead;
     app->last_drawn_paused = app->paused;
     app->last_drawn_eof = playback_at_end(app);
