@@ -589,7 +589,7 @@ def _gemini_privacy(tier: str) -> dict[str, str]:
 
 
 def _paid_limited_privacy(tier: str) -> dict[str, str]:
-    if tier in {"paid", "zdr_enterprise"}:
+    if tier in {"paid", "zdr_enterprise", "unknown"}:
         return {"training": "none", "retention": "limited"}
     return {"training": "unknown", "retention": "unknown"}
 
@@ -2887,8 +2887,9 @@ def build_openrouter_body(
     elif isinstance(pin, str):
         pin_tag = pin.strip()
 
+    auto_zdr = zdr or (not allow_training and not is_openrouter_free_model(model))
     provider: dict[str, object] = {"sort": "latency"}
-    if zdr:
+    if auto_zdr:
         provider["zdr"] = True
         provider["data_collection"] = "deny"
     elif not allow_training:
@@ -2902,7 +2903,7 @@ def build_openrouter_body(
         "model": model,
         "temperature": 0,
         "response_format": {"type": "json_object"},
-        # Zero-retention endpoints by default, fastest first.
+        # Zero-retention endpoints by default for paid models, fastest first.
         "provider": provider,
         "max_tokens": max_toks,
         "messages": [
@@ -2954,12 +2955,13 @@ def openrouter(
     except ValueError as error:
         msg = str(error)
         lowered = msg.lower()
+        auto_zdr = zdr or (not allow_training and not is_openrouter_free_model(model))
         if not allow_training and (
             "no endpoints found matching your data policy" in lowered
             or "zero data retention" in lowered
             or (zdr and "(404)" in msg and is_openrouter_free_model(model))
         ):
-            if zdr:
+            if auto_zdr:
                 raise ValueError(
                     f"OpenRouter model {model!r} has no endpoints matching your ZDR/no-training policy; "
                     "disable ZDR (routing.zdr = false / --no-zdr), and allow training "

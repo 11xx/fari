@@ -793,7 +793,7 @@ def speak_captured_record(
 
         routing = configured.get("routing", {})
         priv_policy = policy.PrivacyPolicy(
-            zdr=bool(routing.get("zdr", True)),
+            zdr=bool(routing.get("zdr", False)),
             allow_training=str(routing.get("training", "forbid")).strip().lower() == "allow",
             allow_batch_retention=str(routing.get("batch_retention", "forbid")).strip().lower() == "allow",
             allow_subscription_cli=bool(routing.get("allow_subscription_cli", False)),

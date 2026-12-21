@@ -570,11 +570,22 @@ def test_estimate_cli_text_file_ref_cloud_budget_and_zdr_warnings(tmp_path):
     assert doc_cloud["within_budget"] is False
     assert doc_cloud["warnings"]
 
-    # Non-ZDR route under default zdr=true emits privacy refusal preview warning.
+    # Non-ZDR route passes by default (zdr=false, training=forbid), and warns when zdr=true.
     cfg = copy.deepcopy(config.DEFAULTS)
-    doc_zdr = estimate.estimate_text(
+    doc_default = estimate.estimate_text(
         "Private note.",
         cfg,
+        route="elevenlabs:eleven-v4",
+        declared_tier="paid",
+        today=date(2026, 12, 20),
+    )
+    assert not any("zero data retention" in w.lower() for w in doc_default["warnings"])
+
+    cfg_zdr = copy.deepcopy(config.DEFAULTS)
+    cfg_zdr["routing"]["zdr"] = True
+    doc_zdr = estimate.estimate_text(
+        "Private note.",
+        cfg_zdr,
         route="elevenlabs:eleven-v4",
         declared_tier="paid",
         today=date(2026, 12, 20),

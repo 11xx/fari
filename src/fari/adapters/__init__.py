@@ -61,7 +61,7 @@ def resolve(
         keys_config=configuration.get("keys", {}),
     )
     style = str(speech.get("style", ""))
-    zdr = bool(routing.get("zdr", True))
+    zdr = bool(routing.get("zdr", False))
     allow_training = str(routing.get("training", "forbid")).strip().lower() == "allow"
     if spec.adapter == "openai_speech":
         return OpenAISpeechAdapter(

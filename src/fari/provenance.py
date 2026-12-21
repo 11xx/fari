@@ -381,7 +381,7 @@ def build_take_provenance(
         "cast": resolved_cast,
         "source": _source_summary(take, timeline_entries, include_text=include_text),
         "privacy": {
-            "zdr": bool(routing_settings.get("zdr", True)),
+            "zdr": bool(routing_settings.get("zdr", False)),
             "training_policy": str(routing_settings.get("training", "forbid")),
             "retention_claim": retention_claim,
             "training_claim": training_claim,

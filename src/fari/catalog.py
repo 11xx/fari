@@ -216,7 +216,10 @@ class RouteSpec:
         if self.privacy.requires_paid_tier:
             if declared_tier == "free" and self.free_tier_privacy is not None:
                 return self.free_tier_privacy.effective(now)
-            if declared_tier not in {"paid", "zdr_enterprise"}:
+            if (
+                declared_tier not in {"paid", "zdr_enterprise"}
+                and not (self.provider in {"openai", "groq"} and declared_tier == "unknown")
+            ):
                 return PrivacyClaims(
                     training_claim="unknown",
                     retention_claim="unknown",

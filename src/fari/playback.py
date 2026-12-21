@@ -735,7 +735,23 @@ def _provider_group_meta(
 
     if not src_lbl:
         return group, "no key set", tier
+    if not credentials.provider_tier_applicable(spec.provider):
+        return group, src_lbl, tier
     return group, f"{src_lbl}, {tier}", tier
+
+
+def _route_zdr_blocked(
+    spec: catalog.RouteSpec | None,
+    *,
+    strict_zdr: bool,
+    declared_tier: str,
+) -> bool:
+    """Report whether strict ZDR blocks ``spec`` for the active key tier."""
+    if not strict_zdr or spec is None or spec.is_local:
+        return False
+    if declared_tier == "zdr_enterprise":
+        return False
+    return spec.privacy.retention_claim != "zero"
 
 
 def _median_first_audio_ms_by_route() -> dict[str, int]:
@@ -1152,6 +1168,7 @@ def build_ui_snapshot(
         entry = prep.curated_backend(canonical)
         return f"needs a {entry.provider if entry else canonical} key"
 
+    strict_zdr = bool(configured.get("routing", {}).get("zdr", False))
     items: list[dict[str, Any]] = []
     setups = configured.get("setups") or {}
     if isinstance(setups, dict):
@@ -1163,6 +1180,11 @@ def build_ui_snapshot(
             spec = loaded.get(route_id)
             badge = _privacy_badge(spec, now) if spec is not None else "cloud"
             price = round(spec.estimate_usd(1000, today=now, use_standard_only=True), 5) if spec is not None else 0.0
+            declared_tier = (
+                _declared_provider_tier(configured, spec, state_keys=state_keys)
+                if spec is not None
+                else "unknown"
+            )
             tier = (
                 _provider_group_meta(
                     configured,
@@ -1191,12 +1213,16 @@ def build_ui_snapshot(
                 "badge": badge,
                 "price_per_1k": price,
                 "prep_backend": str(entry.get("prep_backend", "")).strip(),
+                "zdr_blocked": _route_zdr_blocked(
+                    spec, strict_zdr=strict_zdr, declared_tier=declared_tier
+                ),
             }
             if route_id in first_audio_ms:
                 item["first_audio_ms"] = first_audio_ms[route_id]
             items.append(item)
 
     for spec in grouped_routes:
+        declared_tier = _declared_provider_tier(configured, spec, state_keys=state_keys)
         group, group_note, tier = _provider_group_meta(
             configured,
             spec,
@@ -1217,6 +1243,9 @@ def build_ui_snapshot(
             "badge": _privacy_badge(spec, now),
             "price_per_1k": round(spec.estimate_usd(1000, today=now, use_standard_only=True), 5),
             "prep_backend": "",
+            "zdr_blocked": _route_zdr_blocked(
+                spec, strict_zdr=strict_zdr, declared_tier=declared_tier
+            ),
         }
         if spec.route in first_audio_ms:
             item["first_audio_ms"] = first_audio_ms[spec.route]

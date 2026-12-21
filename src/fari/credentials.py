@@ -46,7 +46,25 @@ KNOWN_API_PROVIDERS: tuple[str, ...] = (
 )
 
 VALID_KEY_TIERS: tuple[str, ...] = ("paid", "free", "zdr_enterprise", "unknown")
+PROVIDER_AVAILABLE_TIERS: dict[str, tuple[str, ...]] = {
+    "gemini": ("free", "paid"),
+    "elevenlabs": ("free", "paid"),
+    "openrouter": (),
+    "openai": (),
+    "groq": (),
+}
 SECRET_SCHEMES: tuple[str, ...] = ("keyring", "pass", "rbw")
+
+
+def provider_available_tiers(provider: str) -> tuple[str, ...]:
+    """Return the user-selectable key tiers for ``provider``."""
+    norm = (provider or "").strip().lower()
+    return PROVIDER_AVAILABLE_TIERS.get(norm, ())
+
+
+def provider_tier_applicable(provider: str) -> bool:
+    """Report whether ``provider`` distinguishes user-selectable API key tiers."""
+    return bool(provider_available_tiers(provider))
 
 _KNOWN_PROVIDER_META: dict[str, tuple[str, tuple[str, ...]]] = {
     "openrouter": ("openrouter.ai", ("OPENROUTER_API_KEY",)),
@@ -1581,6 +1599,7 @@ def snapshot_keys(
     )
     items: list[dict[str, Any]] = []
     for rec in records:
+        available_tiers = list(provider_available_tiers(rec["provider"]))
         items.append(
             {
                 "provider": rec["provider"],
@@ -1590,6 +1609,8 @@ def snapshot_keys(
                 "source_kind": rec["source_kind"],
                 "fingerprint_short": rec["fingerprint_short"],
                 "tier": rec["tier"],
+                "tier_applicable": bool(available_tiers),
+                "available_tiers": available_tiers,
                 "capabilities": list(rec["capabilities"]),
                 "missing_permissions": list(rec["missing_permissions"]),
                 "disabled_features": list(rec["disabled_features"]),

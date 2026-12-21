@@ -483,13 +483,16 @@ def test_fari_keys_cli_end_to_end_never_mutates_config_or_leaks_secrets(
     assert gem_secret_1 not in state_file.read_text(encoding="utf-8")
     assert cfg_path.read_text(encoding="utf-8") == original_cfg
 
-    # 2. Replacing the keyring secret without --tier drops the old paid tier to unknown.
+    # 2. Replacing the keyring secret without --tier defaults Gemini to paid pinned to the new key.
     gem_secret_2 = "gm-keyring-secret-second-222"
     monkeypatch.setattr(sys, "stdin", __import__("io").StringIO(gem_secret_2 + "\n"))
     res_rot = run_cli(["keys", "set", "gemini", "--keyring", "--stdin", "--json"])
-    assert res_rot["result"]["tier"] == "unknown"
+    assert res_rot["result"]["tier"] == "paid"
     assert res_rot["result"]["fingerprint_short"] == credentials.fingerprint_short(
         credentials.fingerprint(gem_secret_2)
+    )
+    assert credentials.read_keys_state()["gemini"]["key_fingerprint"] == credentials.fingerprint(
+        gem_secret_2
     )
 
     # 3. fari keys tier re-pins paid to the rotated key.
@@ -727,3 +730,145 @@ def test_batch_and_prep_receipts_stamp_credential_source_and_fingerprint(tmp_pat
     assert entries[1]["credential_source"] == "pass:api/openrouter"
     assert entries[1]["key_fingerprint"] == fake_fp
     assert fake_secret not in ledger.read_text(encoding="utf-8")
+
+
+def test_provider_tier_metadata_and_snapshot_keys_fields(tmp_path, monkeypatch):
+    assert credentials.PROVIDER_AVAILABLE_TIERS == {
+        "gemini": ("free", "paid"),
+        "elevenlabs": ("free", "paid"),
+        "openrouter": (),
+        "openai": (),
+        "groq": (),
+    }
+    assert credentials.provider_available_tiers("gemini") == ("free", "paid")
+    assert credentials.provider_available_tiers("ELEVENLABS") == ("free", "paid")
+    assert credentials.provider_available_tiers("openrouter") == ()
+    assert credentials.provider_available_tiers("openai") == ()
+    assert credentials.provider_available_tiers("groq") == ()
+    assert credentials.provider_available_tiers("custom.example.com") == ()
+
+    assert credentials.provider_tier_applicable("gemini") is True
+    assert credentials.provider_tier_applicable("elevenlabs") is True
+    assert credentials.provider_tier_applicable("openrouter") is False
+    assert credentials.provider_tier_applicable("openai") is False
+    assert credentials.provider_tier_applicable("groq") is False
+
+    monkeypatch.setenv("FARI_KEYS_STATE", str(tmp_path / "keys.json"))
+    cfg = api.default_config()
+    cfg["keys"] = {"custom.example.com": {"tier": "free"}}
+    snaps = {item["provider"]: item for item in credentials.snapshot_keys(cfg)}
+    for prov in ("gemini", "elevenlabs"):
+        assert snaps[prov]["tier_applicable"] is True
+        assert snaps[prov]["available_tiers"] == ["free", "paid"]
+    for prov in ("openrouter", "openai", "groq", "custom.example.com"):
+        assert snaps[prov]["tier_applicable"] is False
+        assert snaps[prov]["available_tiers"] == []
+
+
+def test_keys_set_smart_defaults_and_elevenlabs_autodetect(tmp_path, monkeypatch, capsys):
+    bin_dir = tmp_path / "bin"
+    kr_state = tmp_path / "kr.json"
+    _write_stub_secret_tool(bin_dir, kr_state)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    state_file = tmp_path / "keys.json"
+    monkeypatch.setenv("FARI_KEYS_STATE", str(state_file))
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("", encoding="utf-8")
+    cfg = api.default_config()
+    parser = cli.build_parser(cfg_path, cfg)
+
+    def run_set(argv: list[str], secret: str) -> dict:
+        monkeypatch.setattr(sys, "stdin", __import__("io").StringIO(secret + "\n"))
+        args = parser.parse_args(argv)
+        args.config_path = cfg_path
+        rc = cli.keys_cmd(args, cfg)
+        assert rc == 0
+        return json.loads(capsys.readouterr().out)["result"]
+
+    # OpenRouter, OpenAI, and Groq default to unknown (no tier step needed).
+    for prov, sec in (
+        ("openrouter", "sk-or-smart-1"),
+        ("openai", "sk-oa-smart-1"),
+        ("groq", "gsk-smart-1"),
+    ):
+        res = run_set(["keys", "set", prov, "--keyring", "--stdin", "--json"], sec)
+        assert res["tier"] == "unknown"
+
+    # Gemini defaults to paid pinned, respects --tier free, and preserves explicit matching-fp tier.
+    gem_sec = "gm-smart-1"
+    res_gm = run_set(["keys", "set", "gemini", "--keyring", "--stdin", "--json"], gem_sec)
+    assert res_gm["tier"] == "paid"
+    assert credentials.read_keys_state()["gemini"]["key_fingerprint"] == credentials.fingerprint(gem_sec)
+
+    res_gm_free = run_set(
+        ["keys", "set", "gemini", "--keyring", "--stdin", "--tier", "free", "--json"],
+        gem_sec,
+    )
+    assert res_gm_free["tier"] == "free"
+
+    res_gm_keep = run_set(["keys", "set", "gemini", "--keyring", "--stdin", "--json"], gem_sec)
+    assert res_gm_keep["tier"] == "free"
+
+    # ElevenLabs auto-detects free vs paid, and falls back to paid on probe error or missing user_read.
+    from fari.adapters import elevenlabs as elevenlabs_mod
+
+    probe_timeouts: list[float] = []
+
+    def fake_free(cred, **kwargs):
+        probe_timeouts.append(kwargs.get("timeout"))
+        return {"provider_tier": "free", "character_count": 0, "character_limit": 10000}, None
+
+    monkeypatch.setattr(elevenlabs_mod, "fetch_subscription", fake_free)
+    el_free_sec = "xi-free-1"
+    res_el_free = run_set(
+        ["keys", "set", "elevenlabs", "--keyring", "--stdin", "--json"], el_free_sec
+    )
+    assert res_el_free["tier"] == "free"
+    assert probe_timeouts[-1] == 3.0
+    assert credentials.read_keys_state()["elevenlabs"]["key_fingerprint"] == credentials.fingerprint(
+        el_free_sec
+    )
+
+    def fake_paid(cred, **kwargs):
+        return {"provider_tier": "creator", "character_count": 10, "character_limit": 100000}, None
+
+    monkeypatch.setattr(elevenlabs_mod, "fetch_subscription", fake_paid)
+    el_paid_sec = "xi-paid-1"
+    res_el_paid = run_set(
+        ["keys", "set", "elevenlabs", "--keyring", "--stdin", "--json"], el_paid_sec
+    )
+    assert res_el_paid["tier"] == "paid"
+    assert credentials.read_keys_state()["elevenlabs"]["key_fingerprint"] == credentials.fingerprint(
+        el_paid_sec
+    )
+
+    def fake_error(cred, **kwargs):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(elevenlabs_mod, "fetch_subscription", fake_error)
+    el_err_sec = "xi-err-1"
+    res_el_err = run_set(
+        ["keys", "set", "elevenlabs", "--keyring", "--stdin", "--json"], el_err_sec
+    )
+    assert res_el_err["tier"] == "paid"
+    assert credentials.read_keys_state()["elevenlabs"]["key_fingerprint"] == credentials.fingerprint(
+        el_err_sec
+    )
+
+    def fake_no_user_read(cred, **kwargs):
+        return None, "disabled user_read"
+
+    monkeypatch.setattr(elevenlabs_mod, "fetch_subscription", fake_no_user_read)
+    el_noperm_sec = "xi-noperm-1"
+    res_el_noperm = run_set(
+        ["keys", "set", "elevenlabs", "--keyring", "--stdin", "--json"], el_noperm_sec
+    )
+    assert res_el_noperm["tier"] == "paid"
+
+    # CLI `fari keys tier` still allows zdr_enterprise for advanced users.
+    args_ent = parser.parse_args(["keys", "tier", "elevenlabs", "zdr_enterprise", "--json"])
+    args_ent.config_path = cfg_path
+    assert cli.keys_cmd(args_ent, cfg) == 0
+    res_ent = json.loads(capsys.readouterr().out)["result"]
+    assert res_ent["tier"] == "zdr_enterprise"
+    assert res_ent["pinned"] is True

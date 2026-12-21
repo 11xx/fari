@@ -370,6 +370,7 @@ def test_snapshot_provider_group_notes_show_passive_key_source(monkeypatch):
     env = {
         "GEMINI_API_KEY": "test-gem-key",
         "OPENROUTER_API_KEY": "test-or-key",
+        "OPENAI_API_KEY": "test-oa-key",
     }
     monkeypatch.setattr(
         credentials,
@@ -383,11 +384,57 @@ def test_snapshot_provider_group_notes_show_passive_key_source(monkeypatch):
     assert gem["group_note"] == "env, free tier"
     or_item = next(it for it in routes if it["id"] == "openrouter:gemini-3.8-flash-lite-tts")
     assert or_item["group"] == "OpenRouter"
-    assert or_item["group_note"] == "env, paid"
+    assert or_item["group_note"] == "env"
     assert "via OpenRouter" in or_item["subtitle"]
     oai = next(it for it in routes if it["id"] == "openai:gpt-4o-mini-tts")
     assert oai["group"] == "OpenAI"
-    assert oai["group_note"] == "no key set"
+    assert oai["group_note"] == "env"
+    el = next(it for it in routes if it["id"] == "elevenlabs:eleven-v4-turbo")
+    assert el["group"] == "ElevenLabs"
+    assert el["group_note"] == "no key set"
+
+
+def test_snapshot_items_emit_zdr_blocked_flag(tmp_path, monkeypatch):
+    monkeypatch.setenv("FARI_KEYS_STATE", str(tmp_path / "keys.json"))
+    cfg = api.default_config()
+    cfg["setups"] = {
+        "el-saved": {"route": "elevenlabs:eleven-v4-turbo"},
+        "or-saved": {"route": "openrouter:gemini-3.8-flash-lite-tts"},
+    }
+    # Default routing.zdr is False: nothing is zdr_blocked.
+    snap_default = playback.build_ui_snapshot(cfg, environ={})
+    assert all(it["zdr_blocked"] is False for it in snap_default["items"])
+
+    # Strict routing.zdr=True blocks direct Google, OpenAI, and ElevenLabs routes,
+    # while leaving local and OpenRouter routes unblocked.
+    cfg_zdr = api.default_config()
+    cfg_zdr["routing"]["zdr"] = True
+    cfg_zdr["setups"] = cfg["setups"]
+    snap_zdr = playback.build_ui_snapshot(cfg_zdr, environ={})
+    by_id = {(it["kind"], it["id"]): it for it in snap_zdr["items"]}
+    assert by_id[("route", "local:kokoro")]["zdr_blocked"] is False
+    assert by_id[("route", "openrouter:gemini-3.8-flash-lite-tts")]["zdr_blocked"] is False
+    assert by_id[("route", "gemini:gemini-3.8-flash-lite-tts")]["zdr_blocked"] is True
+    assert by_id[("route", "openai:gpt-4o-mini-tts")]["zdr_blocked"] is True
+    assert by_id[("route", "elevenlabs:eleven-v4-turbo")]["zdr_blocked"] is True
+    assert by_id[("setup", "el-saved")]["zdr_blocked"] is True
+    assert by_id[("setup", "or-saved")]["zdr_blocked"] is False
+
+    # A provider declared zdr_enterprise is not blocked under strict ZDR.
+    cfg_ent = api.default_config()
+    cfg_ent["routing"]["zdr"] = True
+    cfg_ent["keys"] = {
+        "elevenlabs": {
+            "secret": "pass:api/elevenlabs",
+            "tier": "zdr_enterprise",
+            "key_fingerprint": credentials.fingerprint("xi-ent-key"),
+        }
+    }
+    snap_ent = playback.build_ui_snapshot(cfg_ent, environ={})
+    el_ent = next(
+        it for it in snap_ent["items"] if it["kind"] == "route" and it["id"] == "elevenlabs:eleven-v4-turbo"
+    )
+    assert el_ent["zdr_blocked"] is False
 
 
 def test_region_speech_opens_the_overlay_player_by_default():

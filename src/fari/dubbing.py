@@ -132,7 +132,7 @@ def _privacy_policy(
     allow_training: bool | None = None,
 ) -> policy.PrivacyPolicy:
     routing = configuration.get("routing", {})
-    eff_zdr = bool(routing.get("zdr", True)) if zdr is None else bool(zdr)
+    eff_zdr = bool(routing.get("zdr", False)) if zdr is None else bool(zdr)
     if allow_training is None:
         eff_train = str(routing.get("training", "forbid")).strip().lower() == "allow"
     else:
@@ -164,7 +164,7 @@ def _open_adapter(
         keys_config=dict(configuration.get("keys", {})),
         environ=environ,
     )
-    eff_zdr = bool(configuration.get("routing", {}).get("zdr", True)) if zdr is None else bool(zdr)
+    eff_zdr = bool(configuration.get("routing", {}).get("zdr", False)) if zdr is None else bool(zdr)
     adapter = ElevenLabsAdapter(
         spec,
         cred,

@@ -124,9 +124,9 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "prep_max_mb": 256,
     },
     "routing": {
-        # Cloud routes default to zero data retention and forbid training.
+        # Cloud routes forbid training by default; zero data retention is opt-in.
         "setup": "",
-        "zdr": True,
+        "zdr": False,
         "training": "forbid",
         "batch_retention": "forbid",
         "allow_subscription_cli": False,

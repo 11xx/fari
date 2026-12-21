@@ -1134,12 +1134,114 @@ def test_openrouter_no_zdr_enforces_data_collection_deny_and_aligns_policy_claim
         voice="Kore",
         lang="a",
     )
+    # Paid/standard OpenRouter models keep ZDR + data_collection=deny when training is forbidden,
+    # even when routing.zdr is False.
     no_zdr_adapter = OpenAISpeechAdapter(spec, cred, zdr=False, allow_training=False)
-    assert no_zdr_adapter.build_payload(req)["provider"] == {"data_collection": "deny"}
-    assert no_zdr_adapter.privacy_claims()["retention"] == "limited"
+    assert no_zdr_adapter.build_payload(req)["provider"] == {
+        "zdr": True,
+        "data_collection": "deny",
+    }
+    assert no_zdr_adapter.privacy_claims()["retention"] == "zero"
 
     allow_train_adapter = OpenAISpeechAdapter(spec, cred, zdr=False, allow_training=True)
     assert "provider" not in allow_train_adapter.build_payload(req)
+    assert allow_train_adapter.privacy_claims()["retention"] == "limited"
+
+    # :free and openrouter/free models drop zdr when routing.zdr is False and keep it when True.
+    free_spec = catalog.RouteSpec(**{**spec.__dict__, "model": "example/tts:free"})
+    free_no_zdr = OpenAISpeechAdapter(free_spec, cred, zdr=False, allow_training=False)
+    assert free_no_zdr.build_payload(req)["provider"] == {"data_collection": "deny"}
+    assert free_no_zdr.privacy_claims()["retention"] == "limited"
+
+    free_with_zdr = OpenAISpeechAdapter(free_spec, cred, zdr=True, allow_training=False)
+    assert free_with_zdr.build_payload(req)["provider"] == {
+        "zdr": True,
+        "data_collection": "deny",
+    }
+    assert free_with_zdr.privacy_claims()["retention"] == "zero"
+
+
+def test_default_privacy_allows_openai_and_groq_with_unknown_tier_and_keeps_pin_warning(
+    monkeypatch, tmp_path
+):
+    assert config.DEFAULTS["routing"]["zdr"] is False
+    assert config.DEFAULTS["routing"]["training"] == "forbid"
+    assert policy.PrivacyPolicy().zdr is True
+
+    # OpenRouter paid prep keeps zdr=True and data_collection=deny even with zdr=False.
+    paid_body = prep.build_openrouter_body(
+        "Hello.", "deepseek/deepseek-v4.1-flash-1214", zdr=False, allow_training=False
+    )
+    assert paid_body["provider"] == {"zdr": True, "data_collection": "deny", "sort": "latency"}
+
+    paid_train_body = prep.build_openrouter_body(
+        "Hello.", "deepseek/deepseek-v4.1-flash-1214", zdr=False, allow_training=True
+    )
+    assert paid_train_body["provider"] == {"sort": "latency"}
+
+    # OpenAI TTS and Groq prep accept declared_tier="unknown" when there is no tier warning.
+    today = date(2026, 12, 20)
+    oa_spec = catalog.load_catalog()["openai:gpt-4o-mini-tts"]
+    oa_claims = oa_spec.privacy_for_tier("unknown", today=today)
+    assert oa_claims.training_claim == "none"
+    assert oa_claims.retention_claim == "limited"
+    assert (
+        policy.check_privacy(
+            stage="synth",
+            route_name=oa_spec.route,
+            claims=oa_claims,
+            policy=policy.PrivacyPolicy(zdr=False, allow_training=False),
+            today=today,
+        )
+        == "no-train"
+    )
+    # Explicit tampered/unpinned tier_warning is still refused.
+    with pytest.raises(policy.PolicyError, match="without key_fingerprint"):
+        policy.check_privacy(
+            stage="synth",
+            route_name=oa_spec.route,
+            claims=oa_claims,
+            policy=policy.PrivacyPolicy(zdr=False, allow_training=False),
+            today=today,
+            tier_warning="[keys.openai] declares tier='paid' without key_fingerprint",
+        )
+
+    gq_raw = prep.BACKEND_SPECS["groq"].privacy_claims("unknown")
+    gq_claims = catalog.PrivacyClaims(
+        training_claim=gq_raw["training"],
+        retention_claim=gq_raw["retention"],
+        observed_on=today,
+    )
+    assert (
+        policy.check_privacy(
+            stage="prep",
+            route_name="prep:groq",
+            claims=gq_claims,
+            policy=policy.PrivacyPolicy(zdr=False, allow_training=False),
+            today=today,
+        )
+        == "no-train"
+    )
+    with pytest.raises(policy.PolicyError, match="without key_fingerprint"):
+        policy.check_privacy(
+            stage="prep",
+            route_name="prep:groq",
+            claims=gq_claims,
+            policy=policy.PrivacyPolicy(zdr=False, allow_training=False),
+            today=today,
+            tier_warning="[keys.groq] declares tier='paid' without key_fingerprint",
+        )
+
+    # End-to-end: groq prep works with env key and no [keys.groq] entry under default config.
+    monkeypatch.setenv("FARI_KEYS_STATE", str(tmp_path / "keys.json"))
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-unknown-tier-ok")
+    monkeypatch.setitem(prep.CORRECTORS, "groq", lambda t, m, o, api_key=None: t)
+    cfg = api.default_config()
+    cfg["speech"]["route"] = "fixture:silence"
+    cfg["speech"]["play"] = False
+    cfg["prep"]["enabled"] = True
+    cfg["prep"]["backend"] = "groq"
+    assert pipeline.speak("Hello groq.", cfg, today=today).audio_seconds > 0
 
 
 def test_voice_follows_route_with_per_route_setup_and_preflight_validation(monkeypatch):

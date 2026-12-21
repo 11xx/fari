@@ -201,7 +201,10 @@
 # setup = ""
 
 # Require verified zero data retention for cloud synthesis and preparation.
-# zdr = true
+# Off by default so direct no-training cloud APIs work; OpenRouter still
+# sends provider.zdr = true automatically for non-free models when training
+# is forbidden.
+# zdr = false
 
 # "forbid" or "allow": routes that train on input, and batch APIs that retain it.
 # training = "forbid"

@@ -33,6 +33,11 @@ _ZDR_CACHE: dict[str, tuple[float, set[str]]] = {}
 _ZDR_CACHE_TTL = 300.0
 
 
+def _is_openrouter_free_model(model: str) -> bool:
+    norm = model.strip().lower()
+    return norm == "openrouter/free" or norm.endswith(":free")
+
+
 def fetch_openrouter_zdr_models(
     base_url: str = "https://openrouter.ai/api/v1",
     *,
@@ -150,9 +155,16 @@ class OpenAISpeechAdapter:
             "sample_rate": self.sample_rate,
         }
 
+    def _effective_openrouter_zdr(self) -> bool:
+        if self.spec.provider != "openrouter":
+            return self.zdr
+        if self.zdr:
+            return True
+        return not self.allow_training and not _is_openrouter_free_model(self.spec.model)
+
     def privacy_claims(self) -> dict[str, Any]:
         base = self.spec.privacy_for_tier(self.credential.declared_tier).as_dict()
-        if self.spec.provider == "openrouter" and not self.zdr:
+        if self.spec.provider == "openrouter" and not self._effective_openrouter_zdr():
             # Without provider.zdr=true, OpenRouter may route to non-ZDR endpoints.
             base["retention"] = "limited"
         return base
@@ -221,7 +233,7 @@ class OpenAISpeechAdapter:
             if instructions:
                 payload["instructions"] = instructions
         if self.spec.provider == "openrouter":
-            if self.zdr:
+            if self._effective_openrouter_zdr():
                 payload["provider"] = {"zdr": True, "data_collection": "deny"}
             elif not self.allow_training:
                 payload["provider"] = {"data_collection": "deny"}

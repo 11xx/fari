@@ -243,7 +243,7 @@ def _prepared(
     if not cache_evict:
         extra_opts["cache_evict"] = False
     routing_cfg = configuration.get("routing", {})
-    extra_opts["zdr"] = bool(routing_cfg.get("zdr", True))
+    extra_opts["zdr"] = bool(routing_cfg.get("zdr", False))
     extra_opts["allow_training"] = (
         str(routing_cfg.get("training", "forbid")).strip().lower() == "allow"
     )
@@ -436,7 +436,7 @@ def _record_prep_receipts(
 def _privacy_policy(configuration: dict[str, Any]) -> policy.PrivacyPolicy:
     routing = configuration.get("routing", {})
     return policy.PrivacyPolicy(
-        zdr=bool(routing.get("zdr", True)),
+        zdr=bool(routing.get("zdr", False)),
         allow_training=str(routing.get("training", "forbid")).strip().lower() == "allow",
         allow_batch_retention=str(routing.get("batch_retention", "forbid")).strip().lower() == "allow",
         allow_subscription_cli=bool(routing.get("allow_subscription_cli", False)),

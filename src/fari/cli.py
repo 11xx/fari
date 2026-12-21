@@ -2589,6 +2589,28 @@ def _shadowing_env_var(env_vars: tuple[str, ...]) -> str:
     return ""
 
 
+def _detect_elevenlabs_tier(secret: str, *, source: str, fingerprint: str) -> str:
+    """Best-effort ElevenLabs subscription tier probe; defaults to 'paid' on error."""
+    try:
+        from .adapters import elevenlabs as elevenlabs_mod
+
+        probe_cred = credentials.ResolvedCredential(
+            provider="elevenlabs",
+            secret=secret,
+            source=source,
+            fingerprint=fingerprint,
+            declared_tier="unknown",
+        )
+        allowance, _ = elevenlabs_mod.fetch_subscription(probe_cred, timeout=3.0)
+        if isinstance(allowance, dict):
+            provider_tier = str(allowance.get("provider_tier") or "").strip().lower()
+            if provider_tier == "free":
+                return "free"
+    except Exception:
+        pass
+    return "paid"
+
+
 def keys_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     """Manage runtime API key pointers and secret backends without editing config.toml."""
     action = args.keys_action
@@ -2677,32 +2699,41 @@ def keys_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
             credentials.keyring_store(provider, secret)
             fp = credentials.fingerprint(secret)
             secret_spec = f"keyring:{provider}"
-            del secret
         elif args.pass_entry is not None:
             pass_entry = args.pass_entry.strip()
             secret = credentials.pass_credential(pass_entry)
             fp = credentials.fingerprint(secret)
             secret_spec = f"pass:{pass_entry}"
-            del secret
         elif args.rbw is not None:
             rbw_ref = args.rbw.strip()
             secret = credentials.rbw_credential(rbw_ref)
             fp = credentials.fingerprint(secret)
             secret_spec = f"rbw:{rbw_ref}"
-            del secret
         else:
             raise ValueError("specify one of --keyring, --pass <entry>, or --rbw <id>")
 
-        if args.tier is not None:
-            tier_to_save = args.tier
-        elif (
-            isinstance(existing, dict)
-            and existing.get("key_fingerprint") == fp
-            and existing.get("tier")
-        ):
-            tier_to_save = str(existing["tier"]).strip().lower()
-        else:
-            tier_to_save = "unknown"
+        try:
+            if args.tier is not None:
+                tier_to_save = args.tier
+            elif (
+                isinstance(existing, dict)
+                and existing.get("key_fingerprint") == fp
+                and existing.get("tier")
+                and str(existing["tier"]).strip().lower() != "unknown"
+            ):
+                tier_to_save = str(existing["tier"]).strip().lower()
+            elif provider == "elevenlabs":
+                tier_to_save = _detect_elevenlabs_tier(
+                    secret,
+                    source=secret_spec,
+                    fingerprint=fp,
+                )
+            elif provider == "gemini":
+                tier_to_save = "paid"
+            else:
+                tier_to_save = "unknown"
+        finally:
+            del secret
 
         saved = credentials.set_key_state_entry(
             provider,
@@ -3080,7 +3111,7 @@ def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     )
     print(f"route: {configured['speech'].get('route', 'local:kokoro')}")
     print(f"prep: {'enabled' if prep_enabled else 'disabled'} ({backend})")
-    print(f"zdr: {configured.get('routing', {}).get('zdr', True)}")
+    print(f"zdr: {configured.get('routing', {}).get('zdr', False)}")
     print(f"interpreter: {interpreter or 'not found'}")
     print(f"overlay: {ui_bin or 'not found'}")
     print(f"socket: {synth.socket_path()}")

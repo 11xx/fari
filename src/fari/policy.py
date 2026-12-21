@@ -1,8 +1,10 @@
 """Unified privacy, cost ceiling, and audio plausibility guardrails.
 
 Every off-machine request across synthesis, preparation, and OCR passes through
-this policy layer. Built-in defaults stay local; cloud requests default to
-``zdr=True`` (no training, zero retention) and require a bounded cost ceiling.
+this policy layer. Built-in defaults stay local; configuration defaults forbid
+training with ``zdr=False`` (OpenRouter still requests zero retention for
+non-free models when training is forbidden), while ``PrivacyPolicy()`` keeps
+``zdr=True`` for strict callers. Every off-machine run requires a bounded cost ceiling.
 """
 
 from __future__ import annotations
@@ -107,7 +109,11 @@ def check_privacy(
             )
         return "subscription-cli-opted-in"
 
-    if tier_warning and eff.training_claim == "unknown":
+    if tier_warning and (
+        eff.training_claim == "unknown"
+        or eff.requires_paid_tier
+        or route_name.startswith(("openai:", "groq:", "prep:openai", "prep:groq"))
+    ):
         raise PolicyError(f"{stage} route {route_name!r}: {tier_warning}")
 
     if eff.training_claim == "unknown":
