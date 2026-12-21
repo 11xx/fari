@@ -31,7 +31,21 @@ enum {
     FARI_MAX_SAVED_OUTPUTS = 16,
     FARI_MAX_SENTENCES_PER_CHUNK = 64,
     FARI_MAX_RECENT_READINGS = 5,
+    FARI_MAX_UI_ANIMS = 24,
+    FARI_UI_ANIM_SWITCH_MS = 150,
+    FARI_UI_ANIM_SEG_MS = 170,
 };
+
+typedef struct fari_ui_anim {
+    uint32_t id;
+    float from;
+    float to;
+    float current;
+    uint64_t start_ms;
+    uint32_t dur_ms;
+    bool active;
+    bool initialized;
+} fari_ui_anim;
 
 typedef enum fari_ui_mode {
     FARI_MODE_COMPOSE = 0,
@@ -195,6 +209,7 @@ typedef enum fari_hit_kind {
     FARI_HIT_BTN_REPLAY,
     FARI_HIT_BTN_COMPOSE,
     FARI_HIT_BTN_RETRY,
+    FARI_HIT_BTN_ERROR_PRIVACY,
     FARI_HIT_BTN_BACK_COMPOSE,
     FARI_HIT_BTN_FINISH_CAPTURE,
     FARI_HIT_TITLE,         /* pill or expanded player title: toggles expanded view */
@@ -458,8 +473,10 @@ typedef struct fari_job_layout {
     fari_rect elapsed_label;
     fari_rect message_area;
     fari_rect btn_retry;
+    fari_rect btn_privacy;
     fari_rect btn_back;
     fari_rect btn_close;
+    bool show_privacy;
 } fari_job_layout;
 
 typedef struct fari_customize_layout {
@@ -647,8 +664,10 @@ typedef struct fari_settings_privacy_layout {
 typedef struct fari_settings_key_layout {
     fari_rect status_card;
     fari_rect btn_paste;
+    bool show_tier;
+    size_t tier_count;
     fari_rect tier_group;
-    fari_rect tier_segs[3];
+    fari_rect tier_segs[2];
     fari_rect store_group;
     fari_rect store_tabs[2];
     bool show_rbw_tab;
@@ -744,6 +763,7 @@ typedef struct fari_hit_ctx {
     bool has_audio;
     bool has_back;
     fari_job_state job_state;
+    const char *job_error_class;
     bool picker_open;
     const fari_picker_layout *picker;
     const fari_picker_model *model;
@@ -784,6 +804,7 @@ typedef struct fari_route_item {
     char group[48];
     char group_note[48];
     char tier[16];
+    bool zdr_blocked;
     int32_t first_audio_ms; /* median from telemetry, -1 when unmeasured */
     double price_per_1k;
 } fari_route_item;
@@ -917,6 +938,9 @@ typedef struct fari_key_record {
     char tier[24];
     char warning[192];
     bool configured;
+    bool tier_applicable;
+    char available_tiers[4][24];
+    size_t available_tier_count;
     char capabilities[FARI_MAX_KEY_ITEMS][24];
     size_t capability_count;
     char missing_permissions[FARI_MAX_KEY_ITEMS][32];
@@ -1056,6 +1080,8 @@ fari_geom fari_compose_resize_geometry(fari_geom current, uint32_t target_w, uin
 /* Smooth cubic ease-out morph interpolation with per-frame viewport clamping */
 void fari_morph_start(fari_morph *m, fari_geom from, fari_geom to, uint64_t now_ms, bool reduced_motion);
 fari_geom fari_morph_sample(fari_morph *m, fari_ui_mode mode, uint64_t now_ms, uint32_t output_w, uint32_t output_h);
+/* Steps a cubic ease-out scalar UI control animation toward target. Returns true while active. */
+bool fari_ui_anim_step(fari_ui_anim *anim, float target, uint64_t now_ms, uint32_t dur_ms, bool snap);
 
 /* Layout calculation & hit testing; S is the appearance scale. */
 bool fari_rect_contains(fari_rect r, float x, float y);
@@ -1077,9 +1103,13 @@ fari_playback_layout fari_layout_playback(const fari_skin *skin, float s, float 
 fari_nowplaying_layout fari_layout_nowplaying(const fari_skin *skin, float s, float width, float height);
 /* Logical size of the widget for SKIN: wide for light bands, square for the others. */
 void fari_widget_size(const fari_skin *skin, float s, float *w, float *h);
+bool fari_job_error_shows_privacy(fari_job_state state, const char *error_class);
+uint32_t fari_job_error_height(const fari_skin *skin, float s, int wrapped_lines);
 fari_job_layout fari_layout_job_status(const fari_skin *skin, float s, float width, float height, bool show_retry);
 fari_job_layout fari_layout_job_status_for(const fari_skin *skin, float s, float width, float height,
                                            fari_job_state state);
+fari_job_layout fari_layout_job_status_ex(const fari_skin *skin, float s, float width, float height,
+                                          fari_job_state state, const char *error_class);
 
 typedef struct fari_capture_dodge_result {
     bool overlaps;
@@ -1274,6 +1304,7 @@ bool fari_clear_arm_is_armed(const fari_clear_arm_state *st, fari_clear_target t
 int32_t fari_prep_entry_find(const fari_route_catalog *cat, const char *entry_id);
 bool fari_providers_parse_json(const char *json, fari_or_provider *out, size_t cap, size_t *out_count);
 bool fari_key_has_capability(const fari_key_record *key, const char *cap);
+bool fari_key_tier_applicable(const fari_key_record *key);
 const fari_key_record *fari_catalog_find_key_with_capability(const fari_route_catalog *cat, const char *cap);
 bool fari_key_may_train(const fari_key_record *key);
 void fari_key_format_can_do(const fari_route_catalog *cat, const fari_key_record *key, char *out, size_t cap);

@@ -134,11 +134,11 @@ static void test_viewport_clamping_and_taste_bounds(void) {
     assert((uint32_t)pill.margin_left + pill.width <= 1920U - FARI_VIEWPORT_MARGIN);
     assert((uint32_t)pill.margin_top + pill.height <= 1080U - FARI_VIEWPORT_MARGIN);
 
-    /* Oversized resize on Playback pill clamps to 560x112 */
+    /* Oversized resize on Playback pill clamps to 560x180 */
     fari_geom pill_big = fari_clamp_geometry(FARI_MODE_PLAYBACK,
                                              (fari_geom){.margin_left = 100, .margin_top = 100, .width = 1200U, .height = 500U},
                                              1920U, 1080U);
-    assert(pill_big.width == 560U && pill_big.height == 112U);
+    assert(pill_big.width == 560U && pill_big.height == 180U);
 
     /* Undersized resize on Playback pill clamps to 300x52 */
     fari_geom pill_small = fari_clamp_geometry(FARI_MODE_PLAYBACK,
@@ -1136,18 +1136,52 @@ static void test_status_parser_and_job_layout_hits(void) {
     assert(h.kind == FARI_HIT_DRAG);
     assert(strcmp(fari_job_state_name(FARI_JOB_CAPTURING), "capturing") == 0);
 
-    /* Refused / failed state hit routing (Retry, Back, Close) */
-    fari_job_layout jl_err = fari_layout_job_status(studio, 1.0f, 460.0f, 88.0f, true);
-    jctx.width = 460.0f;
-    jctx.height = 88.0f;
-    jctx.job_state = FARI_JOB_REFUSED;
-    h = fari_hit_test(&jctx, jl_err.btn_retry.x + 10.0f, jl_err.btn_retry.y + 8.0f);
-    assert(h.kind == FARI_HIT_BTN_RETRY);
-    jctx.job_state = FARI_JOB_FAILED;
-    h = fari_hit_test(&jctx, jl_err.btn_back.x + 10.0f, jl_err.btn_back.y + 8.0f);
-    assert(h.kind == FARI_HIT_BTN_BACK_COMPOSE);
-    h = fari_hit_test(&jctx, jl_err.btn_close.x + 8.0f, jl_err.btn_close.y + 8.0f);
-    assert(h.kind == FARI_HIT_BTN_CLOSE);
+    /* Refused / failed state hit routing (Retry, Back, Privacy, Close) across all 5 skins */
+    assert(fari_job_error_shows_privacy(FARI_JOB_REFUSED, "Error"));
+    assert(fari_job_error_shows_privacy(FARI_JOB_FAILED, "PolicyError"));
+    assert(fari_job_error_shows_privacy(FARI_JOB_FAILED, "AuthenticationError"));
+    assert(fari_job_error_shows_privacy(FARI_JOB_FAILED, "MissingCredentialError"));
+    assert(!fari_job_error_shows_privacy(FARI_JOB_FAILED, "HttpRequestError"));
+    assert(!fari_job_error_shows_privacy(FARI_JOB_FAILED, NULL));
+    for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+        uint32_t h1 = fari_job_error_height(sk, 1.0f, 1);
+        uint32_t h2 = fari_job_error_height(sk, 1.0f, 2);
+        uint32_t h3 = fari_job_error_height(sk, 1.0f, 3);
+        assert(h1 < h2 && h2 < h3 && h3 <= 180U);
+        assert(fari_job_error_height(sk, 1.0f, 0) == h1);
+        assert(fari_job_error_height(sk, 1.0f, 5) == h3);
+
+        fari_job_layout jl_ref =
+            fari_layout_job_status_ex(sk, 1.0f, 460.0f, (float)h3, FARI_JOB_REFUSED, "PolicyError");
+        assert(jl_ref.show_privacy);
+        assert(jl_ref.btn_privacy.x >= jl_ref.btn_back.x + jl_ref.btn_back.w);
+        assert(jl_ref.btn_privacy.x + jl_ref.btn_privacy.w <= jl_ref.btn_close.x);
+        fari_hit_ctx rctx = {
+            .mode = FARI_MODE_PLAYBACK,
+            .skin = sk,
+            .scale = 1.0f,
+            .width = 460.0f,
+            .height = (float)h3,
+            .job_state = FARI_JOB_REFUSED,
+            .job_error_class = "PolicyError",
+        };
+        assert(fari_hit_test(&rctx, jl_ref.btn_retry.x + 10.0f, jl_ref.btn_retry.y + 8.0f).kind == FARI_HIT_BTN_RETRY);
+        assert(fari_hit_test(&rctx, jl_ref.btn_back.x + 10.0f, jl_ref.btn_back.y + 8.0f).kind ==
+               FARI_HIT_BTN_BACK_COMPOSE);
+        assert(fari_hit_test(&rctx, jl_ref.btn_privacy.x + 10.0f, jl_ref.btn_privacy.y + 8.0f).kind ==
+               FARI_HIT_BTN_ERROR_PRIVACY);
+        assert(fari_hit_test(&rctx, jl_ref.btn_close.x + 8.0f, jl_ref.btn_close.y + 8.0f).kind == FARI_HIT_BTN_CLOSE);
+
+        fari_job_layout jl_fail =
+            fari_layout_job_status_ex(sk, 1.0f, 460.0f, (float)h2, FARI_JOB_FAILED, "HttpRequestError");
+        assert(!jl_fail.show_privacy);
+        rctx.height = (float)h2;
+        rctx.job_state = FARI_JOB_FAILED;
+        rctx.job_error_class = "HttpRequestError";
+        assert(fari_hit_test(&rctx, jl_fail.btn_back.x + 10.0f, jl_fail.btn_back.y + 8.0f).kind ==
+               FARI_HIT_BTN_BACK_COMPOSE);
+    }
     assert(strcmp(fari_job_state_name(FARI_JOB_REFUSED), "refused") == 0);
 }
 
@@ -2072,11 +2106,43 @@ static void test_truncation_sweep_all_skins(void) {
             fari_job_layout jl_cap = fari_layout_job_status_for(sk, s, (float)pw, (float)ph, FARI_JOB_CAPTURING);
             check_slot_fits(g, sk, s, "job.cap.finish", sk->metrics.lowercase ? "finish" : "Finish", sk->type.pill_small,
                             jl_cap.btn_back.w - 10.0f * s, &failures);
-            fari_job_layout jl_err = fari_layout_job_status(sk, s, 460.0f * s, 88.0f * s, true);
+            uint32_t err_h = fari_job_error_height(sk, s, 3);
+            fari_job_layout jl_err =
+                fari_layout_job_status_ex(sk, s, fminf(460.0f * s, 560.0f), (float)err_h, FARI_JOB_REFUSED,
+                                          "PolicyError");
             check_slot_fits(g, sk, s, "job.err.retry", sk->metrics.lowercase ? "retry" : "Retry", sk->type.pill_small,
                             jl_err.btn_retry.w - 10.0f * s, &failures);
             check_slot_fits(g, sk, s, "job.err.back", sk->metrics.lowercase ? "back" : "Back", sk->type.pill_small,
                             jl_err.btn_back.w - 10.0f * s, &failures);
+            check_slot_fits(g, sk, s, "job.err.privacy", sk->metrics.lowercase ? "privacy" : "Privacy",
+                            sk->type.pill_small, jl_err.btn_privacy.w - 10.0f * s, &failures);
+            /* Compact inline key detail controls & Privacy ZDR subtitle fit on all skins and scales. */
+            fari_key_record gem_key = {.provider = "gemini", .configured = true, .tier_applicable = true};
+            fari_settings_header_layout kh =
+                fari_layout_settings_header(sk, s, cu_w, cu_h, FARI_SETTINGS_TAB_PRIVACY, true, true);
+            fari_settings_key_layout kl = fari_layout_settings_key(sk, s, kh.body, &gem_key, true, 3U);
+            check_slot_fits(g, sk, s, "key.tier.label", sk->metrics.lowercase ? "tier" : "Tier", sk->type.group,
+                            kl.tier_group.w, &failures);
+            check_slot_fits(g, sk, s, "key.tier.free", sk->metrics.lowercase ? "free" : "Free", sk->type.button,
+                            kl.tier_segs[0].w - 6.0f * s, &failures);
+            check_slot_fits(g, sk, s, "key.tier.paid", sk->metrics.lowercase ? "paid" : "Paid", sk->type.button,
+                            kl.tier_segs[1].w - 6.0f * s, &failures);
+            check_slot_fits(g, sk, s, "key.store.label", sk->metrics.lowercase ? "secret store" : "Secret store",
+                            sk->type.group, kl.store_group.w, &failures);
+            check_slot_fits(g, sk, s, "key.store.pass", "pass", sk->type.button,
+                            kl.store_tabs[0].w - 6.0f * s, &failures);
+            check_slot_fits(g, sk, s, "key.store.bitwarden", sk->metrics.lowercase ? "bitwarden" : "Bitwarden",
+                            sk->type.button, kl.store_tabs[1].w - 6.0f * s, &failures);
+            fari_settings_header_layout ph_lay =
+                fari_layout_settings_header(sk, s, cu_w, cu_h, FARI_SETTINGS_TAB_PRIVACY, true, false);
+            fari_settings_privacy_layout pv = fari_layout_settings_privacy(sk, s, ph_lay.body, NULL);
+            float zdr_avail = pv.zdr_row.w - ((sk->metrics.toggle == FARI_SWITCH_IOS)
+                                                  ? (12.0f + 46.0f + 8.0f + 12.0f) * s
+                                                  : (4.0f + 24.0f + 10.0f + 4.0f) * s);
+            check_slot_fits(g, sk, s, "privacy.zdr_sub",
+                            sk->metrics.lowercase ? "blocks direct google, openai, and elevenlabs"
+                                                  : "Blocks direct Google, OpenAI, and ElevenLabs",
+                            sk->type.group_note, zdr_avail, &failures);
             /* Loading widget sits at the exact playback pill widget rect. */
             assert(fabsf(jl_load.status_bar.x - pl.widget.x) < 0.01f);
             assert(fabsf(jl_load.status_bar.y - pl.widget.y) < 0.01f);
@@ -5375,6 +5441,13 @@ static void test_settings_privacy_keys_parsing_and_layout(void) {
     fari_key_format_can_do(&cat, &cat.keys[5], can_do, sizeof can_do);
     assert(strcmp(can_do, "speech") == 0);
 
+    /* Backward-compatible fallback for tier_applicable when omitted from older snapshots. */
+    assert(!cat.keys[0].tier_applicable && cat.keys[0].available_tier_count == 0U); /* OpenRouter */
+    assert(cat.keys[1].tier_applicable && cat.keys[1].available_tier_count == 2U);  /* Gemini */
+    assert(cat.keys[2].tier_applicable && cat.keys[2].available_tier_count == 2U);  /* ElevenLabs */
+    assert(!cat.keys[3].tier_applicable && cat.keys[3].available_tier_count == 0U); /* Groq */
+    assert(!cat.keys[4].tier_applicable && cat.keys[4].available_tier_count == 0U); /* OpenAI */
+
     /* Safe provenance IS parsed, while raw secrets and full fingerprints are NEVER stored. */
     char pbuf[192] = "";
     assert(strcmp(cat.keys[0].source, "env:OPENROUTER_API_KEY") == 0);
@@ -5460,9 +5533,16 @@ static void test_settings_privacy_keys_parsing_and_layout(void) {
             fari_settings_header_layout Hk = fari_layout_settings_header(
                 sk, sc, 460.0f * sc, 420.0f * sc, FARI_SETTINGS_TAB_PRIVACY, true, true);
             fari_settings_key_layout K = fari_layout_settings_key(sk, sc, Hk.body, &cat.keys[2], true, 3U);
+            fari_settings_key_layout Kor = fari_layout_settings_key(sk, sc, Hk.body, &cat.keys[0], true, 3U);
+            assert(K.show_tier && K.tier_count == 2U);
+            assert(!Kor.show_tier && Kor.tier_count == 0U);
+            assert(Kor.store_list.h > K.store_list.h + 20.0f * sc); /* OpenRouter reclaims the hidden Tier row */
             assert(K.btn_paste.y >= K.status_card.y + K.status_card.h);
             assert(K.tier_segs[0].y >= K.btn_paste.y + K.btn_paste.h);
+            assert(K.tier_segs[1].x + K.tier_segs[1].w <= Hk.body.x + Hk.body.w + 0.01f);
+            assert(K.tier_segs[0].x > Hk.body.x + Hk.body.w * 0.5f); /* compact right-aligned pill */
             assert(K.store_tabs[0].y >= K.tier_segs[0].y + K.tier_segs[0].h);
+            assert(K.store_tabs[0].x > Hk.body.x + Hk.body.w * 0.4f); /* compact right-aligned pill */
             assert(K.store_list.y >= K.store_tabs[0].y + K.store_tabs[0].h);
             assert(K.can_unbind && K.btn_unbind.y >= K.store_list.y + K.store_list.h - 0.01f);
             assert(K.status_msg.y >= K.btn_unbind.y + K.btn_unbind.h);
@@ -5494,6 +5574,9 @@ static void test_settings_privacy_keys_parsing_and_layout(void) {
                    FARI_HIT_SETTINGS_KEY_STORE_ENTRY);
             assert(fari_hit_test(&kc, K.btn_unbind.x + 12.0f, K.btn_unbind.y + 8.0f).kind ==
                    FARI_HIT_SETTINGS_KEY_UNBIND);
+            kc.settings_key_idx = 0; /* OpenRouter has no tier segments */
+            assert(fari_hit_test(&kc, K.tier_segs[1].x + 8.0f, K.tier_segs[1].y + 8.0f).kind !=
+                   FARI_HIT_SETTINGS_KEY_TIER);
         }
     }
 }
@@ -7840,6 +7923,57 @@ static void test_compose_text_quick_actions(void) {
     rmdir(dir);
 }
 
+static void test_zdr_blocked_and_ui_anim_step(void) {
+    /* 1. zdr_blocked parsing (defaults false) and explicit tier_applicable / available_tiers parsing. */
+    const char *snap =
+        "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\","
+        "\"items\":["
+        "{\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"label\":\"Kokoro\",\"provider\":\"local\"},"
+        "{\"id\":\"gemini:flash\",\"route\":\"gemini:flash\",\"label\":\"Gemini\",\"provider\":\"gemini\",\"zdr_blocked\":true}"
+        "],"
+        "\"keys\":["
+        "{\"host\":\"generativelanguage.googleapis.com\",\"provider\":\"gemini\",\"configured\":true,\"tier\":\"paid\","
+        "\"tier_applicable\":true,\"available_tiers\":[\"free\",\"paid\"]},"
+        "{\"host\":\"openrouter.ai\",\"provider\":\"openrouter\",\"configured\":true,\"tier\":\"unknown\","
+        "\"tier_applicable\":false,\"available_tiers\":[]}"
+        "]}";
+    fari_route_catalog cat = {0};
+    assert(fari_catalog_parse_json(snap, &cat));
+    assert(cat.count == 2U);
+    assert(!cat.items[0].zdr_blocked);
+    assert(cat.items[1].zdr_blocked);
+    assert(cat.key_count == 2U);
+    assert(cat.keys[0].tier_applicable && cat.keys[0].available_tier_count == 2U);
+    assert(strcmp(cat.keys[0].available_tiers[0], "free") == 0);
+    assert(strcmp(cat.keys[0].available_tiers[1], "paid") == 0);
+    assert(!cat.keys[1].tier_applicable && cat.keys[1].available_tier_count == 0U);
+
+    /* 2. fari_ui_anim_step: initial snap, cubic ease-out midpoint, settle, retarget, and reduced-motion snap. */
+    fari_ui_anim a = {0};
+    assert(!fari_ui_anim_step(&a, 0.0f, 1000U, 150U, false));
+    assert(a.initialized && !a.active && fabsf(a.current - 0.0f) < 0.0001f);
+
+    /* Start 0 -> 1 over 160 ms */
+    assert(fari_ui_anim_step(&a, 1.0f, 1000U, 160U, false));
+    assert(a.active && fabsf(a.current - 0.0f) < 0.0001f);
+
+    /* Midpoint u = 0.5 -> cubic ease-out 1 - (0.5)^3 = 0.875 */
+    assert(fari_ui_anim_step(&a, 1.0f, 1080U, 160U, false));
+    assert(a.active && fabsf(a.current - 0.875f) < 0.001f);
+
+    /* Retarget mid-flight 1 -> 2 at u = 0.5: starts smoothly from 0.875 without jumping */
+    assert(fari_ui_anim_step(&a, 2.0f, 1080U, 160U, false));
+    assert(a.active && fabsf(a.from - 0.875f) < 0.001f && fabsf(a.current - 0.875f) < 0.001f);
+
+    /* Settle at t = 1080 + 160 */
+    assert(!fari_ui_anim_step(&a, 2.0f, 1240U, 160U, false));
+    assert(!a.active && fabsf(a.current - 2.0f) < 0.0001f);
+
+    /* Reduced motion instant snap */
+    assert(!fari_ui_anim_step(&a, 0.0f, 1300U, 160U, true));
+    assert(!a.active && fabsf(a.current - 0.0f) < 0.0001f);
+}
+
 int main(void) {
     atexit(cleanup_tracked_child);
     signal(SIGABRT, on_test_fatal_signal);
@@ -7891,6 +8025,7 @@ int main(void) {
     test_offscreen_speech_sound_effects_row_and_ipc();
     test_offscreen_speech_rendering_steppers_and_ipc();
     test_settings_expression_cast_and_voice_picker();
+    test_zdr_blocked_and_ui_anim_step();
     test_offscreen_cast_ipc_and_cli_argv();
     test_offscreen_settings_ipc_writes_resets_and_provider_pins();
     puts("test_gui: OK");
