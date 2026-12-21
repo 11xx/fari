@@ -91,6 +91,8 @@ def _resolve_cost_basis(
             return "free"
         return "metered"
     if prep_spec is not None:
+        if prep_spec.cost_basis == "free":
+            return "free"
         if prep_spec.is_subscription_cli:
             return "subscription"
         if prep_spec.cost_basis == "metered":
@@ -203,7 +205,7 @@ def estimate_text(
     if prep_enabled and prep_backend in prep.BACKEND_SPECS:
         p_spec = prep.BACKEND_SPECS[prep_backend]
         if p_spec.is_subscription_cli:
-            prep_tier = "subscription"
+            prep_tier = "free" if p_spec.cost_basis == "free" else "subscription"
         else:
             prep_tier, _, p_tier_warn, p_cred_err = _safe_resolve_tier(
                 p_spec.name,
@@ -241,7 +243,8 @@ def estimate_text(
 
     if prep_enabled and prep_backend in prep.BACKEND_SPECS:
         p_spec = prep.BACKEND_SPECS[prep_backend]
-        p_claims_raw = p_spec.privacy_claims(prep_tier)
+        prep_model = str(prep_cfg.get("model", "")).strip()
+        p_claims_raw = p_spec.privacy_claims(prep_tier, model=prep_model)
         p_claims = catalog.PrivacyClaims(
             training_claim=str(p_claims_raw.get("training", "unknown")),
             retention_claim=str(p_claims_raw.get("retention", "unknown")),

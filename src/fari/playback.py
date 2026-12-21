@@ -1190,7 +1190,16 @@ def build_ui_snapshot(
         default_entry = prep.curated_backend(default_backend)
         default_model = str(prep_cfg.get("model", "")).strip() if prep_on else ""
         if not default_model and default_entry is not None:
-            default_model = default_entry.models[0].id
+            enabled_model = next(
+                (
+                    m
+                    for m in default_entry.models
+                    if (cand := by_id.get(f"{default_entry.backend}:{m.id}")) is not None
+                    and cand["enabled"]
+                ),
+                None,
+            )
+            default_model = enabled_model.id if enabled_model is not None else ""
 
     return {
         "schema": "fari/ui-catalog-1",
@@ -1222,8 +1231,8 @@ def build_ui_snapshot(
     }
 
 
-def _prep_badge(backend: str) -> str:
-    return prep.prep_badge(backend)
+def _prep_badge(backend: str, model: str = "") -> str:
+    return prep.prep_badge(backend, model)
 
 
 def prep_snapshot_items(
@@ -1238,7 +1247,7 @@ def prep_snapshot_items(
     entries.sort(key=lambda e: (e.backend != default_backend, e.group != "API"))
     out: list[dict[str, Any]] = []
     for entry in entries:
-        best = entry.models[0]
+        best = next((m for m in entry.models if m.default_enabled), entry.models[0])
         reason = get_reason(entry.backend)
         out.append(
             {
@@ -1247,11 +1256,20 @@ def prep_snapshot_items(
                 "short": best.short,
                 "provider": entry.provider,
                 "group": entry.group,
-                "badge": _prep_badge(entry.backend),
+                "badge": _prep_badge(entry.backend, best.id),
                 "available": not reason,
                 "reason": reason,
                 "model": best.id,
-                "models": [{"id": m.id, "name": m.name, "short": m.short} for m in entry.models],
+                "models": [
+                    {
+                        "id": m.id,
+                        "name": m.name,
+                        "short": m.short,
+                        "default_enabled": m.default_enabled,
+                        "note": m.note,
+                    }
+                    for m in entry.models
+                ],
             }
         )
     return out

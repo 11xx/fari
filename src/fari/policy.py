@@ -19,7 +19,9 @@ BUILTIN_PREVIEW_SENTENCES: tuple[str, ...] = (
     "Pack my box with five dozen liquor jugs while the clock strikes twelve.",
 )
 
-SUBSCRIPTION_CLI_BACKENDS = frozenset({"claude", "codex", "gemini-cli", "luna", "pi", "antigravity", "agy"})
+SUBSCRIPTION_CLI_BACKENDS = frozenset(
+    {"claude", "codex", "gemini-cli", "luna", "pi", "antigravity", "agy", "opencode"}
+)
 
 DEFAULT_RETRY_HEADROOM = 1.5
 

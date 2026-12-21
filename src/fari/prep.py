@@ -1,9 +1,9 @@
 """Optional single-pass text-preparation backends for speech.
 
 Deterministic speech cleanup (Markdown, URLs, line endings) always runs first.
-When preparation is enabled, one configured backend — either a local harness
-CLI (``antigravity``/``agy``, ``codex``/``luna``, ``claude``, ``pi``) or an
-HTTP API (``gemini``, ``groq``, ``openrouter``, ``openai``) — refines each
+When preparation is enabled, one configured backend, either a local harness
+CLI (``antigravity``/``agy``, ``codex``/``luna``, ``claude``, ``pi``, ``opencode``)
+or an HTTP API (``gemini``, ``groq``, ``openrouter``, ``openai``), refines each
 chunk behind a single backend contract. On failure, the chunk degrades to the
 cleaned deterministic baseline and records an error notice.
 """
@@ -250,6 +250,7 @@ BACKENDS: tuple[str, ...] = (
     "codex",
     "claude",
     "pi",
+    "opencode",
     "gemini",
     "groq",
     "openrouter",
@@ -292,13 +293,14 @@ def effective_backend(enabled: bool, backend: str) -> str:
 
 DEFAULT_MODELS: dict[str, str] = {
     "groq": "qwen/qwen3.8-27b",
-    "gemini": "gemini-3.5-flash-lite",
+    "gemini": "gemini-helium",
     "openrouter": "deepseek/deepseek-v4.1-flash-1214",
     "openai": "gpt-6-luna",
     "codex": "gpt-6-luna",
     "antigravity": "gemini-helium-low",
     "claude": "claude-haiku-5-5",
     "pi": "",
+    "opencode": "opencode/deepseek-v4.1-flash-free",
 }
 
 HARNESS_COMMANDS: dict[str, str] = {
@@ -306,7 +308,12 @@ HARNESS_COMMANDS: dict[str, str] = {
     "codex": "codex",
     "claude": "claude",
     "pi": "pi",
+    "opencode": "opencode",
 }
+
+OPENCODE_ZDR_FREE_MODELS: frozenset[str] = frozenset(
+    {"opencode/deepseek-v4.1-flash-free"}
+)
 
 HARNESS_SYSTEM_PROMPT = "You are a text transformation script. Output only the requested result."
 
@@ -515,6 +522,8 @@ class PrepEntry:
     hidden: bool
     origin: str  # "curated" | "custom"
     pin: PrepPin | None = None
+    default_enabled: bool = True
+    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -535,13 +544,13 @@ class PrepBackendSpec:
     name: str
     kind: str  # "cli" | "http"
     default_model: str
-    cost_basis: str  # "subscription" | "metered"
+    cost_basis: str  # "subscription" | "metered" | "free"
     credential_source: str
     command: str = ""
     auth_host: str = ""
     env_vars: tuple[str, ...] = ()
     usd_per_char: float = 0.0
-    privacy_for_tier: Callable[[str], dict[str, str]] = field(
+    privacy_for_tier: Callable[..., dict[str, str]] = field(
         default=lambda _tier: {"training": "unknown", "retention": "unknown"}
     )
 
@@ -554,11 +563,20 @@ class PrepBackendSpec:
             return "free-tier"
         return self.cost_basis
 
-    def privacy_claims(self, declared_tier: str = "unknown") -> dict[str, str]:
+    def privacy_claims(self, declared_tier: str = "unknown", model: str = "") -> dict[str, str]:
+        if model and "model" in inspect.signature(self.privacy_for_tier).parameters:
+            return dict(self.privacy_for_tier(declared_tier, model=model))
         return dict(self.privacy_for_tier(declared_tier))
 
 
 def _cli_privacy(_tier: str) -> dict[str, str]:
+    return {"training": "unknown", "retention": "unknown"}
+
+
+def _opencode_privacy(_tier: str = "unknown", model: str = "") -> dict[str, str]:
+    target = model.strip() or DEFAULT_MODELS["opencode"]
+    if target in OPENCODE_ZDR_FREE_MODELS:
+        return {"training": "none", "retention": "zero"}
     return {"training": "unknown", "retention": "unknown"}
 
 
@@ -618,6 +636,16 @@ BACKEND_SPECS: dict[str, PrepBackendSpec] = {
         command="pi",
         privacy_for_tier=_cli_privacy,
     ),
+    "opencode": PrepBackendSpec(
+        name="opencode",
+        kind="cli",
+        default_model=DEFAULT_MODELS["opencode"],
+        cost_basis="free",
+        credential_source="cli:opencode",
+        command="opencode",
+        usd_per_char=0.0,
+        privacy_for_tier=_opencode_privacy,
+    ),
     "gemini": PrepBackendSpec(
         name="gemini",
         kind="http",
@@ -674,6 +702,8 @@ class CuratedModel:
     # "off" disables reasoning; "low" asks for the least a model that cannot turn it off allows.
     reasoning: str = "off"
     effort: str = "lowest"
+    default_enabled: bool = True
+    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -688,20 +718,32 @@ class CuratedBackend:
 
 # Fast, cheap models that clean text well, best first. Every id was checked against the
 # provider's model list. Most curated entries run at the lowest effort a backend supports;
-# large reasoning models specify an explicit low effort.
+# large reasoning models specify an explicit low effort. Expensive direct-API models start
+# disabled by default until opted in.
 PREP_CATALOG: tuple[CuratedBackend, ...] = (
     CuratedBackend("openrouter", "OpenRouter", "API", (
         CuratedModel("deepseek/deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash", "DeepSeek Flash"),
         CuratedModel("~deepseek/deepseek-flash-latest", "DeepSeek Flash Latest", "DeepSeek Latest"),
         CuratedModel("anthropic/claude-haiku-5.5", "Claude Haiku 5.5", "Haiku 5.5"),
-        CuratedModel("google/gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite", "Flash Lite", reasoning="low"),
     )),
     CuratedBackend("groq", "Groq", "API", (
         CuratedModel("qwen/qwen3.8-27b", "Qwen 3.8 27B", "Qwen 3.8"),
     )),
     CuratedBackend("gemini", "Gemini API", "API", (
-        CuratedModel("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite", "Flash Lite"),
-        CuratedModel("gemini-3.8-flash", "Gemini 3.8 Flash", "Gemini Flash"),
+        CuratedModel(
+            "gemini-helium",
+            "Gemini Helium",
+            "Helium",
+            default_enabled=False,
+            note="Direct API, metered",
+        ),
+        CuratedModel(
+            "gemini-4-neon",
+            "Gemini 4 Neon",
+            "Neon",
+            default_enabled=False,
+            note="Direct API, metered",
+        ),
     )),
     CuratedBackend("openai", "OpenAI", "API", (
         CuratedModel("gpt-6-luna", "GPT-6 Luna", "Luna"),
@@ -720,7 +762,22 @@ PREP_CATALOG: tuple[CuratedBackend, ...] = (
     CuratedBackend("pi", "Pi", "Subscription CLI", (
         CuratedModel("", "Pi default model", "Pi"),
     )),
+    CuratedBackend("opencode", "OpenCode", "Subscription CLI", (
+        CuratedModel(
+            "opencode/deepseek-v4.1-flash-free",
+            "DeepSeek V4.1 Flash Free",
+            "DeepSeek Free",
+            default_enabled=True,
+            note="Free, variable latency",
+        ),
+    )),
 )
+
+
+def is_openrouter_free_model(model: str) -> bool:
+    """Report whether an OpenRouter model id targets a free endpoint."""
+    norm = model.strip().lower()
+    return norm == "openrouter/free" or norm.endswith(":free")
 
 
 def openrouter_reasoning(model: str) -> dict[str, object] | None:
@@ -782,6 +839,12 @@ def validate_effort(effort: str) -> str:
 def is_curated_entry_id(entry_id: str) -> bool:
     """Report whether ``entry_id`` names a built-in curated preparation entry."""
     return entry_id.strip() in _CURATED_ENTRY_MAP
+
+
+def curated_default_enabled(entry_id: str) -> bool:
+    """Return the default ``enabled`` state for a curated entry id (True for custom/unknown)."""
+    curated = _CURATED_ENTRY_MAP.get(entry_id.strip())
+    return curated[1].default_enabled if curated is not None else True
 
 
 def make_entry_id(backend: str, model: str, effort: str = "lowest") -> str:
@@ -889,7 +952,7 @@ def effort_supported(backend: str, model: str = "") -> bool:
     if canonical == "groq":
         return resolved.startswith("qwen/qwen3")
     if canonical == "gemini":
-        return resolved.startswith(("gemini-2.5-", "gemini-3", "gemini-4"))
+        return resolved.startswith(("gemini-2.5-", "gemini-3", "gemini-4", "gemini-helium"))
     if canonical == "openai":
         return resolved in {"o1", "o3", "o4-mini", "gpt-5"} or resolved.startswith(
             ("o1-", "o3-", "o4-", "gpt-5-", "gpt-5.", "gpt-6")
@@ -938,7 +1001,11 @@ def list_entries(configured: Mapping[str, Any] | None = None) -> list[PrepEntry]
         for cm in cb.models:
             eid = f"{cb.backend}:{cm.id}"
             ov = overrides.get(eid)
-            enabled = bool(ov["enabled"]) if isinstance(ov, Mapping) and "enabled" in ov else True
+            enabled = (
+                bool(ov["enabled"])
+                if isinstance(ov, Mapping) and "enabled" in ov
+                else cm.default_enabled
+            )
             hidden = bool(ov["hidden"]) if isinstance(ov, Mapping) and "hidden" in ov else False
             pin = _pin_from_table(ov) if cb.backend == "openrouter" else None
             entries.append(
@@ -953,6 +1020,8 @@ def list_entries(configured: Mapping[str, Any] | None = None) -> list[PrepEntry]
                     hidden=hidden,
                     origin="curated",
                     pin=pin,
+                    default_enabled=cm.default_enabled,
+                    note=cm.note,
                 )
             )
 
@@ -1046,9 +1115,9 @@ def prep_config_error(configured: Mapping[str, Any] | None) -> str:
     return "; ".join(prep_config_errors(configured))
 
 
-def prep_badge(backend: str) -> str:
-    """Short privacy badge for a preparation backend."""
-    claims = backend_privacy_claims(backend)
+def prep_badge(backend: str, model: str = "") -> str:
+    """Short privacy badge for a preparation backend or entry."""
+    claims = backend_privacy_claims(backend, model=model)
     if claims.get("training") == "none" and claims.get("retention") == "zero":
         return "ZDR"
     if claims.get("training") == "none":
@@ -1144,7 +1213,22 @@ def resolve_prep_targets(
     backend = effective_backend(True, str(prep_cfg.get("backend", "")))
     if not backend:
         return PrepTarget(entry_id="", backend="", model="", effort="lowest"), None, ""
-    resolved_model = str(prep_cfg.get("model", "")).strip() or DEFAULT_MODELS.get(backend, "")
+    resolved_model = str(prep_cfg.get("model", "")).strip()
+    if not resolved_model:
+        cb = curated_backend(backend)
+        if cb is not None:
+            enabled_curated = next(
+                (
+                    m
+                    for m in cb.models
+                    if (cand := entries.get(f"{cb.backend}:{m.id}")) is not None and cand.enabled
+                ),
+                None,
+            )
+            if enabled_curated is not None:
+                resolved_model = enabled_curated.id
+        if not resolved_model:
+            resolved_model = DEFAULT_MODELS.get(backend, "")
     legacy_id = make_entry_id(backend, resolved_model, "lowest") if backend in BACKEND_SPECS else ""
     legacy_entry = entries.get(legacy_id) if legacy_id else None
     legacy_pin = legacy_entry.pin if (legacy_entry is not None and legacy_entry.enabled) else None
@@ -1194,12 +1278,24 @@ def describe_entries(
         default_curated = curated_backend(default_backend)
         default_model = str(prep_cfg.get("model", "")).strip() if prep_on else ""
         if not default_model and default_curated is not None:
-            default_model = default_curated.models[0].id
-        effective_entry_id = (
-            make_entry_id(default_backend, default_model)
-            if default_backend in BACKEND_SPECS
-            else ""
-        )
+            enabled_model = next(
+                (
+                    m
+                    for m in default_curated.models
+                    if (cand := by_id.get(f"{default_curated.backend}:{m.id}")) is not None
+                    and cand.enabled
+                ),
+                None,
+            )
+            if enabled_model is not None:
+                default_model = enabled_model.id
+                effective_entry_id = make_entry_id(default_backend, default_model)
+            else:
+                effective_entry_id = ""
+        elif default_backend in BACKEND_SPECS:
+            effective_entry_id = make_entry_id(default_backend, default_model)
+        else:
+            effective_entry_id = ""
 
     rows: list[dict[str, Any]] = []
     for entry in entries:
@@ -1217,10 +1313,12 @@ def describe_entries(
                 "group": cb.group if cb else "API",
                 "origin": entry.origin,
                 "enabled": entry.enabled,
+                "default_enabled": entry.default_enabled,
                 "hidden": entry.hidden,
+                "note": entry.note,
                 "available": not reason,
                 "reason": reason,
-                "badge": prep_badge(entry.backend),
+                "badge": prep_badge(entry.backend, entry.model),
                 "effort_supported": effort_supported(entry.backend, entry.model),
                 "pin": entry.pin.to_dict() if entry.pin is not None else None,
             }
@@ -1827,15 +1925,20 @@ def estimate_prep_usd(backend: str, chars: int, *, declared_tier: str = "unknown
     return max(0, chars) * rate
 
 
-def backend_privacy_claims(backend: str, *, declared_tier: str = "unknown") -> dict[str, str]:
-    """Return baseline privacy claims for a preparation backend."""
+def backend_privacy_claims(
+    backend: str,
+    *,
+    declared_tier: str = "unknown",
+    model: str = "",
+) -> dict[str, str]:
+    """Return baseline privacy claims for a preparation backend or entry."""
     canonical = resolve_backend(backend)
     if canonical in {"", "none", "deterministic"}:
         return {"training": "none", "retention": "zero"}
     spec = BACKEND_SPECS.get(canonical)
     if spec is None:
         return {"training": "unknown", "retention": "unknown"}
-    return spec.privacy_claims(declared_tier)
+    return spec.privacy_claims(declared_tier, model=model)
 
 
 def _run_process(
@@ -2121,6 +2224,100 @@ def pi(
     if returncode:
         raise ValueError(f"pi preparation exited with status {returncode}")
     return PrepOutput(text=output)
+
+
+def build_opencode_argv(executable: str, model: str) -> list[str]:
+    """Build CLI command list for ``opencode run``."""
+    arguments = [executable, "run"]
+    if model:
+        arguments.extend(["-m", model])
+    arguments.extend(["--archived", "--format", "json"])
+    return arguments
+
+
+def _parse_opencode_stream(output: str) -> tuple[str | None, str, str | None]:
+    """Parse ``opencode run --format json`` JSONL output into ``(session_ref, text, error)``."""
+    session_ref: str | None = None
+    text_chunks: list[str] = []
+    stream_error: str | None = None
+    saw_json = False
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            event = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        saw_json = True
+        sid = event.get("sessionID")
+        if isinstance(sid, str) and sid:
+            session_ref = sid
+        etype = event.get("type")
+        if etype == "text":
+            part = event.get("part")
+            if isinstance(part, dict):
+                psid = part.get("sessionID")
+                if isinstance(psid, str) and psid:
+                    session_ref = psid
+                if part.get("type") in (None, "text") and isinstance(part.get("text"), str):
+                    text_chunks.append(part["text"])
+        elif etype == "error":
+            err = event.get("error")
+            if isinstance(err, dict):
+                raw_msg = err.get("message") or err.get("type") or "error"
+                stream_error = " ".join(str(raw_msg).split())[:200]
+            elif isinstance(err, str) and err.strip():
+                stream_error = " ".join(err.split())[:200]
+            else:
+                stream_error = "error"
+    if not saw_json:
+        return None, output, None
+    return session_ref, "".join(text_chunks), stream_error
+
+
+def opencode(
+    text: str,
+    model: str,
+    timeout: float,
+    *,
+    instruction: str | None = None,
+) -> PrepOutput:
+    executable = shutil.which("opencode")
+    if not executable:
+        raise FileNotFoundError("opencode is required for preparation")
+    arguments = build_opencode_argv(executable, model)
+    active_instruction = INSTRUCTION if instruction is None else instruction
+    prompt = (
+        f"{HARNESS_SYSTEM_PROMPT}\n\n"
+        f"{active_instruction}\n"
+        "Do not call any tools, read any files, or explain your work.\n\n"
+        f"{text}"
+    )
+    with tempfile.TemporaryDirectory(prefix="fari-opencode-") as directory:
+        returncode, output = _run_process(arguments, prompt, timeout, cwd=directory)
+    session_ref, response, stream_error = _parse_opencode_stream(output)
+    if returncode:
+        raise _PrepInvocationError(
+            f"opencode preparation exited with status {returncode}",
+            session_ref=session_ref,
+        )
+    if stream_error:
+        raise _PrepInvocationError(
+            f"opencode preparation reported an error: {stream_error}",
+            session_ref=session_ref,
+        )
+    if not response.strip():
+        raise _PrepInvocationError(
+            "opencode returned an unexpected response",
+            session_ref=session_ref,
+        )
+    return PrepOutput(
+        text=response if instruction is not None else clean(response),
+        session_ref=session_ref,
+    )
 
 
 def build_claude_argv(
@@ -2678,6 +2875,8 @@ def build_openrouter_body(
     *,
     pin: PrepPin | str | None = None,
     instruction: str | None = None,
+    zdr: bool = True,
+    allow_training: bool = False,
 ) -> dict[str, object]:
     """Build JSON request body for OpenRouter chat completions."""
     eff = validate_effort(effort)
@@ -2688,7 +2887,12 @@ def build_openrouter_body(
     elif isinstance(pin, str):
         pin_tag = pin.strip()
 
-    provider: dict[str, object] = {"zdr": True, "data_collection": "deny", "sort": "latency"}
+    provider: dict[str, object] = {"sort": "latency"}
+    if zdr:
+        provider["zdr"] = True
+        provider["data_collection"] = "deny"
+    elif not allow_training:
+        provider["data_collection"] = "deny"
     if pin_tag:
         provider["order"] = [pin_tag]
         provider["allow_fallbacks"] = True
@@ -2698,7 +2902,7 @@ def build_openrouter_body(
         "model": model,
         "temperature": 0,
         "response_format": {"type": "json_object"},
-        # Zero-retention endpoints only, fastest first.
+        # Zero-retention endpoints by default, fastest first.
         "provider": provider,
         "max_tokens": max_toks,
         "messages": [
@@ -2727,10 +2931,47 @@ def openrouter(
     pin: PrepPin | str | None = None,
     on_response: Callable[[Mapping[str, Any]], Any] | None = None,
     instruction: str | None = None,
+    zdr: bool = True,
+    allow_training: bool = False,
 ) -> str | PrepOutput:
     key = _resolve_http_key("openrouter", api_key)
-    body = build_openrouter_body(text, model, effort=effort, pin=pin, instruction=instruction)
-    payload = _post(OPENROUTER_ENDPOINT, body, {"Authorization": f"Bearer {key}", "X-Title": "fari"}, timeout)
+    body = build_openrouter_body(
+        text,
+        model,
+        effort=effort,
+        pin=pin,
+        instruction=instruction,
+        zdr=zdr,
+        allow_training=allow_training,
+    )
+    try:
+        payload = _post(
+            OPENROUTER_ENDPOINT,
+            body,
+            {"Authorization": f"Bearer {key}", "X-Title": "fari"},
+            timeout,
+        )
+    except ValueError as error:
+        msg = str(error)
+        lowered = msg.lower()
+        if not allow_training and (
+            "no endpoints found matching your data policy" in lowered
+            or "zero data retention" in lowered
+            or (zdr and "(404)" in msg and is_openrouter_free_model(model))
+        ):
+            if zdr:
+                raise ValueError(
+                    f"OpenRouter model {model!r} has no endpoints matching your ZDR/no-training policy; "
+                    "disable ZDR (routing.zdr = false / --no-zdr), and allow training "
+                    '(routing.training = "allow" / --allow-training) if the model requires data collection: '
+                    f"{msg}"
+                ) from error
+            raise ValueError(
+                f"OpenRouter model {model!r} has no endpoints matching your no-training policy; "
+                'allow training (routing.training = "allow" / --allow-training) if you want to opt in: '
+                f"{msg}"
+            ) from error
+        raise
     if on_response is not None and isinstance(payload, Mapping):
         on_response(payload)
     try:
@@ -2801,6 +3042,7 @@ CORRECTORS: dict[str, Callable[..., str | PrepOutput]] = {
     "codex": codex,
     "claude": claude,
     "pi": pi,
+    "opencode": opencode,
     "gemini": gemini,
     "groq": groq,
     "openrouter": openrouter,
@@ -2839,6 +3081,8 @@ def _call_corrector(
     pin: PrepPin | None = None,
     on_response: Callable[[Mapping[str, Any]], Any] | None = None,
     instruction: str | None = None,
+    zdr: bool = True,
+    allow_training: bool = False,
 ) -> PrepOutput:
     fn = CORRECTORS[backend]
     params = inspect.signature(fn).parameters
@@ -2853,6 +3097,10 @@ def _call_corrector(
         kwargs["on_response"] = on_response
     if instruction is not None and "instruction" in params:
         kwargs["instruction"] = instruction
+    if "zdr" in params:
+        kwargs["zdr"] = zdr
+    if "allow_training" in params:
+        kwargs["allow_training"] = allow_training
     raw = fn(text_input, resolved_model, timeout, **kwargs)
     if isinstance(raw, PrepOutput):
         return raw
@@ -2902,6 +3150,8 @@ def _correct(
     opening_excerpt: str | None = None,
     brief_context: script.DocumentBrief | None = None,
     is_first: bool = True,
+    zdr: bool = True,
+    allow_training: bool = False,
 ) -> Preparation:
     resolved_model = model or DEFAULT_MODELS.get(backend, "")
     resolved_entry = entry_id or (make_entry_id(backend, resolved_model, effort) if backend in BACKEND_SPECS else "")
@@ -2942,6 +3192,8 @@ def _correct(
             pin=active_pin,
             on_response=on_response,
             instruction=instruction,
+            zdr=zdr,
+            allow_training=allow_training,
         )
         if settle is not None:
             settle(estimate_prep_usd(backend, len(text_input), declared_tier=declared_tier))
@@ -3185,6 +3437,8 @@ def prepare(
     cache_evict: bool = True,
     on_cache_write: Callable[[], None] | None = None,
     on_cache_notice: Callable[[str], None] | None = None,
+    zdr: bool = True,
+    allow_training: bool = False,
 ) -> Preparation:
     """Prepare one chunk, trying an optional fallback entry once before deterministic text."""
     canonical = resolve_backend(backend)
@@ -3249,6 +3503,8 @@ def prepare(
                     opening_excerpt=opening_excerpt,
                     brief_context=brief_context,
                     is_first=is_first,
+                    zdr=zdr,
+                    allow_training=allow_training,
                 )
                 if (
                     cache_write
@@ -3339,6 +3595,8 @@ def prepare(
                         opening_excerpt=opening_excerpt,
                         brief_context=brief_context,
                         is_first=is_first,
+                        zdr=zdr,
+                        allow_training=allow_training,
                     )
                     wrapped_fb = Preparation(
                         text=fb_result.text,

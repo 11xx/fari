@@ -419,5 +419,5 @@ def test_openrouter_reasoning_is_off_where_allowed_and_low_where_required():
     assert prep.openrouter_reasoning("deepseek/deepseek-v4.1-flash-1214") == {"enabled": False}
     assert prep.openrouter_reasoning("~deepseek/deepseek-flash-latest") == {"enabled": False}
     assert prep.openrouter_reasoning("anthropic/claude-haiku-5.5") == {"enabled": False}
-    assert prep.openrouter_reasoning("google/gemini-3.5-flash-lite") == {"effort": "low"}
+    assert prep.openrouter_reasoning("google/gemini-3.5-flash-lite") is None
     assert prep.openrouter_reasoning("some/uncurated-model") is None

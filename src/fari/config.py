@@ -940,7 +940,10 @@ def set_setting(
             if not isinstance(entry_table, dict):
                 entry_table = {}
             if is_curated:
-                curated_default = NESTED_SECTIONS["prep_entries"][subkey]
+                if subkey == "enabled":
+                    curated_default = prep.curated_default_enabled(key)
+                else:
+                    curated_default = NESTED_SECTIONS["prep_entries"][subkey]
                 cfg_entry = _read_config_prep_entry(config_path, key)
                 if subkey in {"enabled", "hidden"}:
                     cfg_differs = subkey in cfg_entry and bool(cfg_entry[subkey]) != curated_default

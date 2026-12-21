@@ -118,7 +118,7 @@ def test_gemini_schema_omits_additional_properties(monkeypatch):
 
     monkeypatch.setattr(prep, "_post", capture)
     monkeypatch.setattr(prep, "credential", lambda host: "key")
-    assert prep.gemini("text", "gemini-3.5-flash-lite", 10.0) == "ok\n"
+    assert prep.gemini("text", "gemini-helium", 10.0) == "ok\n"
     schema = sent["generationConfig"]["responseSchema"]
     assert "additionalProperties" not in schema
     assert sent["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "low"
@@ -449,6 +449,18 @@ def test_claude_openrouter_openai_backends_and_unified_contract(tmp_path, monkey
         assert "env:" in spec.credential_source and "authinfo:" in spec.credential_source
         assert spec.auth_host and spec.env_vars
 
+    opencode_spec = prep.backend_spec("opencode")
+    assert opencode_spec.kind == "cli"
+    assert opencode_spec.cost_basis == "free"
+    assert opencode_spec.credential_source == "cli:opencode"
+    assert opencode_spec.command == "opencode"
+    assert opencode_spec.usd_per_char == 0.0
+    assert opencode_spec.privacy_claims() == {"training": "none", "retention": "zero"}
+    assert opencode_spec.privacy_claims(model="opencode/other-model") == {
+        "training": "unknown",
+        "retention": "unknown",
+    }
+
     # Claude CLI backend parses JSON result and session_id.
     claude_bin = tmp_path / "claude"
     claude_bin.write_text(
@@ -474,7 +486,7 @@ def test_claude_openrouter_openai_backends_and_unified_contract(tmp_path, monkey
     monkeypatch.setattr(prep, "_post", fake_post)
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-env-key")
     monkeypatch.setenv("OPENAI_API_KEY", "oa-env-key")
-    assert prep.openrouter("raw", "google/gemini-3.5-flash-lite", 10.0) == "Clean text.\n"
+    assert prep.openrouter("raw", "deepseek/deepseek-v4.1-flash-1214", 10.0) == "Clean text.\n"
     assert seen[-1][0] == prep.OPENROUTER_ENDPOINT
     assert seen[-1][1]["provider"] == {"zdr": True, "data_collection": "deny", "sort": "latency"}
     assert seen[-1][1]["reasoning"] == prep.openrouter_reasoning(seen[-1][1]["model"])
@@ -667,7 +679,7 @@ def test_effort_mapping_builders_across_all_backends():
     or_low_alias = prep.build_openrouter_body("hi", "~deepseek/deepseek-flash-latest", effort="lowest")
     assert or_low_alias["reasoning"] == {"enabled": False}
     or_low_gem = prep.build_openrouter_body("hi", "google/gemini-3.5-flash-lite", effort="lowest")
-    assert or_low_gem["reasoning"] == {"effort": "low"}
+    assert "reasoning" not in or_low_gem
     or_low_custom = prep.build_openrouter_body("hi", "acme/custom-model", effort="lowest")
     assert "reasoning" not in or_low_custom
     or_med = prep.build_openrouter_body("hi", "deepseek/deepseek-v4.1-flash-1214", effort="medium")
@@ -694,10 +706,13 @@ def test_effort_mapping_builders_across_all_backends():
     assert "reasoning_effort" not in groq_llama
 
     # Gemini: thinkingConfig only on thinking-capable models
-    assert prep.effort_supported("gemini", "gemini-3.5-flash-lite") is True
+    assert prep.effort_supported("gemini", "gemini-helium") is True
+    assert prep.effort_supported("gemini", "gemini-4-neon") is True
     assert prep.effort_supported("gemini", "gemini-2.0-flash") is False
-    gem_hi = prep.build_gemini_body("hi", "gemini-3.5-flash-lite", effort="high")
+    gem_hi = prep.build_gemini_body("hi", "gemini-helium", effort="high")
     assert gem_hi["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "high"}
+    gem_neon = prep.build_gemini_body("hi", "gemini-4-neon", effort="low")
+    assert gem_neon["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "low"}
     gem_20 = prep.build_gemini_body("hi", "gemini-2.0-flash", effort="high")
     assert "thinkingConfig" not in gem_20["generationConfig"]
 
@@ -823,11 +838,30 @@ def test_curated_catalog_cleanup_codex_astra_and_flash_latest_alias(tmp_path):
     # Pruned models are absent from curated entries and defaults.
     for removed in (
         "openrouter:mistralai/mistral-small-3.2-24b-instruct",
+        "openrouter:google/gemini-3.5-flash-lite",
+        "openrouter:openrouter/free",
         "gemini:gemini-3.1-flash-lite",
+        "gemini:gemini-3.5-flash-lite",
+        "gemini:gemini-3.8-flash",
         "openai:gpt-4o-mini",
         "openai:gpt-4.1-mini",
     ):
         assert removed not in entries
+
+    # Gemini 4 direct API entries start disabled by default; OpenCode free starts enabled.
+    helium = entries["gemini:gemini-helium"]
+    neon = entries["gemini:gemini-4-neon"]
+    assert helium.enabled is False and helium.default_enabled is False
+    assert neon.enabled is False and neon.default_enabled is False
+    assert helium.note and neon.note
+    assert prep.DEFAULT_MODELS["gemini"] == "gemini-helium"
+
+    opencode_free = entries["opencode:opencode/deepseek-v4.1-flash-free"]
+    assert opencode_free.enabled is True and opencode_free.default_enabled is True
+    assert opencode_free.note
+    assert prep.DEFAULT_MODELS["opencode"] == "opencode/deepseek-v4.1-flash-free"
+    assert prep.prep_badge("opencode", opencode_free.model) == "ZDR"
+    assert prep.prep_badge("opencode", "opencode/other-model") == ""
 
     # OpenRouter ~deepseek/deepseek-flash-latest resolves ZDR endpoints through alias_target.
     alias_model = "~deepseek/deepseek-flash-latest"
@@ -895,3 +929,271 @@ def test_curated_catalog_cleanup_codex_astra_and_flash_latest_alias(tmp_path):
     }
     assert body["reasoning"] == {"enabled": False}
     assert body["usage"] == {"include": True}
+
+
+@pytest.fixture
+def opencode_cli(tmp_path, monkeypatch):
+    executable = tmp_path / "opencode"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "prompt = sys.stdin.read()\n"
+        "pathlib.Path(os.environ['FARI_TEST_OC_ARGS']).write_text(json.dumps(sys.argv[1:]))\n"
+        "pathlib.Path(os.environ['FARI_TEST_OC_INPUT']).write_text(prompt)\n"
+        "mode = os.environ.get('FARI_TEST_OC_MODE', 'jsonl')\n"
+        "sid = os.environ.get('FARI_TEST_OC_SID', 'oc-sess-42')\n"
+        "if mode == 'fail':\n"
+        "    print(json.dumps({'type': 'step_start', 'sessionID': sid, 'part': {'type': 'step-start'}}))\n"
+        "    print('private opencode diagnostic', file=sys.stderr)\n"
+        "    sys.exit(5)\n"
+        "if mode == 'error_event':\n"
+        "    print(json.dumps({'type': 'error', 'sessionID': sid, 'error': {'message': 'quota reached'}}))\n"
+        "    sys.exit(0)\n"
+        "if mode == 'plain':\n"
+        "    print('Plain fallback output.\\n', end='')\n"
+        "    sys.exit(0)\n"
+        "if mode == 'empty':\n"
+        "    print(json.dumps({'type': 'step_start', 'sessionID': sid, 'part': {'type': 'step-start'}}))\n"
+        "    print(json.dumps({'type': 'step_finish', 'sessionID': sid, 'part': {'type': 'step-finish'}}))\n"
+        "    sys.exit(0)\n"
+        "chunk = prompt.split('\\n\\n', 2)[-1]\n"
+        "half = len(chunk) // 2\n"
+        "print(json.dumps({'type': 'step_start', 'sessionID': sid, 'part': {'type': 'step-start'}}))\n"
+        "print(json.dumps({'type': 'reasoning', 'sessionID': sid, 'part': {'type': 'reasoning', 'text': 'secret thought'}}))\n"
+        "print(json.dumps({'type': 'text', 'sessionID': sid, 'part': {'type': 'text', 'text': chunk[:half]}}))\n"
+        "print(json.dumps({'type': 'text', 'sessionID': sid, 'part': {'type': 'text', 'text': chunk[half:]}}))\n"
+        "print(json.dumps({'type': 'step_finish', 'sessionID': sid, 'part': {'type': 'step-finish'}}))\n"
+    )
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    arguments = tmp_path / "oc-args.json"
+    source = tmp_path / "oc-input.txt"
+    monkeypatch.setenv("FARI_TEST_OC_ARGS", str(arguments))
+    monkeypatch.setenv("FARI_TEST_OC_INPUT", str(source))
+    return arguments, source
+
+
+def test_opencode_invocation_jsonl_parsing_and_error_modes(opencode_cli, monkeypatch):
+    from datetime import date
+    from fari import catalog, estimate, policy, pipeline, provenance
+
+    arguments, source = opencode_cli
+    assert prep.available("opencode") is True
+    assert "opencode" in policy.SUBSCRIPTION_CLI_BACKENDS
+    assert prep.backend_cost_basis("opencode") == "free"
+    assert prep.estimate_prep_usd("opencode", 5000) == 0.0
+
+    result = prep.prepare(SAMPLE, "opencode", "")
+    assert result.accepted is True
+    assert result.requested_backend == result.applied_backend == "opencode"
+    assert result.model == "opencode/deepseek-v4.1-flash-free"
+    assert result.text == prep.unwrap(SAMPLE)
+    assert "secret thought" not in result.text
+    assert result.session_ref == "oc-sess-42"
+
+    command = json.loads(arguments.read_text())
+    assert command == ["run", "-m", "opencode/deepseek-v4.1-flash-free", "--archived", "--format", "json"]
+    assert "harbour" not in " ".join(command)
+    prompt = source.read_text()
+    assert prep.INSTRUCTION in prompt
+    assert prep.unwrap(SAMPLE) in prompt
+
+    monkeypatch.setenv("FARI_TEST_OC_MODE", "plain")
+    plain = prep.prepare(SAMPLE, "opencode", "opencode/deepseek-v4.1-flash-free")
+    assert plain.accepted is True
+    assert plain.text == "Plain fallback output.\n"
+
+    monkeypatch.setenv("FARI_TEST_OC_MODE", "error_event")
+    erred = prep.prepare(SAMPLE, "opencode", "")
+    assert erred.accepted is False
+    assert erred.applied_backend == "deterministic"
+    assert erred.session_ref == "oc-sess-42"
+    assert "quota reached" in (erred.error or "")
+
+    monkeypatch.setenv("FARI_TEST_OC_MODE", "empty")
+    emptied = prep.prepare(SAMPLE, "opencode", "")
+    assert emptied.accepted is False
+    assert emptied.session_ref == "oc-sess-42"
+
+    monkeypatch.setenv("FARI_TEST_OC_MODE", "fail")
+    failed = prep.prepare(SAMPLE, "opencode", "")
+    assert failed.accepted is False
+    assert failed.session_ref == "oc-sess-42"
+    assert "status 5" in (failed.error or "")
+    assert "private opencode diagnostic" not in (failed.error or "")
+
+    # Policy gates opencode under allow_subscription_cli like other CLI backends.
+    with pytest.raises(policy.PolicyError, match="allow-subscription-prep"):
+        policy.check_privacy(
+            stage="prep",
+            route_name="prep:opencode",
+            claims=catalog.PrivacyClaims("none", "zero", observed_on=date.today()),
+            policy=policy.PrivacyPolicy(zdr=True, allow_subscription_cli=False),
+            is_subscription_cli=True,
+        )
+
+    # Cost basis in estimate and provenance stays "free" (not "subscription").
+    local_spec = catalog.load_catalog()["local:kokoro"]
+    assert (
+        estimate._resolve_cost_basis(
+            local_spec,
+            synth_tier="local",
+            prep_enabled=True,
+            prep_backend="opencode",
+            prep_tier="free",
+        )
+        == "free"
+    )
+    assert (
+        provenance._resolve_cost_basis(
+            local_spec,
+            prep_enabled=True,
+            prep_backend="opencode",
+            synth_usd=0.0,
+            prep_usd=0.0,
+        )
+        == "free"
+    )
+
+    # Pipeline privacy checks pass the selected model so non-default OpenCode models stay unknown.
+    cfg_default = {
+        "prep": {"enabled": True, "backend": "opencode", "model": "", "entry": ""},
+        "prep_entries": {},
+        "keys": {},
+    }
+    pol_default = pipeline._check_prep_policies(
+        cfg_default,
+        policy.PrivacyPolicy(zdr=True, allow_subscription_cli=True),
+        "hello",
+        date.today(),
+    )
+    assert pol_default["opencode"].declared_tier == "free"
+    assert pol_default["opencode"].privacy_claims == {"training": "none", "retention": "zero"}
+
+    cfg_custom = {
+        "prep": {"enabled": True, "backend": "opencode", "model": "opencode/other-model", "entry": ""},
+        "prep_entries": {},
+        "keys": {},
+    }
+    pol_custom = pipeline._check_prep_policies(
+        cfg_custom,
+        policy.PrivacyPolicy(zdr=True, allow_subscription_cli=True),
+        "hello",
+        date.today(),
+    )
+    assert pol_custom["opencode"].privacy_claims == {"training": "unknown", "retention": "unknown"}
+
+
+def test_openrouter_free_models_entry_ids_zdr_payloads_and_endpoints(tmp_path, monkeypatch):
+    # Double-colon :free model ids and #effort suffixes round-trip cleanly.
+    assert prep.parse_entry_id("openrouter:z-ai/glm-5.3:free") == (
+        "openrouter",
+        "z-ai/glm-5.3:free",
+        None,
+    )
+    assert prep.parse_entry_id("openrouter:google/gemma-4-26b-a4b-it:free") == (
+        "openrouter",
+        "google/gemma-4-26b-a4b-it:free",
+        None,
+    )
+    assert prep.parse_entry_id("openrouter:openrouter/free") == (
+        "openrouter",
+        "openrouter/free",
+        None,
+    )
+    assert prep.parse_entry_id("openrouter:z-ai/glm-5.3:free#medium") == (
+        "openrouter",
+        "z-ai/glm-5.3:free",
+        "medium",
+    )
+    assert prep.is_openrouter_free_model("z-ai/glm-5.3:free") is True
+    assert prep.is_openrouter_free_model("openrouter/free") is True
+    assert prep.is_openrouter_free_model("deepseek/deepseek-v4.1-flash-1214") is False
+
+    # ZDR on keeps zdr=true and data_collection=deny; off relaxes retention and optionally training.
+    body_zdr = prep.build_openrouter_body("hi", "z-ai/glm-5.3:free", zdr=True, allow_training=False)
+    assert body_zdr["provider"] == {"zdr": True, "data_collection": "deny", "sort": "latency"}
+
+    body_no_zdr = prep.build_openrouter_body("hi", "z-ai/glm-5.3:free", zdr=False, allow_training=False)
+    assert body_no_zdr["provider"] == {"data_collection": "deny", "sort": "latency"}
+
+    body_opt_in = prep.build_openrouter_body(
+        "hi", "google/gemma-4-26b-a4b-it:free", zdr=False, allow_training=True
+    )
+    assert body_opt_in["provider"] == {"sort": "latency"}
+
+    # Actionable error on 404 / data policy mismatch for non-ZDR :free models.
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+
+    def fail_data_policy(url, body, headers, timeout):
+        raise ValueError("request failed (404): No endpoints found matching your data policy")
+
+    monkeypatch.setattr(prep, "_post", fail_data_policy)
+    with pytest.raises(ValueError, match="--no-zdr"):
+        prep.openrouter("hi", "google/gemma-4-26b-a4b-it:free", 10.0, zdr=True)
+    with pytest.raises(ValueError, match="--allow-training"):
+        prep.openrouter("hi", "google/gemma-4-26b-a4b-it:free", 10.0, zdr=False, allow_training=False)
+
+    def fail_plain_404(url, body, headers, timeout):
+        raise ValueError("request failed (404): Model not found")
+
+    monkeypatch.setattr(prep, "_post", fail_plain_404)
+    with pytest.raises(ValueError, match="Model not found") as exc_plain:
+        prep.openrouter("hi", "acme/nonexistent-paid", 10.0, zdr=True)
+    assert "--no-zdr" not in str(exc_plain.value)
+
+    # prepare() forwards zdr and allow_training into openrouter().
+    captured_bodies: list[dict[str, object]] = []
+
+    def capture_post(url, body, headers, timeout):
+        captured_bodies.append(body)
+        return {"choices": [{"message": {"content": json.dumps({"text": "ok\n"})}}]}
+
+    monkeypatch.setattr(prep, "_post", capture_post)
+    res = prep.prepare(
+        SAMPLE,
+        "openrouter",
+        "google/gemma-4-26b-a4b-it:free",
+        zdr=False,
+        allow_training=True,
+    )
+    assert res.accepted is True
+    assert captured_bodies[-1]["provider"] == {"sort": "latency"}
+
+    # fetch_openrouter_endpoints URL-encodes :free cleanly and caches under safe filename.
+    seen_urls: list[str] = []
+
+    def fake_get(url: str, headers: dict[str, str], timeout: float) -> dict[str, object]:
+        seen_urls.append(url)
+        if url.endswith("/models/z-ai/glm-5.3%3Afree/endpoints"):
+            return {
+                "data": {
+                    "endpoints": [
+                        {
+                            "tag": "z-ai/free",
+                            "provider_name": "Z.AI",
+                            "pricing": {"prompt": "0", "completion": "0"},
+                            "latency_last_30m": {"p50": 500.0},
+                            "throughput_last_30m": {"p50": 80.0},
+                        }
+                    ]
+                }
+            }
+        if url.endswith("/endpoints/zdr"):
+            return {"data": [{"model_id": "z-ai/glm-5.3:free", "tag": "z-ai/free"}]}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    endpoints = prep.fetch_openrouter_endpoints(
+        "z-ai/glm-5.3:free",
+        api_key="or-key",
+        fetcher=fake_get,
+        write_cache=True,
+        environ={"XDG_CACHE_HOME": str(tmp_path / "cache")},
+    )
+    assert any(u.endswith("/models/z-ai/glm-5.3%3Afree/endpoints") for u in seen_urls)
+    assert len(endpoints) == 1
+    assert endpoints[0].model == "z-ai/glm-5.3:free"
+    assert endpoints[0].tag == "z-ai/free"
+    assert prep.endpoints_cache_path(
+        "z-ai/glm-5.3:free", environ={"XDG_CACHE_HOME": str(tmp_path / "cache")}
+    ).is_file()

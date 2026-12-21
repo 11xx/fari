@@ -897,5 +897,159 @@ def test_unknown_prep_entry_errors_in_doctor_and_snapshot(tmp_path, monkeypatch,
     assert "missing  prep entries valid" in out
 
 
+def test_default_enabled_false_curated_entries_toggle_reset_and_skip_default_selection(
+    tmp_path, monkeypatch
+):
+    from fari import prep
+
+    cfg_path = tmp_path / "config" / "fari" / "config.toml"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text("", encoding="utf-8")
+    settings_file = tmp_path / "state" / "fari" / "settings.toml"
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "gm-key")
+    env = _isolated_env(
+        tmp_path,
+        FARI_CONFIG=str(cfg_path),
+        FARI_SETTINGS=str(settings_file),
+        OPENROUTER_API_KEY="or-key",
+        GEMINI_API_KEY="gm-key",
+    )
+
+    loaded, _ = config.load(cfg_path, env)
+    rows, effective_id, _ = prep.describe_entries(loaded)
+    by_id = {row["id"]: row for row in rows}
+    assert by_id["gemini:gemini-helium"]["enabled"] is False
+    assert by_id["gemini:gemini-helium"]["default_enabled"] is False
+    assert by_id["gemini:gemini-helium"]["note"]
+    assert by_id["gemini:gemini-4-neon"]["enabled"] is False
+    assert by_id["gemini:gemini-4-neon"]["default_enabled"] is False
+    assert by_id["opencode:opencode/deepseek-v4.1-flash-free"]["enabled"] is True
+    assert by_id["opencode:opencode/deepseek-v4.1-flash-free"]["default_enabled"] is True
+    assert by_id["opencode:opencode/deepseek-v4.1-flash-free"]["badge"] == "ZDR"
+    assert effective_id == "openrouter:deepseek/deepseek-v4.1-flash-1214"
+
+    # When prep.entry points to a disabled-by-default entry, selection falls back to openrouter.
+    config.set_setting(
+        "prep.entry", "gemini:gemini-helium", path=settings_file, environ=env, config_path=cfg_path
+    )
+    loaded_disabled, _ = config.load(cfg_path, env)
+    _, eff_disabled, _ = prep.describe_entries(loaded_disabled)
+    assert eff_disabled == "openrouter:deepseek/deepseek-v4.1-flash-1214"
+    loaded_disabled["prep"]["enabled"] = True
+    primary, _, _ = prep.resolve_prep_targets(loaded_disabled)
+    assert primary.entry_id == "openrouter:deepseek/deepseek-v4.1-flash-1214"
+
+    # When prep.backend=gemini and no Gemini model is enabled, describe_entries selects nothing.
+    gem_only = {
+        "prep": {"enabled": True, "backend": "gemini", "model": "", "entry": ""},
+        "prep_entries": {},
+    }
+    _, eff_gem_none, _ = prep.describe_entries(gem_only, reason_fn=lambda _b: "")
+    assert eff_gem_none == ""
+
+    # Enabling gemini:gemini-helium persists enabled = true in settings.toml.
+    r_on = _run_fari(
+        ["settings", "set", "prep_entries.gemini:gemini-helium.enabled", "true"], env=env
+    )
+    assert r_on.returncode == 0, r_on.stderr
+    raw_on = tomllib.loads(settings_file.read_text(encoding="utf-8"))
+    assert raw_on["prep_entries"]["gemini:gemini-helium"] == {"enabled": True}
+
+    loaded_on, _ = config.load(cfg_path, env)
+    _, eff_on, _ = prep.describe_entries(loaded_on)
+    assert eff_on == "gemini:gemini-helium"
+
+    # Resetting/unsetting returns gemini:gemini-helium to default_enabled (False).
+    r_unset = _run_fari(
+        ["settings", "unset", "prep_entries.gemini:gemini-helium.enabled"], env=env
+    )
+    assert r_unset.returncode == 0, r_unset.stderr
+    loaded_reset, _ = config.load(cfg_path, env)
+    reset_by_id = {e.id: e for e in prep.list_entries(loaded_reset)}
+    assert reset_by_id["gemini:gemini-helium"].enabled is False
+    assert reset_by_id["gemini:gemini-helium"].default_enabled is False
+
+    # Setting enabled = false with no config override drops the redundant settings override.
+    r_off = _run_fari(
+        ["settings", "set", "prep_entries.gemini:gemini-helium.enabled", "false"], env=env
+    )
+    assert r_off.returncode == 0, r_off.stderr
+    raw_off = tomllib.loads(settings_file.read_text(encoding="utf-8"))
+    assert "gemini:gemini-helium" not in raw_off.get("prep_entries", {})
+
+    # If config.toml enables gemini:gemini-helium, settings.toml persists enabled = false.
+    cfg_path.write_text(
+        '[prep_entries."gemini:gemini-helium"]\nenabled = true\n', encoding="utf-8"
+    )
+    r_off_override = _run_fari(
+        ["settings", "set", "prep_entries.gemini:gemini-helium.enabled", "false"], env=env
+    )
+    assert r_off_override.returncode == 0, r_off_override.stderr
+    raw_ov = tomllib.loads(settings_file.read_text(encoding="utf-8"))
+    assert raw_ov["prep_entries"]["gemini:gemini-helium"] == {"enabled": False}
+
+    # Enabling only gemini-4-neon selects it as the active Gemini default.
+    cfg_path.write_text("", encoding="utf-8")
+    gem_neon = {
+        "prep": {"enabled": True, "backend": "gemini", "model": "", "entry": ""},
+        "prep_entries": {"gemini:gemini-4-neon": {"enabled": True}},
+    }
+    _, eff_neon, _ = prep.describe_entries(gem_neon, reason_fn=lambda _b: "")
+    assert eff_neon == "gemini:gemini-4-neon"
+    primary_neon, _, _ = prep.resolve_prep_targets(gem_neon, reason_fn=lambda _b: "")
+    assert primary_neon.entry_id == "gemini:gemini-4-neon"
+
+    # Snapshot exposes default_enabled and note on prep_entries.
+    snap = playback.build_ui_snapshot(loaded_reset, config_path=cfg_path, settings_path=settings_file, environ=env)
+    snap_by_id = {row["id"]: row for row in snap["prep_entries"]}
+    assert snap_by_id["gemini:gemini-helium"]["default_enabled"] is False
+    assert snap_by_id["gemini:gemini-helium"]["enabled"] is False
+    assert snap_by_id["gemini:gemini-helium"]["note"]
+    assert snap_by_id["opencode:opencode/deepseek-v4.1-flash-free"]["default_enabled"] is True
+    assert snap_by_id["opencode:opencode/deepseek-v4.1-flash-free"]["badge"] == "ZDR"
+
+
+def test_custom_openrouter_free_entries_roundtrip_via_settings_cli(tmp_path):
+    cfg_path = tmp_path / "config" / "fari" / "config.toml"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text("", encoding="utf-8")
+    settings_file = tmp_path / "state" / "fari" / "settings.toml"
+    env = _isolated_env(
+        tmp_path,
+        FARI_CONFIG=str(cfg_path),
+        FARI_SETTINGS=str(settings_file),
+        OPENROUTER_API_KEY="or-key",
+    )
+
+    glm_id = "openrouter:z-ai/glm-5.3:free"
+    router_free_id = "openrouter:openrouter/free"
+
+    r1 = _run_fari(["settings", "set", f"prep_entries.{glm_id}.label", "GLM 5.3 Free"], env=env)
+    assert r1.returncode == 0, r1.stderr
+    r2 = _run_fari(["settings", "set", f"prep_entries.{router_free_id}.label", "OpenRouter Free"], env=env)
+    assert r2.returncode == 0, r2.stderr
+
+    raw = tomllib.loads(settings_file.read_text(encoding="utf-8"))
+    assert raw["prep_entries"][glm_id]["model"] == "z-ai/glm-5.3:free"
+    assert raw["prep_entries"][glm_id]["label"] == "GLM 5.3 Free"
+    assert raw["prep_entries"][router_free_id]["model"] == "openrouter/free"
+
+    listed = _run_fari(["prep", "entries", "--json"], env=env)
+    assert listed.returncode == 0, listed.stderr
+    rows = {row["id"]: row for row in json.loads(listed.stdout)["result"]}
+    assert rows[glm_id]["origin"] == "custom"
+    assert rows[glm_id]["model"] == "z-ai/glm-5.3:free"
+    assert rows[glm_id]["default_enabled"] is True
+    assert rows[router_free_id]["origin"] == "custom"
+    assert rows[router_free_id]["model"] == "openrouter/free"
+
+    u1 = _run_fari(["settings", "unset", f"prep_entries.{glm_id}"], env=env)
+    assert u1.returncode == 0, u1.stderr
+    raw_after = tomllib.loads(settings_file.read_text(encoding="utf-8"))
+    assert glm_id not in raw_after.get("prep_entries", {})
+    assert router_free_id in raw_after.get("prep_entries", {})
+
+
 
 

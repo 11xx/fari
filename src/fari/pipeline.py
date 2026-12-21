@@ -242,6 +242,11 @@ def _prepared(
         extra_opts["cache_max_bytes"] = cache_max_bytes
     if not cache_evict:
         extra_opts["cache_evict"] = False
+    routing_cfg = configuration.get("routing", {})
+    extra_opts["zdr"] = bool(routing_cfg.get("zdr", True))
+    extra_opts["allow_training"] = (
+        str(routing_cfg.get("training", "forbid")).strip().lower() == "allow"
+    )
     if on_cache_write is not None:
         extra_opts["on_cache_write"] = on_cache_write
     if on_cache_notice is not None:
@@ -374,7 +379,11 @@ def _record_prep_receipts(
         tier = (
             decision.declared_tier
             if decision is not None
-            else ("subscription" if base_cost_basis == "subscription" else "unknown")
+            else (
+                "free"
+                if base_cost_basis == "free"
+                else ("subscription" if base_cost_basis == "subscription" else "unknown")
+            )
         )
         cost_basis = prep.backend_cost_basis(backend, declared_tier=tier)
         est_usd = round(
@@ -441,9 +450,15 @@ def _check_single_prep_backend(
     priv_policy: policy.PrivacyPolicy,
     text_sample: str,
     today: date,
+    *,
+    model: str = "",
 ) -> _PrepBackendPolicy:
     spec = prep.backend_spec(backend)
-    declared_tier = "subscription" if spec.is_subscription_cli else "unknown"
+    declared_tier = (
+        "free"
+        if spec.cost_basis == "free"
+        else ("subscription" if spec.is_subscription_cli else "unknown")
+    )
     key_fp: str | None = None
     cred_source: str | None = None
     api_key: str | None = None
@@ -469,7 +484,7 @@ def _check_single_prep_backend(
                 declared_tier = "free"
             else:
                 declared_tier = "unknown"
-    raw_claims = spec.privacy_claims(declared_tier)
+    raw_claims = spec.privacy_claims(declared_tier, model=model)
     claims = catalog.PrivacyClaims(
         training_claim=str(raw_claims.get("training", "unknown")),
         retention_claim=str(raw_claims.get("retention", "unknown")),
@@ -532,11 +547,21 @@ def _check_prep_policies(
     policies: dict[str, _PrepBackendPolicy] = {}
     if not primary_unavail:
         policies[primary.backend] = _check_single_prep_backend(
-            primary.backend, configuration, priv_policy, text_sample, today
+            primary.backend,
+            configuration,
+            priv_policy,
+            text_sample,
+            today,
+            model=primary.model,
         )
     if fallback is not None and fallback.backend not in policies:
         policies[fallback.backend] = _check_single_prep_backend(
-            fallback.backend, configuration, priv_policy, text_sample, today
+            fallback.backend,
+            configuration,
+            priv_policy,
+            text_sample,
+            today,
+            model=fallback.model,
         )
     return policies
 

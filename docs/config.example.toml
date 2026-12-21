@@ -29,8 +29,8 @@
 # enabled = false
 
 # Backend for the pass: openrouter, groq, gemini, openai (HTTP APIs) or
-# antigravity, codex, claude, pi (subscription CLIs). Overlay choices persist
-# in settings.toml and override this value until unset.
+# antigravity, codex, claude, pi, opencode (subscription CLIs). Overlay choices
+# persist in settings.toml and override this value until unset.
 # backend = "openrouter"
 
 # Empty uses the backend's curated best model (DeepSeek V4.1 Flash on
@@ -207,8 +207,8 @@
 # training = "forbid"
 # batch_retention = "forbid"
 
-# Accept subscription CLIs (Antigravity, Codex, Claude Code, Pi) as preparation
-# and OCR backends even under zdr, since their retention terms are not verified.
+# Accept subscription CLIs (Antigravity, Codex, Claude Code, Pi, OpenCode) as
+# preparation and OCR backends even under zdr, since CLI routing is opted in.
 # allow_subscription_cli = false
 
 # Allow routes that are still public previews.

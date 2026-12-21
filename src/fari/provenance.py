@@ -240,6 +240,8 @@ def _resolve_cost_basis(
         return "metered"
     if prep_enabled and prep_backend in prep.BACKEND_SPECS:
         p_spec = prep.BACKEND_SPECS[prep_backend]
+        if p_spec.cost_basis == "free":
+            return "free"
         if p_spec.is_subscription_cli:
             return "subscription"
         if p_spec.cost_basis == "metered":
