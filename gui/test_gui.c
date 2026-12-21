@@ -1234,8 +1234,8 @@ static void test_live_supervised_job_failure_and_back_restore(void) {
                 close(dn);
             }
         }
-        execl(bin, bin, "--mode", "open", "--no-window", "--audio-device", "null", "--control-socket", sock_path,
-              "--catalog-json", cat_path, (char *)NULL);
+        execl(bin, bin, "--mode", "open", "--offscreen", "540x520", "--skin", "liquid", "--theme", "light",
+              "--audio-device", "null", "--control-socket", sock_path, "--catalog-json", cat_path, (char *)NULL);
         _exit(127);
     }
 
@@ -8159,6 +8159,351 @@ static void test_top_anchored_geometry_and_recent_morph_layout(void) {
     }
 }
 
+static void test_cost_refusal_layout_bypass_and_compose_estimate(void) {
+    /* 1. Status event cost field parsing and bounded one-off ceiling rounding. */
+    fari_status_event ev = {0};
+    assert(fari_status_parse_line(
+        "{\"schema\":\"fari/status-1\",\"event\":\"refused\",\"route\":\"gemini:gemini-3.8-flash-lite-tts\","
+        "\"error_class\":\"CostLimitError\",\"reason\":\"estimated cost exceeds ceiling\","
+        "\"estimated_synth_usd\":0.26,\"estimated_prep_usd\":0.0,\"estimated_total_usd\":0.26,"
+        "\"required_ceiling_usd\":0.3827,\"max_cost_usd\":0.25,\"retry_headroom\":1.5}\n",
+        &ev));
+    assert(ev.kind == FARI_STATUS_REFUSED);
+    assert(ev.cost.has_details);
+    assert(fabs(ev.cost.estimated_synth_usd - 0.26) < 1e-9);
+    assert(fabs(ev.cost.estimated_prep_usd - 0.0) < 1e-9);
+    assert(fabs(ev.cost.estimated_total_usd - 0.26) < 1e-9);
+    assert(fabs(ev.cost.required_ceiling_usd - 0.3827) < 1e-9);
+    assert(fabs(ev.cost.max_cost_usd - 0.25) < 1e-9);
+    assert(fabs(ev.cost.retry_headroom - 1.5) < 1e-9);
+    assert(fari_job_error_is_cost_bypassable(FARI_JOB_REFUSED, ev.error_class, ev.cost.has_details,
+                                             ev.cost.required_ceiling_usd));
+    assert(fabs(fari_cost_bypass_ceiling(0.3827) - 0.40) < 1e-9);
+    assert(fabs(fari_cost_bypass_ceiling(0.3800) - 0.39) < 1e-9);
+    assert(fabs(fari_cost_bypass_ceiling(0.001) - 0.02) < 1e-9);
+    assert(fari_cost_bypass_ceiling(0.0) == 0.0);
+
+    fari_status_event ev_legacy = {0};
+    assert(fari_status_parse_line(
+        "{\"event\":\"refused\",\"error_class\":\"CostLimitError\",\"reason\":\"exceeds ceiling\"}\n", &ev_legacy));
+    assert(!ev_legacy.cost.has_details);
+    assert(!fari_job_error_is_cost_bypassable(FARI_JOB_REFUSED, ev_legacy.error_class, ev_legacy.cost.has_details,
+                                              ev_legacy.cost.required_ceiling_usd));
+
+    /* 2. Friendly headers and body formatting. */
+    char hdr[64] = "";
+    char body[256] = "";
+    fari_job_error_format_header(FARI_JOB_REFUSED, "CostLimitError", false, hdr, sizeof hdr);
+    assert(strcmp(hdr, "Cost limit reached") == 0);
+    fari_job_error_format_header(FARI_JOB_REFUSED, "CostLimitError", true, hdr, sizeof hdr);
+    assert(strcmp(hdr, "cost limit reached") == 0);
+    fari_job_error_format_header(FARI_JOB_REFUSED, "PrepayExhaustedError", false, hdr, sizeof hdr);
+    assert(strcmp(hdr, "Balance exhausted") == 0);
+    fari_job_error_format_header(FARI_JOB_REFUSED, "PolicyError", false, hdr, sizeof hdr);
+    assert(strcmp(hdr, "Refused: PolicyError") == 0);
+
+    fari_cost_refusal_info c_no_prep = {
+        .has_details = true,
+        .estimated_synth_usd = 0.255,
+        .estimated_prep_usd = 0.0,
+        .estimated_total_usd = 0.255,
+        .required_ceiling_usd = 0.3825,
+        .max_cost_usd = 0.25,
+        .retry_headroom = 1.5,
+    };
+    fari_job_error_format_body(FARI_JOB_REFUSED, "CostLimitError", &c_no_prep, "Gemini 3.8 Flash Lite", "raw", body,
+                               sizeof body);
+    assert(strcmp(body, "Est. $0.26 ($0.38 w/ retry) exceeds $0.25 limit for Gemini 3.8 Flash Lite.") == 0);
+
+    fari_cost_refusal_info c_with_prep = {
+        .has_details = true,
+        .estimated_synth_usd = 0.25,
+        .estimated_prep_usd = 0.02,
+        .estimated_total_usd = 0.27,
+        .required_ceiling_usd = 0.405,
+        .max_cost_usd = 0.25,
+        .retry_headroom = 1.5,
+    };
+    fari_job_error_format_body(FARI_JOB_REFUSED, "CostLimitError", &c_with_prep, "Gemini 3.8 Flash Lite", "raw", body,
+                               sizeof body);
+    assert(strcmp(body, "Est. $0.27 (TTS $0.25, prep $0.02; $0.41 w/ retry) exceeds $0.25 limit.") == 0);
+
+    /* 3. Speak anyway | Back | Limit | X button geometry and hit routing across all 5 skins. */
+    for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+        uint32_t h3 = fari_job_error_height(sk, 1.0f, 3);
+        fari_job_layout L = fari_layout_job_status_full(sk, 1.0f, 460.0f, (float)h3, FARI_JOB_REFUSED,
+                                                        "CostLimitError", true);
+        assert(L.show_bypass_cost && L.show_privacy && L.show_limit_label);
+        assert(L.btn_retry.w >= 98.0f);
+        assert(L.btn_retry.x >= 0.0f);
+        assert(L.btn_retry.x + L.btn_retry.w < L.btn_back.x);
+        assert(L.btn_back.x + L.btn_back.w < L.btn_privacy.x);
+        assert(L.btn_privacy.x + L.btn_privacy.w < L.btn_close.x);
+        assert(L.btn_close.x + L.btn_close.w <= 460.0f);
+        assert(L.btn_retry.y >= L.message_area.y + L.message_area.h);
+        assert(L.btn_retry.y + L.btn_retry.h <= (float)h3);
+
+        fari_hit_ctx ctx = {
+            .mode = FARI_MODE_PLAYBACK,
+            .skin = sk,
+            .scale = 1.0f,
+            .width = 460.0f,
+            .height = (float)h3,
+            .job_state = FARI_JOB_REFUSED,
+            .job_error_class = "CostLimitError",
+            .job_cost_bypassable = true,
+        };
+        assert(fari_hit_test(&ctx, L.btn_retry.x + 10.0f, L.btn_retry.y + 8.0f).kind == FARI_HIT_BTN_BYPASS_COST);
+        assert(fari_hit_test(&ctx, L.btn_back.x + 10.0f, L.btn_back.y + 8.0f).kind == FARI_HIT_BTN_BACK_COMPOSE);
+        assert(fari_hit_test(&ctx, L.btn_privacy.x + 10.0f, L.btn_privacy.y + 8.0f).kind ==
+               FARI_HIT_BTN_ERROR_PRIVACY);
+        assert(fari_hit_test(&ctx, L.btn_close.x + 8.0f, L.btn_close.y + 8.0f).kind == FARI_HIT_BTN_CLOSE);
+
+        /* Non-bypassable refusals never expose FARI_HIT_BTN_BYPASS_COST. */
+        fari_job_layout L_prepay = fari_layout_job_status_full(sk, 1.0f, 460.0f, (float)h3, FARI_JOB_REFUSED,
+                                                               "PrepayExhaustedError", true);
+        assert(!L_prepay.show_bypass_cost && L_prepay.show_privacy && !L_prepay.show_limit_label);
+        ctx.job_error_class = "PrepayExhaustedError";
+        ctx.job_cost_bypassable = false;
+        assert(fari_hit_test(&ctx, L_prepay.btn_retry.x + 10.0f, L_prepay.btn_retry.y + 8.0f).kind ==
+               FARI_HIT_BTN_RETRY);
+
+        fari_job_layout L_pol =
+            fari_layout_job_status_full(sk, 1.0f, 460.0f, (float)h3, FARI_JOB_REFUSED, "PolicyError", false);
+        assert(!L_pol.show_bypass_cost && L_pol.show_privacy && !L_pol.show_limit_label);
+    }
+
+    /* 4. Catalog pricing parse + UTF-8 counting + live compose cost estimate formatting. */
+    assert(fari_utf8_char_count("", 0U) == 0U);
+    const char *utf8_sample = "caf\xC3\xA9 \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E";
+    assert(strlen(utf8_sample) == 15U);
+    assert(fari_utf8_char_count(utf8_sample, strlen(utf8_sample)) == 8U);
+
+    const char *cat_json =
+        "{\"default_route\":\"local:kokoro\",\"retry_headroom\":1.5,"
+        "\"settings\":{\"routing.max_cost_usd\":{\"value\":0.25,\"origin\":\"default\",\"config_value\":0.25}},"
+        "\"prep_items\":["
+        "{\"backend\":\"antigravity\",\"name\":\"AGY\",\"short\":\"AGY\",\"available\":true,\"model\":\"gem\","
+        "\"usd_per_1k\":0.0,\"models\":[{\"id\":\"gem\",\"name\":\"Gem\",\"short\":\"Gem\",\"usd_per_1k\":0.0}]},"
+        "{\"backend\":\"gemini\",\"name\":\"Gemini\",\"short\":\"Gem\",\"available\":true,\"model\":\"flash\","
+        "\"usd_per_1k\":0.01,\"models\":[{\"id\":\"flash\",\"name\":\"Flash\",\"short\":\"Flash\",\"usd_per_1k\":0.01}]},"
+        "{\"backend\":\"openrouter\",\"name\":\"OpenRouter\",\"short\":\"OR\",\"available\":true,\"model\":\"m:free\","
+        "\"usd_per_1k\":0.0,\"models\":[{\"id\":\"m:free\",\"name\":\"Free\",\"short\":\"Free\",\"usd_per_1k\":0.0}]}"
+        "],"
+        "\"items\":["
+        "{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"badge\":\"local\","
+        "\"price_per_1k\":0.0,\"effective_usd_per_1k\":0.0,\"is_local\":true,\"cost_basis\":\"local\"},"
+        "{\"kind\":\"route\",\"id\":\"gemini:free-tts\",\"route\":\"gemini:free-tts\",\"badge\":\"cloud\","
+        "\"price_per_1k\":0.04,\"effective_usd_per_1k\":0.0,\"is_local\":false,\"cost_basis\":\"free\"},"
+        "{\"kind\":\"route\",\"id\":\"gemini:paid-tts\",\"route\":\"gemini:paid-tts\",\"badge\":\"cloud\","
+        "\"price_per_1k\":0.04,\"effective_usd_per_1k\":0.04,\"is_local\":false,\"cost_basis\":\"metered\"},"
+        "{\"kind\":\"route\",\"id\":\"gemini:hi-tts\",\"route\":\"gemini:hi-tts\",\"badge\":\"cloud\","
+        "\"price_per_1k\":0.26,\"effective_usd_per_1k\":0.26,\"is_local\":false,\"cost_basis\":\"metered\"}"
+        "]}";
+    fari_route_catalog *cat = calloc(1U, sizeof *cat);
+    assert(cat != NULL);
+    assert(fari_catalog_parse_json(cat_json, cat));
+    assert(fabs(cat->retry_headroom - 1.5) < 1e-9);
+    assert(cat->items[0].is_local && cat->items[0].has_effective_price);
+    assert(!cat->items[1].is_local && cat->items[1].effective_usd_per_1k == 0.0);
+    assert(fabs(cat->items[2].effective_usd_per_1k - 0.04) < 1e-9);
+
+    char est[96] = "";
+    bool over = false;
+    assert(!fari_compose_cost_estimate(cat, 0U, true, "antigravity", "gem", 0U, false, est, sizeof est, &over));
+    assert(est[0] == '\0' && !over);
+
+    assert(fari_compose_cost_estimate(cat, 0U, true, "antigravity", "gem", 1000U, false, est, sizeof est, &over));
+    assert(strcmp(est, "Free (on device)") == 0 && !over);
+    assert(fari_compose_cost_estimate(cat, 0U, true, "antigravity", "gem", 1000U, true, est, sizeof est, &over));
+    assert(strcmp(est, "free (on device)") == 0 && !over);
+    assert(fari_compose_cost_estimate(cat, 0U, true, "openrouter", "m:free", 1000U, false, est, sizeof est, &over));
+    assert(strcmp(est, "Free (on device)") == 0 && !over);
+
+    assert(fari_compose_cost_estimate(cat, 1U, false, "none", "", 1000U, false, est, sizeof est, &over));
+    assert(strcmp(est, "Est. free") == 0 && !over);
+
+    assert(fari_compose_cost_estimate(cat, 2U, false, "none", "", 50U, false, est, sizeof est, &over));
+    assert(strcmp(est, "Est. <$0.01") == 0 && !over);
+
+    assert(fari_compose_cost_estimate(cat, 2U, false, "none", "", 1000U, false, est, sizeof est, &over));
+    assert(strcmp(est, "Est. $0.04") == 0 && !over);
+
+    assert(fari_compose_cost_estimate(cat, 2U, true, "gemini", "flash", 1000U, false, est, sizeof est, &over));
+    assert(strcmp(est, "Est. $0.05 (TTS $0.04, prep $0.01)") == 0 && !over);
+
+    assert(fari_compose_cost_estimate(cat, 2U, true, "gemini", "flash", 250U, false, est, sizeof est, &over));
+    assert(strcmp(est, "Est. $0.01 (+prep)") == 0 && !over);
+
+    assert(fari_compose_cost_estimate(cat, 0U, true, "gemini", "flash", 200U, false, est, sizeof est, &over));
+    assert(strcmp(est, "Est. <$0.01 (prep)") == 0 && !over);
+
+    assert(fari_compose_cost_estimate(cat, 0U, true, "gemini", "flash", 2000U, false, est, sizeof est, &over));
+    assert(strcmp(est, "Est. $0.02 (prep)") == 0 && !over);
+
+    assert(fari_compose_cost_estimate(cat, 3U, false, "none", "", 1000U, false, est, sizeof est, &over));
+    assert(strcmp(est, "Est. $0.26 (over $0.25 limit)") == 0 && over);
+
+    cat->settings.routing_max_cost_usd.value = 0.001;
+    assert(fari_compose_cost_estimate(cat, 2U, false, "none", "", 50U, false, est, sizeof est, &over));
+    assert(strcmp(est, "Est. <$0.01 (over limit)") == 0 && over);
+    free(cat);
+}
+
+static void test_live_cost_refusal_settings_back_and_bypass(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char sock_path[128];
+    char cat_path[128];
+    char fake_fari[128];
+    char argv_log[128];
+    char dump_path[128];
+    snprintf(sock_path, sizeof sock_path, "/tmp/fari-ui-cost-%d.sock", (int)getpid());
+    snprintf(cat_path, sizeof cat_path, "/tmp/fari-ui-cost-cat-%d.json", (int)getpid());
+    snprintf(fake_fari, sizeof fake_fari, "/tmp/fari-fake-cost-%d.sh", (int)getpid());
+    snprintf(argv_log, sizeof argv_log, "/tmp/fari-fake-cost-argv-%d.log", (int)getpid());
+    snprintf(dump_path, sizeof dump_path, "/tmp/fari-ui-cost-dump-%d.png", (int)getpid());
+    unlink(sock_path);
+    unlink(argv_log);
+    unlink(dump_path);
+
+    FILE *cf = fopen(cat_path, "w");
+    assert(cf != NULL);
+    fputs("{\"default_route\":\"gemini:gemini-3.8-flash-lite-tts\",\"default_prep\":\"none\","
+          "\"retry_headroom\":1.5,"
+          "\"settings\":{\"routing.max_cost_usd\":{\"value\":0.25,\"origin\":\"default\",\"config_value\":0.25}},"
+          "\"items\":[{\"kind\":\"route\",\"id\":\"gemini:gemini-3.8-flash-lite-tts\","
+          "\"name\":\"Gemini 3.8 Flash Lite\",\"label\":\"Gemini 3.8 Flash Lite\","
+          "\"route\":\"gemini:gemini-3.8-flash-lite-tts\",\"badge\":\"cloud\","
+          "\"price_per_1k\":0.25,\"effective_usd_per_1k\":0.25,\"is_local\":false,\"cost_basis\":\"metered\"}]}\n",
+          cf);
+    fclose(cf);
+
+    FILE *ff = fopen(fake_fari, "w");
+    assert(ff != NULL);
+    fprintf(ff,
+            "#!/bin/sh\n"
+            "printf '%%s\\n' \"$*\" >> '%s'\n"
+            "SFD=\"\"\n"
+            "HAS_MAX=0\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  if [ \"$1\" = \"--status-fd\" ]; then SFD=\"$2\"; shift 2; continue; fi\n"
+            "  if [ \"$1\" = \"--max-cost\" ]; then HAS_MAX=1; shift 2; continue; fi\n"
+            "  shift\n"
+            "done\n"
+            "if [ \"$HAS_MAX\" = \"1\" ]; then\n"
+            "  if [ -n \"$SFD\" ]; then\n"
+            "    printf '{\"event\":\"complete\",\"route\":\"gemini:gemini-3.8-flash-lite-tts\"}\\n' >&$SFD\n"
+            "  fi\n"
+            "  exit 0\n"
+            "fi\n"
+            "if [ -n \"$SFD\" ]; then\n"
+            "  printf '{\"event\":\"refused\",\"route\":\"gemini:gemini-3.8-flash-lite-tts\","
+            "\"error_class\":\"CostLimitError\",\"reason\":\"exceeds ceiling\","
+            "\"estimated_synth_usd\":0.26,\"estimated_prep_usd\":0.0,\"estimated_total_usd\":0.26,"
+            "\"required_ceiling_usd\":0.3827,\"max_cost_usd\":0.25,\"retry_headroom\":1.5}\\n' >&$SFD\n"
+            "fi\n"
+            "exit 6\n",
+            argv_log);
+    fclose(ff);
+    assert(chmod(fake_fari, 0755) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        setenv("FARI_BIN", fake_fari, 1);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            if (dn > 2) {
+                close(dn);
+            }
+        }
+        execl(bin, bin, "--mode", "open", "--offscreen", "540x520", "--skin", "liquid", "--theme", "light",
+              "--audio-device", "null", "--control-socket", sock_path, "--catalog-json", cat_path, (char *)NULL);
+        _exit(127);
+    }
+
+    char resp[4096] = "";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(ready);
+    assert(send_ipc(sock_path, "{\"verb\": \"speak\", \"text\": \"hello cost world\"}\n", resp, sizeof resp));
+
+    bool saw_refused = false;
+    for (int i = 0; i < 100; ++i) {
+        if (send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "\"job_state\": \"refused\"") != NULL) {
+            saw_refused = true;
+            break;
+        }
+        sleep_ms(20);
+    }
+    assert(saw_refused);
+    assert(strstr(resp, "\"cost_bypassable\": true") != NULL);
+    char dump_req[256];
+    snprintf(dump_req, sizeof dump_req, "{\"verb\": \"dump\", \"path\": \"%s\", \"settle\": \"true\"}\n", dump_path);
+    assert(send_ipc(sock_path, dump_req, resp, sizeof resp));
+    assert(strstr(resp, "\"ok\":true") != NULL || strstr(resp, "\"ok\": true") != NULL);
+    assert(send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp));
+    const char *hp = strstr(resp, "\"height\": ");
+    assert(hp != NULL);
+    long h_refused = strtol(hp + 10, NULL, 10);
+    assert(h_refused >= 100L);
+
+    /* Open Settings -> Privacy and press < Back: refusal card height must be preserved. */
+    assert(send_ipc(sock_path, "{\"verb\": \"settings\", \"arg\": \"privacy\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"mode\": \"settings\"") != NULL);
+    assert(send_ipc(sock_path, dump_req, resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\": \"settings_back\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"mode\": \"playback\"") != NULL);
+    assert(strstr(resp, "\"job_state\": \"refused\"") != NULL);
+    assert(send_ipc(sock_path, dump_req, resp, sizeof resp));
+    assert(send_ipc(sock_path, "{\"verb\": \"status\"}\n", resp, sizeof resp));
+    const char *hp2 = strstr(resp, "\"height\": ");
+    assert(hp2 != NULL);
+    long h_after_back = strtol(hp2 + 10, NULL, 10);
+    assert(h_after_back == h_refused);
+
+    /* Trigger Speak anyway bypass and assert child received --max-cost 0.40. */
+    assert(send_ipc(sock_path, "{\"verb\": \"bypass_cost\"}\n", resp, sizeof resp));
+    bool saw_override = false;
+    for (int i = 0; i < 100; ++i) {
+        FILE *lf = fopen(argv_log, "r");
+        if (lf != NULL) {
+            char buf[1024] = "";
+            size_t n = fread(buf, 1U, sizeof buf - 1U, lf);
+            buf[n] = '\0';
+            fclose(lf);
+            if (strstr(buf, "--max-cost 0.40") != NULL) {
+                saw_override = true;
+                break;
+            }
+        }
+        sleep_ms(20);
+    }
+    assert(saw_override);
+
+    assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    unlink(sock_path);
+    unlink(cat_path);
+    unlink(fake_fari);
+    unlink(argv_log);
+    unlink(dump_path);
+}
+
 int main(void) {
     atexit(cleanup_tracked_child);
     signal(SIGABRT, on_test_fatal_signal);
@@ -8185,6 +8530,8 @@ int main(void) {
     test_live_sentence_step_crosses_unvisited_chunks();
     test_live_compose_mode_lazy_mpv_and_ipc_morph();
     test_live_supervised_job_failure_and_back_restore();
+    test_cost_refusal_layout_bypass_and_compose_estimate();
+    test_live_cost_refusal_settings_back_and_bypass();
     test_catalog_cache_load_without_python();
     test_resident_wake_and_stale_socket_recovery();
     test_resident_hidden_startup_does_not_wake_existing();

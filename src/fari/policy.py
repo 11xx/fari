@@ -35,6 +35,27 @@ class PolicyError(ValueError):
 class CostLimitError(ValueError):
     """Raised when estimated or actual spend exceeds the configured ceiling or balance."""
 
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        estimated_synth_usd: float | None = None,
+        estimated_prep_usd: float | None = None,
+        estimated_total_usd: float | None = None,
+        required_ceiling_usd: float | None = None,
+        max_cost_usd: float | None = None,
+        retry_headroom: float | None = None,
+        route: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.estimated_synth_usd = estimated_synth_usd
+        self.estimated_prep_usd = estimated_prep_usd
+        self.estimated_total_usd = estimated_total_usd
+        self.required_ceiling_usd = required_ceiling_usd
+        self.max_cost_usd = max_cost_usd
+        self.retry_headroom = retry_headroom
+        self.route = route
+
 
 class PrepayExhaustedError(RuntimeError):
     """Raised on HTTP 402 or depleted prepay balance; never retried."""
@@ -224,9 +245,27 @@ class CostGuard:
         self.estimated_usd = base
         ceiling_need = base * self.retry_headroom
         if ceiling_need > self.max_cost_usd:
+            if extra > 0.0 and synth_base > 0.0:
+                msg = (
+                    f"estimated cost ${base:.4f} "
+                    f"(TTS ${synth_base:.4f}, prep ${extra:.4f}; "
+                    f"with {self.retry_headroom:.1f}x retry headroom: ${ceiling_need:.4f}) "
+                    f"exceeds ceiling ${self.max_cost_usd:.4f} for {self.route.route}"
+                )
+            else:
+                msg = (
+                    f"estimated cost ${base:.4f} (with {self.retry_headroom:.1f}x retry headroom: "
+                    f"${ceiling_need:.4f}) exceeds ceiling ${self.max_cost_usd:.4f} for {self.route.route}"
+                )
             raise CostLimitError(
-                f"estimated cost ${base:.4f} (with {self.retry_headroom:.1f}x retry headroom: "
-                f"${ceiling_need:.4f}) exceeds ceiling ${self.max_cost_usd:.4f} for {self.route.route}"
+                msg,
+                estimated_synth_usd=round(synth_base, 6),
+                estimated_prep_usd=round(extra, 6),
+                estimated_total_usd=round(base, 6),
+                required_ceiling_usd=round(ceiling_need, 6),
+                max_cost_usd=round(self.max_cost_usd, 6),
+                retry_headroom=round(self.retry_headroom, 6),
+                route=self.route.route,
             )
         if self.known_balance_usd is not None and ceiling_need > self.known_balance_usd:
             raise PrepayExhaustedError(

@@ -1915,14 +1915,23 @@ def backend_cost_basis(backend: str, *, declared_tier: str = "unknown") -> str:
     return spec.effective_cost_basis(declared_tier)
 
 
-def estimate_prep_usd(backend: str, chars: int, *, declared_tier: str = "unknown") -> float:
+def estimate_prep_usd(
+    backend: str,
+    chars: int,
+    *,
+    declared_tier: str = "unknown",
+    model: str = "",
+) -> float:
     """Conservative USD estimate for metered API preparation backends."""
     if declared_tier == "free":
         return 0.0
     canonical = resolve_backend(backend)
     spec = BACKEND_SPECS.get(canonical)
-    rate = spec.usd_per_char if spec is not None else 0.0
-    return max(0, chars) * rate
+    if spec is None or spec.cost_basis in ("subscription", "free"):
+        return 0.0
+    if canonical == "openrouter" and is_openrouter_free_model(model):
+        return 0.0
+    return max(0, chars) * spec.usd_per_char
 
 
 def backend_privacy_claims(
@@ -3141,7 +3150,7 @@ def _correct(
     entry_id: str = "",
     api_key: str | None = None,
     declared_tier: str = "unknown",
-    budget_hook: Callable[[str, int], Callable[[float], None]] | None = None,
+    budget_hook: Callable[..., Callable[[float], None]] | None = None,
     pin_guard: PinGuard | None = None,
     expression: str = "clean",
     dialect: dialects.DialectProfile | str | None = None,
@@ -3177,7 +3186,7 @@ def _correct(
 
     settle: Callable[[float], None] | None = None
     if budget_hook is not None:
-        settle = budget_hook(backend, len(text_input))
+        settle = budget_hook(backend, len(text_input), resolved_model)
     settled = False
     try:
         output = _call_corrector(
@@ -3194,7 +3203,14 @@ def _correct(
             allow_training=allow_training,
         )
         if settle is not None:
-            settle(estimate_prep_usd(backend, len(text_input), declared_tier=declared_tier))
+            settle(
+                estimate_prep_usd(
+                    backend,
+                    len(text_input),
+                    declared_tier=declared_tier,
+                    model=resolved_model,
+                )
+            )
             settled = True
     finally:
         if settle is not None and not settled:
@@ -3420,7 +3436,7 @@ def prepare(
     primary_unavailable: str = "",
     api_keys: dict[str, str] | None = None,
     declared_tiers: dict[str, str] | None = None,
-    budget_hook: Callable[[str, int], Callable[[float], None]] | None = None,
+    budget_hook: Callable[..., Callable[[float], None]] | None = None,
     pin: PrepPin | PinGuard | None = None,
     fallback_pin: PrepPin | PinGuard | None = None,
     expression: str = "clean",

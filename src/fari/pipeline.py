@@ -387,7 +387,8 @@ def _record_prep_receipts(
         )
         cost_basis = prep.backend_cost_basis(backend, declared_tier=tier)
         est_usd = round(
-            prep.estimate_prep_usd(backend, units["input_chars"], declared_tier=tier), 6
+            prep.estimate_prep_usd(backend, units["input_chars"], declared_tier=tier, model=model),
+            6,
         )
         fp = (
             decision.key_fingerprint
@@ -611,6 +612,25 @@ def _route_spec_for(adapter: Adapter, route_catalog: dict[str, catalog.RouteSpec
             observed_on=date.today(),
         ),
     )
+
+
+def _cost_limit_status_fields(error: BaseException) -> dict[str, Any]:
+    """Extract optional structured cost-limit fields for ``refused`` status events."""
+    if not isinstance(error, policy.CostLimitError):
+        return {}
+    out: dict[str, Any] = {}
+    for key in (
+        "estimated_synth_usd",
+        "estimated_prep_usd",
+        "estimated_total_usd",
+        "required_ceiling_usd",
+        "max_cost_usd",
+        "retry_headroom",
+    ):
+        val = getattr(error, key, None)
+        if val is not None:
+            out[key] = val
+    return out
 
 
 def _classify_error(
@@ -1202,13 +1222,26 @@ def speak(
         prep_est_chars = raw_est_chars
         if clip is not None and clip[0] == "chars":
             prep_est_chars = min(prep_est_chars, int(clip[1]))
-        prep_est_usd = max(
-            (
-                prep.estimate_prep_usd(name, prep_est_chars, declared_tier=decision.declared_tier)
-                for name, decision in prep_policies.items()
-            ),
-            default=0.0,
+        primary_target, fallback_target, primary_unavail = prep_targets
+        active_prep_target = (
+            fallback_target
+            if (primary_unavail and fallback_target is not None)
+            else (None if primary_unavail else primary_target)
         )
+        if (
+            active_prep_target is not None
+            and active_prep_target.backend not in {"", "none"}
+            and active_prep_target.backend in prep_policies
+        ):
+            active_decision = prep_policies[active_prep_target.backend]
+            prep_est_usd = prep.estimate_prep_usd(
+                active_prep_target.backend,
+                prep_est_chars,
+                declared_tier=active_decision.declared_tier,
+                model=active_prep_target.model,
+            )
+        else:
+            prep_est_usd = 0.0
 
         primary_route = requested_route
         fallback_candidates = _build_fallback_candidates(
@@ -1281,6 +1314,7 @@ def speak(
                 error_class=err_cls,
                 reason=err_msg,
                 message=err_msg,
+                **_cost_limit_status_fields(error),
             )
         _safe_record_telemetry(
             surface=resolved_surface,
@@ -1567,6 +1601,7 @@ def _run_prebuilt_script(
                 error_class=err_cls,
                 reason=err_msg,
                 message=err_msg,
+                **_cost_limit_status_fields(error),
             )
         _safe_record_telemetry(
             surface=resolved_surface,
@@ -1718,6 +1753,7 @@ def render_script(
                 error_class=err_cls,
                 reason=err_msg,
                 message=err_msg,
+                **_cost_limit_status_fields(error),
             )
         _safe_record_telemetry(
             surface=telemetry.infer_surface("script", surface),
@@ -2518,9 +2554,9 @@ def _speak(
                 name: decision.declared_tier for name, decision in prep_policies.items()
             }
 
-            def _prep_budget_hook(backend_name: str, chars: int):
+            def _prep_budget_hook(backend_name: str, chars: int, model: str = ""):
                 tier = prep_tiers.get(backend_name, "unknown")
-                est = prep.estimate_prep_usd(backend_name, chars, declared_tier=tier)
+                est = prep.estimate_prep_usd(backend_name, chars, declared_tier=tier, model=model)
                 reserved = cost_guard.reserve_prep_chunk(est)
                 return lambda actual: cost_guard.settle_prep_chunk(reserved, actual)
 
@@ -4982,6 +5018,7 @@ def _speak(
                     error_class=t_cls,
                     reason=t_msg,
                     message=t_msg,
+                    **_cost_limit_status_fields(telemetry_error),
                 )
             err_prep_entry, err_prep_fb = _summarize_prep_outcome(results)
             if not err_prep_entry and prep_targets is not None:

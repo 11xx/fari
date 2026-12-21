@@ -21,7 +21,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import casting, catalog, credentials, dialects, library, prep, script, telemetry
+from . import casting, catalog, credentials, dialects, library, policy, prep, script, telemetry
 from . import config as configlib
 from .protocol import CHANNELS, SAMPLE_RATE, SAMPLE_WIDTH
 
@@ -1185,6 +1185,13 @@ def build_ui_snapshot(
                 if spec is not None
                 else "unknown"
             )
+            eff_price = (
+                0.0
+                if (spec is None or not spec.is_metered or declared_tier == "free")
+                else round(spec.estimate_usd(1000, today=now, use_standard_only=False), 6)
+            )
+            is_local = bool(spec.is_local) if spec is not None else route_id.startswith("local:")
+            cost_basis = "local" if is_local else ("free" if eff_price <= 0.0 else "metered")
             tier = (
                 _provider_group_meta(
                     configured,
@@ -1212,6 +1219,9 @@ def build_ui_snapshot(
                 "route": route_id,
                 "badge": badge,
                 "price_per_1k": price,
+                "effective_usd_per_1k": eff_price,
+                "is_local": is_local,
+                "cost_basis": cost_basis,
                 "prep_backend": str(entry.get("prep_backend", "")).strip(),
                 "zdr_blocked": _route_zdr_blocked(
                     spec, strict_zdr=strict_zdr, declared_tier=declared_tier
@@ -1223,6 +1233,12 @@ def build_ui_snapshot(
 
     for spec in grouped_routes:
         declared_tier = _declared_provider_tier(configured, spec, state_keys=state_keys)
+        eff_price = (
+            0.0
+            if (not spec.is_metered or declared_tier == "free")
+            else round(spec.estimate_usd(1000, today=now, use_standard_only=False), 6)
+        )
+        cost_basis = "local" if spec.is_local else ("free" if eff_price <= 0.0 else "metered")
         group, group_note, tier = _provider_group_meta(
             configured,
             spec,
@@ -1242,6 +1258,9 @@ def build_ui_snapshot(
             "route": spec.route,
             "badge": _privacy_badge(spec, now),
             "price_per_1k": round(spec.estimate_usd(1000, today=now, use_standard_only=True), 5),
+            "effective_usd_per_1k": eff_price,
+            "is_local": bool(spec.is_local),
+            "cost_basis": cost_basis,
             "prep_backend": "",
             "zdr_blocked": _route_zdr_blocked(
                 spec, strict_zdr=strict_zdr, declared_tier=declared_tier
@@ -1255,9 +1274,41 @@ def build_ui_snapshot(
     routing_cfg = configured.get("routing", {})
     prep_cfg = configured.get("prep", {})
     prep_enabled = bool(prep_cfg.get("enabled", False))
+    def _prep_declared_tier(backend: str) -> str:
+        canonical = prep.resolve_backend(backend)
+        p_spec = prep.BACKEND_SPECS.get(canonical)
+        if p_spec is None:
+            return "unknown"
+        if p_spec.cost_basis == "free":
+            return "free"
+        if p_spec.is_subscription_cli:
+            return "subscription"
+        _, state_entry = credentials.lookup_key_entry(state_keys, p_spec.name, p_spec.auth_host)
+        if isinstance(state_entry, Mapping) and state_entry.get("tier") is not None:
+            raw = str(state_entry.get("tier", "unknown")).strip().lower()
+            if raw:
+                return raw
+        if isinstance(cfg_keys, Mapping):
+            _, cfg_entry = credentials.lookup_key_entry(cfg_keys, p_spec.name, p_spec.auth_host)
+            if isinstance(cfg_entry, Mapping) and cfg_entry.get("tier") is not None:
+                raw = str(cfg_entry.get("tier", "unknown")).strip().lower()
+                if raw:
+                    return raw
+        return "unknown"
+
     prep_entries, effective_prep_entry, fallback_prep_entry = prep.describe_entries(
         configured, reason_fn=_passive_prep_reason
     )
+    for row in prep_entries:
+        row["usd_per_1k"] = round(
+            prep.estimate_prep_usd(
+                str(row.get("backend", "")),
+                1000,
+                declared_tier=_prep_declared_tier(str(row.get("backend", ""))),
+                model=str(row.get("model", "")),
+            ),
+            6,
+        )
     prep_errors = prep.prep_config_errors(configured)
     prep_error = "; ".join(prep_errors)
     by_id = {row["id"]: row for row in prep_entries}
@@ -1306,7 +1357,12 @@ def build_ui_snapshot(
         "prep_entry": effective_prep_entry,
         "prep_fallback_entry": fallback_prep_entry,
         "prep_entries": prep_entries,
-        "prep_items": prep_snapshot_items(default_backend, reason_fn=_passive_prep_reason),
+        "prep_items": prep_snapshot_items(
+            default_backend,
+            reason_fn=_passive_prep_reason,
+            tier_fn=_prep_declared_tier,
+        ),
+        "retry_headroom": policy.DEFAULT_RETRY_HEADROOM,
         "prep": {
             "error": prep_error,
             "errors": prep_errors,
@@ -1333,6 +1389,7 @@ def prep_snapshot_items(
     default_backend: str,
     *,
     reason_fn: Callable[[str], str] | None = None,
+    tier_fn: Callable[[str], str] | None = None,
 ) -> list[dict[str, Any]]:
     """The curated prep backends for the overlay's dropdown: the default first, then API
     backends, then subscription CLIs, each with its best model and the alternatives."""
@@ -1343,6 +1400,7 @@ def prep_snapshot_items(
     for entry in entries:
         best = next((m for m in entry.models if m.default_enabled), entry.models[0])
         reason = get_reason(entry.backend)
+        declared_tier = tier_fn(entry.backend) if tier_fn is not None else "unknown"
         out.append(
             {
                 "backend": entry.backend,
@@ -1354,6 +1412,12 @@ def prep_snapshot_items(
                 "available": not reason,
                 "reason": reason,
                 "model": best.id,
+                "usd_per_1k": round(
+                    prep.estimate_prep_usd(
+                        entry.backend, 1000, declared_tier=declared_tier, model=best.id
+                    ),
+                    6,
+                ),
                 "models": [
                     {
                         "id": m.id,
@@ -1361,6 +1425,12 @@ def prep_snapshot_items(
                         "short": m.short,
                         "default_enabled": m.default_enabled,
                         "note": m.note,
+                        "usd_per_1k": round(
+                            prep.estimate_prep_usd(
+                                entry.backend, 1000, declared_tier=declared_tier, model=m.id
+                            ),
+                            6,
+                        ),
                     }
                     for m in entry.models
                 ],

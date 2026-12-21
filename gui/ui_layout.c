@@ -706,6 +706,129 @@ bool fari_text_hint_step(float *alpha, uint64_t *last_ms, char *text_buf, size_t
     return true;
 }
 
+size_t fari_utf8_char_count(const char *s, size_t byte_len) {
+    if (s == NULL || byte_len == 0U) {
+        return 0U;
+    }
+    size_t count = 0U;
+    for (size_t i = 0U; i < byte_len; ++i) {
+        if (((unsigned char)s[i] & 0xC0U) != 0x80U) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+static double lookup_prep_usd_per_1k(const fari_route_catalog *cat, const char *backend, const char *model) {
+    if (cat == NULL || backend == NULL || backend[0] == '\0' || strcmp(backend, "none") == 0) {
+        return 0.0;
+    }
+    bool have_model = (model != NULL && model[0] != '\0');
+    if (have_model) {
+        for (size_t i = 0U; i < cat->prep_entry_count; ++i) {
+            const fari_prep_entry *e = &cat->prep_entries[i];
+            if (e->has_usd_per_1k && strcmp(e->backend, backend) == 0 && strcmp(e->model, model) == 0) {
+                return (e->usd_per_1k > 0.0 && isfinite(e->usd_per_1k)) ? e->usd_per_1k : 0.0;
+            }
+        }
+    }
+    int32_t pi_idx = fari_prep_find(cat, backend);
+    if (pi_idx >= 0) {
+        const fari_prep_item *pi = &cat->prep_items[pi_idx];
+        if (have_model) {
+            for (size_t m = 0U; m < pi->model_count; ++m) {
+                if (pi->models[m].has_usd_per_1k && strcmp(pi->models[m].id, model) == 0) {
+                    double r = pi->models[m].usd_per_1k;
+                    return (r > 0.0 && isfinite(r)) ? r : 0.0;
+                }
+            }
+        }
+        if (pi->has_usd_per_1k) {
+            return (pi->usd_per_1k > 0.0 && isfinite(pi->usd_per_1k)) ? pi->usd_per_1k : 0.0;
+        }
+    }
+    return 0.0;
+}
+
+bool fari_compose_cost_estimate(const fari_route_catalog *cat, size_t selected_idx, bool prep_enabled,
+                                const char *prep_backend, const char *prep_model, size_t text_chars,
+                                bool lowercase, char *out, size_t cap, bool *out_over_limit) {
+    if (out_over_limit != NULL) {
+        *out_over_limit = false;
+    }
+    if (out != NULL && cap > 0U) {
+        out[0] = '\0';
+    }
+    if (cat == NULL || cat->count == 0U || text_chars == 0U || out == NULL || cap == 0U) {
+        return false;
+    }
+    size_t idx = (selected_idx < cat->count) ? selected_idx : 0U;
+    const fari_route_item *item = &cat->items[idx];
+    double route_rate = 0.0;
+    if (item->has_effective_price) {
+        route_rate = item->effective_usd_per_1k;
+    } else if (strcmp(item->tier, "free") == 0) {
+        route_rate = 0.0;
+    } else {
+        route_rate = item->price_per_1k;
+    }
+    if (!(route_rate > 0.0) || !isfinite(route_rate)) {
+        route_rate = 0.0;
+    }
+    bool is_local = item->has_is_local ? item->is_local
+                                       : (strncmp(item->route, "local:", 6U) == 0 || strcmp(item->badge, "local") == 0);
+    double prep_rate = prep_enabled ? lookup_prep_usd_per_1k(cat, prep_backend, prep_model) : 0.0;
+    double synth_usd = ((double)text_chars / 1000.0) * route_rate;
+    double prep_usd = prep_enabled ? (((double)text_chars / 1000.0) * prep_rate) : 0.0;
+    double total_usd = synth_usd + prep_usd;
+    double retry_headroom = (cat->retry_headroom >= 1.0 && isfinite(cat->retry_headroom)) ? cat->retry_headroom : 1.5;
+    double max_cost_usd = (cat->settings.routing_max_cost_usd.value > 0.0 &&
+                           isfinite(cat->settings.routing_max_cost_usd.value))
+                              ? cat->settings.routing_max_cost_usd.value
+                              : 0.0;
+    bool over_limit = (total_usd > 0.0) && (max_cost_usd > 0.0) && (total_usd * retry_headroom > max_cost_usd);
+    if (out_over_limit != NULL) {
+        *out_over_limit = over_limit;
+    }
+
+    if (is_local && prep_usd <= 0.0) {
+        (void)snprintf(out, cap, "%s", lowercase ? "free (on device)" : "Free (on device)");
+    } else if (total_usd <= 0.0) {
+        (void)snprintf(out, cap, "%s", lowercase ? "est. free" : "Est. free");
+    } else if (over_limit) {
+        if (total_usd < 0.01) {
+            (void)snprintf(out, cap, "%s", lowercase ? "est. <$0.01 (over limit)" : "Est. <$0.01 (over limit)");
+        } else if (max_cost_usd < 0.01) {
+            (void)snprintf(out, cap, lowercase ? "est. $%.2f (over $%.4f limit)" : "Est. $%.2f (over $%.4f limit)",
+                           total_usd, max_cost_usd);
+        } else {
+            (void)snprintf(out, cap, lowercase ? "est. $%.2f (over $%.2f limit)" : "Est. $%.2f (over $%.2f limit)",
+                           total_usd, max_cost_usd);
+        }
+    } else if (synth_usd > 0.0 && prep_usd > 0.0) {
+        if (total_usd < 0.005) {
+            (void)snprintf(out, cap, "%s", lowercase ? "est. <$0.01" : "Est. <$0.01");
+        } else if (prep_usd >= 0.005) {
+            (void)snprintf(out, cap,
+                           lowercase ? "est. $%.2f (tts $%.2f, prep $%.2f)" : "Est. $%.2f (TTS $%.2f, prep $%.2f)",
+                           total_usd, synth_usd, prep_usd);
+        } else {
+            (void)snprintf(out, cap, lowercase ? "est. $%.2f (+prep)" : "Est. $%.2f (+prep)", total_usd);
+        }
+    } else if (prep_usd > 0.0 && synth_usd <= 0.0) {
+        if (prep_usd < 0.005) {
+            (void)snprintf(out, cap, "%s", lowercase ? "est. <$0.01 (prep)" : "Est. <$0.01 (prep)");
+        } else {
+            (void)snprintf(out, cap, lowercase ? "est. $%.2f (prep)" : "Est. $%.2f (prep)", prep_usd);
+        }
+    } else if (total_usd < 0.005) {
+        (void)snprintf(out, cap, "%s", lowercase ? "est. <$0.01" : "Est. <$0.01");
+    } else {
+        (void)snprintf(out, cap, lowercase ? "est. $%.2f" : "Est. $%.2f", total_usd);
+    }
+    return true;
+}
+
 static recent_metrics recent_metrics_for(const fari_skin *skin, float s) {
     skin = skin_or_default(skin);
     bool liquid = (skin->metrics.header == FARI_HEADER_SHEET);
@@ -1325,6 +1448,99 @@ bool fari_job_error_shows_privacy(fari_job_state state, const char *error_class)
             strcmp(error_class, "MissingCredentialError") == 0);
 }
 
+bool fari_job_error_is_cost_limit(fari_job_state state, const char *error_class) {
+    return (state == FARI_JOB_REFUSED && error_class != NULL && strcmp(error_class, "CostLimitError") == 0);
+}
+
+bool fari_job_error_is_cost_bypassable(fari_job_state state, const char *error_class, bool has_cost_details,
+                                       double required_ceiling_usd) {
+    return fari_job_error_is_cost_limit(state, error_class) && has_cost_details && required_ceiling_usd > 0.0 &&
+           isfinite(required_ceiling_usd);
+}
+
+double fari_cost_bypass_ceiling(double required_ceiling_usd) {
+    if (!(required_ceiling_usd > 0.0) || !isfinite(required_ceiling_usd)) {
+        return 0.0;
+    }
+    double rounded_up = ceil(required_ceiling_usd * 100.0) / 100.0 + 0.01;
+    return floor(rounded_up * 100.0 + 0.5) / 100.0;
+}
+
+static void format_usd_amount(double v, bool is_limit, char *buf, size_t cap) {
+    if (!(v > 0.0) || !isfinite(v)) {
+        (void)snprintf(buf, cap, "$0.00");
+        return;
+    }
+    if (is_limit && v < 0.01) {
+        (void)snprintf(buf, cap, "$%.4f", v);
+        return;
+    }
+    if (!is_limit && v < 0.005) {
+        (void)snprintf(buf, cap, "<$0.01");
+        return;
+    }
+    (void)snprintf(buf, cap, "$%.2f", v);
+}
+
+void fari_job_error_format_header(fari_job_state state, const char *error_class, bool lowercase, char *out,
+                                  size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return;
+    }
+    bool is_refused = (state == FARI_JOB_REFUSED);
+    if (is_refused && error_class != NULL && strcmp(error_class, "CostLimitError") == 0) {
+        (void)snprintf(out, cap, "%s", lowercase ? "cost limit reached" : "Cost limit reached");
+        return;
+    }
+    if (is_refused && error_class != NULL && strcmp(error_class, "PrepayExhaustedError") == 0) {
+        (void)snprintf(out, cap, "%s", lowercase ? "balance exhausted" : "Balance exhausted");
+        return;
+    }
+    const char *kind_label = is_refused ? "Refused" : "Failed";
+    if (error_class != NULL && error_class[0] != '\0') {
+        (void)snprintf(out, cap, "%s: %s", kind_label, error_class);
+    } else {
+        (void)snprintf(out, cap, "%s", kind_label);
+    }
+}
+
+void fari_job_error_format_body(fari_job_state state, const char *error_class, const fari_cost_refusal_info *cost,
+                                const char *route_label, const char *fallback_msg, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return;
+    }
+    if (fari_job_error_is_cost_bypassable(state, error_class, cost != NULL && cost->has_details,
+                                          cost != NULL ? cost->required_ceiling_usd : 0.0)) {
+        double total = (cost->estimated_total_usd > 0.0 && isfinite(cost->estimated_total_usd))
+                           ? cost->estimated_total_usd
+                           : (cost->estimated_synth_usd + cost->estimated_prep_usd);
+        char tot_s[24];
+        char synth_s[24];
+        char prep_s[24];
+        char retry_s[24];
+        char lim_s[24];
+        format_usd_amount(total, false, tot_s, sizeof tot_s);
+        format_usd_amount(cost->estimated_synth_usd, false, synth_s, sizeof synth_s);
+        format_usd_amount(cost->estimated_prep_usd, false, prep_s, sizeof prep_s);
+        format_usd_amount(cost->required_ceiling_usd, false, retry_s, sizeof retry_s);
+        format_usd_amount(cost->max_cost_usd, true, lim_s, sizeof lim_s);
+        if (cost->estimated_prep_usd > 0.0 && cost->estimated_synth_usd > 0.0) {
+            (void)snprintf(out, cap, "Est. %s (TTS %s, prep %s; %s w/ retry) exceeds %s limit.",
+                           tot_s, synth_s, prep_s, retry_s, lim_s);
+        } else if (cost->estimated_prep_usd > 0.0) {
+            (void)snprintf(out, cap, "Est. %s (prep; %s w/ retry) exceeds %s limit.", tot_s, retry_s, lim_s);
+        } else if (route_label != NULL && route_label[0] != '\0') {
+            (void)snprintf(out, cap, "Est. %s (%s w/ retry) exceeds %s limit for %s.",
+                           tot_s, retry_s, lim_s, route_label);
+        } else {
+            (void)snprintf(out, cap, "Est. %s (%s w/ retry) exceeds %s limit.", tot_s, retry_s, lim_s);
+        }
+        return;
+    }
+    (void)snprintf(out, cap, "%s",
+                   (fallback_msg != NULL && fallback_msg[0] != '\0') ? fallback_msg : "Job failed");
+}
+
 uint32_t fari_job_error_height(const fari_skin *skin, float s, int wrapped_lines) {
     skin = skin_or_default(skin);
     fari_skin_metrics m = metrics_for(skin, s);
@@ -1344,12 +1560,14 @@ uint32_t fari_job_error_height(const fari_skin *skin, float s, int wrapped_lines
     return (uint32_t)ceilf(fmaxf(need, floor_h));
 }
 
-fari_job_layout fari_layout_job_status_ex(const fari_skin *skin, float s, float width, float height,
-                                          fari_job_state state, const char *error_class) {
+fari_job_layout fari_layout_job_status_full(const fari_skin *skin, float s, float width, float height,
+                                            fari_job_state state, const char *error_class, bool cost_bypassable) {
     skin = skin_or_default(skin);
     fari_skin_metrics m = metrics_for(skin, s);
     fari_job_layout L = {0};
     bool show_retry = (state == FARI_JOB_REFUSED || state == FARI_JOB_FAILED);
+    bool is_cost_limit = fari_job_error_is_cost_limit(state, error_class);
+    bool show_bypass = is_cost_limit && cost_bypassable;
     bool capsule = (m.pill_radius < 0.0f);
     const float px = m.pill_pad_x + (capsule ? 8.0f * s : 0.0f);
     const float py = (show_retry && capsule) ? fmaxf(m.pill_pad_y, 12.0f * s) : m.pill_pad_y;
@@ -1381,17 +1599,27 @@ fari_job_layout fari_layout_job_status_ex(const fari_skin *skin, float s, float 
 
     float lower_y = height - py - bh;
     L.message_area = (fari_rect){px, py, inner_w, fmaxf(16.0f, lower_y - py - 6.0f * s)};
-    float retry_w = fmaxf(56.0f * s, text_w(skin->type.pill_small, s, 5U) + 30.0f * s);
+    float retry_w = show_bypass ? fmaxf(98.0f * s, text_w(skin->type.pill_small, s, 12U) + 28.0f * s)
+                                : fmaxf(56.0f * s, text_w(skin->type.pill_small, s, 5U) + 30.0f * s);
     L.btn_retry = (fari_rect){px, lower_y, retry_w, bh};
     L.btn_back = (fari_rect){px + retry_w + gap, lower_y, action_w, bh};
     L.btn_close = (fari_rect){width - px - close_w, lower_y, close_w, bh};
+    L.show_bypass_cost = show_bypass;
+    L.show_limit_label = is_cost_limit;
     L.show_privacy = fari_job_error_shows_privacy(state, error_class);
     if (L.show_privacy) {
-        float privacy_w = fmaxf(62.0f * s, text_w(skin->type.pill_small, s, 7U) + 26.0f * s);
+        size_t label_chars = is_cost_limit ? 5U : 7U;
+        float min_pw = is_cost_limit ? 54.0f * s : 62.0f * s;
+        float privacy_w = fmaxf(min_pw, text_w(skin->type.pill_small, s, label_chars) + 26.0f * s);
         float max_pw = fmaxf(40.0f * s, L.btn_close.x - gap - (L.btn_back.x + L.btn_back.w + gap));
         L.btn_privacy = (fari_rect){L.btn_back.x + L.btn_back.w + gap, lower_y, fminf(privacy_w, max_pw), bh};
     }
     return L;
+}
+
+fari_job_layout fari_layout_job_status_ex(const fari_skin *skin, float s, float width, float height,
+                                          fari_job_state state, const char *error_class) {
+    return fari_layout_job_status_full(skin, s, width, height, state, error_class, false);
 }
 
 fari_job_layout fari_layout_job_status_for(const fari_skin *skin, float s, float width, float height,
@@ -2608,10 +2836,10 @@ static fari_hit_result hit_picker(const fari_hit_ctx *c, float px, float py, boo
 
 static fari_hit_result hit_job(const fari_hit_ctx *c, float px, float py) {
     bool retry = (c->job_state == FARI_JOB_REFUSED || c->job_state == FARI_JOB_FAILED);
-    fari_job_layout L =
-        fari_layout_job_status_ex(c->skin, c->scale, c->width, c->height, c->job_state, c->job_error_class);
+    fari_job_layout L = fari_layout_job_status_full(c->skin, c->scale, c->width, c->height, c->job_state,
+                                                    c->job_error_class, c->job_cost_bypassable);
     if (retry && fari_rect_contains(L.btn_retry, px, py)) {
-        return hit(FARI_HIT_BTN_RETRY, -1);
+        return hit(L.show_bypass_cost ? FARI_HIT_BTN_BYPASS_COST : FARI_HIT_BTN_RETRY, -1);
     }
     if (retry && L.show_privacy && fari_rect_contains(L.btn_privacy, px, py)) {
         return hit(FARI_HIT_BTN_ERROR_PRIVACY, -1);
@@ -4187,6 +4415,28 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
         parsed.chunk_index = (int32_t)chunk_idx;
     }
     (void)extract_obj_bool(start, end, "stopped", &parsed.stopped);
+    if (parsed.kind == FARI_STATUS_REFUSED) {
+        double v = 0.0;
+        if (extract_obj_double(start, end, "estimated_synth_usd", &v) && isfinite(v)) {
+            parsed.cost.estimated_synth_usd = v;
+        }
+        if (extract_obj_double(start, end, "estimated_prep_usd", &v) && isfinite(v)) {
+            parsed.cost.estimated_prep_usd = v;
+        }
+        if (extract_obj_double(start, end, "estimated_total_usd", &v) && isfinite(v)) {
+            parsed.cost.estimated_total_usd = v;
+        }
+        if (extract_obj_double(start, end, "max_cost_usd", &v) && isfinite(v)) {
+            parsed.cost.max_cost_usd = v;
+        }
+        if (extract_obj_double(start, end, "retry_headroom", &v) && isfinite(v)) {
+            parsed.cost.retry_headroom = v;
+        }
+        if (extract_obj_double(start, end, "required_ceiling_usd", &v) && v > 0.0 && isfinite(v)) {
+            parsed.cost.required_ceiling_usd = v;
+            parsed.cost.has_details = true;
+        }
+    }
     if (parsed.kind == FARI_STATUS_TEXT) {
         if (!extract_obj_string(start, end, "text", parsed.text, sizeof parsed.text) || parsed.text[0] == '\0') {
             return false;
@@ -4662,13 +4912,19 @@ void fari_catalog_init_fallback(fari_route_catalog *cat) {
     }
     *cat = (fari_route_catalog){0};
     fari_settings_init_defaults(&cat->settings);
+    cat->retry_headroom = 1.5;
     snprintf(cat->default_route, sizeof cat->default_route, "local:kokoro");
     snprintf(cat->default_prep, sizeof cat->default_prep, "none");
     cat->items[0] = (fari_route_item){
         .is_setup = false,
         .first_audio_ms = -1,
         .price_per_1k = 0.0,
+        .has_effective_price = true,
+        .effective_usd_per_1k = 0.0,
+        .has_is_local = true,
+        .is_local = true,
     };
+    snprintf(cat->items[0].cost_basis, sizeof cat->items[0].cost_basis, "local");
     snprintf(cat->items[0].id, sizeof cat->items[0].id, "local:kokoro");
     snprintf(cat->items[0].label, sizeof cat->items[0].label, "local:kokoro");
     snprintf(cat->items[0].route, sizeof cat->items[0].route, "local:kokoro");
@@ -4755,6 +5011,9 @@ static void parse_prep_items(const char *root, const char *root_end, fari_route_
                     (void)extract_obj_string(q, me, "id", pm.id, sizeof pm.id);
                     (void)extract_obj_string(q, me, "name", pm.name, sizeof pm.name);
                     (void)extract_obj_string(q, me, "short", pm.short_name, sizeof pm.short_name);
+                    if (extract_obj_double(q, me, "usd_per_1k", &pm.usd_per_1k) && isfinite(pm.usd_per_1k)) {
+                        pm.has_usd_per_1k = true;
+                    }
                     if (pm.id[0] != '\0') {
                         if (pm.name[0] == '\0') {
                             copy_text(pm.name, sizeof pm.name, pm.id);
@@ -4777,6 +5036,9 @@ static void parse_prep_items(const char *root, const char *root_end, fari_route_
         (void)extract_obj_string(obj, oe, "badge", item.badge, sizeof item.badge);
         (void)extract_obj_string(obj, oe, "reason", item.reason, sizeof item.reason);
         (void)extract_obj_string(obj, oe, "model", item.model, sizeof item.model);
+        if (extract_obj_double(obj, oe, "usd_per_1k", &item.usd_per_1k) && isfinite(item.usd_per_1k)) {
+            item.has_usd_per_1k = true;
+        }
         bool avail = true;
         (void)extract_obj_bool(obj, oe, "available", &avail);
         item.available = avail;
@@ -5138,6 +5400,9 @@ static void parse_prep_entries(const char *root, const char *root_end, fari_rout
         (void)extract_direct_bool(p, oe, "hidden", &e.hidden);
         (void)extract_direct_bool(p, oe, "available", &e.available);
         (void)extract_direct_bool(p, oe, "effort_supported", &e.effort_supported);
+        if (extract_direct_double(p, oe, "usd_per_1k", &e.usd_per_1k) && isfinite(e.usd_per_1k)) {
+            e.has_usd_per_1k = true;
+        }
         const char *pv = find_obj_field(p, oe, "pin");
         if (pv != NULL && *pv == '{') {
             const char *pe = find_matching_brace(pv);
@@ -6953,6 +7218,7 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
         return false;
     }
     fari_settings_init_defaults(&parsed->settings);
+    parsed->retry_headroom = 1.5;
     snprintf(parsed->default_route, sizeof parsed->default_route, "local:kokoro");
     snprintf(parsed->default_prep, sizeof parsed->default_prep, "none");
 
@@ -6983,6 +7249,10 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
         (void)extract_direct_string(start, root_end, "prep_entry", parsed->prep_entry, sizeof parsed->prep_entry);
         (void)extract_direct_string(start, root_end, "prep_fallback_entry", parsed->prep_fallback_entry,
                                     sizeof parsed->prep_fallback_entry);
+        double rh = 0.0;
+        if (extract_direct_double(start, root_end, "retry_headroom", &rh) && rh >= 1.0 && isfinite(rh)) {
+            parsed->retry_headroom = rh;
+        }
         const char *prep_obj = find_obj_field(start, root_end, "prep");
         if (prep_obj != NULL && *prep_obj == '{') {
             const char *prep_end = find_matching_brace(prep_obj);
@@ -7021,6 +7291,13 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
                     copy_text(e.origin, sizeof e.origin, "curated");
                     copy_text(e.badge, sizeof e.badge, pi->badge);
                     copy_text(e.reason, sizeof e.reason, pi->reason);
+                    if (pi->model_count > 0U && pi->models[m].has_usd_per_1k) {
+                        e.has_usd_per_1k = true;
+                        e.usd_per_1k = pi->models[m].usd_per_1k;
+                    } else if (pi->has_usd_per_1k) {
+                        e.has_usd_per_1k = true;
+                        e.usd_per_1k = pi->usd_per_1k;
+                    }
                     parsed->prep_entries[parsed->prep_entry_count++] = e;
                 }
             }
@@ -7089,6 +7366,14 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
         if (!extract_obj_double(p, obj_end, "price_per_1k", &item.price_per_1k)) {
             (void)extract_obj_double(p, obj_end, "standard_usd_per_1k_chars", &item.price_per_1k);
         }
+        if (extract_obj_double(p, obj_end, "effective_usd_per_1k", &item.effective_usd_per_1k) &&
+            isfinite(item.effective_usd_per_1k)) {
+            item.has_effective_price = true;
+        }
+        if (extract_obj_bool(p, obj_end, "is_local", &item.is_local)) {
+            item.has_is_local = true;
+        }
+        (void)extract_obj_string(p, obj_end, "cost_basis", item.cost_basis, sizeof item.cost_basis);
         (void)extract_obj_string(p, obj_end, "name", item.name, sizeof item.name);
         (void)extract_obj_string(p, obj_end, "subtitle", item.subtitle, sizeof item.subtitle);
         (void)extract_obj_string(p, obj_end, "group", item.group, sizeof item.group);

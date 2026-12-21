@@ -178,6 +178,7 @@ typedef struct supervised_job {
     char route_label[96];
     char error_class[64];
     char error_msg[256];
+    fari_cost_refusal_info cost_refusal;
     uint64_t started_ms;
     char status_buf[32768];
     size_t status_buf_len;
@@ -675,7 +676,9 @@ typedef struct player_app {
     fari_hit_result hover_hit;
     float text_hint_alpha;
     uint64_t text_hint_last_ms;
-    char text_hint_text[64];
+    char text_hint_text[96];
+    uint8_t text_hint_shown_mode; /* 0=none, 1=hover, 2=cost */
+    bool text_hint_shown_warning;
     fari_ui_anim ui_anims[FARI_MAX_UI_ANIMS];
     uint32_t active_mods;
     bool needs_redraw;
@@ -4445,47 +4448,117 @@ static bool compose_editor_has_text(const player_app *app) {
     return app->editor != NULL && ush_text_area_text(app->editor).len > 0U;
 }
 
-static const char *compose_text_hint_target(const player_app *app) {
+static uint8_t compose_text_hint_target(const player_app *app, char *out, size_t cap, bool *out_warning) {
+    if (out != NULL && cap > 0U) {
+        out[0] = '\0';
+    }
+    if (out_warning != NULL) {
+        *out_warning = false;
+    }
     if (app->mode != FARI_MODE_COMPOSE || app->picker_open) {
-        return NULL;
+        return 0U;
     }
     bool has_text = compose_editor_has_text(app);
     bool lower = app->skin->metrics.lowercase;
+    const char *hover = NULL;
     switch (app->hover_hit.kind) {
     case FARI_HIT_BTN_TEXT_PASTE:
-        if (has_text) {
-            return lower ? "paste & replace (shift: speak)" : "Paste & replace (Shift: speak)";
-        }
-        return lower ? "paste from clipboard (shift: speak)" : "Paste from clipboard (Shift: speak)";
+        hover = has_text ? (lower ? "paste & replace (shift: speak)" : "Paste & replace (Shift: speak)")
+                         : (lower ? "paste from clipboard (shift: speak)" : "Paste from clipboard (Shift: speak)");
+        break;
     case FARI_HIT_BTN_TEXT_SELECT_ALL:
-        if (!has_text) {
-            return NULL;
+        if (has_text) {
+            hover = lower ? "select all (C-a)" : "Select all (Ctrl+A)";
         }
-        return lower ? "select all (C-a)" : "Select all (Ctrl+A)";
+        break;
     case FARI_HIT_BTN_TEXT_CLEAR:
-        if (!has_text) {
-            return NULL;
+        if (has_text) {
+            hover = lower ? "clear text" : "Clear text";
         }
-        return lower ? "clear text" : "Clear text";
+        break;
     default:
-        return NULL;
+        break;
     }
+    if (hover != NULL) {
+        if (out != NULL && cap > 0U) {
+            (void)snprintf(out, cap, "%s", hover);
+        }
+        return 1U;
+    }
+    if (!has_text || app->editor == NULL) {
+        return 0U;
+    }
+    ush_text_view tv = ush_text_area_text(app->editor);
+    size_t chars = fari_utf8_char_count(tv.data, tv.len);
+    const char *backend = active_prep_backend(app);
+    const char *prep_val = (app->prep_enabled && backend != NULL) ? backend : "none";
+    bool over_limit = false;
+    if (fari_compose_cost_estimate(&app->catalog, app->selected_idx, app->prep_enabled, prep_val,
+                                   active_prep_model(app), chars, lower, out, cap, &over_limit)) {
+        if (out_warning != NULL) {
+            *out_warning = over_limit;
+        }
+        return 2U;
+    }
+    return 0U;
 }
 
 static bool compose_text_hint_animating(const player_app *app) {
     if (app->mode != FARI_MODE_COMPOSE) {
         return false;
     }
-    const char *target = compose_text_hint_target(app);
-    float target_alpha = (target != NULL && target[0] != '\0') ? 1.0f : 0.0f;
+    char target_text[96] = "";
+    bool target_warn = false;
+    uint8_t target_mode = compose_text_hint_target(app, target_text, sizeof target_text, &target_warn);
+    if (app->text_hint_shown_mode != target_mode) {
+        return true;
+    }
+    float target_alpha = (target_mode != 0U) ? 1.0f : 0.0f;
     return fabsf(app->text_hint_alpha - target_alpha) > 0.001f ||
            (target_alpha == 0.0f && app->text_hint_text[0] != '\0');
+}
+
+static void step_compose_text_hint(player_app *app, uint64_t now_ms, bool snap) {
+    char target_text[96] = "";
+    bool target_warn = false;
+    uint8_t target_mode = compose_text_hint_target(app, target_text, sizeof target_text, &target_warn);
+    if (snap) {
+        app->text_hint_shown_mode = target_mode;
+        app->text_hint_shown_warning = target_warn;
+        (void)fari_text_hint_step(&app->text_hint_alpha, &app->text_hint_last_ms, app->text_hint_text,
+                                  sizeof app->text_hint_text, target_mode != 0U ? target_text : NULL, now_ms, true);
+        return;
+    }
+    if (app->text_hint_shown_mode != 0U && target_mode != 0U && app->text_hint_shown_mode != target_mode) {
+        bool still = fari_text_hint_step(&app->text_hint_alpha, &app->text_hint_last_ms, app->text_hint_text,
+                                         sizeof app->text_hint_text, NULL, now_ms, false);
+        if (!still || app->text_hint_alpha <= 0.001f) {
+            app->text_hint_shown_mode = target_mode;
+            app->text_hint_shown_warning = target_warn;
+            app->text_hint_alpha = 0.0f;
+            app->text_hint_last_ms = now_ms;
+            (void)snprintf(app->text_hint_text, sizeof app->text_hint_text, "%s", target_text);
+        }
+        return;
+    }
+    if (target_mode != 0U) {
+        app->text_hint_shown_mode = target_mode;
+        app->text_hint_shown_warning = target_warn;
+    }
+    bool still = fari_text_hint_step(&app->text_hint_alpha, &app->text_hint_last_ms, app->text_hint_text,
+                                     sizeof app->text_hint_text, target_mode != 0U ? target_text : NULL, now_ms, false);
+    if (target_mode == 0U && !still) {
+        app->text_hint_shown_mode = 0U;
+        app->text_hint_shown_warning = false;
+    }
 }
 
 static void reset_compose_text_hint(player_app *app) {
     app->text_hint_alpha = 0.0f;
     app->text_hint_last_ms = 0U;
     app->text_hint_text[0] = '\0';
+    app->text_hint_shown_mode = 0U;
+    app->text_hint_shown_warning = false;
 }
 
 static uint32_t compose_desired_height(player_app *app, uint32_t card_w, uint32_t card_h) {
@@ -4915,6 +4988,38 @@ static void picker_commit_item(player_app *app, size_t catalog_idx) {
     app->needs_redraw = true;
 }
 
+static int measure_error_line_count(player_app *app, const char *msg, float width, float scale);
+
+static bool job_error_cost_bypassable(const player_app *app) {
+    return fari_job_error_is_cost_bypassable(app->job.state, app->job.error_class, app->job.cost_refusal.has_details,
+                                             app->job.cost_refusal.required_ceiling_usd);
+}
+
+static void format_job_error_body(const player_app *app, char *out, size_t cap) {
+    const char *route_name =
+        (app->job.route_label[0] != '\0') ? fari_catalog_route_display_name(&app->catalog, app->job.route_label) : "";
+    fari_job_error_format_body(app->job.state, app->job.error_class, &app->job.cost_refusal, route_name,
+                               app->job.error_msg, out, cap);
+}
+
+static void playback_desired_size(player_app *app, uint32_t *out_w, uint32_t *out_h) {
+    if (app->job.state == FARI_JOB_REFUSED || app->job.state == FARI_JOB_FAILED) {
+        float s = (app->ui_scale >= 0.80f && app->ui_scale <= 1.35f) ? app->ui_scale : 1.0f;
+        fari_size_bounds pb = fari_mode_bounds(FARI_MODE_PLAYBACK, app->output_w, app->output_h);
+        uint32_t target_w = (uint32_t)lroundf(460.0f * s);
+        if (target_w > pb.max_w) {
+            target_w = pb.max_w;
+        }
+        char body[320] = "";
+        format_job_error_body(app, body, sizeof body);
+        int lines = measure_error_line_count(app, body, (float)target_w, s);
+        *out_w = target_w;
+        *out_h = fari_job_error_height(app->skin, s, lines);
+        return;
+    }
+    preferred_mode_size(app, FARI_MODE_PLAYBACK, out_w, out_h);
+}
+
 static void apply_skin_change(player_app *app, fari_skin_id new_skin, bool persist) {
     fari_skin_id prev = app->theme.skin;
     if (!player_appearance_set_skin(&app->theme, new_skin)) {
@@ -4942,10 +5047,10 @@ static void apply_skin_change(player_app *app, fari_skin_id new_skin, bool persi
     app->skin_faces.skin = -1;
     app->drawn_scale = 0U;
 
-    if (app->mode == FARI_MODE_PLAYBACK && app->job.state != FARI_JOB_REFUSED && app->job.state != FARI_JOB_FAILED) {
+    if (app->mode == FARI_MODE_PLAYBACK) {
         uint32_t pw = 0U;
         uint32_t ph = 0U;
-        preferred_mode_size(app, FARI_MODE_PLAYBACK, &pw, &ph);
+        playback_desired_size(app, &pw, &ph);
         refresh_output_metrics(app);
         app->geom =
             fari_top_anchored_geometry(app->geom, FARI_MODE_PLAYBACK, pw, ph, app->output_w, app->output_h, NULL, NULL);
@@ -4992,7 +5097,11 @@ static void restore_ui_state_for_output(player_app *app) {
     fari_geom g = fari_default_geometry(app->mode, app->output_w, app->output_h);
     uint32_t pref_w = 0U;
     uint32_t pref_h = 0U;
-    preferred_mode_size(app, app->mode, &pref_w, &pref_h);
+    if (app->mode == FARI_MODE_PLAYBACK) {
+        playback_desired_size(app, &pref_w, &pref_h);
+    } else {
+        preferred_mode_size(app, app->mode, &pref_w, &pref_h);
+    }
     if (pref_w > 0U && pref_h > 0U) {
         g = fari_morph_target_geometry(g, app->mode, pref_w, pref_h, app->output_w, app->output_h);
     }
@@ -5153,8 +5262,8 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
         tw = app->saved_nowplaying_w;
         th = app->saved_nowplaying_h;
     } else if (next_mode == FARI_MODE_PLAYBACK) {
-        /* Always adopt the active skin's playback pill dimensions when entering playback. */
-        preferred_mode_size(app, FARI_MODE_PLAYBACK, &tw, &th);
+        /* Preserve wrapped refusal/error card height when returning to playback from Settings. */
+        playback_desired_size(app, &tw, &th);
     }
     if (tw == 0U || th == 0U) {
         preferred_mode_size(app, next_mode, &tw, &th);
@@ -5543,7 +5652,11 @@ static void reset_overlay_defaults(player_app *app) {
         fari_geom def = fari_default_geometry(app->mode, app->output_w, app->output_h);
         uint32_t pw = 0U;
         uint32_t ph = 0U;
-        preferred_mode_size(app, app->mode, &pw, &ph);
+        if (app->mode == FARI_MODE_PLAYBACK) {
+            playback_desired_size(app, &pw, &ph);
+        } else {
+            preferred_mode_size(app, app->mode, &pw, &ph);
+        }
         if (pw > 0U && ph > 0U) {
             def = fari_morph_target_geometry(def, app->mode, pw, ph, app->output_w, app->output_h);
         }
@@ -5972,9 +6085,8 @@ static void finish_active_capture(player_app *app) {
     }
 }
 
-static int measure_error_line_count(player_app *app, const char *msg, float width, float scale);
-
-static void set_job_error(player_app *app, fari_job_state state, const char *err_cls, const char *msg) {
+static void set_job_error_ex(player_app *app, fari_job_state state, const char *err_cls, const char *msg,
+                             const fari_cost_refusal_info *cost) {
     restore_capture_state(app, false);
     sync_skin_state(app);
     app->job.state = state;
@@ -5982,19 +6094,19 @@ static void set_job_error(player_app *app, fari_job_state state, const char *err
              (err_cls != NULL && err_cls[0] != '\0') ? err_cls : "Error");
     snprintf(app->job.error_msg, sizeof app->job.error_msg, "%s",
              (msg != NULL && msg[0] != '\0') ? msg : "Job failed");
+    app->job.cost_refusal = (cost != NULL) ? *cost : (fari_cost_refusal_info){0};
     if (app->mode == FARI_MODE_NOWPLAYING) {
         morph_to_mode(app, FARI_MODE_PLAYBACK);
     }
-    float s = (app->ui_scale >= 0.80f && app->ui_scale <= 1.35f) ? app->ui_scale : 1.0f;
-    fari_size_bounds pb = fari_mode_bounds(FARI_MODE_PLAYBACK, app->output_w, app->output_h);
-    uint32_t target_w = (uint32_t)lroundf(460.0f * s);
-    if (target_w > pb.max_w) {
-        target_w = pb.max_w;
-    }
-    int lines = measure_error_line_count(app, app->job.error_msg, (float)target_w, s);
-    uint32_t target_h = fari_job_error_height(app->skin, s, lines);
+    uint32_t target_w = 0U;
+    uint32_t target_h = 0U;
+    playback_desired_size(app, &target_w, &target_h);
     morph_pill_size(app, target_w, target_h);
     app->needs_redraw = true;
+}
+
+static void set_job_error(player_app *app, fari_job_state state, const char *err_cls, const char *msg) {
+    set_job_error_ex(app, state, err_cls, msg, NULL);
 }
 
 static void handle_job_status_event(player_app *app, const fari_status_event *ev) {
@@ -6115,12 +6227,13 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
         app->job.stage[0] = '\0';
         app->job.error_class[0] = '\0';
         app->job.error_msg[0] = '\0';
+        app->job.cost_refusal = (fari_cost_refusal_info){0};
         morph_to_mode(app, FARI_MODE_COMPOSE);
         return;
     case FARI_STATUS_REFUSED:
         app->job.got_terminal_event = true;
-        set_job_error(app, FARI_JOB_REFUSED, ev->error_class[0] != '\0' ? ev->error_class : "PolicyError",
-                      ev->message[0] != '\0' ? ev->message : "Request refused by policy");
+        set_job_error_ex(app, FARI_JOB_REFUSED, ev->error_class[0] != '\0' ? ev->error_class : "PolicyError",
+                         ev->message[0] != '\0' ? ev->message : "Request refused by policy", &ev->cost);
         return;
     case FARI_STATUS_FAILED:
         app->job.got_terminal_event = true;
@@ -6384,11 +6497,12 @@ static int stage_compose_text_fd(ush_text_view tv) {
 
 static pid_t spawn_supervised_speak_child(int tfd, int status_pipe[2], int pcm_pipe[2], int stderr_pipe[2],
                                           const fari_route_item *item, const char *prep_val,
-                                          const char *prep_model) {
+                                          const char *prep_model, double max_cost_override_usd) {
     char bin_buf[256];
     char model_buf[128] = "";
     char route_buf[128] = "";
     char prep_buf[64] = "";
+    char max_cost_buf[32] = "";
     char status_fd_buf[16];
     char pcm_fd_buf[16];
     snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
@@ -6396,7 +6510,7 @@ static pid_t spawn_supervised_speak_child(int tfd, int status_pipe[2], int pcm_p
     snprintf(status_fd_buf, sizeof status_fd_buf, "%d", status_pipe[1]);
     snprintf(pcm_fd_buf, sizeof pcm_fd_buf, "%d", pcm_pipe[1]);
 
-    char *argv[20];
+    char *argv[24];
     int argc = 0;
     char arg_speak[] = "speak";
     char arg_source[] = "--source";
@@ -6408,6 +6522,7 @@ static pid_t spawn_supervised_speak_child(int tfd, int status_pipe[2], int pcm_p
     char arg_setup[] = "--setup";
     char arg_route[] = "--route";
     char arg_prep_model[] = "--prep-model";
+    char arg_max_cost[] = "--max-cost";
 
     argv[argc++] = bin_buf;
     argv[argc++] = arg_speak;
@@ -6430,6 +6545,11 @@ static pid_t spawn_supervised_speak_child(int tfd, int status_pipe[2], int pcm_p
         snprintf(route_buf, sizeof route_buf, "%s", item->id);
         argv[argc++] = item->is_setup ? arg_setup : arg_route;
         argv[argc++] = route_buf;
+    }
+    if (max_cost_override_usd > 0.0 && isfinite(max_cost_override_usd)) {
+        snprintf(max_cost_buf, sizeof max_cost_buf, "%.2f", max_cost_override_usd);
+        argv[argc++] = arg_max_cost;
+        argv[argc++] = max_cost_buf;
     }
     argv[argc] = NULL;
 
@@ -6460,7 +6580,7 @@ static pid_t spawn_supervised_speak_child(int tfd, int status_pipe[2], int pcm_p
     _exit(127);
 }
 
-static void submit_compose_speak(player_app *app) {
+static void submit_compose_speak_ex(player_app *app, double max_cost_override_usd) {
     if (app->editor == NULL) {
         return;
     }
@@ -6512,7 +6632,7 @@ static void submit_compose_speak(player_app *app) {
     const char *backend = active_prep_backend(app);
     const char *prep_val = (app->prep_enabled && backend != NULL) ? backend : "none";
     pid_t child = spawn_supervised_speak_child(tfd, status_pipe, pcm_pipe, stderr_pipe, item, prep_val,
-                                               active_prep_model(app));
+                                               active_prep_model(app), max_cost_override_usd);
     close(tfd);
     close(status_pipe[1]);
     close(pcm_pipe[1]);
@@ -6552,11 +6672,17 @@ static void submit_compose_speak(player_app *app) {
     app->needs_redraw = true;
 }
 
+static void submit_compose_speak(player_app *app) {
+    submit_compose_speak_ex(app, 0.0);
+}
+
 static pid_t spawn_supervised_recent_child(const char *reading_id, bool is_replay, int status_pipe[2], int pcm_pipe[2],
-                                           int stderr_pipe[2], const fari_route_item *item) {
+                                           int stderr_pipe[2], const fari_route_item *item,
+                                           double max_cost_override_usd) {
     char bin_buf[256];
     char id_buf[64];
     char route_buf[128] = "";
+    char max_cost_buf[32] = "";
     char status_fd_buf[16];
     char pcm_fd_buf[16];
     snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
@@ -6564,7 +6690,7 @@ static pid_t spawn_supervised_recent_child(const char *reading_id, bool is_repla
     snprintf(status_fd_buf, sizeof status_fd_buf, "%d", status_pipe[1]);
     snprintf(pcm_fd_buf, sizeof pcm_fd_buf, "%d", pcm_pipe[1]);
 
-    char *argv[16];
+    char *argv[20];
     int argc = 0;
     char arg_replay[] = "replay";
     char arg_script[] = "script";
@@ -6575,6 +6701,7 @@ static pid_t spawn_supervised_recent_child(const char *reading_id, bool is_repla
     char arg_pcm_fd[] = "--pcm-fd";
     char arg_setup[] = "--setup";
     char arg_route[] = "--route";
+    char arg_max_cost[] = "--max-cost";
 
     argv[argc++] = bin_buf;
     if (is_replay) {
@@ -6598,6 +6725,11 @@ static pid_t spawn_supervised_recent_child(const char *reading_id, bool is_repla
             snprintf(route_buf, sizeof route_buf, "%s", item->id);
             argv[argc++] = item->is_setup ? arg_setup : arg_route;
             argv[argc++] = route_buf;
+        }
+        if (max_cost_override_usd > 0.0 && isfinite(max_cost_override_usd)) {
+            snprintf(max_cost_buf, sizeof max_cost_buf, "%.2f", max_cost_override_usd);
+            argv[argc++] = arg_max_cost;
+            argv[argc++] = max_cost_buf;
         }
     }
     argv[argc] = NULL;
@@ -6634,7 +6766,8 @@ static pid_t spawn_supervised_recent_child(const char *reading_id, bool is_repla
     _exit(127);
 }
 
-static void submit_recent_by_id(player_app *app, const char *reading_id, bool has_audio, const char *voice_hint) {
+static void submit_recent_by_id_ex(player_app *app, const char *reading_id, bool has_audio, const char *voice_hint,
+                                   double max_cost_override_usd) {
     if (reading_id == NULL || reading_id[0] == '\0') {
         return;
     }
@@ -6660,7 +6793,8 @@ static void submit_recent_by_id(player_app *app, const char *reading_id, bool ha
     }
 
     const fari_route_item *item = current_route_item(app);
-    pid_t child = spawn_supervised_recent_child(reading_id, has_audio, status_pipe, pcm_pipe, stderr_pipe, item);
+    pid_t child = spawn_supervised_recent_child(reading_id, has_audio, status_pipe, pcm_pipe, stderr_pipe, item,
+                                                max_cost_override_usd);
     close(status_pipe[1]);
     close(pcm_pipe[1]);
     close(stderr_pipe[1]);
@@ -6705,6 +6839,10 @@ static void submit_recent_by_id(player_app *app, const char *reading_id, bool ha
     app->needs_redraw = true;
 }
 
+static void submit_recent_by_id(player_app *app, const char *reading_id, bool has_audio, const char *voice_hint) {
+    submit_recent_by_id_ex(app, reading_id, has_audio, voice_hint, 0.0);
+}
+
 static void submit_recent_reading(player_app *app, size_t idx) {
     if (idx >= app->recent.count) {
         return;
@@ -6721,28 +6859,45 @@ static void submit_recent_reading(player_app *app, size_t idx) {
     submit_recent_by_id(app, id_copy, has_audio, voice_copy);
 }
 
-static void retry_last_job(player_app *app) {
+static void submit_region_capture_ex(player_app *app, bool scroll_mode, double max_cost_override_usd);
+
+static void retry_last_job_ex(player_app *app, double max_cost_override_usd) {
     if (app->last_job_kind == JOB_LAUNCH_REGION_SINGLE || app->last_job_kind == JOB_LAUNCH_REGION_SCROLL) {
-        submit_region_capture(app, app->last_job_kind == JOB_LAUNCH_REGION_SCROLL);
+        submit_region_capture_ex(app, app->last_job_kind == JOB_LAUNCH_REGION_SCROLL, max_cost_override_usd);
         return;
     }
     if ((app->last_job_kind == JOB_LAUNCH_REPLAY || app->last_job_kind == JOB_LAUNCH_SCRIPT_RENDER) &&
         app->last_job_reading_id[0] != '\0') {
         char id_copy[64];
         snprintf(id_copy, sizeof id_copy, "%s", app->last_job_reading_id);
-        submit_recent_by_id(app, id_copy, app->last_job_kind == JOB_LAUNCH_REPLAY, "");
+        submit_recent_by_id_ex(app, id_copy, app->last_job_kind == JOB_LAUNCH_REPLAY, "", max_cost_override_usd);
         return;
     }
-    submit_compose_speak(app);
+    submit_compose_speak_ex(app, max_cost_override_usd);
+}
+
+static void retry_last_job(player_app *app) {
+    retry_last_job_ex(app, 0.0);
+}
+
+static void bypass_cost_and_retry(player_app *app) {
+    if (!job_error_cost_bypassable(app)) {
+        return;
+    }
+    double override_usd = fari_cost_bypass_ceiling(app->job.cost_refusal.required_ceiling_usd);
+    if (override_usd > 0.0) {
+        retry_last_job_ex(app, override_usd);
+    }
 }
 
 static pid_t spawn_supervised_region_child(bool scroll_mode, int status_pipe[2], int pcm_pipe[2], int stderr_pipe[2],
                                            int ack_pipe[2], const fari_route_item *item, const char *prep_val,
-                                           const char *prep_model) {
+                                           const char *prep_model, double max_cost_override_usd) {
     char bin_buf[256];
     char route_buf[128] = "";
     char prep_buf[64] = "";
     char model_buf[128] = "";
+    char max_cost_buf[32] = "";
     char status_fd_buf[16];
     char pcm_fd_buf[16];
     char ack_fd_buf[16];
@@ -6752,7 +6907,7 @@ static pid_t spawn_supervised_region_child(bool scroll_mode, int status_pipe[2],
     snprintf(pcm_fd_buf, sizeof pcm_fd_buf, "%d", pcm_pipe[1]);
     snprintf(ack_fd_buf, sizeof ack_fd_buf, "%d", ack_pipe[0]);
 
-    char *argv[24];
+    char *argv[28];
     int argc = 0;
     char arg_region[] = "region";
     char arg_action_single[] = "single";
@@ -6766,6 +6921,7 @@ static pid_t spawn_supervised_region_child(bool scroll_mode, int status_pipe[2],
     char arg_prep_model[] = "--prep-model";
     char arg_setup[] = "--setup";
     char arg_route[] = "--route";
+    char arg_max_cost[] = "--max-cost";
 
     argv[argc++] = bin_buf;
     argv[argc++] = arg_region;
@@ -6789,6 +6945,11 @@ static pid_t spawn_supervised_region_child(bool scroll_mode, int status_pipe[2],
         snprintf(route_buf, sizeof route_buf, "%s", item->id);
         argv[argc++] = item->is_setup ? arg_setup : arg_route;
         argv[argc++] = route_buf;
+    }
+    if (max_cost_override_usd > 0.0 && isfinite(max_cost_override_usd)) {
+        snprintf(max_cost_buf, sizeof max_cost_buf, "%.2f", max_cost_override_usd);
+        argv[argc++] = arg_max_cost;
+        argv[argc++] = max_cost_buf;
     }
     argv[argc] = NULL;
 
@@ -6826,7 +6987,7 @@ static pid_t spawn_supervised_region_child(bool scroll_mode, int status_pipe[2],
     _exit(127);
 }
 
-static void submit_region_capture(player_app *app, bool scroll_mode) {
+static void submit_region_capture_ex(player_app *app, bool scroll_mode, double max_cost_override_usd) {
     persist_ui_state(app);
     stop_supervised_job(app);
     teardown_playback_pipeline(app);
@@ -6859,7 +7020,7 @@ static void submit_region_capture(player_app *app, bool scroll_mode) {
     const char *backend = active_prep_backend(app);
     const char *prep_val = (app->prep_enabled && backend != NULL) ? backend : "none";
     pid_t child = spawn_supervised_region_child(scroll_mode, status_pipe, pcm_pipe, stderr_pipe, ack_pipe, item,
-                                                prep_val, active_prep_model(app));
+                                                prep_val, active_prep_model(app), max_cost_override_usd);
     close(status_pipe[1]);
     close(pcm_pipe[1]);
     close(stderr_pipe[1]);
@@ -6900,6 +7061,10 @@ static void submit_region_capture(player_app *app, bool scroll_mode) {
         morph_to_mode(app, FARI_MODE_PLAYBACK);
     }
     app->needs_redraw = true;
+}
+
+static void submit_region_capture(player_app *app, bool scroll_mode) {
+    submit_region_capture_ex(app, scroll_mode, 0.0);
 }
 
 /* --- IPC server (8 playback verbs + open/customize mode morph) --- */
@@ -7056,6 +7221,7 @@ static void handle_job_back_to_compose(player_app *app) {
     app->job.state = app->has_audio ? FARI_JOB_PLAYING : FARI_JOB_IDLE;
     app->job.error_class[0] = '\0';
     app->job.error_msg[0] = '\0';
+    app->job.cost_refusal = (fari_cost_refusal_info){0};
     morph_to_mode(app, FARI_MODE_COMPOSE);
 }
 
@@ -7251,6 +7417,18 @@ static void handle_ipc_client(player_app *app, int fd) {
         submit_compose_speak(app);
     } else if (strcmp(verb, "retry") == 0) {
         retry_last_job(app);
+    } else if (strcmp(verb, "bypass_cost") == 0) {
+        bypass_cost_and_retry(app);
+    } else if (strcmp(verb, "settings_back") == 0) {
+        if (app->mode == FARI_MODE_SETTINGS) {
+            if (app->settings_sub != FARI_SETTINGS_SUB_NONE) {
+                settings_go_back_drill(app);
+            } else if (app->has_prev_mode) {
+                morph_to_mode(app, app->prev_mode);
+            } else {
+                morph_to_mode(app, app->has_audio ? FARI_MODE_PLAYBACK : FARI_MODE_COMPOSE);
+            }
+        }
     } else if (strcmp(verb, "back") == 0) {
         handle_job_back_to_compose(app);
     } else if (strcmp(verb, "finish_capture") == 0) {
@@ -7610,7 +7788,8 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"last_skin_switch_ms\": %.3f, \"mapped\": %s, \"resident\": %s, \"has_audio\": %s, "
                      "\"job_state\": \"%s\", \"job_running\": %s, \"job_stage\": \"%s\", "
                      "\"external_capture_pid\": %d, "
-                     "\"job_error_class\": \"%s\", \"job_error\": \"%s\", \"notice\": \"%s\", \"notice_short\": \"%s\", "
+                     "\"job_error_class\": \"%s\", \"job_error\": \"%s\", \"cost_bypassable\": %s, "
+                     "\"notice\": \"%s\", \"notice_short\": \"%s\", "
                      "\"route\": \"%s\", \"prep_enabled\": %s, \"prep_backend\": \"%s\", \"prep_model\": \"%s\", "
                      "\"theme_mode\": \"%s\", \"dark_theme\": %s, \"scale_num\": %u, "
                      "\"pixel_w\": %d, \"pixel_h\": %d, \"margin_left\": %d, \"margin_top\": %d, "
@@ -7633,7 +7812,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      app->last_skin_switch_ms, app->mapped ? "true" : "false", app->resident_mode ? "true" : "false",
                      app->has_audio ? "true" : "false", fari_job_state_name(app->job.state),
                      app->job.pid > 0 ? "true" : "false", esc_stage, (int)app->external_capture_pid, esc_err_cls,
-                     esc_err_msg, esc_notice,
+                     esc_err_msg, job_error_cost_bypassable(app) ? "true" : "false", esc_notice,
                      esc_notice_short, esc_route,
                      app->prep_enabled ? "true" : "false", esc_prep, esc_prep_model,
                      player_theme_mode_name(app->theme.theme_mode),
@@ -8058,6 +8237,7 @@ static fari_hit_result hit_test_app(const player_app *app, float w, float h, flo
         .has_back = app->has_prev_mode,
         .job_state = app->job.state,
         .job_error_class = app->job.error_class,
+        .job_cost_bypassable = job_error_cost_bypassable(app),
         .picker_open = app->picker_open,
         .picker = app->picker_open ? &app->picker_layout : NULL,
         .model = app->picker_open ? &app->picker_model : NULL,
@@ -8768,6 +8948,9 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
         }
         case FARI_HIT_BTN_RETRY:
             retry_last_job(app);
+            break;
+        case FARI_HIT_BTN_BYPASS_COST:
+            bypass_cost_and_retry(app);
             break;
         case FARI_HIT_BTN_ERROR_PRIVACY:
             settings_switch_tab(app, FARI_SETTINGS_TAB_PRIVACY);
@@ -11131,15 +11314,14 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
         bool reader = (m.field == FARI_FIELD_RULE);
         bool has_text = compose_editor_has_text(app);
 
-        const char *target_hint = compose_text_hint_target(app);
         bool snap_hint = app->theme.reduced_motion || (app->offscreen.enabled && app->offscreen.settle_animations);
-        (void)fari_text_hint_step(&app->text_hint_alpha, &app->text_hint_last_ms, app->text_hint_text,
-                                  sizeof app->text_hint_text, target_hint, mono_ms(), snap_hint);
+        step_compose_text_hint(app, mono_ms(), snap_hint);
         if (app->text_hint_alpha > 0.004f && app->text_hint_text[0] != '\0' && L.text_action_hint.w > 12.0f * s) {
             uint16_t hclip = push_clip(d, L.text_action_hint);
             uint8_t ha = (uint8_t)lroundf(fminf(1.0f, fmaxf(0.0f, app->text_hint_alpha)) * 255.0f);
             fari_rect hbox = {L.text_action_hint.x, L.text_action_pill.y, L.text_action_hint.w, L.text_action_pill.h};
-            push_text_font(app, d, hbox, app->text_hint_text, app->skin->type.kbd, dim_rgba(p->text2, ha), hclip, 0,
+            uint32_t hcol = app->text_hint_shown_warning ? p->warning : p->text2;
+            push_text_font(app, d, hbox, app->text_hint_text, app->skin->type.kbd, dim_rgba(hcol, ha), hclip, 0,
                            true);
         }
 
@@ -11434,8 +11616,8 @@ static int measure_error_line_count(player_app *app, const char *msg, float widt
         return 1;
     }
     const fari_skin *skin = (app->skin != NULL) ? app->skin : fari_skin_get(app->theme.skin);
-    fari_job_layout L =
-        fari_layout_job_status_ex(skin, scale, width, 120.0f * scale, app->job.state, app->job.error_class);
+    fari_job_layout L = fari_layout_job_status_full(skin, scale, width, 120.0f * scale, app->job.state,
+                                                    app->job.error_class, job_error_cost_bypassable(app));
     draw_ctx md = {0};
     if (app->offscreen.enabled) {
         char oerr[128] = "";
@@ -11459,23 +11641,22 @@ static void draw_playback_error(player_app *app, draw_ctx *d, float w, float h) 
     const fari_palette *p = &app->pal;
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     float s = app->ui_scale;
-    fari_job_layout L = fari_layout_job_status_ex(app->skin, s, w, h, app->job.state, app->job.error_class);
+    bool bypassable = job_error_cost_bypassable(app);
+    fari_job_layout L =
+        fari_layout_job_status_full(app->skin, s, w, h, app->job.state, app->job.error_class, bypassable);
     bool is_refused = (app->job.state == FARI_JOB_REFUSED);
     uint32_t badge_col = is_refused ? p->warning : p->error;
-    const char *kind_label = is_refused ? "Refused" : "Failed";
 
     char header[128];
-    if (app->job.error_class[0] != '\0') {
-        snprintf(header, sizeof header, "%s: %s", kind_label, app->job.error_class);
-    } else {
-        snprintf(header, sizeof header, "%s", kind_label);
-    }
+    fari_job_error_format_header(app->job.state, app->job.error_class, m.lowercase, header, sizeof header);
     float hdr_h = fmaxf(17.0f * s, app->skin->type.pill_label.size * 1.25f * s);
     push_text_font(app, d, (fari_rect){L.message_area.x, L.message_area.y, L.message_area.w, hdr_h}, header,
                    app->skin->type.pill_label, badge_col, 0U, 0, true);
 
+    char body[320];
+    format_job_error_body(app, body, sizeof body);
     char lines[3][256];
-    int line_count = wrap_error_lines(app, d, app->job.error_msg, app->skin->type.row_sub, L.message_area.w, lines);
+    int line_count = wrap_error_lines(app, d, body, app->skin->type.row_sub, L.message_area.w, lines);
     float body_y = L.message_area.y + hdr_h + 3.0f * s;
     float body_h = fmaxf(14.0f * s, L.message_area.y + L.message_area.h - body_y);
     float target_lh = fmaxf(16.0f * s, app->skin->type.row_sub.size * 1.32f * s);
@@ -11485,14 +11666,19 @@ static void draw_playback_error(player_app *app, draw_ctx *d, float w, float h) 
         push_text_font(app, d, lr, lines[i], app->skin->type.row_sub, p->text, 0U, 0, true);
     }
 
-    draw_skin_button(app, d, L.btn_retry, m.btn_radius, m.lowercase ? "retry" : "Retry", NULL,
-                     app->skin->type.pill_small, true, app->hover_hit.kind == FARI_HIT_BTN_RETRY, false, 0U);
+    const char *primary_label = L.show_bypass_cost ? (m.lowercase ? "speak anyway" : "Speak anyway")
+                                                   : (m.lowercase ? "retry" : "Retry");
+    bool primary_hover = L.show_bypass_cost ? (app->hover_hit.kind == FARI_HIT_BTN_BYPASS_COST)
+                                            : (app->hover_hit.kind == FARI_HIT_BTN_RETRY);
+    draw_skin_button(app, d, L.btn_retry, m.btn_radius, primary_label, NULL, app->skin->type.pill_small, true,
+                     primary_hover, false, 0U);
     draw_skin_button(app, d, L.btn_back, m.btn_radius, m.lowercase ? "back" : "Back", NULL,
                      app->skin->type.pill_small, false, app->hover_hit.kind == FARI_HIT_BTN_BACK_COMPOSE, false, 0U);
     if (L.show_privacy) {
-        draw_skin_button(app, d, L.btn_privacy, m.btn_radius, m.lowercase ? "privacy" : "Privacy", NULL,
-                         app->skin->type.pill_small, false, app->hover_hit.kind == FARI_HIT_BTN_ERROR_PRIVACY, false,
-                         0U);
+        const char *sec_label = L.show_limit_label ? (m.lowercase ? "limit" : "Limit")
+                                                   : (m.lowercase ? "privacy" : "Privacy");
+        draw_skin_button(app, d, L.btn_privacy, m.btn_radius, sec_label, NULL, app->skin->type.pill_small, false,
+                         app->hover_hit.kind == FARI_HIT_BTN_ERROR_PRIVACY, false, 0U);
     }
     draw_header_btn(app, d, L.btn_close, NULL, true, false, app->hover_hit.kind == FARI_HIT_BTN_CLOSE, 0U);
 }
@@ -16192,9 +16378,7 @@ static void settle_offscreen_state(player_app *app, bool settle) {
                 app->picker_layout = (fari_picker_layout){0};
             }
         }
-        const char *target_hint = compose_text_hint_target(app);
-        (void)fari_text_hint_step(&app->text_hint_alpha, &app->text_hint_last_ms, app->text_hint_text,
-                                  sizeof app->text_hint_text, target_hint, mono_ms(), true);
+        step_compose_text_hint(app, mono_ms(), true);
     } else {
         picker_step(app);
         if (app->morph.active) {

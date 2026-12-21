@@ -147,6 +147,16 @@ enum {
     FARI_NOTICE_DURATION_MS = 6000,
 };
 
+typedef struct fari_cost_refusal_info {
+    bool has_details;
+    double estimated_synth_usd;
+    double estimated_prep_usd;
+    double estimated_total_usd;
+    double required_ceiling_usd;
+    double max_cost_usd;
+    double retry_headroom;
+} fari_cost_refusal_info;
+
 typedef struct fari_status_event {
     fari_status_event_kind kind;
     char route[96];
@@ -160,6 +170,7 @@ typedef struct fari_status_event {
     char capture_mode[16];
     int32_t chunk_index; /* -1 when omitted */
     bool stopped;
+    fari_cost_refusal_info cost;
     /* FARI_STATUS_TEXT: one spoken chunk (post-prep) and where its audio starts. */
     char title[128];
     char text[FARI_STATUS_TEXT_BYTES];
@@ -209,6 +220,7 @@ typedef enum fari_hit_kind {
     FARI_HIT_BTN_REPLAY,
     FARI_HIT_BTN_COMPOSE,
     FARI_HIT_BTN_RETRY,
+    FARI_HIT_BTN_BYPASS_COST,
     FARI_HIT_BTN_ERROR_PRIVACY,
     FARI_HIT_BTN_BACK_COMPOSE,
     FARI_HIT_BTN_FINISH_CAPTURE,
@@ -477,6 +489,8 @@ typedef struct fari_job_layout {
     fari_rect btn_back;
     fari_rect btn_close;
     bool show_privacy;
+    bool show_bypass_cost;
+    bool show_limit_label;
 } fari_job_layout;
 
 typedef struct fari_customize_layout {
@@ -764,6 +778,7 @@ typedef struct fari_hit_ctx {
     bool has_back;
     fari_job_state job_state;
     const char *job_error_class;
+    bool job_cost_bypassable;
     bool picker_open;
     const fari_picker_layout *picker;
     const fari_picker_model *model;
@@ -807,12 +822,19 @@ typedef struct fari_route_item {
     bool zdr_blocked;
     int32_t first_audio_ms; /* median from telemetry, -1 when unmeasured */
     double price_per_1k;
+    bool has_effective_price;
+    double effective_usd_per_1k;
+    bool has_is_local;
+    bool is_local;
+    char cost_basis[16];
 } fari_route_item;
 
 typedef struct fari_prep_model {
     char id[96];
     char name[64];
     char short_name[24];
+    bool has_usd_per_1k;
+    double usd_per_1k;
 } fari_prep_model;
 
 /* One curated preparation backend with its best model and the alternatives it offers. */
@@ -826,6 +848,8 @@ typedef struct fari_prep_item {
     char reason[64];
     bool available;
     char model[96];
+    bool has_usd_per_1k;
+    double usd_per_1k;
     fari_prep_model models[FARI_MAX_PREP_MODELS];
     size_t model_count;
 } fari_prep_item;
@@ -912,6 +936,8 @@ typedef struct fari_prep_entry {
     bool hidden;
     bool available;
     bool effort_supported;
+    bool has_usd_per_1k;
+    double usd_per_1k;
     fari_prep_pin pin;
 } fari_prep_entry;
 
@@ -1024,6 +1050,7 @@ typedef struct fari_route_catalog {
     size_t key_count;
     fari_settings_snapshot settings;
     fari_cast_snapshot cast;
+    double retry_headroom;
 } fari_route_catalog;
 
 typedef struct fari_output_state {
@@ -1118,12 +1145,22 @@ fari_nowplaying_layout fari_layout_nowplaying(const fari_skin *skin, float s, fl
 /* Logical size of the widget for SKIN: wide for light bands, square for the others. */
 void fari_widget_size(const fari_skin *skin, float s, float *w, float *h);
 bool fari_job_error_shows_privacy(fari_job_state state, const char *error_class);
+bool fari_job_error_is_cost_limit(fari_job_state state, const char *error_class);
+bool fari_job_error_is_cost_bypassable(fari_job_state state, const char *error_class, bool has_cost_details,
+                                       double required_ceiling_usd);
+double fari_cost_bypass_ceiling(double required_ceiling_usd);
+void fari_job_error_format_header(fari_job_state state, const char *error_class, bool lowercase, char *out,
+                                  size_t cap);
+void fari_job_error_format_body(fari_job_state state, const char *error_class, const fari_cost_refusal_info *cost,
+                                const char *route_label, const char *fallback_msg, char *out, size_t cap);
 uint32_t fari_job_error_height(const fari_skin *skin, float s, int wrapped_lines);
 fari_job_layout fari_layout_job_status(const fari_skin *skin, float s, float width, float height, bool show_retry);
 fari_job_layout fari_layout_job_status_for(const fari_skin *skin, float s, float width, float height,
                                            fari_job_state state);
 fari_job_layout fari_layout_job_status_ex(const fari_skin *skin, float s, float width, float height,
                                           fari_job_state state, const char *error_class);
+fari_job_layout fari_layout_job_status_full(const fari_skin *skin, float s, float width, float height,
+                                            fari_job_state state, const char *error_class, bool cost_bypassable);
 
 typedef struct fari_capture_dodge_result {
     bool overlaps;
@@ -1173,6 +1210,12 @@ uint32_t fari_compose_auto_height_recent(const fari_skin *skin, float s, float c
 /* Steps inline compose text-action hint opacity (130 ms fade-in, 150 ms fade-out). Returns true while animating. */
 bool fari_text_hint_step(float *alpha, uint64_t *last_ms, char *text_buf, size_t text_cap,
                          const char *target_text, uint64_t now_ms, bool snap);
+/* Counts UTF-8 Unicode codepoints in [S, S + BYTE_LEN), matching Python len(str). */
+size_t fari_utf8_char_count(const char *s, size_t byte_len);
+/* Formats the live compose cost estimate for the selected route and prep settings. */
+bool fari_compose_cost_estimate(const fari_route_catalog *cat, size_t selected_idx, bool prep_enabled,
+                                const char *prep_backend, const char *prep_model, size_t text_chars,
+                                bool lowercase, char *out, size_t cap, bool *out_over_limit);
 /* Recent readings helpers: JSON parsing, duration and meta formatting, and keyboard focus movement. */
 bool fari_recent_parse_json(const char *json, fari_recent_list *out, char *err_buf, size_t err_cap);
 void fari_recent_format_duration(bool has_duration, double audio_seconds, char *out, size_t cap);

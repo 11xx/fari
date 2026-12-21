@@ -2223,6 +2223,8 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         region_cfg["window"] = args.window
     if getattr(args, "overlay", None) is not None:
         region_cfg["overlay"] = args.overlay
+    if getattr(args, "max_cost", None) is not None:
+        configured.setdefault("routing", dict(config.DEFAULTS["routing"]))["max_cost_usd"] = args.max_cost
 
     action = args.region_action
     region_extra: dict[str, Any] = {}
@@ -5171,6 +5173,13 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         rp.add_argument("--keep", choices=config.KEEP_LEVELS, metavar="LEVEL", help="retention level")
         rp.add_argument("--voice", dest="gen_voice", help="voice override")
         rp.add_argument("--speed", type=float, help="playback speed override")
+        rp.add_argument(
+            "--max-cost",
+            type=float,
+            default=None,
+            metavar="USD",
+            help="maximum USD spend ceiling including retry headroom",
+        )
         rp.add_argument("--window", action=argparse.BooleanOptionalAction, default=None)
         rp.add_argument(
             "--allow-subscription-ocr",
@@ -5502,6 +5511,7 @@ def _emit_cli_failure(
             error_class=err_cls,
             reason=err_msg,
             message=err_msg,
+            **pipeline._cost_limit_status_fields(error),
         )
     if command == "speak" and not getattr(error, "_fari_telemetry_recorded", False):
         surface = telemetry.infer_surface(

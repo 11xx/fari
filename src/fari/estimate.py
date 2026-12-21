@@ -81,17 +81,28 @@ def _resolve_cost_basis(
     prep_enabled: bool,
     prep_backend: str,
     prep_tier: str,
+    prep_model: str = "",
 ) -> str:
     """Summarize dominant cost basis as ``local``, ``free``, ``metered``, or ``subscription``."""
     prep_spec = prep.BACKEND_SPECS.get(prep_backend) if prep_enabled else None
+    prep_is_or_free = (
+        prep_spec is not None
+        and prep_spec.name == "openrouter"
+        and prep.is_openrouter_free_model(prep_model)
+    )
     if spec.is_metered:
         if synth_tier == "free":
-            if prep_spec is not None and prep_spec.cost_basis == "metered" and prep_tier != "free":
+            if (
+                prep_spec is not None
+                and prep_spec.cost_basis == "metered"
+                and prep_tier != "free"
+                and not prep_is_or_free
+            ):
                 return "metered"
             return "free"
         return "metered"
     if prep_spec is not None:
-        if prep_spec.cost_basis == "free":
+        if prep_spec.cost_basis == "free" or prep_is_or_free:
             return "free"
         if prep_spec.is_subscription_cli:
             return "subscription"
@@ -241,9 +252,16 @@ def estimate_text(
     except policy.PolicyError as err:
         warnings.append(str(err))
 
+    prep_model = str(prep_cfg.get("model", "")).strip()
+    if prep_enabled and not prep_model:
+        entry_id = str(prep_cfg.get("entry", "")).strip()
+        if entry_id:
+            for cand in prep.list_entries(cfg):
+                if cand.id == entry_id:
+                    prep_model = cand.model
+                    break
     if prep_enabled and prep_backend in prep.BACKEND_SPECS:
         p_spec = prep.BACKEND_SPECS[prep_backend]
-        prep_model = str(prep_cfg.get("model", "")).strip()
         p_claims_raw = p_spec.privacy_claims(prep_tier, model=prep_model)
         p_claims = catalog.PrivacyClaims(
             training_claim=str(p_claims_raw.get("training", "unknown")),
@@ -298,7 +316,7 @@ def estimate_text(
     )
 
     prep_usd = (
-        prep.estimate_prep_usd(prep_backend, chars, declared_tier=prep_tier)
+        prep.estimate_prep_usd(prep_backend, chars, declared_tier=prep_tier, model=prep_model)
         if prep_enabled and prep_backend in prep.BACKEND_SPECS
         else 0.0
     )
@@ -331,6 +349,7 @@ def estimate_text(
         prep_enabled=prep_enabled,
         prep_backend=prep_backend,
         prep_tier=prep_tier,
+        prep_model=prep_model,
     )
     if batch and "batch" not in spec.capabilities:
         warnings.append(f"route {spec.route!r} does not support batch synthesis")
