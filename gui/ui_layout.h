@@ -283,6 +283,32 @@ typedef struct fari_hit_result {
     int32_t item_index;
 } fari_hit_result;
 
+/* Scaled metrics for the compose text-box quick-action lane and floating pill. */
+typedef struct fari_text_action_metrics {
+    float lane_h;
+    float lane_gap;
+    float pill_h;
+    float pill_inset_b;
+    float pill_inset_r;
+    float hint_pad_l;
+    float hint_gap_r;
+    float pad_out;
+    float paste_pad_l;
+    float paste_pad_r;
+    float icon_gap;
+    float paste_icon_sz;
+    float select_icon_sz;
+    float close_icon_sz;
+    float sep_h;
+    float sep_w;
+    float sep_space;
+    float icon_btn_w;
+    float icon_btn_gap;
+} fari_text_action_metrics;
+
+/* Computes scaled quick-action pill and lane metrics from unscaled skin metrics M and scale S. */
+fari_text_action_metrics fari_compose_text_action_metrics(const fari_skin_metrics *m, float s);
+
 /* Compose card, in card-local logical pixels. */
 typedef struct fari_compose_layout {
     fari_rect header;

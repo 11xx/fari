@@ -9855,31 +9855,29 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
         push_fill(d, L.text_action_pill, pill_r, pill_fill, 0U);
         push_border(d, L.text_action_pill, pill_r, 1.0f, pill_brd, 0U);
 
+        fari_text_action_metrics tm = fari_compose_text_action_metrics(&app->skin->metrics, s);
+
         /* 1. Paste button (icon + label) */
         bool hov_paste = (!app->picker_open && app->hover_hit.kind == FARI_HIT_BTN_TEXT_PASTE);
         if (hov_paste) {
             push_fill(d, L.btn_text_paste, btn_r, blend_alpha(p->accent, dark ? 44U : 28U), 0U);
         }
         uint32_t fg_paste = hov_paste ? p->accent : mix_argb(p->text, p->text2, 0.12f);
-        float paste_pad_l = liquid ? (8.0f * s) : (7.0f * s);
-        float icon_w = 10.0f * s;
-        float icon_gap = 4.0f * s;
-        float paste_pad_r = 7.0f * s;
-        fari_rect ic_r = {L.btn_text_paste.x + paste_pad_l, L.btn_text_paste.y, icon_w, L.btn_text_paste.h};
-        draw_icon_clipboard(d, ic_r, 10.0f * s, fg_paste, 0U);
-        float lbl_x = ic_r.x + icon_w + icon_gap;
-        float lbl_w = fmaxf(8.0f, (L.btn_text_paste.x + L.btn_text_paste.w - paste_pad_r) - lbl_x);
+        fari_rect ic_r = {L.btn_text_paste.x + tm.paste_pad_l, L.btn_text_paste.y, tm.paste_icon_sz,
+                          L.btn_text_paste.h};
+        draw_icon_clipboard(d, ic_r, tm.paste_icon_sz, fg_paste, 0U);
+        float lbl_x = ic_r.x + tm.paste_icon_sz + tm.icon_gap;
+        float lbl_w = fmaxf(8.0f, (L.btn_text_paste.x + L.btn_text_paste.w - tm.paste_pad_r) - lbl_x);
         push_text_font(app, d, (fari_rect){lbl_x, L.btn_text_paste.y, lbl_w, L.btn_text_paste.h},
-                       m.lowercase ? "paste" : "Paste", app->skin->type.tag, fg_paste, 0U, 0, true);
+                       m.lowercase ? "paste" : "Paste", app->skin->type.pill_small, fg_paste, 0U, 0, true);
 
         /* Vertical separator */
-        float sep_h = 12.0f * s;
-        float sep_x = L.btn_text_paste.x + L.btn_text_paste.w + 2.0f * s;
-        float sep_y = L.text_action_pill.y + (L.text_action_pill.h - sep_h) * 0.5f;
+        float sep_x = L.btn_text_paste.x + L.btn_text_paste.w + (tm.sep_space - tm.sep_w) * 0.5f;
+        float sep_y = L.text_action_pill.y + (L.text_action_pill.h - tm.sep_h) * 0.5f;
         uint32_t sep_col = (glass || liquid)
                                ? (dark ? pack_ui_rgba(255U, 255U, 255U, 34U) : pack_ui_rgba(0U, 0U, 0U, 26U))
                                : blend_alpha(p->divider, 190U);
-        push_fill(d, (fari_rect){sep_x, sep_y, fmaxf(1.0f, 1.0f * s), sep_h}, 0.0f, sep_col, 0U);
+        push_fill(d, (fari_rect){sep_x, sep_y, tm.sep_w, tm.sep_h}, 0.0f, sep_col, 0U);
 
         /* 2. Select all icon button */
         bool hov_sel = (has_text && !app->picker_open && app->hover_hit.kind == FARI_HIT_BTN_TEXT_SELECT_ALL);
@@ -9888,7 +9886,7 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
                       dark ? pack_ui_rgba(255U, 255U, 255U, 28U) : pack_ui_rgba(0U, 0U, 0U, 18U), 0U);
         }
         uint32_t fg_sel = !has_text ? dim_rgba(p->text2, 77U) : (hov_sel ? p->text : p->text2);
-        draw_icon_select_all(d, L.btn_text_select_all, 9.5f * s, fg_sel, 0U);
+        draw_icon_select_all(d, L.btn_text_select_all, tm.select_icon_sz, fg_sel, 0U);
 
         /* 3. Clear icon button */
         bool hov_clr = (has_text && !app->picker_open && app->hover_hit.kind == FARI_HIT_BTN_TEXT_CLEAR);
@@ -9896,7 +9894,7 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
             push_fill(d, L.btn_text_clear, btn_r, blend_alpha(p->error, dark ? 48U : 30U), 0U);
         }
         uint32_t fg_clr = !has_text ? dim_rgba(p->text2, 77U) : (hov_clr ? p->error : p->text2);
-        draw_icon_close(d, L.btn_text_clear, 8.6f * s, fg_clr, 0U);
+        draw_icon_close(d, L.btn_text_clear, tm.close_icon_sz, fg_clr, 0U);
     }
 
     /* Chip row. When the route dropdown is open, the model chip widens right over the prep chip

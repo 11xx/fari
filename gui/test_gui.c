@@ -1789,7 +1789,7 @@ static void check_slot_fits(umber *g, const fari_skin *sk, float s, const char *
 }
 
 static void test_truncation_sweep_all_skins(void) {
-    const float scales[2] = {1.0f, 1.2f};
+    const float scales[3] = {1.0f, 1.2f, 1.25f};
     int failures = 0;
     for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
         const fari_skin *sk = fari_skin_get((fari_skin_id)si);
@@ -1818,7 +1818,7 @@ static void test_truncation_sweep_all_skins(void) {
         umber *g = umber_open(NULL, faces, fcount, why, sizeof why);
         assert(g != NULL);
         umber_set_text_quarter(g, true);
-        for (int k = 0; k < 2; ++k) {
+        for (int k = 0; k < 3; ++k) {
             float s = scales[k];
             uint32_t pw = 0U, ph = 0U;
             fari_playback_size(sk, s, &pw, &ph);
@@ -1856,11 +1856,15 @@ static void test_truncation_sweep_all_skins(void) {
             check_slot_fits(g, sk, s, "compose.btn_speak", sk->speak_label, sk->type.button_pri,
                             cl.btn_speak.w - 10.0f * s, &failures);
             {
-                bool liquid = (sk->metrics.header == FARI_HEADER_SHEET);
-                float paste_pad_l = liquid ? (8.0f * s) : (7.0f * s);
-                float paste_avail = cl.btn_text_paste.w - (paste_pad_l + 10.0f * s + 4.0f * s + 7.0f * s);
+                fari_text_action_metrics tm = fari_compose_text_action_metrics(&sk->metrics, s);
+                float paste_avail =
+                    cl.btn_text_paste.w - (tm.paste_pad_l + tm.paste_icon_sz + tm.icon_gap + tm.paste_pad_r);
                 check_slot_fits(g, sk, s, "compose.btn_text_paste", sk->metrics.lowercase ? "paste" : "Paste",
-                                sk->type.tag, paste_avail, &failures);
+                                sk->type.pill_small, paste_avail, &failures);
+                check_slot_fits(g, sk, s, "compose.text_action_hint",
+                                sk->metrics.lowercase ? "paste from clipboard (shift: speak)"
+                                                      : "Paste from clipboard (Shift: speak)",
+                                sk->type.kbd, cl.text_action_hint.w, &failures);
             }
             if (sk->metrics.toggle == FARI_SWITCH_IOS) {
                 check_slot_fits(g, sk, s, "compose.prep_ios", "Prep", sk->type.chip_name,
@@ -7285,28 +7289,104 @@ static bool test_files_equal(const char *pa, const char *pb) {
 }
 
 static void test_compose_text_quick_actions(void) {
-    /* 1. Geometry and hit-testing invariants across all 5 skins and 4 scales. */
+    /* 1. Skin-proportional sizing, uniform scaling, and hit-testing invariants across all 5 skins and 4 scales. */
+    const float expected_pill_h[FARI_SKIN_COUNT] = {
+        [FARI_SKIN_STUDIO] = 24.0f,
+        [FARI_SKIN_READER] = 25.0f,
+        [FARI_SKIN_GLASS] = 26.0f,
+        [FARI_SKIN_LIQUID] = 28.0f,
+        [FARI_SKIN_CONSOLE] = 21.0f,
+    };
+    const float expected_lane_h[FARI_SKIN_COUNT] = {
+        [FARI_SKIN_STUDIO] = 32.0f,
+        [FARI_SKIN_READER] = 33.0f,
+        [FARI_SKIN_GLASS] = 34.0f,
+        [FARI_SKIN_LIQUID] = 36.0f,
+        [FARI_SKIN_CONSOLE] = 28.0f,
+    };
+    const fari_text_action_metrics m_liquid =
+        fari_compose_text_action_metrics(&fari_skin_get(FARI_SKIN_LIQUID)->metrics, 1.0f);
+    const fari_text_action_metrics m_glass =
+        fari_compose_text_action_metrics(&fari_skin_get(FARI_SKIN_GLASS)->metrics, 1.0f);
+    const fari_text_action_metrics m_reader =
+        fari_compose_text_action_metrics(&fari_skin_get(FARI_SKIN_READER)->metrics, 1.0f);
+    const fari_text_action_metrics m_studio =
+        fari_compose_text_action_metrics(&fari_skin_get(FARI_SKIN_STUDIO)->metrics, 1.0f);
+    const fari_text_action_metrics m_console =
+        fari_compose_text_action_metrics(&fari_skin_get(FARI_SKIN_CONSOLE)->metrics, 1.0f);
+    assert(m_liquid.pill_h > m_glass.pill_h && m_glass.pill_h > m_reader.pill_h &&
+           m_reader.pill_h > m_studio.pill_h && m_studio.pill_h > m_console.pill_h);
+    assert(m_liquid.lane_h > m_glass.lane_h && m_glass.lane_h > m_reader.lane_h &&
+           m_reader.lane_h > m_studio.lane_h && m_studio.lane_h > m_console.lane_h);
+
     const float scales[4] = {1.0f, 1.25f, 1.5f, 2.0f};
     for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
         const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+        fari_text_action_metrics tm1 = fari_compose_text_action_metrics(&sk->metrics, 1.0f);
+        assert(fabsf(tm1.pill_h - expected_pill_h[si]) < 0.01f);
+        assert(fabsf(tm1.lane_h - expected_lane_h[si]) < 0.01f);
+        assert(fabsf(tm1.icon_btn_w - (expected_pill_h[si] + 2.0f)) < 0.01f);
+        assert(tm1.pill_h >= 21.0f && tm1.pill_h <= 28.0f);
+        assert(tm1.pill_h < sk->metrics.btn_h * 0.72f);
+
+        fari_compose_layout cl1 =
+            fari_layout_compose(sk, 1.0f, 460.0f,
+                                (float)fari_compose_auto_height_recent(sk, 1.0f, 0.0f, 0.0f, 0U, 1080U, 0U, false),
+                                true);
+
         for (int ki = 0; ki < 4; ++ki) {
             float s = scales[ki];
+            fari_text_action_metrics tm = fari_compose_text_action_metrics(&sk->metrics, s);
             uint32_t auto_h = fari_compose_auto_height_recent(sk, s, 0.0f, 0.0f, 0U, 1080U, 0U, false);
             float w = 460.0f * s;
             float h = (float)auto_h;
             fari_compose_layout cl = fari_layout_compose(sk, s, w, h, true);
 
-            /* Always-reserved 26 px scaled bottom lane inside text_area. */
-            assert(cl.text_action_lane.h >= 25.5f * s);
+            /* Always-reserved skin-proportional bottom lane inside text_area. */
+            assert(fabsf(cl.text_action_lane.h - tm.lane_h) < 0.01f);
+            assert(fabsf(cl.text_action_pill.h - tm.pill_h) < 0.01f);
             assert(fabsf((cl.text_action_lane.y + cl.text_action_lane.h) - (cl.text_area.y + cl.text_area.h)) < 0.5f);
-            assert(cl.text_inner.y + cl.text_inner.h <= cl.text_action_lane.y + 0.5f);
+            assert(cl.text_inner.y + cl.text_inner.h <= cl.text_action_lane.y - tm.lane_gap + 0.5f);
             assert(cl.text_inner.h >= 16.0f * s - 0.5f);
 
-            /* Pill fits completely inside the lane; hint never overlaps pill. */
+            /* Uniform scaling by s across metrics and pill/button geometry (including s = 1.25f). */
+            assert(fabsf(tm.lane_h - tm1.lane_h * s) < 0.01f);
+            assert(fabsf(tm.lane_gap - tm1.lane_gap * s) < 0.01f);
+            assert(fabsf(tm.pill_h - tm1.pill_h * s) < 0.01f);
+            assert(fabsf(tm.pill_inset_b - tm1.pill_inset_b * s) < 0.01f);
+            assert(fabsf(tm.pill_inset_r - tm1.pill_inset_r * s) < 0.01f);
+            assert(fabsf(tm.hint_pad_l - tm1.hint_pad_l * s) < 0.01f);
+            assert(fabsf(tm.hint_gap_r - tm1.hint_gap_r * s) < 0.01f);
+            assert(fabsf(tm.pad_out - tm1.pad_out * s) < 0.01f);
+            assert(fabsf(tm.paste_pad_l - tm1.paste_pad_l * s) < 0.01f);
+            assert(fabsf(tm.paste_pad_r - tm1.paste_pad_r * s) < 0.01f);
+            assert(fabsf(tm.icon_gap - tm1.icon_gap * s) < 0.01f);
+            assert(fabsf(tm.paste_icon_sz - tm1.paste_icon_sz * s) < 0.01f);
+            assert(fabsf(tm.select_icon_sz - tm1.select_icon_sz * s) < 0.01f);
+            assert(fabsf(tm.close_icon_sz - tm1.close_icon_sz * s) < 0.01f);
+            assert(fabsf(tm.sep_h - tm1.sep_h * s) < 0.01f);
+            assert(fabsf(tm.sep_w - tm1.sep_w * s) < 0.01f);
+            assert(fabsf(tm.sep_space - tm1.sep_space * s) < 0.01f);
+            assert(fabsf(tm.icon_btn_w - tm1.icon_btn_w * s) < 0.01f);
+            assert(fabsf(tm.icon_btn_gap - tm1.icon_btn_gap * s) < 0.01f);
+            assert(fabsf(cl.text_action_pill.w - cl1.text_action_pill.w * s) < 0.02f);
+            assert(fabsf(cl.text_action_pill.h - cl1.text_action_pill.h * s) < 0.02f);
+            assert(fabsf(cl.btn_text_paste.w - cl1.btn_text_paste.w * s) < 0.02f);
+            assert(fabsf(cl.btn_text_paste.h - cl1.btn_text_paste.h * s) < 0.02f);
+            assert(fabsf(cl.btn_text_select_all.w - cl1.btn_text_select_all.w * s) < 0.02f);
+            assert(fabsf(cl.btn_text_clear.w - cl1.btn_text_clear.w * s) < 0.02f);
+
+            /* Pill fits completely inside the lane; buttons stay inside pill; hint never overlaps pill. */
             assert(cl.text_action_pill.x >= cl.text_action_lane.x);
             assert(cl.text_action_pill.x + cl.text_action_pill.w <= cl.text_action_lane.x + cl.text_action_lane.w + 0.5f);
             assert(cl.text_action_pill.y >= cl.text_action_lane.y);
             assert(cl.text_action_pill.y + cl.text_action_pill.h <= cl.text_action_lane.y + cl.text_action_lane.h + 0.5f);
+            assert(cl.btn_text_paste.x >= cl.text_action_pill.x);
+            assert(cl.btn_text_paste.y >= cl.text_action_pill.y);
+            assert(cl.btn_text_paste.y + cl.btn_text_paste.h <= cl.text_action_pill.y + cl.text_action_pill.h + 0.01f);
+            assert(cl.btn_text_select_all.x >= cl.btn_text_paste.x + cl.btn_text_paste.w);
+            assert(cl.btn_text_clear.x >= cl.btn_text_select_all.x + cl.btn_text_select_all.w);
+            assert(cl.btn_text_clear.x + cl.btn_text_clear.w <= cl.text_action_pill.x + cl.text_action_pill.w + 0.01f);
             assert(cl.text_action_hint.x + cl.text_action_hint.w <= cl.text_action_pill.x - 1.0f);
 
             /* Hit-testing routes each button cleanly, masks when picker_open, falls through above pill. */
@@ -7432,20 +7512,22 @@ static void test_compose_text_quick_actions(void) {
     assert(test_paste_replace_helper(ta, &clip, 400.0f, 80.0f, 450U, &would_speak));
     assert(!would_speak);
 
-    /* Scroll-to-bottom brings the last line cleanly above text_action_lane.y. */
-    const fari_skin *studio = fari_skin_get(FARI_SKIN_STUDIO);
-    uint32_t sh = fari_compose_auto_height_recent(studio, 1.0f, 0.0f, 0.0f, 0U, 1080U, 0U, false);
-    fari_compose_layout sl = fari_layout_compose(studio, 1.0f, 460.0f, (float)sh, false);
+    /* Scroll-to-bottom brings the last line cleanly above text_action_lane.y on every skin. */
     const char *ml = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8\nLine 9\nLine 10\nLine 11\nLine 12";
     assert(ush_text_area_set_text(ta, ml, strlen(ml)) == USH_OK);
-    ush_text_area_ensure_layout(ta, sl.text_inner.w, NULL);
-    (void)ush_text_area_scroll_wheel(ta, 10000.0f, sl.text_inner.h);
-    size_t lc = ush_text_area_line_count(ta);
-    assert(lc >= 12U);
-    ush_text_area_line last_ln = {0};
-    assert(ush_text_area_line_at(ta, lc - 1U, &last_ln));
-    float last_bottom_card_y = sl.text_inner.y + (last_ln.y - ush_text_area_scroll_y(ta)) + last_ln.height;
-    assert(last_bottom_card_y <= sl.text_action_lane.y + 0.5f);
+    for (int si = 0; si < (int)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+        uint32_t sh = fari_compose_auto_height_recent(sk, 1.0f, 0.0f, 0.0f, 0U, 1080U, 0U, false);
+        fari_compose_layout sl = fari_layout_compose(sk, 1.0f, 460.0f, (float)sh, false);
+        ush_text_area_ensure_layout(ta, sl.text_inner.w, NULL);
+        (void)ush_text_area_scroll_wheel(ta, 10000.0f, sl.text_inner.h);
+        size_t lc = ush_text_area_line_count(ta);
+        assert(lc >= 12U);
+        ush_text_area_line last_ln = {0};
+        assert(ush_text_area_line_at(ta, lc - 1U, &last_ln));
+        float last_bottom_card_y = sl.text_inner.y + (last_ln.y - ush_text_area_scroll_y(ta)) + last_ln.height;
+        assert(last_bottom_card_y <= sl.text_action_lane.y + 0.5f);
+    }
     ush_text_area_close(ta);
 
     /* 4. Offscreen IPC smoke check: scrolled text, hover hint on/off PNG diff. */
