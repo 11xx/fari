@@ -1071,6 +1071,12 @@ fari_geom fari_morph_target_geometry(fari_geom current, fari_ui_mode target_mode
 fari_geom fari_drawer_toggle_geometry(fari_geom current, fari_ui_mode target_mode, uint32_t target_w,
                                       uint32_t target_h, uint32_t output_w, uint32_t output_h, bool *in_out_shifted,
                                       int32_t *in_out_saved_top);
+/* Resizes or morphs a window keeping the top edge fixed (grows downward, shrinks upward).
+ * Shifts up by the minimum needed when growing near the bottom edge, preserving the original
+ * saved top across consecutive grows, and restores it on shrink while shift remains active. */
+fari_geom fari_top_anchored_geometry(fari_geom current, fari_ui_mode target_mode, uint32_t target_w,
+                                     uint32_t target_h, uint32_t output_w, uint32_t output_h,
+                                     bool *in_out_shifted, int32_t *in_out_saved_top);
 /* Resizes the compose card keeping the top edge (header and Recent toggle row) fixed.
  * Shifts up by the minimum needed when growing near the bottom edge, and restores the saved
  * top edge on shrink while the user has not moved the card manually. */
@@ -1088,6 +1094,14 @@ bool fari_rect_contains(fari_rect r, float x, float y);
 fari_compose_layout fari_layout_compose(const fari_skin *skin, float s, float width, float height, bool has_audio);
 fari_compose_layout fari_layout_compose_recent(const fari_skin *skin, float s, float width, float height,
                                                bool has_audio, size_t recent_count, bool recent_expanded);
+/* Computes compose layout during a Recent drawer expand/collapse morph. Interpolates the upper
+ * controls smoothly between (from_h, from_expanded) and (to_h, to_expanded) at progress in [0, 1],
+ * and anchors expanded Recent rows below the action row clipped to the live visible drawer height. */
+fari_compose_layout fari_layout_compose_recent_morph(const fari_skin *skin, float s, float width, float height,
+                                                     bool has_audio, size_t recent_count, float from_h,
+                                                     bool from_expanded, float to_h, bool to_expanded,
+                                                     float expanded_h, float progress, fari_rect *out_recent_clip,
+                                                     bool *out_draw_expanded);
 void fari_picker_build(const fari_route_catalog *cat, const char *filter, const fari_skin *skin, float s,
                        fari_picker_model *out);
 /* Places the picker beside a compose card of CARD_W x CARD_H, preferring the side with room for its content. */

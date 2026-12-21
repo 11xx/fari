@@ -7974,6 +7974,191 @@ static void test_zdr_blocked_and_ui_anim_step(void) {
     assert(!a.active && fabsf(a.current - 0.0f) < 0.0001f);
 }
 
+static void test_top_anchored_geometry_and_recent_morph_layout(void) {
+    /* 1. General top-anchored geometry for COMPOSE <-> SETTINGS, NOWPLAYING <-> SETTINGS,
+     * COMPOSE <-> PLAYBACK, and PLAYBACK <-> Refused pill resize. */
+    bool shifted = false;
+    int32_t saved_top = 0;
+
+    /* Mid-screen COMPOSE -> SETTINGS expands downward, Settings -> Compose collapses upward. */
+    fari_geom comp = {.margin_left = 700, .margin_top = 320, .width = 460U, .height = 260U};
+    fari_geom settings =
+        fari_top_anchored_geometry(comp, FARI_MODE_SETTINGS, 484U, 420U, 1920U, 1080U, &shifted, &saved_top);
+    assert(settings.margin_top == 320 && settings.width == 484U && settings.height == 420U && !shifted);
+    assert(settings.margin_left == 688);
+    fari_geom back_comp =
+        fari_top_anchored_geometry(settings, FARI_MODE_COMPOSE, 460U, 260U, 1920U, 1080U, &shifted, &saved_top);
+    assert(back_comp.margin_top == 320 && back_comp.width == 460U && back_comp.height == 260U && !shifted);
+    assert(back_comp.margin_left == 700);
+
+    /* Near bottom edge of 1920x1080: COMPOSE -> SETTINGS shifts up minimally, Back restores saved_top. */
+    fari_geom bot_comp = {.margin_left = 700, .margin_top = 790, .width = 460U, .height = 260U};
+    fari_geom bot_set =
+        fari_top_anchored_geometry(bot_comp, FARI_MODE_SETTINGS, 460U, 420U, 1920U, 1080U, &shifted, &saved_top);
+    assert(bot_set.margin_top == 1080 - FARI_VIEWPORT_MARGIN - 420);
+    assert(bot_set.height == 420U && shifted && saved_top == 790);
+    fari_geom bot_back =
+        fari_top_anchored_geometry(bot_set, FARI_MODE_COMPOSE, 460U, 260U, 1920U, 1080U, &shifted, &saved_top);
+    assert(bot_back.margin_top == 790 && bot_back.height == 260U && !shifted);
+
+    /* Multi-step grow preserves original saved_top; partial shrink stays shifted until full restore. */
+    fari_geom pill = {.margin_left = 700, .margin_top = 980, .width = 360U, .height = 66U};
+    fari_geom g1 =
+        fari_top_anchored_geometry(pill, FARI_MODE_PLAYBACK, 460U, 120U, 1920U, 1080U, &shifted, &saved_top);
+    assert(g1.margin_top == 1080 - FARI_VIEWPORT_MARGIN - 120);
+    assert(shifted && saved_top == 980);
+    fari_geom g2 =
+        fari_top_anchored_geometry(g1, FARI_MODE_PLAYBACK, 460U, 160U, 1920U, 1080U, &shifted, &saved_top);
+    assert(g2.margin_top == 1080 - FARI_VIEWPORT_MARGIN - 160);
+    assert(shifted && saved_top == 980);
+    fari_geom s1 =
+        fari_top_anchored_geometry(g2, FARI_MODE_PLAYBACK, 460U, 100U, 1920U, 1080U, &shifted, &saved_top);
+    assert(s1.margin_top == 1080 - FARI_VIEWPORT_MARGIN - 100);
+    assert(shifted && saved_top == 980);
+    fari_geom s2 =
+        fari_top_anchored_geometry(s1, FARI_MODE_PLAYBACK, 360U, 66U, 1920U, 1080U, &shifted, &saved_top);
+    assert(s2.margin_top == 980 && s2.height == 66U && !shifted);
+
+    /* Manual drag clears shifted state so collapse keeps the dragged top edge. */
+    g1 = fari_top_anchored_geometry(pill, FARI_MODE_PLAYBACK, 460U, 140U, 1920U, 1080U, &shifted, &saved_top);
+    assert(shifted);
+    g1.margin_top = 420;
+    shifted = false;
+    s2 = fari_top_anchored_geometry(g1, FARI_MODE_PLAYBACK, 360U, 66U, 1920U, 1080U, &shifted, &saved_top);
+    assert(s2.margin_top == 420 && s2.height == 66U && !shifted);
+
+    /* NULL shift pointers still anchor top edge and clamp cleanly (used by apply_skin_change). */
+    fari_geom skin_set =
+        fari_top_anchored_geometry(comp, FARI_MODE_SETTINGS, 484U, 420U, 1920U, 1080U, NULL, NULL);
+    assert(skin_set.margin_top == 320 && skin_set.width == 484U && skin_set.height == 420U);
+    fari_geom skin_clamp =
+        fari_top_anchored_geometry(bot_comp, FARI_MODE_SETTINGS, 460U, 420U, 1920U, 1080U, NULL, NULL);
+    assert(skin_clamp.margin_top == 1080 - FARI_VIEWPORT_MARGIN - 420);
+
+    /* 2. Compose Recent morph layout invariants across all 5 skins in both directions. */
+    static const float fracs[] = {0.0f, 0.2f, 0.4f, 0.6f, 0.8f, 1.0f};
+    for (uint32_t si = 0U; si < (uint32_t)FARI_SKIN_COUNT; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)si);
+        uint32_t h_coll = fari_compose_auto_height_recent(sk, 1.0f, 0.0f, 0.0f, 0U, 1080U, 5U, false);
+        uint32_t h_exp = fari_compose_auto_height_recent(sk, 1.0f, 0.0f, 0.0f, 0U, 1080U, 5U, true);
+        assert(h_exp > h_coll);
+
+        fari_compose_layout base_coll =
+            fari_layout_compose_recent(sk, 1.0f, 460.0f, (float)h_coll, false, 5U, false);
+        fari_compose_layout base_exp =
+            fari_layout_compose_recent(sk, 1.0f, 460.0f, (float)h_exp, false, 5U, true);
+        float max_delta_text = fabsf(base_exp.text_area.h - base_coll.text_area.h);
+        if (h_exp < 540U) {
+            assert(max_delta_text <= 1.0f);
+        } else {
+            /* Liquid Glass hits the 540 px compose cap (wants 542 px), so the glide is at most 2 px. */
+            assert(max_delta_text <= 2.0f);
+        }
+
+        /* Expand: 0% -> 100% */
+        float prev_box_h = -1.0f;
+        for (size_t fi = 0U; fi < sizeof fracs / sizeof fracs[0]; ++fi) {
+            float p = fracs[fi];
+            float cur_h = (float)h_coll + ((float)h_exp - (float)h_coll) * p;
+            fari_rect clip = {0};
+            bool draw_exp = false;
+            fari_compose_layout L = fari_layout_compose_recent_morph(
+                sk, 1.0f, 460.0f, cur_h, false, 5U, (float)h_coll, false, (float)h_exp, true, (float)h_exp, p, &clip,
+                &draw_exp);
+
+            float exp_th = base_coll.text_area.h + (base_exp.text_area.h - base_coll.text_area.h) * p;
+            float exp_rp_y = base_coll.route_picker.y + (base_exp.route_picker.y - base_coll.route_picker.y) * p;
+            float exp_btn_y = base_coll.btn_speak.y + (base_exp.btn_speak.y - base_coll.btn_speak.y) * p;
+            float exp_ry = base_coll.recent_box.y + (base_exp.recent_box.y - base_coll.recent_box.y) * p;
+            assert(fabsf(L.text_area.y - base_coll.text_area.y) <= 0.01f);
+            assert(fabsf(L.text_area.h - exp_th) <= 0.01f);
+            assert(fabsf(L.route_picker.y - exp_rp_y) <= 0.01f);
+            assert(fabsf(L.btn_speak.y - exp_btn_y) <= 0.01f);
+            assert(L.recent_visible);
+            assert(fabsf(L.recent_box.y - exp_ry) <= 0.01f);
+            if (h_exp < 540U) {
+                assert(fabsf(L.text_area.h - base_coll.text_area.h) <= 1.0f);
+                assert(fabsf(L.route_picker.y - base_coll.route_picker.y) <= 1.0f);
+                assert(fabsf(L.btn_speak.y - base_coll.btn_speak.y) <= 1.0f);
+                assert(fabsf(L.recent_box.y - base_coll.recent_box.y) <= 1.0f);
+            }
+            assert(L.recent_box.h <= cur_h - sk->metrics.pad_bottom - L.recent_box.y + 0.01f);
+            if (prev_box_h >= 0.0f) {
+                assert(L.recent_box.h + 0.01f >= prev_box_h);
+            }
+            prev_box_h = L.recent_box.h;
+
+            if (p == 0.0f) {
+                assert(!draw_exp && !L.recent_expanded);
+            } else if (p == 1.0f) {
+                assert(draw_exp && L.recent_expanded && L.recent_shown == 5U);
+            }
+            if (draw_exp) {
+                assert(L.recent_expanded && L.recent_shown == 5U);
+                assert(fabsf(clip.x - L.recent_box.x) <= 0.01f);
+                assert(fabsf(clip.y - L.recent_box.y) <= 0.01f);
+                assert(fabsf(clip.w - L.recent_box.w) <= 0.01f);
+                assert(fabsf(clip.h - L.recent_box.h) <= 0.01f);
+            }
+        }
+
+        /* Collapse: 0% -> 100% (no text_area explosion on frame 1 or anywhere mid-morph). */
+        prev_box_h = 1e9f;
+        for (size_t fi = 0U; fi < sizeof fracs / sizeof fracs[0]; ++fi) {
+            float p = fracs[fi];
+            float cur_h = (float)h_exp + ((float)h_coll - (float)h_exp) * p;
+            fari_rect clip = {0};
+            bool draw_exp = false;
+            fari_compose_layout L = fari_layout_compose_recent_morph(
+                sk, 1.0f, 460.0f, cur_h, false, 5U, (float)h_exp, true, (float)h_coll, false, (float)h_exp, p, &clip,
+                &draw_exp);
+
+            float exp_th = base_exp.text_area.h + (base_coll.text_area.h - base_exp.text_area.h) * p;
+            float exp_rp_y = base_exp.route_picker.y + (base_coll.route_picker.y - base_exp.route_picker.y) * p;
+            float exp_btn_y = base_exp.btn_speak.y + (base_coll.btn_speak.y - base_exp.btn_speak.y) * p;
+            float exp_ry = base_exp.recent_box.y + (base_coll.recent_box.y - base_exp.recent_box.y) * p;
+            assert(fabsf(L.text_area.y - base_coll.text_area.y) <= 0.01f);
+            assert(fabsf(L.text_area.h - exp_th) <= 0.01f);
+            assert(fabsf(L.route_picker.y - exp_rp_y) <= 0.01f);
+            assert(fabsf(L.btn_speak.y - exp_btn_y) <= 0.01f);
+            assert(L.recent_visible);
+            assert(fabsf(L.recent_box.y - exp_ry) <= 0.01f);
+            if (h_exp < 540U) {
+                assert(fabsf(L.text_area.h - base_coll.text_area.h) <= 1.0f);
+                assert(fabsf(L.route_picker.y - base_coll.route_picker.y) <= 1.0f);
+                assert(fabsf(L.btn_speak.y - base_coll.btn_speak.y) <= 1.0f);
+                assert(fabsf(L.recent_box.y - base_coll.recent_box.y) <= 1.0f);
+            }
+            assert(L.recent_box.h <= cur_h - sk->metrics.pad_bottom - L.recent_box.y + 0.01f);
+            assert(L.recent_box.h <= prev_box_h + 0.01f);
+            prev_box_h = L.recent_box.h;
+
+            if (p == 0.0f) {
+                assert(draw_exp && L.recent_expanded && L.recent_shown == 5U);
+            } else if (p == 1.0f) {
+                assert(!draw_exp && !L.recent_expanded);
+            }
+        }
+
+        /* Manual floor height case: smooth glide with zero jump on mid-morph reversal. */
+        uint32_t floor_h = h_coll + 60U;
+        if (floor_h < h_exp) {
+            float p_fwd = 0.4f;
+            float mid_h = (float)floor_h + ((float)h_exp - (float)floor_h) * p_fwd;
+            fari_compose_layout L_fwd = fari_layout_compose_recent_morph(
+                sk, 1.0f, 460.0f, mid_h, false, 5U, (float)floor_h, false, (float)h_exp, true, (float)h_exp, p_fwd,
+                NULL, NULL);
+            fari_compose_layout L_rev = fari_layout_compose_recent_morph(
+                sk, 1.0f, 460.0f, mid_h, false, 5U, (float)h_exp, true, (float)floor_h, false, (float)h_exp,
+                1.0f - p_fwd, NULL, NULL);
+            assert(fabsf(L_fwd.text_area.h - L_rev.text_area.h) <= 0.01f);
+            assert(fabsf(L_fwd.btn_speak.y - L_rev.btn_speak.y) <= 0.01f);
+            assert(fabsf(L_fwd.recent_box.y - L_rev.recent_box.y) <= 0.01f);
+            assert(fabsf(L_fwd.recent_box.h - L_rev.recent_box.h) <= 0.01f);
+        }
+    }
+}
+
 int main(void) {
     atexit(cleanup_tracked_child);
     signal(SIGABRT, on_test_fatal_signal);
@@ -8026,6 +8211,7 @@ int main(void) {
     test_offscreen_speech_rendering_steppers_and_ipc();
     test_settings_expression_cast_and_voice_picker();
     test_zdr_blocked_and_ui_anim_step();
+    test_top_anchored_geometry_and_recent_morph_layout();
     test_offscreen_cast_ipc_and_cli_argv();
     test_offscreen_settings_ipc_writes_resets_and_provider_pins();
     puts("test_gui: OK");

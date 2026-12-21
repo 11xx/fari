@@ -58,6 +58,13 @@ enum {
     BTN_LEFT = 272U,
 };
 
+typedef enum fari_morph_kind {
+    FARI_MORPH_NONE = 0,
+    FARI_MORPH_RECENT_TOGGLE,
+    FARI_MORPH_MODE_SWITCH,
+    FARI_MORPH_PILL_RESIZE,
+} fari_morph_kind;
+
 typedef enum pointer_action {
     ACTION_NONE = 0,
     ACTION_PENDING_CLICK_OR_DRAG,
@@ -149,6 +156,8 @@ typedef struct draw_ctx {
     float text_scale;
     float ox; /* card origin inside the surface, logical pixels */
     float oy;
+    bool has_frame_clip;
+    fari_rect frame_clip;
     umber *g;
 } draw_ctx;
 
@@ -570,6 +579,14 @@ typedef struct player_app {
     bool has_prev_mode;
     fari_geom geom;
     fari_morph morph;
+    fari_morph_kind morph_kind;
+    float morph_ease;
+    float morph_recent_from_h;
+    float morph_recent_to_h;
+    float morph_recent_expanded_h;
+    bool morph_recent_from_expanded;
+    bool morph_recent_to_expanded;
+    float morph_recent_start_prog;
     uint32_t output_w;
     uint32_t output_h;
     char output_name[64];
@@ -588,6 +605,12 @@ typedef struct player_app {
     int32_t drawer_saved_top;
     bool compose_drawer_shifted;
     int32_t compose_drawer_saved_top;
+    bool settings_drawer_shifted;
+    int32_t settings_drawer_saved_top;
+    bool pill_drawer_shifted;
+    int32_t pill_drawer_saved_top;
+    bool mode_drawer_shifted;
+    int32_t mode_drawer_saved_top;
     bool state_restored;
     float text_scale;
 
@@ -4522,13 +4545,62 @@ static void preferred_mode_size(const player_app *app, fari_ui_mode mode, uint32
     *out_h = 0U;
 }
 
-static void compose_fit_height(player_app *app, bool animate) {
+static void clear_morph(player_app *app) {
+    app->morph.active = false;
+    app->morph_kind = FARI_MORPH_NONE;
+    app->morph_ease = 1.0f;
+}
+
+static void clear_drawer_shifts(player_app *app) {
+    app->drawer_shifted = false;
+    app->compose_drawer_shifted = false;
+    app->settings_drawer_shifted = false;
+    app->pill_drawer_shifted = false;
+    app->mode_drawer_shifted = false;
+}
+
+static float morph_ease_at(const fari_morph *m, uint64_t now_ms) {
+    if (!m->active || m->duration_ms == 0U || now_ms >= m->start_ms + (uint64_t)m->duration_ms) {
+        return 1.0f;
+    }
+    float t = (now_ms > m->start_ms) ? (float)(now_ms - m->start_ms) / (float)m->duration_ms : 0.0f;
+    if (t < 0.0f) {
+        t = 0.0f;
+    } else if (t > 1.0f) {
+        t = 1.0f;
+    }
+    float inv = 1.0f - t;
+    return 1.0f - inv * inv * inv;
+}
+
+static fari_geom sample_app_morph(player_app *app, uint64_t now_ms) {
+    float ease = morph_ease_at(&app->morph, now_ms);
+    fari_geom g = fari_morph_sample(&app->morph, app->mode, now_ms, app->output_w, app->output_h);
+    app->morph_ease = ease;
+    if (!app->morph.active) {
+        app->morph_kind = FARI_MORPH_NONE;
+        app->morph_ease = 1.0f;
+    }
+    return g;
+}
+
+static void compose_fit_height_ex(player_app *app, bool animate, bool is_recent_toggle, bool prev_expanded) {
     if (app->mode != FARI_MODE_COMPOSE || app->editor == NULL ||
         app->active_action == ACTION_RESIZE_BOTTOM || app->active_action == ACTION_RESIZE_CORNER) {
         return;
     }
     refresh_output_metrics(app);
     sync_skin_state(app);
+    uint64_t now = mono_ms();
+    bool was_recent_morph = app->morph.active && app->morph_kind == FARI_MORPH_RECENT_TOGGLE;
+    float prev_to_h = app->morph_recent_to_h;
+    float prev_expanded_h = app->morph_recent_expanded_h;
+    bool prev_to_expanded = app->morph_recent_to_expanded;
+    float prev_prog = was_recent_morph
+                          ? (app->morph_recent_start_prog +
+                             (1.0f - app->morph_recent_start_prog) * morph_ease_at(&app->morph, now))
+                          : 0.0f;
+
     fari_geom base = app->morph.active ? app->morph.to : app->geom;
     uint32_t target_h = compose_desired_height(app, base.width, base.height);
     if (target_h == base.height) {
@@ -4537,9 +4609,32 @@ static void compose_fit_height(player_app *app, bool animate) {
     fari_geom target = fari_compose_resize_geometry(base, base.width, target_h, app->output_w, app->output_h,
                                                     &app->compose_drawer_shifted, &app->compose_drawer_saved_top);
     if (animate && !app->theme.reduced_motion && app->surface != NULL) {
-        fari_morph_start(&app->morph, app->geom, target, mono_ms(), false);
+        fari_morph_start(&app->morph, app->geom, target, now, false);
+        if (is_recent_toggle && app->morph.active) {
+            app->morph_kind = FARI_MORPH_RECENT_TOGGLE;
+            app->morph_ease = 0.0f;
+            if (was_recent_morph && prev_expanded == prev_to_expanded && prev_to_expanded != app->recent_expanded) {
+                app->morph_recent_from_h = prev_to_h;
+                app->morph_recent_from_expanded = prev_to_expanded;
+                app->morph_recent_to_h = (float)target.height;
+                app->morph_recent_to_expanded = app->recent_expanded;
+                app->morph_recent_expanded_h =
+                    fmaxf(prev_expanded_h, prev_expanded ? (float)base.height : (float)target.height);
+                app->morph_recent_start_prog = fminf(1.0f, fmaxf(0.0f, 1.0f - prev_prog));
+            } else {
+                app->morph_recent_from_h = (float)base.height;
+                app->morph_recent_from_expanded = prev_expanded;
+                app->morph_recent_to_h = (float)target.height;
+                app->morph_recent_to_expanded = app->recent_expanded;
+                app->morph_recent_expanded_h = prev_expanded ? (float)base.height : (float)target.height;
+                app->morph_recent_start_prog = 0.0f;
+            }
+        } else {
+            app->morph_kind = FARI_MORPH_NONE;
+            app->morph_ease = app->morph.active ? 0.0f : 1.0f;
+        }
     } else {
-        app->morph.active = false;
+        clear_morph(app);
         app->geom = target;
         apply_surface_geometry(app, true);
     }
@@ -4547,6 +4642,10 @@ static void compose_fit_height(player_app *app, bool animate) {
         picker_rebuild(app, false);
     }
     app->needs_redraw = true;
+}
+
+static void compose_fit_height(player_app *app, bool animate) {
+    compose_fit_height_ex(app, animate, false, app->recent_expanded);
 }
 
 static void picker_clamp_scroll(player_app *app) {
@@ -4848,16 +4947,18 @@ static void apply_skin_change(player_app *app, fari_skin_id new_skin, bool persi
         uint32_t ph = 0U;
         preferred_mode_size(app, FARI_MODE_PLAYBACK, &pw, &ph);
         refresh_output_metrics(app);
-        app->geom = fari_morph_target_geometry(app->geom, FARI_MODE_PLAYBACK, pw, ph, app->output_w, app->output_h);
-        app->morph.active = false;
+        app->geom =
+            fari_top_anchored_geometry(app->geom, FARI_MODE_PLAYBACK, pw, ph, app->output_w, app->output_h, NULL, NULL);
+        clear_morph(app);
         apply_surface_geometry(app, true);
     } else if (app->mode == FARI_MODE_COMPOSE) {
         if (app->compose_floor_h == 0U) {
             uint32_t cw = (app->saved_compose_w > 0U) ? app->saved_compose_w : (uint32_t)lroundf(460.0f * app->ui_scale);
             uint32_t ch = compose_desired_height(app, cw, app->geom.height);
             refresh_output_metrics(app);
-            app->geom = fari_morph_target_geometry(app->geom, FARI_MODE_COMPOSE, cw, ch, app->output_w, app->output_h);
-            app->morph.active = false;
+            app->geom = fari_top_anchored_geometry(app->geom, FARI_MODE_COMPOSE, cw, ch, app->output_w, app->output_h,
+                                                   NULL, NULL);
+            clear_morph(app);
         }
         if (app->picker_open) {
             picker_rebuild(app, false);
@@ -4868,8 +4969,9 @@ static void apply_skin_change(player_app *app, fari_skin_id new_skin, bool persi
         uint32_t ch = 0U;
         preferred_mode_size(app, FARI_MODE_SETTINGS, &cw, &ch);
         refresh_output_metrics(app);
-        app->geom = fari_morph_target_geometry(app->geom, FARI_MODE_SETTINGS, cw, ch, app->output_w, app->output_h);
-        app->morph.active = false;
+        app->geom =
+            fari_top_anchored_geometry(app->geom, FARI_MODE_SETTINGS, cw, ch, app->output_w, app->output_h, NULL, NULL);
+        clear_morph(app);
         apply_surface_geometry(app, true);
     }
     app->needs_redraw = true;
@@ -4942,7 +5044,7 @@ static void finish_morph(player_app *app) {
     refresh_output_metrics(app);
     app->geom = fari_morph_sample(&app->morph, app->mode, app->morph.start_ms + (uint64_t)app->morph.duration_ms,
                                   app->output_w, app->output_h);
-    app->morph.active = false;
+    clear_morph(app);
     apply_surface_geometry(app, true);
     app->needs_redraw = true;
 }
@@ -4974,6 +5076,7 @@ static void recent_set_expanded(player_app *app, bool expanded) {
     if (app->recent_expanded == expanded) {
         return;
     }
+    bool prev_expanded = app->recent_expanded;
     app->recent_expanded = expanded;
     if (!expanded) {
         app->recent_focus = -1;
@@ -4983,7 +5086,7 @@ static void recent_set_expanded(player_app *app, bool expanded) {
     }
     persist_ui_state(app);
     if (app->mode == FARI_MODE_COMPOSE) {
-        compose_fit_height(app, !app->offscreen.enabled);
+        compose_fit_height_ex(app, !app->offscreen.enabled, true, prev_expanded);
     }
     app->needs_redraw = true;
 }
@@ -5001,18 +5104,19 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
         app->needs_redraw = true;
         return;
     }
+    fari_geom save_g = app->morph.active ? app->morph.to : app->geom;
     if (app->mode == FARI_MODE_COMPOSE) {
-        app->saved_compose_w = app->geom.width;
-        app->saved_compose_h = app->geom.height;
+        app->saved_compose_w = save_g.width;
+        app->saved_compose_h = save_g.height;
     } else if (app->mode == FARI_MODE_SETTINGS) {
-        app->saved_customize_w = app->geom.width;
-        app->saved_customize_h = app->geom.height;
+        app->saved_customize_w = save_g.width;
+        app->saved_customize_h = save_g.height;
     } else if (app->mode == FARI_MODE_PLAYBACK) {
-        app->saved_playback_w = app->geom.width;
-        app->saved_playback_h = app->geom.height;
+        app->saved_playback_w = save_g.width;
+        app->saved_playback_h = save_g.height;
     } else if (app->mode == FARI_MODE_NOWPLAYING) {
-        app->saved_nowplaying_w = app->geom.width;
-        app->saved_nowplaying_h = app->geom.height;
+        app->saved_nowplaying_w = save_g.width;
+        app->saved_nowplaying_h = save_g.height;
     }
     fari_ui_mode old_mode = app->mode;
     app->prev_mode = old_mode;
@@ -5059,14 +5163,32 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
     if ((old_mode == FARI_MODE_PLAYBACK && next_mode == FARI_MODE_NOWPLAYING) ||
         (old_mode == FARI_MODE_NOWPLAYING && next_mode == FARI_MODE_PLAYBACK)) {
         app->compose_drawer_shifted = false;
+        app->settings_drawer_shifted = false;
+        app->pill_drawer_shifted = false;
+        app->mode_drawer_shifted = false;
         target = fari_drawer_toggle_geometry(app->geom, next_mode, tw, th, app->output_w, app->output_h,
                                              &app->drawer_shifted, &app->drawer_saved_top);
+    } else if ((old_mode == FARI_MODE_COMPOSE && next_mode == FARI_MODE_SETTINGS) ||
+               (old_mode == FARI_MODE_SETTINGS && next_mode == FARI_MODE_COMPOSE) ||
+               (old_mode == FARI_MODE_NOWPLAYING && next_mode == FARI_MODE_SETTINGS) ||
+               (old_mode == FARI_MODE_SETTINGS && next_mode == FARI_MODE_NOWPLAYING)) {
+        app->drawer_shifted = false;
+        app->compose_drawer_shifted = false;
+        app->pill_drawer_shifted = false;
+        app->mode_drawer_shifted = false;
+        target = fari_top_anchored_geometry(app->geom, next_mode, tw, th, app->output_w, app->output_h,
+                                            &app->settings_drawer_shifted, &app->settings_drawer_saved_top);
     } else {
         app->drawer_shifted = false;
         app->compose_drawer_shifted = false;
-        target = fari_morph_target_geometry(app->geom, next_mode, tw, th, app->output_w, app->output_h);
+        app->settings_drawer_shifted = false;
+        app->pill_drawer_shifted = false;
+        target = fari_top_anchored_geometry(app->geom, next_mode, tw, th, app->output_w, app->output_h,
+                                            &app->mode_drawer_shifted, &app->mode_drawer_saved_top);
     }
     fari_morph_start(&app->morph, app->geom, target, mono_ms(), app->theme.reduced_motion);
+    app->morph_kind = app->morph.active ? FARI_MORPH_MODE_SWITCH : FARI_MORPH_NONE;
+    app->morph_ease = app->morph.active ? 0.0f : 1.0f;
     if (!app->morph.active) {
         app->geom = target;
         apply_surface_geometry(app, false);
@@ -5414,8 +5536,7 @@ static void reset_overlay_defaults(player_app *app) {
     app->saved_customize_h = 0U;
     app->saved_playback_w = 0U;
     app->saved_playback_h = 0U;
-    app->drawer_shifted = false;
-    app->compose_drawer_shifted = false;
+    clear_drawer_shifts(app);
 
     if (app->surface != NULL) {
         refresh_output_metrics(app);
@@ -5427,6 +5548,8 @@ static void reset_overlay_defaults(player_app *app) {
             def = fari_morph_target_geometry(def, app->mode, pw, ph, app->output_w, app->output_h);
         }
         fari_morph_start(&app->morph, app->geom, def, mono_ms(), app->theme.reduced_motion);
+        app->morph_kind = FARI_MORPH_NONE;
+        app->morph_ease = app->morph.active ? 0.0f : 1.0f;
         if (!app->morph.active) {
             app->geom = def;
             apply_surface_geometry(app, true);
@@ -5480,8 +5603,11 @@ static void morph_pill_size(player_app *app, uint32_t target_w, uint32_t target_
     }
     refresh_output_metrics(app);
     fari_geom target =
-        fari_morph_target_geometry(app->geom, FARI_MODE_PLAYBACK, target_w, target_h, app->output_w, app->output_h);
+        fari_top_anchored_geometry(app->geom, FARI_MODE_PLAYBACK, target_w, target_h, app->output_w, app->output_h,
+                                   &app->pill_drawer_shifted, &app->pill_drawer_saved_top);
     fari_morph_start(&app->morph, app->geom, target, mono_ms(), app->theme.reduced_motion);
+    app->morph_kind = app->morph.active ? FARI_MORPH_PILL_RESIZE : FARI_MORPH_NONE;
+    app->morph_ease = app->morph.active ? 0.0f : 1.0f;
     if (!app->morph.active) {
         app->geom = target;
         apply_surface_geometry(app, true);
@@ -5734,12 +5860,14 @@ static void restore_capture_state(player_app *app, bool smooth) {
         target = fari_clamp_geometry(app->mode, target, app->output_w, app->output_h);
         if (smooth && !app->offscreen.enabled && app->surface != NULL) {
             fari_morph_start(&app->morph, app->geom, target, mono_ms(), app->theme.reduced_motion);
+            app->morph_kind = FARI_MORPH_NONE;
+            app->morph_ease = app->morph.active ? 0.0f : 1.0f;
             if (!app->morph.active) {
                 app->geom = target;
                 apply_surface_geometry(app, true);
             }
         } else {
-            app->morph.active = false;
+            clear_morph(app);
             app->geom = target;
             apply_surface_geometry(app, true);
         }
@@ -5919,7 +6047,7 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
             if (res.moved) {
                 app->capture_saved_geom = app->geom;
                 app->capture_has_saved_geom = true;
-                app->morph.active = false;
+                clear_morph(app);
                 app->geom = res.geom;
                 apply_surface_geometry(app, true);
                 if (app->layer != NULL && app->surface != NULL) {
@@ -8328,9 +8456,8 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 .height = (nh > 1) ? (uint32_t)nh : 1U,
             };
             app->geom = fari_clamp_geometry(app->mode, req, app->output_w, app->output_h);
-            app->morph.active = false;
-            app->drawer_shifted = false;
-            app->compose_drawer_shifted = false;
+            clear_morph(app);
+            clear_drawer_shifts(app);
             if (app->picker_open) {
                 picker_rebuild(app, false);
             }
@@ -9495,12 +9622,33 @@ static float resolve_rad(fari_rect r, float radius) {
     return (radius > half) ? half : radius;
 }
 
+static fari_rect rect_intersect(fari_rect a, fari_rect b) {
+    float x0 = fmaxf(a.x, b.x);
+    float y0 = fmaxf(a.y, b.y);
+    float x1 = fminf(a.x + a.w, b.x + b.w);
+    float y1 = fminf(a.y + a.h, b.y + b.h);
+    if (x1 <= x0 || y1 <= y0) {
+        return (fari_rect){x0, y0, 0.0f, 0.0f};
+    }
+    return (fari_rect){x0, y0, x1 - x0, y1 - y0};
+}
+
 static uint16_t push_clip(draw_ctx *d, fari_rect r) {
     if (d->clip_count >= (uint32_t)MAX_DRAW_CLIPS) {
         return 0U;
     }
+    if (d->has_frame_clip) {
+        r = rect_intersect(r, d->frame_clip);
+    }
     int32_t *slot = &d->clips[d->clip_count * 4U];
-    umber_snap_clip(r.x + d->ox, r.y + d->oy, r.w, r.h, d->scale_x, d->scale_y, slot);
+    if (r.w <= 0.0f || r.h <= 0.0f) {
+        slot[0] = 0;
+        slot[1] = 0;
+        slot[2] = 0;
+        slot[3] = 0;
+    } else {
+        umber_snap_clip(r.x + d->ox, r.y + d->oy, r.w, r.h, d->scale_x, d->scale_y, slot);
+    }
     d->clip_count += 1U;
     return (uint16_t)d->clip_count;
 }
@@ -10601,7 +10749,8 @@ static void draw_prep_chip(player_app *app, draw_ctx *d, const fari_compose_layo
     }
 }
 
-static void draw_compose_recent(const player_app *app, draw_ctx *d, const fari_compose_layout *L) {
+static void draw_compose_recent(const player_app *app, draw_ctx *d, const fari_compose_layout *L,
+                                const fari_rect *recent_clip) {
     if (!L->recent_visible || app->recent.count == 0U) {
         return;
     }
@@ -10666,15 +10815,13 @@ static void draw_compose_recent(const player_app *app, draw_ctx *d, const fari_c
     }
 
     /* Expanded section */
+    uint16_t rclip = (recent_clip != NULL) ? push_clip(d, *recent_clip) : 0U;
+    float brad = liquid ? 14.0f * s : m.field_radius;
     if (sheet) {
         uint32_t box_bg = ((p->field_fill >> 24U) > 0U) ? p->field_fill : p->chip_fill;
-        float brad = liquid ? 14.0f * s : m.field_radius;
         push_fill(d, L->recent_box, brad, box_bg, 0U);
-        if (glass && (p->field_border >> 24U) > 0U) {
-            push_border(d, L->recent_box, brad, 1.0f, p->field_border, 0U);
-        }
     } else {
-        push_fill(d, (fari_rect){L->recent_box.x, L->recent_box.y, L->recent_box.w, 1.0f}, 0.0f, p->divider, 0U);
+        push_fill(d, (fari_rect){L->recent_box.x, L->recent_box.y, L->recent_box.w, 1.0f}, 0.0f, p->divider, rclip);
     }
 
     /* Section header */
@@ -10687,7 +10834,7 @@ static void draw_compose_recent(const player_app *app, draw_ctx *d, const fari_c
               : app->skin->type.group;
     uint32_t hdr_col = hdr_hov ? p->accent : (sheet ? p->text : p->group);
     float hlw = push_text_font(app, d, (fari_rect){hdr.x + hpx, hdr.y, 100.0f * s, hdr.h}, hdr_lbl, hdr_font, hdr_col,
-                               0U, 0, true);
+                               rclip, 0, true);
 
     fari_font note_font = {app->skin->type.group_note.role, app->skin->type.group_note.weight,
                            fminf(app->skin->type.group_note.size, 12.0f)};
@@ -10695,19 +10842,19 @@ static void draw_compose_recent(const player_app *app, draw_ctx *d, const fari_c
     if (sheet) {
         float nx = hdr.x + hpx + hlw + 8.0f * s;
         float nw = fmaxf(20.0f, (hdr.x + hdr.w - hpx) - nx);
-        push_text_font(app, d, (fari_rect){nx, hdr.y, nw, hdr.h}, note_str, note_font, p->group_note, 0U, 2, true);
+        push_text_font(app, d, (fari_rect){nx, hdr.y, nw, hdr.h}, note_str, note_font, p->group_note, rclip, 2, true);
     } else {
         float right_limit = hdr.x + hdr.w;
         if (studio || reader) {
             const char *cli_hint = "fari readings";
             float chw = measure_text_logical_w(app, d, cli_hint, note_font);
             push_text_font(app, d, (fari_rect){right_limit - chw - 2.0f * s, hdr.y, chw + 2.0f * s, hdr.h}, cli_hint,
-                           note_font, p->group_note, 0U, 2, true);
+                           note_font, p->group_note, rclip, 2, true);
             right_limit -= chw + 10.0f * s;
         }
         float nx = hdr.x + hpx + hlw + 8.0f * s;
         float nw = fmaxf(20.0f, right_limit - nx);
-        push_text_font(app, d, (fari_rect){nx, hdr.y, nw, hdr.h}, note_str, note_font, p->group_note, 0U, 0, true);
+        push_text_font(app, d, (fari_rect){nx, hdr.y, nw, hdr.h}, note_str, note_font, p->group_note, rclip, 0, true);
     }
 
     /* Reading rows */
@@ -10745,13 +10892,13 @@ static void draw_compose_recent(const player_app *app, draw_ctx *d, const fari_c
                 hfill = p->sel_top;
                 hbrd = p->sel_border;
             }
-            push_fill(d, rr, row_rad, hfill, 0U);
+            push_fill(d, rr, row_rad, hfill, rclip);
             if ((hbrd >> 24U) > 0U) {
-                push_border(d, rr, row_rad, 1.0f, hbrd, 0U);
+                push_border(d, rr, row_rad, 1.0f, hbrd, rclip);
             }
         }
         if (!sheet && i + 1U < L->recent_shown) {
-            push_fill(d, (fari_rect){rr.x, rr.y + rr.h - 1.0f, rr.w, 1.0f}, 0.0f, p->divider, 0U);
+            push_fill(d, (fari_rect){rr.x, rr.y + rr.h - 1.0f, rr.w, 1.0f}, 0.0f, p->divider, rclip);
         }
 
         /* Play glyph */
@@ -10765,12 +10912,12 @@ static void draw_compose_recent(const player_app *app, draw_ctx *d, const fari_c
             pl_tri = dim_rgba(p->text2, 145U);
         }
         if ((pl_fill >> 24U) > 0U) {
-            push_fill(d, pl, glyph_rad, pl_fill, 0U);
+            push_fill(d, pl, glyph_rad, pl_fill, rclip);
         }
         if ((pl_brd >> 24U) > 0U) {
-            push_border(d, pl, glyph_rad, 1.0f, pl_brd, 0U);
+            push_border(d, pl, glyph_rad, 1.0f, pl_brd, rclip);
         }
-        draw_icon_play(d, pl, s * 0.62f, pl_tri, 0U);
+        draw_icon_play(d, pl, s * 0.62f, pl_tri, rclip);
 
         /* Right side: duration or "Speak again" tag */
         float right_w = 0.0f;
@@ -10786,12 +10933,12 @@ static void draw_compose_recent(const player_app *app, draw_ctx *d, const fari_c
             uint32_t tbrd = active ? p->accent : (((p->tag_border >> 24U) > 0U) ? p->tag_border : p->divider);
             uint32_t tfg = active ? p->text : p->text2;
             if ((tfill >> 24U) > 0U) {
-                push_fill(d, tr, trad, tfill, 0U);
+                push_fill(d, tr, trad, tfill, rclip);
             }
             if ((tbrd >> 24U) > 0U) {
-                push_border(d, tr, trad, 1.0f, tbrd, 0U);
+                push_border(d, tr, trad, 1.0f, tbrd, rclip);
             }
-            push_text_font(app, d, tr, tag_lbl, tag_font, tfg, 0U, 1, true);
+            push_text_font(app, d, tr, tag_lbl, tag_font, tfg, rclip, 1, true);
             right_w = tw + 10.0f * s;
         } else if (it->has_duration) {
             char dur[32] = "";
@@ -10799,7 +10946,7 @@ static void draw_compose_recent(const player_app *app, draw_ctx *d, const fari_c
             if (dur[0] != '\0') {
                 float dw = measure_text_logical_w(app, d, dur, dur_font);
                 fari_rect dr = {rr.x + rr.w - rpx - dw - 2.0f * s, rr.y, dw + 2.0f * s, rr.h};
-                push_text_font(app, d, dr, dur, dur_font, p->row_time, 0U, 2, true);
+                push_text_font(app, d, dr, dur, dur_font, p->row_time, rclip, 2, true);
                 right_w = dw + 10.0f * s;
             }
         }
@@ -10816,10 +10963,13 @@ static void draw_compose_recent(const player_app *app, draw_ctx *d, const fari_c
         float top_h = rr.h * 0.50f;
         fari_rect title_r = {tx, rr.y + 3.0f * s, tw_avail, top_h - 1.0f * s};
         fari_rect meta_r = {tx, rr.y + top_h + 1.0f * s, tw_avail, rr.h - top_h - 4.0f * s};
-        push_text_font(app, d, title_r, title_str, title_font, tcol, 0U, 0, true);
+        push_text_font(app, d, title_r, title_str, title_font, tcol, rclip, 0, true);
         if (meta[0] != '\0') {
-            push_text_font(app, d, meta_r, meta, meta_font, mcol, 0U, 0, true);
+            push_text_font(app, d, meta_r, meta, meta_font, mcol, rclip, 0, true);
         }
+    }
+    if (glass && (p->field_border >> 24U) > 0U) {
+        push_border(d, L->recent_box, brad, 1.0f, p->field_border, 0U);
     }
 }
 
@@ -10827,8 +10977,18 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
     const fari_palette *p = &app->pal;
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     float s = app->ui_scale;
-    fari_compose_layout L = fari_layout_compose_recent(app->skin, s, w, h, app->has_audio, app->recent.count,
-                                                       app->recent_expanded);
+    fari_rect recent_clip = {0};
+    bool recent_clip_active = false;
+    fari_compose_layout L;
+    if (app->morph.active && app->morph_kind == FARI_MORPH_RECENT_TOGGLE) {
+        float prog = app->morph_recent_start_prog + (1.0f - app->morph_recent_start_prog) * app->morph_ease;
+        L = fari_layout_compose_recent_morph(app->skin, s, w, h, app->has_audio, app->recent.count,
+                                             app->morph_recent_from_h, app->morph_recent_from_expanded,
+                                             app->morph_recent_to_h, app->morph_recent_to_expanded,
+                                             app->morph_recent_expanded_h, prog, &recent_clip, &recent_clip_active);
+    } else {
+        L = fari_layout_compose_recent(app->skin, s, w, h, app->has_audio, app->recent.count, app->recent_expanded);
+    }
 
     /* Header */
     if (m.header == FARI_HEADER_SHEET) {
@@ -11101,7 +11261,7 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
                          app->skin->type.button, false, app->hover_hit.kind == FARI_HIT_BTN_SCROLL, false, 0U);
     }
 
-    draw_compose_recent(app, d, &L);
+    draw_compose_recent(app, d, &L, recent_clip_active ? &recent_clip : NULL);
 
     if (app->picker_open && app->menu_surface == NULL) {
         draw_picker_panel(app, d, true);
@@ -15200,7 +15360,7 @@ static void unmap_surface_for_capture(player_app *app) {
     app->drawn_scale = 0U;
     app->drawn_w = 0U;
     app->drawn_h = 0U;
-    app->morph.active = false;
+    clear_morph(app);
     ui_anims_reset_all(app);
     picker_force_close(app);
     app->active_action = ACTION_NONE;
@@ -15250,15 +15410,14 @@ static void hide_overlay_surface(player_app *app) {
     app->drawn_scale = 0U;
     app->drawn_w = 0U;
     app->drawn_h = 0U;
-    app->morph.active = false;
+    clear_morph(app);
     ui_anims_reset_all(app);
     picker_force_close(app);
     app->active_action = ACTION_NONE;
     app->pending_click_hit = (fari_hit_result){.kind = FARI_HIT_NONE, .item_index = -1};
     app->drag_dirty = false;
     app->left_button_held = false;
-    app->drawer_shifted = false;
-    app->compose_drawer_shifted = false;
+    clear_drawer_shifts(app);
     app->hover_hit = (fari_hit_result){.kind = FARI_HIT_NONE, .item_index = -1};
     app->pointer_inside = false;
     app->pointer_x = 0.0;
@@ -15361,8 +15520,7 @@ static bool retarget_overlay_output(player_app *app, const fari_output_rect *dst
     app->surface_w = sw;
     app->surface_h = sh;
     app->drawn_scale = 0U;
-    app->drawer_shifted = false;
-    app->compose_drawer_shifted = false;
+    clear_drawer_shifts(app);
 
     const fari_output_state *saved = fari_ui_state_find(&app->state_store, dst->name);
     if (saved != NULL) {
@@ -15445,8 +15603,7 @@ static void apply_drag_move(player_app *app) {
         if (next.margin_left != app->geom.margin_left || next.margin_top != app->geom.margin_top) {
             app->geom.margin_left = next.margin_left;
             app->geom.margin_top = next.margin_top;
-            app->drawer_shifted = false;
-            app->compose_drawer_shifted = false;
+            clear_drawer_shifts(app);
             int32_t sleft = 0;
             int32_t stop = 0;
             uint32_t sw = 0U;
@@ -15568,7 +15725,37 @@ static void build_view_commands(player_app *app, draw_ctx *d, float w, float h, 
     }
     draw_surface_card(app, d, card, rad, app->pal.card_top, app->pal.card_bottom, border_override, 0U);
 
-    if (app->mode == FARI_MODE_COMPOSE) {
+    bool frame_morph = app->morph.active &&
+                       (app->morph_kind == FARI_MORPH_MODE_SWITCH || app->morph_kind == FARI_MORPH_PILL_RESIZE) &&
+                       app->morph.to.height > 0U;
+    if (frame_morph) {
+        fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+        float s = app->ui_scale;
+        float layout_w = w;
+        float layout_h = (float)app->morph.to.height;
+        float bottom_clip_pad = (h + 1.0f < layout_h) ? fminf(m.pad_bottom * 0.5f, 6.0f * s) : 0.0f;
+        d->has_frame_clip = true;
+        d->frame_clip = (fari_rect){0.0f, 0.0f, w, fmaxf(1.0f, h - bottom_clip_pad)};
+        uint16_t fclip = push_clip(d, d->frame_clip);
+        uint32_t start_cmd = d->count;
+        if (app->mode == FARI_MODE_COMPOSE) {
+            draw_compose_ui(app, d, layout_w, layout_h);
+        } else if (app->mode == FARI_MODE_PLAYBACK) {
+            draw_playback_ui(app, d, layout_w, layout_h, playhead);
+        } else if (app->mode == FARI_MODE_NOWPLAYING) {
+            draw_nowplaying_ui(app, d, layout_w, layout_h, playhead);
+        } else if (app->mode == FARI_MODE_SETTINGS) {
+            draw_settings_ui(app, d, layout_w, layout_h);
+        }
+        if (fclip != 0U) {
+            for (uint32_t i = start_cmd; i < d->count; ++i) {
+                if (d->cmds[i].clip == 0U) {
+                    d->cmds[i].clip = fclip;
+                }
+            }
+        }
+        d->has_frame_clip = false;
+    } else if (app->mode == FARI_MODE_COMPOSE) {
         draw_compose_ui(app, d, w, h);
     } else if (app->mode == FARI_MODE_PLAYBACK) {
         draw_playback_ui(app, d, w, h, playhead);
@@ -15596,7 +15783,7 @@ static void draw_overlay_frame(player_app *app) {
 
     if (app->morph.active) {
         refresh_output_metrics(app);
-        fari_geom sampled = fari_morph_sample(&app->morph, app->mode, mono_ms(), app->output_w, app->output_h);
+        fari_geom sampled = sample_app_morph(app, mono_ms());
         bool morph_landed = !app->morph.active;
         if (sampled.margin_left != app->geom.margin_left || sampled.margin_top != app->geom.margin_top ||
             sampled.width != app->geom.width || sampled.height != app->geom.height) {
@@ -16012,7 +16199,7 @@ static void settle_offscreen_state(player_app *app, bool settle) {
         picker_step(app);
         if (app->morph.active) {
             refresh_output_metrics(app);
-            fari_geom sampled = fari_morph_sample(&app->morph, app->mode, mono_ms(), app->output_w, app->output_h);
+            fari_geom sampled = sample_app_morph(app, mono_ms());
             if (sampled.margin_left != app->geom.margin_left || sampled.margin_top != app->geom.margin_top ||
                 sampled.width != app->geom.width || sampled.height != app->geom.height) {
                 app->geom = sampled;
@@ -17032,7 +17219,7 @@ int main(int argc, char **argv) {
             uint64_t now_f = mono_ms();
             if (app.morph.active && now_f >= app.morph.start_ms + (uint64_t)app.morph.duration_ms) {
                 refresh_output_metrics(&app);
-                app.geom = fari_morph_sample(&app.morph, app.mode, now_f, app.output_w, app.output_h);
+                app.geom = sample_app_morph(&app, now_f);
                 apply_surface_geometry(&app, true);
                 refresh_hover_at_pointer(&app);
                 app.needs_redraw = true;

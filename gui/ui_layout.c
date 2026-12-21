@@ -366,10 +366,11 @@ fari_geom fari_drawer_toggle_geometry(fari_geom current, fari_ui_mode target_mod
     return clamped;
 }
 
-fari_geom fari_compose_resize_geometry(fari_geom current, uint32_t target_w, uint32_t target_h, uint32_t output_w,
-                                       uint32_t output_h, bool *in_out_shifted, int32_t *in_out_saved_top) {
+fari_geom fari_top_anchored_geometry(fari_geom current, fari_ui_mode target_mode, uint32_t target_w,
+                                     uint32_t target_h, uint32_t output_w, uint32_t output_h,
+                                     bool *in_out_shifted, int32_t *in_out_saved_top) {
     resolve_output_dims(&output_w, &output_h);
-    fari_size_bounds b = fari_mode_bounds(FARI_MODE_COMPOSE, output_w, output_h);
+    fari_size_bounds b = fari_mode_bounds(target_mode, output_w, output_h);
     uint32_t w = (target_w > 0U) ? u32_clamp(target_w, b.min_w, b.max_w) : b.default_w;
     uint32_t h = (target_h > 0U) ? u32_clamp(target_h, b.min_h, b.max_h) : b.default_h;
 
@@ -386,7 +387,7 @@ fari_geom fari_compose_resize_geometry(fari_geom current, uint32_t target_w, uin
         .width = w,
         .height = h,
     };
-    fari_geom clamped = fari_clamp_geometry(FARI_MODE_COMPOSE, next, output_w, output_h);
+    fari_geom clamped = fari_clamp_geometry(target_mode, next, output_w, output_h);
     if (in_out_shifted != NULL && in_out_saved_top != NULL) {
         if (h > current.height) {
             if (clamped.margin_top != current.margin_top && !*in_out_shifted) {
@@ -398,6 +399,12 @@ fari_geom fari_compose_resize_geometry(fari_geom current, uint32_t target_w, uin
         }
     }
     return clamped;
+}
+
+fari_geom fari_compose_resize_geometry(fari_geom current, uint32_t target_w, uint32_t target_h, uint32_t output_w,
+                                       uint32_t output_h, bool *in_out_shifted, int32_t *in_out_saved_top) {
+    return fari_top_anchored_geometry(current, FARI_MODE_COMPOSE, target_w, target_h, output_w, output_h,
+                                      in_out_shifted, in_out_saved_top);
 }
 
 void fari_morph_start(fari_morph *m, fari_geom from, fari_geom to, uint64_t now_ms, bool reduced_motion) {
@@ -920,6 +927,106 @@ fari_compose_layout fari_layout_compose_recent(const fari_skin *skin, float s, f
             L.recent_box = (fari_rect){m.pad_x, ry0, inner_w, rm.collapsed_h};
             L.recent_toggle = L.recent_box;
         }
+    }
+    return L;
+}
+
+static fari_rect rect_lerp(fari_rect a, fari_rect b, float t) {
+    return (fari_rect){
+        .x = a.x + (b.x - a.x) * t,
+        .y = a.y + (b.y - a.y) * t,
+        .w = a.w + (b.w - a.w) * t,
+        .h = a.h + (b.h - a.h) * t,
+    };
+}
+
+fari_compose_layout fari_layout_compose_recent_morph(const fari_skin *skin, float s, float width, float height,
+                                                     bool has_audio, size_t recent_count, float from_h,
+                                                     bool from_expanded, float to_h, bool to_expanded,
+                                                     float expanded_h, float progress, fari_rect *out_recent_clip,
+                                                     bool *out_draw_expanded) {
+    skin = skin_or_default(skin);
+    fari_skin_metrics m = metrics_for(skin, s);
+    float t = f_clamp(progress, 0.0f, 1.0f);
+
+    if (out_recent_clip != NULL) {
+        *out_recent_clip = (fari_rect){0};
+    }
+    if (out_draw_expanded != NULL) {
+        *out_draw_expanded = false;
+    }
+
+    fari_compose_layout L_from =
+        fari_layout_compose_recent(skin, s, width, from_h, has_audio, recent_count, from_expanded);
+    fari_compose_layout L_to =
+        fari_layout_compose_recent(skin, s, width, to_h, has_audio, recent_count, to_expanded);
+
+    fari_compose_layout L = {0};
+    L.header = L_to.header;
+    L.title = L_to.title;
+    L.btn_back_playback = L_to.btn_back_playback;
+    L.btn_customize = L_to.btn_customize;
+    L.btn_close = L_to.btn_close;
+
+    L.text_area = rect_lerp(L_from.text_area, L_to.text_area, t);
+    L.text_inner = rect_lerp(L_from.text_inner, L_to.text_inner, t);
+    L.text_action_lane = rect_lerp(L_from.text_action_lane, L_to.text_action_lane, t);
+    L.text_action_hint = rect_lerp(L_from.text_action_hint, L_to.text_action_hint, t);
+    L.text_action_pill = rect_lerp(L_from.text_action_pill, L_to.text_action_pill, t);
+    L.btn_text_paste = rect_lerp(L_from.btn_text_paste, L_to.btn_text_paste, t);
+    L.btn_text_select_all = rect_lerp(L_from.btn_text_select_all, L_to.btn_text_select_all, t);
+    L.btn_text_clear = rect_lerp(L_from.btn_text_clear, L_to.btn_text_clear, t);
+    L.route_picker = rect_lerp(L_from.route_picker, L_to.route_picker, t);
+    L.prep_toggle = rect_lerp(L_from.prep_toggle, L_to.prep_toggle, t);
+    L.prep_switch = rect_lerp(L_from.prep_switch, L_to.prep_switch, t);
+    L.prep_label = rect_lerp(L_from.prep_label, L_to.prep_label, t);
+    L.btn_speak = rect_lerp(L_from.btn_speak, L_to.btn_speak, t);
+    L.btn_region = rect_lerp(L_from.btn_region, L_to.btn_region, t);
+    L.btn_scroll = rect_lerp(L_from.btn_scroll, L_to.btn_scroll, t);
+
+    size_t want = (recent_count > (size_t)FARI_MAX_RECENT_READINGS) ? (size_t)FARI_MAX_RECENT_READINGS : recent_count;
+    if (want == 0U) {
+        return L;
+    }
+
+    recent_metrics rm = recent_metrics_for(skin, s);
+    float inner_w = fmaxf(40.0f, width - 2.0f * m.pad_x);
+    float ry0 = L.btn_speak.y + m.btn_h + rm.top_gap;
+    float vis_h = fmaxf(0.0f, height - m.pad_bottom - ry0);
+
+    if (vis_h > rm.collapsed_h + 1.0f) {
+        fari_compose_layout L_exp =
+            fari_layout_compose_recent(skin, s, width, expanded_h, has_audio, recent_count, true);
+        if (L_exp.recent_visible && L_exp.recent_expanded && L_exp.recent_shown > 0U) {
+            float dy = ry0 - L_exp.recent_box.y;
+            float box_h = fminf(vis_h, L_exp.recent_box.h);
+            L.recent_visible = true;
+            L.recent_expanded = true;
+            L.recent_shown = L_exp.recent_shown;
+            L.recent_box = (fari_rect){L_exp.recent_box.x, ry0, L_exp.recent_box.w, box_h};
+            L.recent_toggle = L_exp.recent_toggle;
+            L.recent_toggle.y += dy;
+            for (size_t i = 0U; i < L_exp.recent_shown; ++i) {
+                L.recent_rows[i] = L_exp.recent_rows[i];
+                L.recent_rows[i].y += dy;
+            }
+            if (out_recent_clip != NULL) {
+                *out_recent_clip = L.recent_box;
+            }
+            if (out_draw_expanded != NULL) {
+                *out_draw_expanded = true;
+            }
+            return L;
+        }
+    }
+
+    if (vis_h > 0.0f) {
+        float coll_h = fminf(vis_h, rm.collapsed_h);
+        L.recent_visible = true;
+        L.recent_expanded = false;
+        L.recent_shown = 0U;
+        L.recent_box = (fari_rect){m.pad_x, ry0, inner_w, coll_h};
+        L.recent_toggle = L.recent_box;
     }
     return L;
 }
