@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -638,7 +639,18 @@ def _route_subtitle(spec: catalog.RouteSpec) -> str:
     return ", ".join(parts)
 
 
-def _declared_provider_tier(configured: dict[str, Any], spec: catalog.RouteSpec) -> str:
+def _declared_provider_tier(
+    configured: dict[str, Any],
+    spec: catalog.RouteSpec,
+    *,
+    state_keys: Mapping[str, Any] | None = None,
+) -> str:
+    skeys = credentials.read_keys_state() if state_keys is None else state_keys
+    _, state_entry = credentials.lookup_key_entry(skeys, spec.provider, spec.auth_host)
+    if isinstance(state_entry, Mapping) and state_entry.get("tier") is not None:
+        raw = str(state_entry.get("tier", "unknown")).strip().lower()
+        if raw:
+            return raw
     keys_cfg = configured.get("keys")
     if not isinstance(keys_cfg, dict):
         return "unknown"
@@ -649,11 +661,16 @@ def _declared_provider_tier(configured: dict[str, Any], spec: catalog.RouteSpec)
     return raw or "unknown"
 
 
-def _provider_group_meta(configured: dict[str, Any], spec: catalog.RouteSpec) -> tuple[str, str, str]:
+def _provider_group_meta(
+    configured: dict[str, Any],
+    spec: catalog.RouteSpec,
+    *,
+    state_keys: Mapping[str, Any] | None = None,
+) -> tuple[str, str, str]:
     """Return ``(group, group_note, tier)`` for ``spec``."""
     if spec.is_local or spec.provider == "local":
         return "On this computer", "private", "free"
-    declared = _declared_provider_tier(configured, spec)
+    declared = _declared_provider_tier(configured, spec, state_keys=state_keys)
     if spec.provider == "gemini":
         if declared == "free":
             return "Gemini", "your key, free tier", "free tier"
@@ -1057,6 +1074,30 @@ def build_ui_snapshot(
         ),
     )
     first_audio_ms = _median_first_audio_ms_by_route()
+    state_keys = credentials.read_keys_state(environ=environ)
+    keys_map = configured.get("keys")
+    cfg_keys = keys_map if isinstance(keys_map, dict) else None
+
+    def _passive_prep_reason(backend: str) -> str:
+        canonical = prep.resolve_backend(backend)
+        if canonical in {"", "none"}:
+            return ""
+        spec = prep.BACKEND_SPECS.get(canonical)
+        if spec is None:
+            return "unknown backend"
+        if spec.kind == "cli":
+            return "" if shutil.which(spec.command) is not None else f"{spec.command} is not installed"
+        if credentials.has_credential_configured(
+            spec.name,
+            auth_host=spec.auth_host,
+            env_vars=spec.env_vars,
+            keys_config=cfg_keys,
+            state_keys=state_keys,
+            environ=environ,
+        ):
+            return ""
+        entry = prep.curated_backend(canonical)
+        return f"needs a {entry.provider if entry else canonical} key"
 
     items: list[dict[str, Any]] = []
     setups = configured.get("setups") or {}
@@ -1069,7 +1110,11 @@ def build_ui_snapshot(
             spec = loaded.get(route_id)
             badge = _privacy_badge(spec, now) if spec is not None else "cloud"
             price = round(spec.estimate_usd(1000, today=now, use_standard_only=True), 5) if spec is not None else 0.0
-            tier = _provider_group_meta(configured, spec)[2] if spec is not None else ("paid" if price > 0.0 else "free")
+            tier = (
+                _provider_group_meta(configured, spec, state_keys=state_keys)[2]
+                if spec is not None
+                else ("paid" if price > 0.0 else "free")
+            )
             sub = _route_display_name(spec) if spec is not None else route_id
             voice = str(entry.get("voice", "")).strip()
             if voice:
@@ -1093,7 +1138,7 @@ def build_ui_snapshot(
             items.append(item)
 
     for spec in grouped_routes:
-        group, group_note, tier = _provider_group_meta(configured, spec)
+        group, group_note, tier = _provider_group_meta(configured, spec, state_keys=state_keys)
         item = {
             "kind": "route",
             "id": spec.route,
@@ -1116,7 +1161,9 @@ def build_ui_snapshot(
     routing_cfg = configured.get("routing", {})
     prep_cfg = configured.get("prep", {})
     prep_enabled = bool(prep_cfg.get("enabled", False))
-    prep_entries, effective_prep_entry, fallback_prep_entry = prep.describe_entries(configured)
+    prep_entries, effective_prep_entry, fallback_prep_entry = prep.describe_entries(
+        configured, reason_fn=_passive_prep_reason
+    )
     prep_errors = prep.prep_config_errors(configured)
     prep_error = "; ".join(prep_errors)
     by_id = {row["id"]: row for row in prep_entries}
@@ -1156,12 +1203,12 @@ def build_ui_snapshot(
         "prep_entry": effective_prep_entry,
         "prep_fallback_entry": fallback_prep_entry,
         "prep_entries": prep_entries,
-        "prep_items": prep_snapshot_items(default_backend),
+        "prep_items": prep_snapshot_items(default_backend, reason_fn=_passive_prep_reason),
         "prep": {
             "error": prep_error,
             "errors": prep_errors,
         },
-        "keys": credentials.snapshot_keys(configured, route_catalog=loaded),
+        "keys": credentials.snapshot_keys(configured, route_catalog=loaded, environ=environ),
         "settings": _build_snapshot_settings(
             configured,
             explained=explained,
@@ -1179,15 +1226,20 @@ def _prep_badge(backend: str) -> str:
     return prep.prep_badge(backend)
 
 
-def prep_snapshot_items(default_backend: str) -> list[dict[str, Any]]:
+def prep_snapshot_items(
+    default_backend: str,
+    *,
+    reason_fn: Callable[[str], str] | None = None,
+) -> list[dict[str, Any]]:
     """The curated prep backends for the overlay's dropdown: the default first, then API
     backends, then subscription CLIs, each with its best model and the alternatives."""
+    get_reason = prep.unavailable_reason if reason_fn is None else reason_fn
     entries = list(prep.PREP_CATALOG)
     entries.sort(key=lambda e: (e.backend != default_backend, e.group != "API"))
     out: list[dict[str, Any]] = []
     for entry in entries:
         best = entry.models[0]
-        reason = prep.unavailable_reason(entry.backend)
+        reason = get_reason(entry.backend)
         out.append(
             {
                 "backend": entry.backend,

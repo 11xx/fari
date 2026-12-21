@@ -126,6 +126,7 @@ class JobRecord:
     policy_satisfied: str = ""
     declared_tier: str = "unknown"
     key_fingerprint: str | None = None
+    credential_source: str | None = None
     privacy_claims: dict[str, Any] = field(default_factory=dict)
     reserved_ceiling_usd: float = 0.0
     estimated_usd: float = 0.0
@@ -161,6 +162,7 @@ class JobRecord:
             "policy_satisfied": self.policy_satisfied,
             "declared_tier": self.declared_tier,
             "key_fingerprint": self.key_fingerprint,
+            "credential_source": self.credential_source,
             "privacy_claims": dict(self.privacy_claims),
             "reserved_ceiling_usd": round(self.reserved_ceiling_usd, 6),
             "estimated_usd": round(self.estimated_usd, 6),
@@ -194,6 +196,7 @@ class JobRecord:
             policy_satisfied=str(data.get("policy_satisfied", "")),
             declared_tier=str(data.get("declared_tier", "unknown")),
             key_fingerprint=data.get("key_fingerprint"),
+            credential_source=data.get("credential_source"),
             privacy_claims=dict(data.get("privacy_claims", {})),
             reserved_ceiling_usd=float(data.get("reserved_ceiling_usd", 0.0)),
             estimated_usd=float(data.get("estimated_usd", 0.0)),

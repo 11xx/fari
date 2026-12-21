@@ -694,12 +694,17 @@ def test_doctor_and_ui_snapshot_keys_report_capabilities_allowance_without_secre
         assert "allowance=9750/10000 remaining (250 used)" in out
         assert secret not in out
 
-        # UI snapshot keys list carries the same data, no secrets, no full fingerprints.
+        # UI snapshot keys list carries all 5 canonical API providers, no secrets, no full fingerprints.
         snap = playback.build_ui_snapshot(cfg)
         assert "keys" in snap
-        assert len(snap["keys"]) == 1
-        k = snap["keys"][0]
+        providers = [item["provider"] for item in snap["keys"]]
+        assert providers == ["openrouter", "gemini", "openai", "groq", "elevenlabs"]
+        k = next(item for item in snap["keys"] if item["provider"] == "elevenlabs")
         assert k["host"] == "api.elevenlabs.io"
+        assert k["configured"] is True
+        assert k["source"] == "env:ELEVENLABS_API_KEY"
+        assert k["source_kind"] == "env"
+        assert k["fingerprint_short"] == fp[len("sha256:") :][:8]
         assert k["tier"] == "free"
         assert k["capabilities"] == ["tts", "sfx"]
         assert k["missing_permissions"] == ["models_read"]

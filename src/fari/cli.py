@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import contextvars
+import getpass
 import io
 import json
 import math
@@ -2565,6 +2566,303 @@ def prep_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     raise ValueError(f"unknown prep action: {action}")
 
 
+def _read_keyring_secret(provider: str, *, use_stdin: bool) -> str:
+    if use_stdin:
+        raw = sys.stdin.read()
+        for line in raw.splitlines():
+            candidate = line.strip()
+            if candidate:
+                return candidate
+        raise ValueError(f"empty API key for {provider}")
+    if not sys.stdin.isatty():
+        raise ValueError("pass --stdin to read the API key from non-interactive stdin")
+    value = getpass.getpass(f"API key for {provider}: ").strip()
+    if not value:
+        raise ValueError(f"empty API key for {provider}")
+    return value
+
+
+def _shadowing_env_var(env_vars: tuple[str, ...]) -> str:
+    for var in env_vars:
+        if os.environ.get(var, "").strip():
+            return var
+    return ""
+
+
+def keys_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
+    """Manage runtime API key pointers and secret backends without editing config.toml."""
+    action = args.keys_action
+    routes = catalog.load_catalog()
+
+    if action == "list":
+        items = credentials.snapshot_keys(configured, route_catalog=routes)
+        state_path = str(credentials.keys_state_path())
+        if args.json:
+            cli_output.emit_success({"state_path": state_path, "keys": items})
+            return 0
+        print(f"state: {state_path}")
+        for item in items:
+            src = item["source"] or "not set"
+            fp_tag = f"#{item['fingerprint_short']}" if item["fingerprint_short"] else "-"
+            caps = ",".join(item["capabilities"]) if item["capabilities"] else "-"
+            missing = ",".join(item["missing_permissions"]) if item["missing_permissions"] else "-"
+            line = (
+                f"{item['provider']:<12} {src:<34} {fp_tag:<10} "
+                f"tier={item['tier']:<14} caps={caps} missing={missing}"
+            )
+            print(line)
+            if item.get("warning"):
+                print(f"  warning: {item['warning']}")
+        return 0
+
+    if action == "browse":
+        backend = args.backend
+        if backend == "pass":
+            store = credentials.pass_store_dir()
+            entries = credentials.pass_list_entries(store)
+            payload: dict[str, Any] = {
+                "backend": "pass",
+                "status": "available" if store.is_dir() else "absent",
+                "entries": entries,
+                "binary_available": shutil.which("pass") is not None,
+            }
+        elif backend == "rbw":
+            status, rbw_entries = credentials.rbw_list_entries()
+            payload = {
+                "backend": "rbw",
+                "status": status,
+                "entries": rbw_entries,
+            }
+        elif backend == "keyring":
+            if not credentials.keyring_available():
+                payload = {"backend": "keyring", "status": "absent", "entries": []}
+            else:
+                try:
+                    names = credentials.keyring_list()
+                    payload = {"backend": "keyring", "status": "available", "entries": names}
+                except credentials.MissingCredentialError as err:
+                    payload = {
+                        "backend": "keyring",
+                        "status": "error",
+                        "entries": [],
+                        "error": str(err),
+                    }
+        else:
+            raise ValueError(f"unknown secret backend: {backend}")
+
+        if args.json:
+            cli_output.emit_success(payload)
+            return 0
+        print(f"{backend}: {payload['status']}")
+        if payload.get("error"):
+            print(f"  error: {payload['error']}")
+        for entry in payload["entries"]:
+            if isinstance(entry, dict):
+                folder = entry.get("folder") or ""
+                label = f"{folder}/{entry['name']}" if folder else entry["name"]
+                print(f"  {entry['id']}  {label}")
+            else:
+                print(f"  {entry}")
+        return 0
+
+    if action == "set":
+        if args.stdin and not args.keyring:
+            raise ValueError("--stdin is only valid with --keyring")
+        provider, auth_host, env_vars = credentials.normalize_key_provider(args.provider, routes)
+        state_map = credentials.read_keys_state()
+        _, existing = credentials.lookup_key_entry(state_map, provider, auth_host)
+
+        if args.keyring:
+            secret = _read_keyring_secret(provider, use_stdin=bool(args.stdin))
+            credentials.keyring_store(provider, secret)
+            fp = credentials.fingerprint(secret)
+            secret_spec = f"keyring:{provider}"
+            del secret
+        elif args.pass_entry is not None:
+            pass_entry = args.pass_entry.strip()
+            secret = credentials.pass_credential(pass_entry)
+            fp = credentials.fingerprint(secret)
+            secret_spec = f"pass:{pass_entry}"
+            del secret
+        elif args.rbw is not None:
+            rbw_ref = args.rbw.strip()
+            secret = credentials.rbw_credential(rbw_ref)
+            fp = credentials.fingerprint(secret)
+            secret_spec = f"rbw:{rbw_ref}"
+            del secret
+        else:
+            raise ValueError("specify one of --keyring, --pass <entry>, or --rbw <id>")
+
+        if args.tier is not None:
+            tier_to_save = args.tier
+        elif (
+            isinstance(existing, dict)
+            and existing.get("key_fingerprint") == fp
+            and existing.get("tier")
+        ):
+            tier_to_save = str(existing["tier"]).strip().lower()
+        else:
+            tier_to_save = "unknown"
+
+        saved = credentials.set_key_state_entry(
+            provider,
+            secret=secret_spec,
+            tier=tier_to_save,
+            key_fingerprint=fp,
+            aliases_to_remove=((auth_host,) if auth_host else ()),
+        )
+        shadow = _shadowing_env_var(env_vars)
+        warning = (
+            f"env:{shadow} is currently set and takes precedence over {secret_spec}"
+            if shadow
+            else None
+        )
+        playback_mod.refresh_ui_snapshot(configured, config_path=args.config_path)
+        result = {
+            "provider": provider,
+            "host": auth_host,
+            "source": secret_spec,
+            "source_kind": credentials.source_kind(secret_spec),
+            "fingerprint_short": credentials.fingerprint_short(fp),
+            "tier": saved["tier"],
+            "state_path": str(credentials.keys_state_path()),
+            "warning": warning,
+        }
+        if args.json:
+            cli_output.emit_success(result)
+            return 0
+        print(
+            f"set {provider}: {secret_spec} "
+            f"#{result['fingerprint_short']} tier={result['tier']}"
+        )
+        if warning:
+            print(f"warning: {warning}", file=sys.stderr)
+        return 0
+
+    if action == "unset":
+        provider, auth_host, _ = credentials.normalize_key_provider(args.provider, routes)
+        removed = credentials.unset_key_state_entry(
+            provider, aliases=((auth_host,) if auth_host else ())
+        )
+        keyring_deleted = False
+        if args.delete_keyring:
+            keyring_deleted = credentials.keyring_clear(provider)
+        playback_mod.refresh_ui_snapshot(configured, config_path=args.config_path)
+        result = {
+            "provider": provider,
+            "host": auth_host,
+            "removed": removed is not None,
+            "keyring_deleted": keyring_deleted,
+            "state_path": str(credentials.keys_state_path()),
+        }
+        if args.json:
+            cli_output.emit_success(result)
+            return 0
+        if removed is not None:
+            suffix = " (keyring entry deleted)" if keyring_deleted else ""
+            print(f"unset {provider}{suffix}")
+        elif keyring_deleted:
+            print(f"{provider} had no keys.json entry (keyring entry deleted)")
+        else:
+            print(f"{provider} had no keys.json entry")
+        return 0
+
+    if action == "tier":
+        provider, auth_host, env_vars = credentials.normalize_key_provider(args.provider, routes)
+        new_tier = args.tier
+        pinned = False
+        fp_to_save: str | None = None
+        src = ""
+        if new_tier in {"paid", "zdr_enterprise"}:
+            cred = credentials.resolve_credential(
+                provider,
+                auth_host=auth_host,
+                env_vars=env_vars,
+                keys_config=configured.get("keys"),
+            )
+            fp_to_save = cred.fingerprint
+            src = cred.source
+            pinned = True
+        saved = credentials.set_key_state_entry(
+            provider,
+            tier=new_tier,
+            key_fingerprint=fp_to_save,
+            aliases_to_remove=((auth_host,) if auth_host else ()),
+        )
+        playback_mod.refresh_ui_snapshot(configured, config_path=args.config_path)
+        saved_fp = str(saved.get("key_fingerprint", "") or "")
+        result = {
+            "provider": provider,
+            "host": auth_host,
+            "tier": saved["tier"],
+            "source": src,
+            "fingerprint_short": credentials.fingerprint_short(saved_fp),
+            "pinned": pinned,
+            "state_path": str(credentials.keys_state_path()),
+        }
+        if args.json:
+            cli_output.emit_success(result)
+            return 0
+        pin_note = f" (pinned #{result['fingerprint_short']})" if pinned else ""
+        print(f"tier {provider}: {result['tier']}{pin_note}")
+        return 0
+
+    if action == "test":
+        provider, auth_host, env_vars = credentials.normalize_key_provider(args.provider, routes)
+        cred = credentials.resolve_credential(
+            provider,
+            auth_host=auth_host,
+            env_vars=env_vars,
+            keys_config=configured.get("keys"),
+        )
+        persisted = credentials.get_key_capability_record(cred.fingerprint)
+        raw_missing = persisted.get("missing_permissions")
+        missing_map = (
+            {str(k): dict(v) for k, v in raw_missing.items() if isinstance(v, dict)}
+            if isinstance(raw_missing, dict)
+            else {}
+        )
+        raw_allowance = persisted.get("allowance")
+        allowance = dict(raw_allowance) if isinstance(raw_allowance, dict) else None
+        missing_perms = sorted(missing_map)
+        disabled_features = sorted(
+            {
+                str(meta.get("feature") or credentials.permission_to_feature(perm)).strip().lower()
+                for perm, meta in missing_map.items()
+            }
+        )
+        result = {
+            "provider": provider,
+            "host": auth_host,
+            "ok": True,
+            "source": cred.source,
+            "source_kind": credentials.source_kind(cred.source),
+            "fingerprint_short": credentials.fingerprint_short(cred.fingerprint),
+            "tier": cred.declared_tier,
+            "capabilities": list(cred.declared_capabilities),
+            "missing_permissions": missing_perms,
+            "disabled_features": disabled_features,
+            "allowance": allowance,
+            "warning": cred.tier_warning,
+        }
+        if args.json:
+            cli_output.emit_success(result)
+            return 0
+        print(
+            f"ok {provider}: source={cred.source} "
+            f"#{result['fingerprint_short']} tier={cred.declared_tier}"
+        )
+        if cred.declared_capabilities:
+            print(f"  capabilities: {', '.join(cred.declared_capabilities)}")
+        if missing_perms:
+            print(f"  missing permissions: {', '.join(missing_perms)}")
+        if cred.tier_warning:
+            print(f"  warning: {cred.tier_warning}")
+        return 0
+
+    raise ValueError(f"unknown keys action: {action}")
+
+
 def config_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     """Explain effective configuration values and their origin layers."""
     if args.config_action != "explain":
@@ -2790,6 +3088,13 @@ def doctor(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         print(f"{name}: {value}")
     if key_records:
         for krec in key_records:
+            if not (
+                krec["configured"]
+                or krec.get("warning")
+                or krec["missing_permissions"]
+                or krec.get("allowance")
+            ):
+                continue
             caps = ", ".join(krec["capabilities"]) if krec["capabilities"] else "none"
             missing = (
                 ", ".join(krec["missing_permissions"])
@@ -4897,6 +5202,95 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     p_unpin.add_argument("--json", action="store_true", help="emit unpin result as JSON")
     p_unpin.set_defaults(handler=prep_cmd, **_speech_defaults())
 
+    keys_parser = subcommands.add_parser(
+        "keys",
+        help="manage runtime API key pointers and secret backends (keys.json)",
+        formatter_class=Help,
+    )
+    keys_sub = keys_parser.add_subparsers(dest="keys_action", required=True)
+
+    k_list = keys_sub.add_parser(
+        "list",
+        help="list all API providers with active source, short fingerprint, and tier",
+        formatter_class=Help,
+    )
+    k_list.add_argument("--json", action="store_true", help="emit key state as JSON")
+    k_list.set_defaults(handler=keys_cmd, **_speech_defaults())
+
+    k_browse = keys_sub.add_parser(
+        "browse",
+        help="list safe entry names or IDs from a secret backend without returning secrets",
+        formatter_class=Help,
+    )
+    k_browse.add_argument(
+        "backend",
+        choices=("pass", "rbw", "keyring"),
+        help="secret backend to inspect",
+    )
+    k_browse.add_argument("--json", action="store_true", help="emit backend entries as JSON")
+    k_browse.set_defaults(handler=keys_cmd, **_speech_defaults())
+
+    k_set = keys_sub.add_parser(
+        "set",
+        help="bind a provider to keyring, pass, or rbw in keys.json",
+        formatter_class=Help,
+    )
+    k_set.add_argument("provider", metavar="PROVIDER", help="provider name or auth host")
+    k_src = k_set.add_mutually_exclusive_group(required=True)
+    k_src.add_argument("--pass", dest="pass_entry", metavar="ENTRY", help="bind to pass:<ENTRY>")
+    k_src.add_argument("--rbw", metavar="ID", help="bind to rbw:<ID>")
+    k_src.add_argument("--keyring", action="store_true", help="store secret in desktop keyring")
+    k_set.add_argument(
+        "--stdin",
+        action="store_true",
+        help="read the API key for --keyring from stdin instead of prompting",
+    )
+    k_set.add_argument(
+        "--tier",
+        choices=credentials.VALID_KEY_TIERS,
+        default=None,
+        help="declare key tier (paid/zdr_enterprise auto-pins active fingerprint)",
+    )
+    k_set.add_argument("--json", action="store_true", help="emit updated key pointer as JSON")
+    k_set.set_defaults(handler=keys_cmd, **_speech_defaults())
+
+    k_unset = keys_sub.add_parser(
+        "unset",
+        help="remove a provider binding from keys.json",
+        formatter_class=Help,
+    )
+    k_unset.add_argument("provider", metavar="PROVIDER", help="provider name or auth host")
+    k_unset.add_argument(
+        "--delete-keyring",
+        action="store_true",
+        help="also clear the stored secret from the desktop keyring",
+    )
+    k_unset.add_argument("--json", action="store_true", help="emit removal result as JSON")
+    k_unset.set_defaults(handler=keys_cmd, **_speech_defaults())
+
+    k_tier = keys_sub.add_parser(
+        "tier",
+        help="update a provider's tier in keys.json (auto-pinning fingerprint for paid tiers)",
+        formatter_class=Help,
+    )
+    k_tier.add_argument("provider", metavar="PROVIDER", help="provider name or auth host")
+    k_tier.add_argument(
+        "tier",
+        choices=credentials.VALID_KEY_TIERS,
+        help="tier classification",
+    )
+    k_tier.add_argument("--json", action="store_true", help="emit updated tier as JSON")
+    k_tier.set_defaults(handler=keys_cmd, **_speech_defaults())
+
+    k_test = keys_sub.add_parser(
+        "test",
+        help="resolve a provider key and report source, short fingerprint, tier, and warnings",
+        formatter_class=Help,
+    )
+    k_test.add_argument("provider", metavar="PROVIDER", help="provider name or auth host")
+    k_test.add_argument("--json", action="store_true", help="emit test result as JSON")
+    k_test.set_defaults(handler=keys_cmd, **_speech_defaults())
+
     settings_parser = subcommands.add_parser(
         "settings",
         help="open the overlay Settings card, or inspect and edit settings.toml",
@@ -5126,6 +5520,7 @@ def main() -> None:
                 None,
                 "control",
                 "settings",
+                "keys",
                 "config",
                 "start",
                 "stop",

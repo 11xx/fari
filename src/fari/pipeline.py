@@ -4879,6 +4879,17 @@ def _speak(
                 )
                 key_fp_fn = getattr(st.adapter, "key_fingerprint", None)
                 cred_src_fn = getattr(st.adapter, "credential_source", None)
+                cred_obj = getattr(st.adapter, "credential", None)
+                key_fp = (
+                    key_fp_fn()
+                    if callable(key_fp_fn)
+                    else getattr(cred_obj, "fingerprint", None)
+                )
+                cred_src = (
+                    cred_src_fn()
+                    if callable(cred_src_fn)
+                    else getattr(cred_obj, "source", None)
+                )
                 if st.chunks_cached > 0:
                     est_chars_val = (
                         max(0, source_chars[0] - st.chars_cached)
@@ -4899,8 +4910,8 @@ def _speak(
                     stage="synth",
                     route=st.route,
                     model=st.model_id,
-                    key_fingerprint=key_fp_fn() if callable(key_fp_fn) else None,
-                    credential_source=cred_src_fn() if callable(cred_src_fn) else None,
+                    key_fingerprint=key_fp,
+                    credential_source=cred_src,
                     declared_tier=st.adapter.declared_tier(),
                     privacy_claims=st.adapter.privacy_claims(),
                     policy_satisfied=st.policy_label,
