@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fari"
-version = "0.1.0"
+version = "2026.12.22"
 description = "Prepare arbitrary text and speak it with low latency"
 readme = "README.md"
 license = "Unlicense"
