@@ -7,6 +7,7 @@ name = "fari"
 version = "0.1.0"
 description = "Prepare arbitrary text and speak it with low latency"
 readme = "README.md"
+license = "Unlicense"
 requires-python = ">=3.12"
 dependencies = []
 
