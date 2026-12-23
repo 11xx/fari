@@ -374,6 +374,35 @@ def test_bare_fari_launches_then_wakes_resident_without_tty_branch(tmp_path, iso
     assert len(open_verbs) == 2
 
 
+def test_gui_subcommand_launches_and_wakes_resident_identically_to_bare_fari(tmp_path, isolated_runtime):
+    stub, argv_log, ipc_log = _make_stub_overlay(tmp_path)
+    env = _isolated_cli_env(tmp_path, isolated_runtime, stub_ui=stub)
+    ui_sock = isolated_runtime / "fari" / "ui.sock"
+
+    # 1. Nothing running: `fari gui` launches the overlay in open mode (not hidden).
+    r1 = _run_fari(["gui"], env, stdin=subprocess.DEVNULL)
+    assert r1.returncode == 0, r1.stderr
+    _wait_socket_ready(ui_sock)
+    argv_entries = _read_jsonl(argv_log)
+    assert len(argv_entries) == 1
+    assert "--mode" in argv_entries[0] and argv_entries[0][argv_entries[0].index("--mode") + 1] == "open"
+    assert "--hidden" not in argv_entries[0]
+
+    # 2. Resident running: `fari gui` wakes it over IPC instead of spawning a second overlay.
+    r2 = _run_fari(["gui"], env, stdin=subprocess.DEVNULL)
+    assert r2.returncode == 0, r2.stderr
+    assert len(_read_jsonl(argv_log)) == 1
+    assert {"verb": "open"} in _read_jsonl(ipc_log)
+
+    # 3. Without WAYLAND_DISPLAY, `fari gui` exits 2 with the same guidance as bare `fari`.
+    env_no_display = _isolated_cli_env(tmp_path, isolated_runtime, stub_ui=stub, wayland=None)
+    r3 = _run_fari(["gui"], env_no_display)
+    assert r3.returncode == 2
+    assert "WAYLAND_DISPLAY" in r3.stderr
+    assert "fari speak" in r3.stderr
+    assert "fari --help" in r3.stderr
+
+
 def test_bare_fari_and_settings_without_display_exit_2(tmp_path, isolated_runtime):
     stub, argv_log, _ = _make_stub_overlay(tmp_path)
     env_missing = _isolated_cli_env(tmp_path, isolated_runtime, stub_ui=stub, wayland=None)

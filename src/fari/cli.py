@@ -3628,7 +3628,7 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         prog="fari",
         description=(
             "Prepare arbitrary text and speak it with low latency.\n\n"
-            "Run `fari` with no subcommand to open the floating overlay in compose mode."
+            "Run `fari` or `fari gui` to open the floating overlay in compose mode."
         ),
         epilog=_epilog(config_path),
         formatter_class=Help,
@@ -3656,6 +3656,17 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     )
     root.set_defaults(handler=show_cmd, **_speech_defaults())
     subcommands = root.add_subparsers(dest="command", required=False, metavar="COMMAND")
+
+    gui_parser = subcommands.add_parser(
+        "gui",
+        help="open the floating overlay in compose mode (same as bare `fari`)",
+        description=(
+            "Open the floating overlay in compose mode, waking the resident overlay "
+            "when running. Equivalent to running bare `fari`."
+        ),
+        formatter_class=Help,
+    )
+    gui_parser.set_defaults(handler=show_cmd, **_speech_defaults())
 
     start_parser = subcommands.add_parser(
         "start",
@@ -5559,6 +5570,7 @@ def main() -> None:
             getattr(arguments, "command", None)
             not in {
                 None,
+                "gui",
                 "control",
                 "settings",
                 "keys",

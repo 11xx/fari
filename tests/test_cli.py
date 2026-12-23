@@ -67,10 +67,47 @@ def test_no_unwrap_is_distinguishable_from_unset():
 
 
 def test_every_subcommand_tolerates_the_shared_override_pass():
-    for argv in ((), ("doctor",), ("status",), ("start",), ("stop",), ("settings",)):
+    for argv in ((), ("gui",), ("doctor",), ("status",), ("start",), ("stop",), ("settings",)):
         configured = copy.deepcopy(config.DEFAULTS)
         cli.apply_overrides(configured, parse(*argv))
         assert configured == config.DEFAULTS
+
+
+def test_gui_subcommand_dispatches_identically_to_bare_fari(tmp_path, monkeypatch):
+    listing = cli.build_parser(config.default_path()).format_help()
+    assert "gui" in listing
+    assert "fari gui" in listing
+
+    bare_args = parse()
+    gui_args = parse("gui")
+    assert gui_args.command == "gui"
+    assert gui_args.handler is cli.show_cmd
+    assert gui_args.handler is bare_args.handler
+
+    calls: list[tuple[str, dict]] = []
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-test")
+    monkeypatch.setenv("FARI_CONFIG", str(tmp_path / "absent.toml"))
+    monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(
+        cli.playback_mod,
+        "refresh_ui_snapshot",
+        lambda *a, **k: pytest.fail("gui must not pre-refresh snapshot outside launch_ui"),
+    )
+    monkeypatch.setattr(
+        cli.playback_mod,
+        "launch_ui",
+        lambda mode, cfg, **k: calls.append((mode, copy.deepcopy(cfg))) or {"ok": True},
+    )
+
+    for argv in (["fari"], ["fari", "gui"]):
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit) as ended:
+            cli.main()
+        assert ended.value.code == 0
+
+    assert len(calls) == 2
+    assert calls[0] == calls[1]
+    assert calls[0][0] == "open"
 
 
 def test_an_unknown_configuration_section_is_reported(tmp_path):
