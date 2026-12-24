@@ -99,6 +99,12 @@ class StatusEmitter:
         self._lock = threading.Lock()
         self._started = time.monotonic()
         self.terminal_emitted = False
+        self._identity: dict[str, Any] = {}
+
+    def identify(self, *, reading_id: str | None = None, keep: str | None = None) -> None:
+        """Name the reading, and how much of it is kept, on every later event."""
+        named = {"reading_id": reading_id, "keep": keep}
+        self._identity = {key: value for key, value in named.items() if value is not None}
 
     @classmethod
     def from_fd(cls, fd: int, *, close_fd: bool = False) -> StatusEmitter:
@@ -114,6 +120,7 @@ class StatusEmitter:
             "event": event,
             "timestamp": datetime.now(UTC).isoformat(),
             "elapsed_ms": int(round((time.monotonic() - self._started) * 1000.0)),
+            **self._identity,
         }
         for key, value in fields.items():
             if value is None:
@@ -174,6 +181,10 @@ class MultiStatusEmitter:
     @property
     def terminal_emitted(self) -> bool:
         return any(e.terminal_emitted for e in self._emitters)
+
+    def identify(self, *, reading_id: str | None = None, keep: str | None = None) -> None:
+        for emitter in self._emitters:
+            emitter.identify(reading_id=reading_id, keep=keep)
 
     def emit(self, event: str, **fields: Any) -> None:
         for emitter in self._emitters:

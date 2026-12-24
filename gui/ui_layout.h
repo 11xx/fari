@@ -175,6 +175,8 @@ typedef struct fari_status_event {
     char title[128];
     char text[FARI_STATUS_TEXT_BYTES];
     double start_seconds;
+    char reading_id[64]; /* the library reading this run belongs to, empty when there is none */
+    bool unkept;         /* the run leaves nothing in the library */
 } fari_status_event;
 
 typedef struct fari_run_notice {
@@ -192,9 +194,11 @@ typedef enum fari_hit_kind {
     FARI_HIT_RESIZE_CORNER,
     /* Compose controls */
     FARI_HIT_TEXT_AREA,
+    FARI_HIT_BTN_TEXT_GHOST,
     FARI_HIT_BTN_TEXT_PASTE,
     FARI_HIT_BTN_TEXT_SELECT_ALL,
     FARI_HIT_BTN_TEXT_CLEAR,
+    FARI_HIT_BTN_UNDO,
     FARI_HIT_BTN_SPEAK,
     FARI_HIT_BTN_REGION,
     FARI_HIT_BTN_SCROLL,
@@ -208,6 +212,8 @@ typedef enum fari_hit_kind {
     FARI_HIT_PREP_SETTINGS, /* clicking the model label on the compose prep chip opens Settings at Prep */
     FARI_HIT_RECENT_TOGGLE,
     FARI_HIT_RECENT_ROW,
+    FARI_HIT_RECENT_DELETE,
+    FARI_HIT_BTN_FORGET,
     /* Playback controls */
     FARI_HIT_WAVEFORM,
     FARI_HIT_BTN_PLAY_PAUSE,
@@ -376,6 +382,8 @@ typedef struct fari_compose_layout {
     fari_rect text_action_lane;
     fari_rect text_action_hint;
     fari_rect text_action_pill;
+    fari_rect btn_undo;       /* right end of the hint lane, shown while a deletion can be undone */
+    fari_rect btn_text_ghost; /* keep nothing of what is spoken next */
     fari_rect btn_text_paste;
     fari_rect btn_text_select_all;
     fari_rect btn_text_clear;
@@ -478,6 +486,7 @@ typedef struct fari_nowplaying_layout {
     fari_rect btn_speed_dec;
     fari_rect btn_speed_mid;
     fari_rect btn_speed_inc;
+    fari_rect btn_forget;
 } fari_nowplaying_layout;
 
 typedef struct fari_job_layout {
@@ -786,6 +795,8 @@ typedef struct fari_hit_ctx {
     bool chip_widened;     /* the open dropdown's chip covers the entire chip row */
     size_t recent_count;
     bool recent_expanded;
+    bool undo_visible;
+    bool forget_visible;
     /* Settings view state */
     fari_settings_tab settings_tab;
     fari_settings_sub settings_sub;
@@ -1073,6 +1084,7 @@ typedef struct fari_ui_state_store {
     char choice_setup[96];
     int32_t prune_audio_days_last;
     bool recent_expanded;
+    bool keep_nothing;
     fari_output_state entries[FARI_MAX_SAVED_OUTPUTS];
     size_t count;
 } fari_ui_state_store;
@@ -1234,6 +1246,9 @@ int fari_player_wheel_steps(fari_ui_mode mode, bool over_speed, bool over_body, 
 /* Accumulates sub-detent continuous axis deltas when axis_discrete == 0 so hi-res wheels emit whole steps. */
 int fari_player_wheel_accum_steps(double *accum, fari_ui_mode mode, bool over_speed, bool over_body, double axis_value,
                                   int32_t axis_discrete);
+
+/* Trash target at the right end of the recent-reading row ROW, where the reading's length stands. */
+fari_rect fari_recent_delete_rect(fari_rect row, float s);
 
 fari_hit_result fari_hit_test(const fari_hit_ctx *ctx, float px, float py);
 fari_cursor_hint fari_cursor_for_hit(fari_hit_kind kind, bool dragging);

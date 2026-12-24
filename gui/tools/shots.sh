@@ -655,6 +655,27 @@ try:
             coll_path = os.path.join(out_dir, f"compose-recent-collapsed-{skin}-{theme}.png")
             send_ipc(sock, {"verb": "dump", "arg": coll_path})
             count += 1
+    # Nothing kept, the trash under the pointer, and the offer to undo a deletion.
+    send_ipc(sock, {"verb": "recent", "arg": "expand"})
+    send_ipc(sock, {"verb": "keep_nothing", "arg": "on"})
+    for skin in skins:
+        for theme in themes:
+            send_ipc(sock, {"verb": "skin", "arg": skin})
+            send_ipc(sock, {"verb": "theme", "arg": theme})
+            send_ipc(sock, {"verb": "recent_delete_hover", "arg": "1"})
+            send_ipc(sock, {"verb": "dump", "arg": os.path.join(out_dir, f"compose-unkept-{skin}-{theme}.png")})
+            count += 1
+    send_ipc(sock, {"verb": "keep_nothing", "arg": "off"})
+    send_ipc(sock, {"verb": "recent_hover", "arg": "-1"})
+    for skin in skins:
+        for theme in themes:
+            send_ipc(sock, {"verb": "skin", "arg": skin})
+            send_ipc(sock, {"verb": "theme", "arg": theme})
+            send_ipc(sock, {"verb": "recent_delete", "arg": "1"})
+            send_ipc(sock, {"verb": "dump", "arg": os.path.join(out_dir, f"compose-undo-{skin}-{theme}.png")})
+            count += 1
+            send_ipc(sock, {"verb": "undo_delete"})
+            time.sleep(0.45)  # a second deletion right after the first is taken for a double click
 finally:
     stop_session(proc, sock)
 
@@ -804,6 +825,40 @@ try:
 finally:
     os.close(st_w)
     stop_session(proc, sock)
+
+# 6. A kept and an unkept reading, collapsed and expanded, across skins x themes.
+for name, identity in (
+    ("kept", {"reading_id": "reading_01shotsreading0000000001", "keep": "everything"}),
+    ("unkept", {"keep": "nothing"}),
+):
+    for view, mode, canvas in (("pill", "playback", size), ("expanded", "nowplaying", size)):
+        if name == "kept" and view == "pill":
+            continue  # looks like the plain pill
+        st_r, st_w = os.pipe()
+        os.set_inheritable(st_r, True)
+        proc, sock = start_session(f"{name}-{view}", mode, canvas, stdin_path=pcm_file, status_fd=st_r)
+        os.close(st_r)
+        try:
+            event = {
+                "schema": "fari/status-1",
+                "event": "text",
+                **identity,
+                "title": "Harbour weather bulletin",
+                "text": "The harbour was still as the morning ferry cleared the breakwater. Gulls followed it out.",
+                "start_seconds": 0.0,
+            }
+            os.write(st_w, (json.dumps(event) + "\n").encode("utf-8"))
+            send_ipc(sock, {"verb": "seek", "arg": "1.4"})
+            for skin in skins:
+                for theme in themes:
+                    send_ipc(sock, {"verb": "skin", "arg": skin})
+                    send_ipc(sock, {"verb": "theme", "arg": theme})
+                    out_path = os.path.join(out_dir, f"{name}-{view}-{skin}-{theme}.png")
+                    send_ipc(sock, {"verb": "dump", "arg": out_path})
+                    count += 1
+        finally:
+            os.close(st_w)
+            stop_session(proc, sock)
 
 print(f"shots: wrote {count} PNGs to {out_dir}")
 PY

@@ -34,6 +34,7 @@ from . import (
     config as configlib,
     contract,
     credentials,
+    deletion,
     dialects,
     errors,
     ids,
@@ -2334,6 +2335,13 @@ def _speak(
         run = library.NullTake()
         directory = None
 
+    identity_of_run = {
+        "reading_id": active_reading.id if active_reading is not None else None,
+        "keep": resolved_keep,
+    }
+    if status is not None:
+        status.identify(**identity_of_run)
+
     notices = list(preflight_notices)
     if downgrade and audio_path is not None:
         notices.append(downgrade)
@@ -2390,7 +2398,6 @@ def _speak(
     prune_audio_days = int(configuration.get("library", {}).get("prune_audio_days", 0))
     auto_prune_eligible = (
         destination is None
-        and prune_audio_days > 0
         and lib_root is not None
         and library.is_default_root(lib_root)
     )
@@ -2406,6 +2413,7 @@ def _speak(
 
         def _worker() -> None:
             try:
+                deletion.empty_trash(library.default_root())
                 library.maybe_prune_default_library(
                     days=prune_audio_days,
                     keep_logs=keep_logs,
@@ -2692,6 +2700,7 @@ def _speak(
                 stack.callback(player.close)
                 player_status = getattr(player, "status_emitter", None)
                 if player_status is not None:
+                    player_status.identify(**identity_of_run)
                     status = (
                         status_mod.MultiStatusEmitter(status, player_status)
                         if status is not None

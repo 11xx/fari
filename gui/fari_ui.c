@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include "forget.h"
 #include "light.h"
 #include "pcm_stream.h"
 #include "ui_layout.h"
@@ -430,6 +431,8 @@ typedef struct spoken_text {
     const fari_skin *wrap_skin;
     float scroll;
     bool scroll_animating;
+    char reading_id[64]; /* the library reading being spoken, empty when unknown or unkept */
+    bool unkept;
 } spoken_text;
 
 /* Sound-reactive widget state: smoothed drive and a double-buffered image upload. */
@@ -651,6 +654,9 @@ typedef struct player_app {
     storage_fetch storage;
     recent_fetch recent_fetch;
     fari_recent_list recent;
+    fari_forget forget;
+    uint64_t last_delete_ms;
+    bool keep_nothing;
     bool recent_expanded;
     int32_t recent_focus;
     cache_clear_job cache_clear;
@@ -683,7 +689,7 @@ typedef struct player_app {
     float text_hint_alpha;
     uint64_t text_hint_last_ms;
     char text_hint_text[96];
-    uint8_t text_hint_shown_mode; /* 0=none, 1=hover, 2=cost */
+    uint8_t text_hint_shown_mode; /* text_hint_mode */
     bool text_hint_shown_warning;
     fari_ui_anim ui_anims[FARI_MAX_UI_ANIMS];
     uint32_t active_mods;
@@ -3045,6 +3051,17 @@ static void start_recent_fetch(player_app *app) {
     app->recent_fetch.state = RECENT_LOADING;
 }
 
+/* A listing read while a deletion is still running may name the reading that is going away. */
+static void drop_forgotten(const fari_forget *f, fari_recent_list *list) {
+    size_t kept = 0U;
+    for (size_t i = 0U; i < list->count; ++i) {
+        if (!fari_forget_hides(f, list->items[i].id)) {
+            list->items[kept++] = list->items[i];
+        }
+    }
+    list->count = kept;
+}
+
 static void poll_recent_fetch(player_app *app) {
     if (app->recent_fetch.stdout_fd >= 0) {
         char tmp[2048];
@@ -3147,6 +3164,7 @@ static void poll_recent_fetch(player_app *app) {
             char parse_err[256] = "";
             if (r == want_pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 && app->recent_fetch.buf != NULL &&
                 fari_recent_parse_json(app->recent_fetch.buf, &parsed, parse_err, sizeof parse_err)) {
+                drop_forgotten(&app->forget, &parsed);
                 app->recent = parsed;
                 app->recent_fetch.state = RECENT_READY;
                 if (app->recent_focus >= (int32_t)app->recent.count) {
@@ -4312,6 +4330,7 @@ static void sync_overlay_choices_into_store(player_app *app) {
 static void persist_ui_state(player_app *app) {
     sync_overlay_choices_into_store(app);
     app->state_store.recent_expanded = app->recent_expanded;
+    app->state_store.keep_nothing = app->keep_nothing;
     if (app->state_restored) {
         if (app->mode == FARI_MODE_COMPOSE) {
             app->saved_compose_w = app->geom.width;
@@ -4454,6 +4473,30 @@ static bool compose_editor_has_text(const player_app *app) {
     return app->editor != NULL && ush_text_area_text(app->editor).len > 0U;
 }
 
+typedef enum text_hint_mode {
+    TEXT_HINT_NONE = 0,
+    TEXT_HINT_HOVER,
+    TEXT_HINT_COST,
+    TEXT_HINT_DELETED,
+    TEXT_HINT_UNKEPT,
+} text_hint_mode;
+
+/* "Deleted <title>" cut at a character boundary; the hint lane ellipsizes what still does not fit. */
+static void format_deleted_hint(const char *title, bool lower, char *out, size_t cap) {
+    int n = snprintf(out, cap, "%s %s", lower ? "deleted" : "Deleted", title[0] != '\0' ? title : "reading");
+    if (n < 0 || (size_t)n < cap) {
+        return;
+    }
+    size_t end = cap - 1U;
+    while (end > 0U && ((unsigned char)out[end - 1U] & 0xC0U) == 0x80U) {
+        --end;
+    }
+    if (end > 0U && ((unsigned char)out[end - 1U] & 0x80U) != 0U) {
+        --end;
+    }
+    out[end] = '\0';
+}
+
 static uint8_t compose_text_hint_target(const player_app *app, char *out, size_t cap, bool *out_warning) {
     if (out != NULL && cap > 0U) {
         out[0] = '\0';
@@ -4468,6 +4511,13 @@ static uint8_t compose_text_hint_target(const player_app *app, char *out, size_t
     bool lower = app->skin->metrics.lowercase;
     const char *hover = NULL;
     switch (app->hover_hit.kind) {
+    case FARI_HIT_BTN_TEXT_GHOST:
+        if (app->keep_nothing) {
+            hover = lower ? "on: nothing you speak is kept" : "On: nothing you speak is kept";
+        } else {
+            hover = lower ? "speak without keeping anything" : "Speak without keeping anything";
+        }
+        break;
     case FARI_HIT_BTN_TEXT_PASTE:
         hover = has_text ? (lower ? "paste & replace (shift: speak)" : "Paste & replace (Shift: speak)")
                          : (lower ? "paste from clipboard (shift: speak)" : "Paste from clipboard (Shift: speak)");
@@ -4489,10 +4539,26 @@ static uint8_t compose_text_hint_target(const player_app *app, char *out, size_t
         if (out != NULL && cap > 0U) {
             (void)snprintf(out, cap, "%s", hover);
         }
-        return 1U;
+        return TEXT_HINT_HOVER;
+    }
+    if (out != NULL && cap > 0U && fari_forget_failed_active(&app->forget, mono_ms())) {
+        (void)snprintf(out, cap, "%s", lower ? "could not delete that reading" : "Could not delete that reading");
+        if (out_warning != NULL) {
+            *out_warning = true;
+        }
+        return TEXT_HINT_DELETED;
+    }
+    if (out != NULL && cap > 0U && app->forget.offered) {
+        format_deleted_hint(app->forget.item.title, lower, out, cap);
+        return TEXT_HINT_DELETED;
+    }
+    uint8_t resting = TEXT_HINT_NONE;
+    if (app->keep_nothing && out != NULL && cap > 0U) {
+        (void)snprintf(out, cap, "%s", lower ? "nothing is kept" : "Nothing is kept");
+        resting = TEXT_HINT_UNKEPT;
     }
     if (!has_text || app->editor == NULL) {
-        return 0U;
+        return resting;
     }
     ush_text_view tv = ush_text_area_text(app->editor);
     size_t chars = fari_utf8_char_count(tv.data, tv.len);
@@ -4504,9 +4570,9 @@ static uint8_t compose_text_hint_target(const player_app *app, char *out, size_t
         if (out_warning != NULL) {
             *out_warning = over_limit;
         }
-        return 2U;
+        return TEXT_HINT_COST;
     }
-    return 0U;
+    return resting;
 }
 
 static bool compose_text_hint_animating(const player_app *app) {
@@ -5646,6 +5712,7 @@ static void reset_overlay_defaults(player_app *app) {
     app->saved_compose_h = 0U;
     app->compose_floor_h = 0U;
     app->recent_expanded = false;
+    app->keep_nothing = false;
     app->recent_focus = -1;
     app->saved_customize_w = 0U;
     app->saved_customize_h = 0U;
@@ -6119,6 +6186,10 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
     if (ev->route[0] != '\0') {
         snprintf(app->job.route_label, sizeof app->job.route_label, "%s", ev->route);
     }
+    if (ev->reading_id[0] != '\0' || ev->unkept) {
+        snprintf(app->spoken.reading_id, sizeof app->spoken.reading_id, "%s", ev->reading_id);
+        app->spoken.unkept = ev->unkept;
+    }
     if (ev->kind == FARI_STATUS_NOTICE) {
         char text[FARI_NOTICE_BYTES] = "";
         char short_text[FARI_NOTICE_BYTES] = "";
@@ -6503,7 +6574,7 @@ static int stage_compose_text_fd(ush_text_view tv) {
 
 static pid_t spawn_supervised_speak_child(int tfd, int status_pipe[2], int pcm_pipe[2], int stderr_pipe[2],
                                           const fari_route_item *item, const char *prep_val,
-                                          const char *prep_model, double max_cost_override_usd) {
+                                          const char *prep_model, double max_cost_override_usd, bool keep_nothing) {
     char bin_buf[256];
     char model_buf[128] = "";
     char route_buf[128] = "";
@@ -6516,7 +6587,7 @@ static pid_t spawn_supervised_speak_child(int tfd, int status_pipe[2], int pcm_p
     snprintf(status_fd_buf, sizeof status_fd_buf, "%d", status_pipe[1]);
     snprintf(pcm_fd_buf, sizeof pcm_fd_buf, "%d", pcm_pipe[1]);
 
-    char *argv[24];
+    char *argv[26];
     int argc = 0;
     char arg_speak[] = "speak";
     char arg_source[] = "--source";
@@ -6529,6 +6600,8 @@ static pid_t spawn_supervised_speak_child(int tfd, int status_pipe[2], int pcm_p
     char arg_route[] = "--route";
     char arg_prep_model[] = "--prep-model";
     char arg_max_cost[] = "--max-cost";
+    char arg_keep[] = "--keep";
+    char arg_nothing[] = "nothing";
 
     argv[argc++] = bin_buf;
     argv[argc++] = arg_speak;
@@ -6556,6 +6629,10 @@ static pid_t spawn_supervised_speak_child(int tfd, int status_pipe[2], int pcm_p
         snprintf(max_cost_buf, sizeof max_cost_buf, "%.2f", max_cost_override_usd);
         argv[argc++] = arg_max_cost;
         argv[argc++] = max_cost_buf;
+    }
+    if (keep_nothing) {
+        argv[argc++] = arg_keep;
+        argv[argc++] = arg_nothing;
     }
     argv[argc] = NULL;
 
@@ -6638,7 +6715,7 @@ static void submit_compose_speak_ex(player_app *app, double max_cost_override_us
     const char *backend = active_prep_backend(app);
     const char *prep_val = (app->prep_enabled && backend != NULL) ? backend : "none";
     pid_t child = spawn_supervised_speak_child(tfd, status_pipe, pcm_pipe, stderr_pipe, item, prep_val,
-                                               active_prep_model(app), max_cost_override_usd);
+                                               active_prep_model(app), max_cost_override_usd, app->keep_nothing);
     close(tfd);
     close(status_pipe[1]);
     close(pcm_pipe[1]);
@@ -6898,7 +6975,7 @@ static void bypass_cost_and_retry(player_app *app) {
 
 static pid_t spawn_supervised_region_child(bool scroll_mode, int status_pipe[2], int pcm_pipe[2], int stderr_pipe[2],
                                            int ack_pipe[2], const fari_route_item *item, const char *prep_val,
-                                           const char *prep_model, double max_cost_override_usd) {
+                                           const char *prep_model, double max_cost_override_usd, bool keep_nothing) {
     char bin_buf[256];
     char route_buf[128] = "";
     char prep_buf[64] = "";
@@ -6913,7 +6990,7 @@ static pid_t spawn_supervised_region_child(bool scroll_mode, int status_pipe[2],
     snprintf(pcm_fd_buf, sizeof pcm_fd_buf, "%d", pcm_pipe[1]);
     snprintf(ack_fd_buf, sizeof ack_fd_buf, "%d", ack_pipe[0]);
 
-    char *argv[28];
+    char *argv[30];
     int argc = 0;
     char arg_region[] = "region";
     char arg_action_single[] = "single";
@@ -6928,6 +7005,8 @@ static pid_t spawn_supervised_region_child(bool scroll_mode, int status_pipe[2],
     char arg_setup[] = "--setup";
     char arg_route[] = "--route";
     char arg_max_cost[] = "--max-cost";
+    char arg_keep[] = "--keep";
+    char arg_nothing[] = "nothing";
 
     argv[argc++] = bin_buf;
     argv[argc++] = arg_region;
@@ -6956,6 +7035,10 @@ static pid_t spawn_supervised_region_child(bool scroll_mode, int status_pipe[2],
         snprintf(max_cost_buf, sizeof max_cost_buf, "%.2f", max_cost_override_usd);
         argv[argc++] = arg_max_cost;
         argv[argc++] = max_cost_buf;
+    }
+    if (keep_nothing) {
+        argv[argc++] = arg_keep;
+        argv[argc++] = arg_nothing;
     }
     argv[argc] = NULL;
 
@@ -7026,7 +7109,8 @@ static void submit_region_capture_ex(player_app *app, bool scroll_mode, double m
     const char *backend = active_prep_backend(app);
     const char *prep_val = (app->prep_enabled && backend != NULL) ? backend : "none";
     pid_t child = spawn_supervised_region_child(scroll_mode, status_pipe, pcm_pipe, stderr_pipe, ack_pipe, item,
-                                                prep_val, active_prep_model(app), max_cost_override_usd);
+                                                prep_val, active_prep_model(app), max_cost_override_usd,
+                                                app->keep_nothing);
     close(status_pipe[1]);
     close(pcm_pipe[1]);
     close(stderr_pipe[1]);
@@ -7229,6 +7313,111 @@ static void handle_job_back_to_compose(player_app *app) {
     app->job.error_msg[0] = '\0';
     app->job.cost_refusal = (fari_cost_refusal_info){0};
     morph_to_mode(app, FARI_MODE_COMPOSE);
+}
+
+static void recent_list_changed(player_app *app) {
+    if (app->recent_focus >= (int32_t)app->recent.count) {
+        app->recent_focus = -1;
+    }
+    if (app->mode == FARI_MODE_COMPOSE) {
+        compose_fit_height(app, !app->offscreen.enabled);
+    }
+    app->needs_redraw = true;
+}
+
+static void recent_remove_row(player_app *app, size_t row) {
+    fari_recent_list *list = &app->recent;
+    list->count -= 1U;
+    memmove(&list->items[row], &list->items[row + 1U], (list->count - row) * sizeof list->items[0]);
+    recent_list_changed(app);
+}
+
+static void delete_recent_reading(player_app *app, size_t row) {
+    /* Rows close up under the pointer, so the second press of a double click must not take the next one. */
+    enum { REPEAT_GUARD_MS = 400 };
+    uint64_t now = mono_ms();
+    if (row >= app->recent.count || (app->last_delete_ms != 0U && now - app->last_delete_ms < REPEAT_GUARD_MS)) {
+        return;
+    }
+    const fari_recent_reading item = app->recent.items[row];
+    if (strcmp(item.id, app->spoken.reading_id) == 0) {
+        stop_supervised_job(app); /* a reading still being made cannot be deleted */
+        app->job.state = app->has_audio ? FARI_JOB_PLAYING : FARI_JOB_IDLE;
+        app->spoken.reading_id[0] = '\0';
+    }
+    if (fari_forget_delete(&app->forget, &item, (int32_t)row, now)) {
+        app->last_delete_ms = now;
+        recent_remove_row(app, row);
+    }
+}
+
+static void undo_delete(player_app *app) {
+    fari_recent_reading item;
+    int32_t row = -1;
+    if (!fari_forget_undo(&app->forget, &item, &row)) {
+        return;
+    }
+    fari_recent_list *list = &app->recent;
+    if (row >= 0) {
+        size_t at = ((size_t)row < list->count) ? (size_t)row : list->count;
+        size_t last = (size_t)FARI_MAX_RECENT_READINGS - 1U;
+        if (list->count <= last) {
+            list->count += 1U;
+        }
+        if (at <= last) {
+            memmove(&list->items[at + 1U], &list->items[at], (list->count - 1U - at) * sizeof list->items[0]);
+            list->items[at] = item;
+        }
+    }
+    recent_list_changed(app);
+}
+
+/* A run started elsewhere is not this process's to stop, so its reading cannot be deleted from here. */
+static bool forget_available(const player_app *app) {
+    return app->spoken.reading_id[0] != '\0' && (!app->standalone_status || app->offscreen.enabled);
+}
+
+/* Stops the reading being heard, deletes it, and returns to Compose with the offer to undo. */
+static void forget_current_reading(player_app *app) {
+    if (!forget_available(app)) {
+        return;
+    }
+    fari_recent_reading item = {0};
+    snprintf(item.id, sizeof item.id, "%s", app->spoken.reading_id);
+    player_title(app, item.title, sizeof item.title);
+    int32_t row = -1;
+    for (size_t i = 0U; i < app->recent.count; ++i) {
+        if (strcmp(app->recent.items[i].id, item.id) == 0) {
+            item = app->recent.items[i];
+            row = (int32_t)i;
+        }
+    }
+    stop_supervised_job(app);
+    teardown_playback_pipeline(app);
+    spoken_reset(&app->spoken);
+    if (fari_forget_delete(&app->forget, &item, row, mono_ms()) && row >= 0) {
+        recent_remove_row(app, (size_t)row);
+    }
+    handle_job_back_to_compose(app);
+}
+
+static void set_keep_nothing(player_app *app, bool on) {
+    if (app->keep_nothing == on) {
+        return;
+    }
+    app->keep_nothing = on;
+    persist_ui_state(app);
+    app->needs_redraw = true;
+}
+
+static void poll_forget(player_app *app) {
+    unsigned news = fari_forget_poll(&app->forget, fari_cli_bin(), mono_ms());
+    if ((news & (unsigned)FARI_FORGET_SETTLED) != 0U) {
+        start_recent_fetch(app);
+    }
+    if (news != (unsigned)FARI_FORGET_QUIET) {
+        app->needs_redraw = true;
+    }
 }
 
 static void begin_wake_trace(player_app *app) {
@@ -7633,7 +7822,9 @@ static void handle_ipc_client(player_app *app, int fd) {
             app->needs_redraw = true;
         }
     } else if (strcmp(verb, "text_action_hover") == 0 && has_arg) {
-        if (strcmp(arg, "paste") == 0) {
+        if (strcmp(arg, "ghost") == 0) {
+            app->hover_hit = (fari_hit_result){.kind = FARI_HIT_BTN_TEXT_GHOST, .item_index = -1};
+        } else if (strcmp(arg, "paste") == 0) {
             app->hover_hit = (fari_hit_result){.kind = FARI_HIT_BTN_TEXT_PASTE, .item_index = -1};
         } else if (strcmp(arg, "select_all") == 0) {
             app->hover_hit = (fari_hit_result){.kind = FARI_HIT_BTN_TEXT_SELECT_ALL, .item_index = -1};
@@ -7653,11 +7844,24 @@ static void handle_ipc_client(player_app *app, int fd) {
         } else if (has_arg && strcmp(arg, "refresh") == 0) {
             start_recent_fetch(app);
         }
-    } else if (strcmp(verb, "recent_hover") == 0 && has_arg) {
+    } else if (strcmp(verb, "keep_nothing") == 0 && has_arg) {
+        set_keep_nothing(app, strcmp(arg, "on") == 0);
+    } else if (strcmp(verb, "undo_delete") == 0) {
+        undo_delete(app);
+    } else if (strcmp(verb, "forget") == 0) {
+        forget_current_reading(app);
+    } else if (strcmp(verb, "recent_delete") == 0 && has_arg) {
         char *ep = NULL;
         long idx = strtol(arg, &ep, 10);
+        if (ep != arg && idx >= 0) {
+            delete_recent_reading(app, (size_t)idx);
+        }
+    } else if ((strcmp(verb, "recent_hover") == 0 || strcmp(verb, "recent_delete_hover") == 0) && has_arg) {
+        char *ep = NULL;
+        long idx = strtol(arg, &ep, 10);
+        fari_hit_kind over = (strcmp(verb, "recent_hover") == 0) ? FARI_HIT_RECENT_ROW : FARI_HIT_RECENT_DELETE;
         if (ep != arg && idx >= 0 && (size_t)idx < app->recent.count) {
-            app->hover_hit = (fari_hit_result){.kind = FARI_HIT_RECENT_ROW, .item_index = (int32_t)idx};
+            app->hover_hit = (fari_hit_result){.kind = over, .item_index = (int32_t)idx};
         } else {
             app->hover_hit = (fari_hit_result){.kind = FARI_HIT_NONE, .item_index = -1};
         }
@@ -7782,7 +7986,7 @@ static void handle_ipc_client(player_app *app, int fd) {
     size_t lit_b = 0U;
     spoken_lit_range(app, &lit_a, &lit_b);
     double playhead = effective_playhead(app);
-    char resp[4096];
+    char resp[4608];
     int m = snprintf(resp, sizeof resp,
                      "{\"ok\": true, \"mode\": \"%s\", \"skin\": \"%s\", \"picker_open\": %s, "
                      "\"settings_tab\": \"%s\", \"settings_sub\": \"%s\", "
@@ -7790,6 +7994,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"settings_providers_state\": \"%s\", \"settings_providers_count\": %zu, "
                      "\"settings_storage_state\": \"%s\", "
                      "\"recent_state\": \"%s\", \"recent_count\": %zu, \"recent_expanded\": %s, "
+                     "\"keep_nothing\": %s, \"reading_id\": \"%s\", \"unkept\": %s, \"undo_offered\": %s, "
                      "\"settings_error\": \"%s\", "
                      "\"last_skin_switch_ms\": %.3f, \"mapped\": %s, \"resident\": %s, \"has_audio\": %s, "
                      "\"job_state\": \"%s\", \"job_running\": %s, \"job_stage\": \"%s\", "
@@ -7814,6 +8019,8 @@ static void handle_ipc_client(player_app *app, int fd) {
                      storage_state_name(app->storage.state),
                      recent_state_name(app->recent_fetch.state), app->recent.count,
                      app->recent_expanded ? "true" : "false",
+                     app->keep_nothing ? "true" : "false", app->spoken.reading_id,
+                     app->spoken.unkept ? "true" : "false", app->forget.offered ? "true" : "false",
                      esc_settings_err,
                      app->last_skin_switch_ms, app->mapped ? "true" : "false", app->resident_mode ? "true" : "false",
                      app->has_audio ? "true" : "false", fari_job_state_name(app->job.state),
@@ -8251,6 +8458,8 @@ static fari_hit_result hit_test_app(const player_app *app, float w, float h, flo
         .chip_widened = app->picker_open,
         .recent_count = app->recent.count,
         .recent_expanded = app->recent_expanded,
+        .undo_visible = app->forget.offered,
+        .forget_visible = forget_available(app),
         .settings_tab = app->settings_tab,
         .settings_sub = app->settings_sub,
         .settings_show_hidden = app->settings_show_hidden,
@@ -8851,6 +9060,20 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             break;
         case FARI_HIT_BTN_TEXT_CLEAR:
             compose_clear_text(app);
+            break;
+        case FARI_HIT_BTN_TEXT_GHOST:
+            set_keep_nothing(app, !app->keep_nothing);
+            break;
+        case FARI_HIT_BTN_UNDO:
+            undo_delete(app);
+            break;
+        case FARI_HIT_RECENT_DELETE:
+            if (hit.item_index >= 0) {
+                delete_recent_reading(app, (size_t)hit.item_index);
+            }
+            break;
+        case FARI_HIT_BTN_FORGET:
+            forget_current_reading(app);
             break;
         case FARI_HIT_BTN_SPEAK:
             submit_compose_speak(app);
@@ -9679,6 +9902,13 @@ static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
                     }
                     return;
                 }
+                if (ev->key == USH_KEY_DELETE) {
+                    delete_recent_reading(app, (size_t)app->recent_focus);
+                    if (app->recent_focus < 0) {
+                        ush_text_area_set_focused(app->editor, true, mono_ms());
+                    }
+                    return;
+                }
                 /* Any other key returns focus to the editor and is handled below. */
                 app->recent_focus = -1;
                 ush_text_area_set_focused(app->editor, true, mono_ms());
@@ -10132,6 +10362,53 @@ static void draw_icon_clipboard(draw_ctx *d, fari_rect r, float sz, uint32_t col
     float ch = sz * 0.22f;
     push_border(d, (fari_rect){cx - bw * 0.5f, cy - bh * 0.5f + sz * 0.08f, bw, bh}, sz * 0.14f, t, col, clip);
     push_fill(d, (fari_rect){cx - cw * 0.5f, cy - bh * 0.5f - ch * 0.28f, cw, ch}, sz * 0.08f, col, clip);
+}
+
+static void draw_icon_trash(draw_ctx *d, fari_rect r, float sz, uint32_t col, uint16_t clip) {
+    float cx = r.x + r.w * 0.5f;
+    float top = r.y + r.h * 0.5f - sz * 0.5f;
+    float t = fmaxf(1.0f, sz * 0.11f);
+    float lid_y = top + sz * 0.17f;
+    push_border(d, (fari_rect){cx - sz * 0.18f, top, sz * 0.36f, sz * 0.17f + t}, sz * 0.07f, t, col, clip);
+    push_fill(d, (fari_rect){cx - sz * 0.46f, lid_y, sz * 0.92f, t}, -1.0f, col, clip);
+    push_border(d, (fari_rect){cx - sz * 0.35f, lid_y, sz * 0.70f, sz * 0.83f}, sz * 0.13f, t, col, clip);
+    push_fill(d, (fari_rect){cx - sz * 0.13f - t * 0.5f, top + sz * 0.40f, t, sz * 0.40f}, -1.0f, col, clip);
+    push_fill(d, (fari_rect){cx + sz * 0.13f - t * 0.5f, top + sz * 0.40f, t, sz * 0.40f}, -1.0f, col, clip);
+}
+
+/* Ghost silhouette filled column by column in device pixels, leaving the eyes open to what lies behind. */
+static void draw_icon_ghost(draw_ctx *d, fari_rect r, float sz, uint32_t col, uint16_t clip) {
+    float w = sz * 0.84f * d->scale_x;
+    float h = sz * d->scale_y;
+    float x0 = (r.x + r.w * 0.5f + d->ox) * d->scale_x - w * 0.5f;
+    float y0 = (r.y + r.h * 0.5f + d->oy) * d->scale_y - h * 0.5f;
+    for (float c = floorf(x0); c < x0 + w; c += 1.0f) {
+        float c0 = fmaxf(c, x0);
+        float c1 = fminf(c + 1.0f, x0 + w);
+        float u = (0.5f * (c0 + c1) - x0) / w;
+        float side = 2.0f * u - 1.0f;
+        float dome = y0 + 0.5f * w * (1.0f - sqrtf(fmaxf(0.0f, 1.0f - side * side)));
+        float hem = y0 + h - 0.13f * h * (0.5f - 0.5f * cosf(6.2831853f * 3.0f * u));
+        hem = (u < 0.06f || u > 0.94f) ? y0 + h - 0.04f * h : hem;
+        float eye = (fabsf(side) - 0.36f) / 0.19f;
+        if (fabsf(eye) < 1.0f) {
+            float reach = 0.15f * h * sqrtf(1.0f - eye * eye);
+            push_device_box(d, c0, dome, c1, y0 + 0.44f * h - reach, 0.0f, col, clip);
+            push_device_box(d, c0, y0 + 0.44f * h + reach, c1, hem, 0.0f, col, clip);
+        } else {
+            push_device_box(d, c0, dome, c1, hem, 0.0f, col, clip);
+        }
+    }
+}
+
+/* The one purple that means "nothing is kept", the same in every skin. */
+static const uint32_t GHOST_PURPLE = 0xFFF65C8BU; /* #8B5CF6 */
+
+/* Purple badge worn by a reading that leaves nothing behind. */
+static void draw_ghost_badge(const player_app *app, draw_ctx *d, fari_rect r) {
+    bool console = (fari_player_style)app->skin->metrics.player == FARI_PLAYER_CONSOLE;
+    push_fill(d, r, console ? 2.0f * app->ui_scale : -1.0f, GHOST_PURPLE, 0U);
+    draw_icon_ghost(d, r, r.h * 0.60f, pack_ui_rgba(255U, 255U, 255U, 255U), 0U);
 }
 
 static void draw_icon_select_all(draw_ctx *d, fari_rect r, float sz, uint32_t col, uint16_t clip) {
@@ -11089,8 +11366,10 @@ static void draw_compose_recent(const player_app *app, draw_ctx *d, const fari_c
     for (size_t i = 0U; i < L->recent_shown && i < app->recent.count; ++i) {
         const fari_recent_reading *it = &app->recent.items[i];
         fari_rect rr = L->recent_rows[i];
-        bool active = (app->hover_hit.kind == FARI_HIT_RECENT_ROW && app->hover_hit.item_index == (int32_t)i) ||
-                      (app->recent_focus == (int32_t)i);
+        bool over_trash =
+            app->hover_hit.kind == FARI_HIT_RECENT_DELETE && app->hover_hit.item_index == (int32_t)i;
+        bool active = over_trash || (app->recent_focus == (int32_t)i) ||
+                      (app->hover_hit.kind == FARI_HIT_RECENT_ROW && app->hover_hit.item_index == (int32_t)i);
 
         if (active) {
             uint32_t hfill = p->sel_top;
@@ -11133,9 +11412,18 @@ static void draw_compose_recent(const player_app *app, draw_ctx *d, const fari_c
         }
         draw_icon_play(d, pl, s * 0.62f, pl_tri, rclip);
 
-        /* Right side: duration or "Speak again" tag */
+        /* Right side: duration or "Speak again" tag, and the trash in their place on the active row */
         float right_w = 0.0f;
-        if (!it->has_audio) {
+        if (active) {
+            fari_rect tr = fari_recent_delete_rect(rr, s);
+            if (over_trash) {
+                float side = fminf(26.0f * s, rr.h - 4.0f * s);
+                fari_rect spot = {tr.x + (tr.w - side) * 0.5f, tr.y + (tr.h - side) * 0.5f, side, side};
+                push_fill(d, spot, glyph_rad, blend_alpha(p->error, dark ? 56U : 36U), rclip);
+            }
+            draw_icon_trash(d, tr, 13.0f * s, over_trash ? p->error : p->text2, rclip);
+            right_w = tr.w;
+        } else if (!it->has_audio) {
             const char *tag_lbl = m.lowercase ? "speak again" : "Speak again";
             float tlw = measure_text_logical_w(app, d, tag_lbl, tag_font);
             float tpad = 6.0f * s;
@@ -11250,6 +11538,12 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
                             : p->field_border;
         push_control_edge(app, d, L.text_area, m.field_radius, 1.0f, fbrd, 0U);
     }
+    if (app->keep_nothing && m.field == FARI_FIELD_RULE) {
+        push_fill(d, (fari_rect){L.text_area.x, L.text_area.y + L.text_area.h - 2.0f * s, L.text_area.w, 2.0f * s},
+                  0.0f, GHOST_PURPLE, 0U);
+    } else if (app->keep_nothing) {
+        push_border(d, L.text_area, m.field_radius, 1.5f * s, GHOST_PURPLE, 0U);
+    }
 
     if (app->editor != NULL) {
         uint16_t clip_id = push_clip(d, L.text_inner);
@@ -11348,10 +11642,16 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
         bool snap_hint = app->theme.reduced_motion || (app->offscreen.enabled && app->offscreen.settle_animations);
         step_compose_text_hint(app, mono_ms(), snap_hint);
         if (app->text_hint_alpha > 0.004f && app->text_hint_text[0] != '\0' && L.text_action_hint.w > 12.0f * s) {
+            if (app->forget.offered) {
+                L.text_action_hint.w = fmaxf(0.0f, L.btn_undo.x - 6.0f * s - L.text_action_hint.x);
+            }
             uint16_t hclip = push_clip(d, L.text_action_hint);
             uint8_t ha = (uint8_t)lroundf(fminf(1.0f, fmaxf(0.0f, app->text_hint_alpha)) * 255.0f);
             fari_rect hbox = {L.text_action_hint.x, L.text_action_pill.y, L.text_action_hint.w, L.text_action_pill.h};
             uint32_t hcol = app->text_hint_shown_warning ? p->warning : p->text2;
+            if (app->text_hint_shown_mode == TEXT_HINT_UNKEPT) {
+                hcol = dark ? 0xFFFFA3B9U : 0xFFD9286DU; /* #B9A3FF, #6D28D9 */
+            }
             push_text_font(app, d, hbox, app->text_hint_text, app->skin->type.kbd, dim_rgba(hcol, ha), hclip, 0,
                            true);
         }
@@ -11381,6 +11681,32 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
 
         fari_text_action_metrics tm = fari_compose_text_action_metrics(&app->skin->metrics, s);
 
+        if (app->forget.offered) {
+            bool hov_undo = app->hover_hit.kind == FARI_HIT_BTN_UNDO;
+            push_fill(d, L.btn_undo, btn_r, blend_alpha(p->accent, hov_undo ? 70U : 36U), 0U);
+            push_text_font(app, d, L.btn_undo, m.lowercase ? "undo" : "Undo", app->skin->type.pill_small, p->text, 0U,
+                           1, true);
+        }
+
+        uint32_t sep_col = (glass || liquid)
+                               ? (dark ? pack_ui_rgba(255U, 255U, 255U, 34U) : pack_ui_rgba(0U, 0U, 0U, 26U))
+                               : blend_alpha(p->divider, 190U);
+        float sep_y = L.text_action_pill.y + (L.text_action_pill.h - tm.sep_h) * 0.5f;
+
+        /* Ghost toggle: filled purple while on, so it reads at a glance */
+        bool hov_ghost = (!app->picker_open && app->hover_hit.kind == FARI_HIT_BTN_TEXT_GHOST);
+        uint32_t fg_ghost = p->text2;
+        if (app->keep_nothing) {
+            push_fill(d, L.btn_text_ghost, btn_r, GHOST_PURPLE, 0U);
+            fg_ghost = pack_ui_rgba(255U, 255U, 255U, 255U);
+        } else if (hov_ghost) {
+            push_fill(d, L.btn_text_ghost, btn_r, blend_alpha(GHOST_PURPLE, dark ? 72U : 44U), 0U);
+            fg_ghost = p->text;
+        }
+        draw_icon_ghost(d, L.btn_text_ghost, tm.select_icon_sz * 1.12f, fg_ghost, 0U);
+        push_fill(d, (fari_rect){L.btn_text_ghost.x + L.btn_text_ghost.w + (tm.sep_space - tm.sep_w) * 0.5f, sep_y,
+                                 tm.sep_w, tm.sep_h}, 0.0f, sep_col, 0U);
+
         /* 1. Paste button (icon + label) */
         bool hov_paste = (!app->picker_open && app->hover_hit.kind == FARI_HIT_BTN_TEXT_PASTE);
         if (hov_paste) {
@@ -11397,10 +11723,6 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
 
         /* Vertical separator */
         float sep_x = L.btn_text_paste.x + L.btn_text_paste.w + (tm.sep_space - tm.sep_w) * 0.5f;
-        float sep_y = L.text_action_pill.y + (L.text_action_pill.h - tm.sep_h) * 0.5f;
-        uint32_t sep_col = (glass || liquid)
-                               ? (dark ? pack_ui_rgba(255U, 255U, 255U, 34U) : pack_ui_rgba(0U, 0U, 0U, 26U))
-                               : blend_alpha(p->divider, 190U);
         push_fill(d, (fari_rect){sep_x, sep_y, tm.sep_w, tm.sep_h}, 0.0f, sep_col, 0U);
 
         /* 2. Select all icon button */
@@ -11971,6 +12293,18 @@ static void draw_play_button(player_app *app, draw_ctx *d, fari_rect r) {
     }
 }
 
+static void draw_forget_button(const player_app *app, draw_ctx *d, fari_rect r) {
+    const fari_palette *p = &app->pal;
+    bool hov = app->hover_hit.kind == FARI_HIT_BTN_FORGET;
+    bool console = (fari_player_style)app->skin->metrics.player == FARI_PLAYER_CONSOLE;
+    float rad = console ? 0.0f : -1.0f;
+    push_fill(d, r, rad, hov ? blend_alpha(p->error, app->theme.dark_theme ? 56U : 36U) : p->btn_fill, 0U);
+    if ((p->btn_border >> 24U) > 0U) {
+        push_control_edge(app, d, r, rad, 1.0f, p->btn_border, 0U);
+    }
+    draw_icon_trash(d, r, 13.0f * app->ui_scale, hov ? p->error : p->text2, 0U);
+}
+
 /* Bare close glyph that gains a neutral circle under the pointer. */
 static void draw_close_glyph(const player_app *app, draw_ctx *d, fari_rect r) {
     const fari_palette *p = &app->pal;
@@ -12056,10 +12390,17 @@ static void draw_playback_ui(player_app *app, draw_ctx *d, float w, float h, dou
     char title[160];
     player_title(app, title, sizeof title);
     bool title_hot = app->hover_hit.kind == FARI_HIT_TITLE;
-    float tw = push_text_font(app, d, (fari_rect){L.label.x, L.label.y, L.label.w - 14.0f * s, L.label.h}, title,
+    fari_rect title_r = L.label;
+    if (app->spoken.unkept) {
+        float badge = 15.0f * s;
+        draw_ghost_badge(app, d, (fari_rect){title_r.x, title_r.y + (title_r.h - badge) * 0.5f, badge, badge});
+        title_r.x += badge + 6.0f * s;
+        title_r.w -= badge + 6.0f * s;
+    }
+    float tw = push_text_font(app, d, (fari_rect){title_r.x, title_r.y, title_r.w - 14.0f * s, title_r.h}, title,
                               app->skin->type.pill_label, p->text, 0U, 0, true);
     if (title_hot) {
-        draw_icon_chevron(d, L.label.x + fminf(tw, L.label.w - 14.0f * s) + 8.0f * s, L.label.y + L.label.h * 0.5f,
+        draw_icon_chevron(d, title_r.x + fminf(tw, title_r.w - 14.0f * s) + 8.0f * s, title_r.y + title_r.h * 0.5f,
                           s * 0.85f, true, p->text2, 0U);
     }
 
@@ -12374,6 +12715,12 @@ static void draw_nowplaying_ui(player_app *app, draw_ctx *d, float w, float h, d
     const char *run_notice = fari_notice_latest_text(&app->notice);
     const char *sub_text = (active_notice[0] != '\0') ? active_notice : ((run_notice[0] != '\0') ? run_notice : sub);
     uint32_t sub_col = (active_notice[0] != '\0') ? p->warning : p->text2;
+    if (app->hover_hit.kind == FARI_HIT_BTN_FORGET) {
+        sub_text = "Forget this reading";
+        sub_col = p->text;
+    } else if (app->spoken.unkept && active_notice[0] == '\0') {
+        sub_text = "Nothing is kept";
+    }
     push_text_font(app, d, L.subtitle, sub_text, app->skin->type.pill_time, sub_col, 0U, 0, true);
 
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, s);
@@ -12386,6 +12733,11 @@ static void draw_nowplaying_ui(player_app *app, draw_ctx *d, float w, float h, d
 
     draw_seek_row(app, d, L.progress, L.time_label, progress, playhead, buffered);
     draw_speed_split(app, d, L.btn_speed, L.btn_speed_dec, L.btn_speed_mid, L.btn_speed_inc);
+    if (app->spoken.unkept) {
+        draw_ghost_badge(app, d, L.btn_forget);
+    } else if (forget_available(app)) {
+        draw_forget_button(app, d, L.btn_forget);
+    }
 }
 
 static void draw_slider_row(const player_app *app, draw_ctx *d, fari_rect track, float label_x, const char *label,
@@ -17150,6 +17502,7 @@ int main(int argc, char **argv) {
 
     fari_ui_state_load(&app.state_store);
     app.recent_expanded = app.state_store.recent_expanded;
+    app.keep_nothing = app.state_store.keep_nothing;
     load_app_catalog(&app);
     app.trace.catalog_ns = mono_ns();
 
@@ -17354,6 +17707,10 @@ int main(int argc, char **argv) {
             (timeout_ms < 0 || timeout_ms > 50)) {
             timeout_ms = 50;
         }
+        int forget_ms = fari_forget_timeout_ms(&app.forget, mono_ms());
+        if (forget_ms >= 0 && (timeout_ms < 0 || timeout_ms > forget_ms)) {
+            timeout_ms = forget_ms;
+        }
         if (app.storage_clear_arm.armed != FARI_CLEAR_NONE) {
             uint64_t now_a = mono_ms();
             uint64_t exp_a = app.storage_clear_arm.armed_at_ms + (uint64_t)FARI_CLEAR_ARM_TIMEOUT_MS;
@@ -17444,6 +17801,7 @@ int main(int argc, char **argv) {
         poll_storage_fetch(&app);
         poll_recent_fetch(&app);
         poll_cache_clear(&app);
+        poll_forget(&app);
         bool eof_done = playback_at_end(&app);
         if (eof_done && !app.prev_playback_eof) {
             start_recent_fetch(&app);
@@ -17538,6 +17896,7 @@ int main(int argc, char **argv) {
     }
 
     stop_supervised_job(&app);
+    fari_forget_finish(&app.forget, fari_cli_bin());
     drain_settings_writer(&app);
     drain_voice_preview(&app);
     stop_provider_fetch(&app);

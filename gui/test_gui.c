@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "forget.h"
 #include "light.h"
 #include "pcm_stream.h"
 #include "ui_layout.h"
@@ -457,6 +458,7 @@ static void test_hit_testing_and_cursor_routing(void) {
     assert(fabsf((470.0f - np.btn_close.x) - ((float)pw - pl.btn_close.x)) < 0.01f);
     assert(fabsf(np.btn_close.y - pl.btn_close.y) < 0.01f);
     assert(np.btn_speed.x > np.time_label.x + np.time_label.w);
+    assert(np.btn_forget.x > np.btn_speed.x + np.btn_speed.w);
     assert(np.time_label.x > np.progress.x + np.progress.w);
     fari_hit_ctx nctx = pctx;
     nctx.mode = FARI_MODE_NOWPLAYING;
@@ -6824,6 +6826,9 @@ static void test_recent_readings_parsing_formatting_layout_and_persistence(void)
                                                L5.recent_rows[ri].y + L5.recent_rows[ri].h * 0.5f);
             assert(hr.kind == FARI_HIT_RECENT_ROW && hr.item_index == (int32_t)ri);
             assert(fari_cursor_for_hit(hr.kind, false) == FARI_CURSOR_POINTER);
+            fari_rect trash = fari_recent_delete_rect(L5.recent_rows[ri], 1.0f);
+            fari_hit_result hd = fari_hit_test(&ctx_e, trash.x + trash.w * 0.5f, trash.y + trash.h * 0.5f);
+            assert(hd.kind == FARI_HIT_RECENT_DELETE && hd.item_index == (int32_t)ri);
         }
 
         /* Fit rule: when card height is constrained so 5 rows exceed height, fewer rows are shown with no clipping. */
@@ -6857,17 +6862,20 @@ static void test_recent_readings_parsing_formatting_layout_and_persistence(void)
     }
     setenv("XDG_STATE_HOME", tmp_dir, 1);
 
-    fari_ui_state_store st = {.prune_audio_days_last = 30, .recent_expanded = true};
+    fari_ui_state_store st = {.prune_audio_days_last = 30, .recent_expanded = true, .keep_nothing = true};
     assert(fari_ui_state_save(&st));
     fari_ui_state_store loaded = {0};
     fari_ui_state_load(&loaded);
     assert(loaded.recent_expanded == true);
+    assert(loaded.keep_nothing == true);
+    loaded.keep_nothing = false;
 
     loaded.recent_expanded = false;
     assert(fari_ui_state_save(&loaded));
     fari_ui_state_store loaded2 = {0};
     fari_ui_state_load(&loaded2);
     assert(loaded2.recent_expanded == false);
+    assert(loaded2.keep_nothing == false);
 
     assert(fari_ui_state_reset(&loaded2));
     if (had_state) {
@@ -7577,7 +7585,11 @@ static void test_compose_text_quick_actions(void) {
             assert(cl.text_action_pill.x + cl.text_action_pill.w <= cl.text_action_lane.x + cl.text_action_lane.w + 0.5f);
             assert(cl.text_action_pill.y >= cl.text_action_lane.y);
             assert(cl.text_action_pill.y + cl.text_action_pill.h <= cl.text_action_lane.y + cl.text_action_lane.h + 0.5f);
-            assert(cl.btn_text_paste.x >= cl.text_action_pill.x);
+            assert(cl.btn_text_ghost.x >= cl.text_action_pill.x);
+            assert(fabsf(cl.btn_text_ghost.w - cl.btn_text_clear.w) < 0.01f);
+            assert(cl.btn_text_paste.x >= cl.btn_text_ghost.x + cl.btn_text_ghost.w);
+            assert(cl.btn_undo.x >= cl.text_action_hint.x);
+            assert(cl.btn_undo.x + cl.btn_undo.w <= cl.text_action_hint.x + cl.text_action_hint.w + 0.01f);
             assert(cl.btn_text_paste.y >= cl.text_action_pill.y);
             assert(cl.btn_text_paste.y + cl.btn_text_paste.h <= cl.text_action_pill.y + cl.text_action_pill.h + 0.01f);
             assert(cl.btn_text_select_all.x >= cl.btn_text_paste.x + cl.btn_text_paste.w);
@@ -7607,6 +7619,17 @@ static void test_compose_text_quick_actions(void) {
             assert(fari_cursor_for_hit(hp.kind, false) == FARI_CURSOR_POINTER);
             assert(fari_cursor_for_hit(hs.kind, false) == FARI_CURSOR_POINTER);
             assert(fari_cursor_for_hit(hc.kind, false) == FARI_CURSOR_POINTER);
+
+            fari_hit_result hg = fari_hit_test(&ctx, cl.btn_text_ghost.x + cl.btn_text_ghost.w * 0.5f,
+                                               cl.btn_text_ghost.y + cl.btn_text_ghost.h * 0.5f);
+            assert(hg.kind == FARI_HIT_BTN_TEXT_GHOST);
+            /* Undo is a target only while a deletion can be undone. */
+            float undo_x = cl.btn_undo.x + cl.btn_undo.w * 0.5f;
+            float undo_y = cl.btn_undo.y + cl.btn_undo.h * 0.5f;
+            assert(fari_hit_test(&ctx, undo_x, undo_y).kind == FARI_HIT_TEXT_AREA);
+            ctx.undo_visible = true;
+            assert(fari_hit_test(&ctx, undo_x, undo_y).kind == FARI_HIT_BTN_UNDO);
+            ctx.undo_visible = false;
 
             /* Area above the lane routes to FARI_HIT_TEXT_AREA. */
             fari_hit_result ht =
@@ -8399,6 +8422,87 @@ static void test_live_cost_refusal_settings_back_and_bypass(void) {
     unlink(dump_path);
 }
 
+static unsigned settle_forget(fari_forget *f, const char *bin, uint64_t now_ms) {
+    unsigned news = FARI_FORGET_QUIET;
+    for (int i = 0; i < 500 && (news & (unsigned)FARI_FORGET_SETTLED) == 0U; ++i) {
+        news |= fari_forget_poll(f, bin, now_ms);
+        struct timespec ts = {.tv_nsec = 2000000L};
+        nanosleep(&ts, NULL);
+    }
+    assert((news & (unsigned)FARI_FORGET_SETTLED) != 0U && f->count == 0U);
+    return news;
+}
+
+static void test_forget_queue_and_undo(void) {
+    char dir[] = "/tmp/fari-forget-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char bin[128];
+    char log[128];
+    snprintf(bin, sizeof bin, "%s/fari", dir);
+    snprintf(log, sizeof log, "%s/log", dir);
+    FILE *fp = fopen(bin, "w");
+    assert(fp != NULL);
+    fprintf(fp, "#!/bin/sh\necho \"$*\" >> %s\ncase \"$*\" in *bad*) exit 1;; esac\n", log);
+    fclose(fp);
+    assert(chmod(bin, 0700) == 0);
+
+    fari_recent_reading one = {.id = "one", .title = "One"};
+    fari_recent_reading two = {.id = "two", .title = "Two"};
+    fari_recent_reading bad = {.id = "bad", .title = "Bad"};
+    fari_recent_reading out = {0};
+    int32_t row = 0;
+    fari_forget f = {0};
+    assert(fari_forget_timeout_ms(&f, 0U) == -1);
+    assert(!fari_forget_undo(&f, &out, &row));
+
+    /* A deletion taken back before its command started never runs. */
+    assert(fari_forget_delete(&f, &one, 3, 1000U) && f.offered && fari_forget_hides(&f, "one"));
+    assert(fari_forget_undo(&f, &out, &row) && row == 3 && strcmp(out.id, "one") == 0 && f.count == 0U);
+
+    /* A second deletion ends the first offer, and undo then restores only the second. */
+    assert(fari_forget_delete(&f, &one, 0, 1000U));
+    (void)settle_forget(&f, bin, 1000U);
+    assert(fari_forget_timeout_ms(&f, 1000U) == FARI_FORGET_UNDO_MS);
+    assert(fari_forget_delete(&f, &two, 1, 2000U));
+    (void)settle_forget(&f, bin, 2000U);
+    assert(fari_forget_undo(&f, &out, &row) && strcmp(out.id, "two") == 0);
+    assert(!fari_forget_hides(&f, "two"));
+    (void)settle_forget(&f, bin, 2000U);
+
+    /* An offer left alone ends in erasing; a failed deletion withdraws its offer and says so. */
+    assert(fari_forget_delete(&f, &one, 0, 3000U));
+    (void)settle_forget(&f, bin, 3000U);
+    unsigned news = settle_forget(&f, bin, 3000U + (uint64_t)FARI_FORGET_UNDO_MS);
+    assert((news & (unsigned)FARI_FORGET_OFFER_OVER) != 0U && !f.offered);
+    assert(fari_forget_delete(&f, &bad, 0, 20000U));
+    news = settle_forget(&f, bin, 20000U);
+    assert((news & (unsigned)FARI_FORGET_FAILED) != 0U && !f.offered && fari_forget_failed_active(&f, 20001U));
+
+    /* Shutting down finishes the job. */
+    assert(fari_forget_delete(&f, &two, 0, 40000U));
+    fari_forget_finish(&f, bin);
+    assert(f.count == 0U && !f.offered);
+
+    char got[1024] = "";
+    fp = fopen(log, "r");
+    assert(fp != NULL);
+    size_t n = fread(got, 1U, sizeof got - 1U, fp);
+    fclose(fp);
+    got[n] = '\0';
+    assert(strcmp(got, "library delete one --set-aside\nlibrary delete one\nlibrary delete two --set-aside\n"
+                       "library restore two\nlibrary delete one --set-aside\nlibrary delete one\n"
+                       "library delete bad --set-aside\nlibrary delete two --set-aside\nlibrary delete two\n") == 0);
+    unlink(bin);
+    unlink(log);
+    rmdir(dir);
+
+    fari_status_event ev = {0};
+    assert(fari_status_parse_line("{\"event\":\"playing\",\"reading_id\":\"reading_x\",\"keep\":\"text\"}", &ev));
+    assert(strcmp(ev.reading_id, "reading_x") == 0 && !ev.unkept);
+    assert(fari_status_parse_line("{\"event\":\"playing\",\"keep\":\"nothing\"}", &ev));
+    assert(ev.reading_id[0] == '\0' && ev.unkept);
+}
+
 int main(void) {
     atexit(cleanup_tracked_child);
     signal(SIGABRT, on_test_fatal_signal);
@@ -8415,6 +8519,7 @@ int main(void) {
     test_sentence_stepper_and_scroll_snapping();
     test_glass_light_band();
     test_liquid_light_in_its_glass();
+    test_forget_queue_and_undo();
     test_cross_monitor_drag_transfer();
     test_mode_state_catalog_and_persistence();
     test_status_parser_and_job_layout_hits();

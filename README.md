@@ -45,12 +45,13 @@ fari region single                       # capture a Wayland screen region and r
 fari replay --speed 1.5                  # replay the latest take faster with pitch correction
 ```
 
-`fari start` launches the resident overlay hidden and warms the local synthesizer (idempotent for login autostart; pass `--synth-only` if `fari-ui` is not installed). Pass `--prep` to `fari speak` for an optional text-preparation pass, or `--keep nothing` to skip saving the run to the library.
+`fari start` launches the resident overlay hidden and warms the local synthesizer (idempotent for login autostart; pass `--synth-only` if `fari-ui` is not installed). Pass `--prep` to `fari speak` for an optional text-preparation pass, or `--keep nothing` to skip saving the run to the library. In the overlay, the ghost next to Paste does the same for everything you speak until you switch it off.
 
 ## Edit a script and export
 
 ```sh
 fari readings                            # list saved readings in the active library
+fari library delete READING              # delete a reading and the cached audio only it used
 fari script edit --render                # edit the plain-text script and re-render changed chunks
 fari export --format flac --stems        # export FLAC (lossless while cached or in a project root) and speaker stems
 ```

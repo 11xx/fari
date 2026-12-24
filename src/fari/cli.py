@@ -36,6 +36,7 @@ from . import (
     config,
     contract,
     credentials,
+    deletion,
     dubbing as dubbing_mod,
     duration as duration_mod,
     errors,
@@ -530,6 +531,18 @@ def library_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]])
             f"{report['reclaimed_bytes']} bytes from {report['root']} (older than {report['days']} days)"
         )
         return 0
+    if action in {"delete", "restore"}:
+        if action == "delete":
+            report = deletion.delete_reading(resolved.path, args.ref, set_aside=bool(args.set_aside))
+        else:
+            report = deletion.restore_reading(resolved.path, args.id)
+        if args.json:
+            cli_output.emit_success(report)
+            return 0
+        print(f"{report['state'].replace('_', ' ')} {report['id']}  {report['title']}")
+        if report["state"] == "set_aside":
+            print(f"undo with: fari library restore {report['id']}")
+        return 0
     raise ValueError(f"unknown library action: {action}")
 
 
@@ -744,6 +757,7 @@ def replay(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
         route_label = take.route or "replay"
         if pcm_fd is not None:
             if emitter is not None:
+                emitter.identify(reading_id=take.reading.id, keep="everything")
                 emitter.emit("accepted", route=route_label)
                 _emit_replay_text(take, emitter)
             player_fd = audio.FdPlayer(pcm_fd, sample_rate=audio.SAMPLE_RATE)
@@ -1743,6 +1757,7 @@ def start_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -
         resident_res = {"action": "skipped", "socket": str(sock)}
     else:
         resident_res = playback_mod.start_resident_ui(configured)
+    deletion.empty_trash(library.default_root())
 
     synth_path = synth.socket_path()
     daemon_cfg = configured["daemon"]
@@ -3824,7 +3839,7 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
 
     lib_parser = subcommands.add_parser(
         "library",
-        help="inspect or rebuild the library index",
+        help="inspect, rebuild, prune, or delete from the library",
         formatter_class=Help,
     )
     lib_sub = lib_parser.add_subparsers(dest="library_action", required=True)
@@ -3870,6 +3885,33 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     )
     lib_prune.add_argument("--json", action="store_true", help="emit prune summary as JSON")
     lib_prune.set_defaults(handler=library_cmd, **_speech_defaults())
+
+    lib_delete = lib_sub.add_parser(
+        "delete",
+        help="delete one reading with every take, script and cached copy",
+        description=(
+            "Delete one reading: its source, scripts, takes and audio, and the audio, word timings and "
+            "prepared text the caches hold for it. Exported files and content-free usage receipts stay."
+        ),
+        formatter_class=Help,
+    )
+    lib_delete.add_argument(
+        "ref", metavar="REF", help="a reading or take TypeID, a unique prefix of its random part, or latest"
+    )
+    lib_delete.add_argument(
+        "--set-aside",
+        action="store_true",
+        help=f"keep it restorable for {int(deletion.UNDO_SECONDS // 60)} minutes before erasing it",
+    )
+    lib_delete.add_argument("--json", action="store_true", help="emit the deletion report as JSON")
+    lib_delete.set_defaults(handler=library_cmd, **_speech_defaults())
+
+    lib_restore = lib_sub.add_parser(
+        "restore", help="bring back a reading deleted with --set-aside", formatter_class=Help
+    )
+    lib_restore.add_argument("id", metavar="READING", help="reading TypeID")
+    lib_restore.add_argument("--json", action="store_true", help="emit the restored reading as JSON")
+    lib_restore.set_defaults(handler=library_cmd, **_speech_defaults())
 
     storage_parser = subcommands.add_parser(
         "storage",
