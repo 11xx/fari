@@ -10280,27 +10280,47 @@ static void draw_icon_scroll(draw_ctx *d, float cx, float cy, float s, uint32_t 
     draw_icon_chevron(d, cx, cy + 1.8f * s, s * 0.7f, false, col, clip);
 }
 
-/* --- Liquid Glass surface: translucent fill, sheen and specular rim over the compositor's blur --- */
-static void draw_liquid_glass_surface(const player_app *app, draw_ctx *d, fari_rect r, float rad, uint32_t fill_col,
-                                      uint32_t edge_col, uint16_t clip) {
+static uint32_t scale_alpha(uint32_t colour, float k) {
+    return blend_alpha(colour, (uint8_t)lroundf((float)(colour >> 24U) * k));
+}
+
+/* Light caught along a glass edge: brightest where the outline faces the upper left and lower right. */
+static void push_lit_edge(draw_ctx *d, fari_rect r, float rad, float width, uint32_t colour, uint16_t clip) {
+    push_specular_border(d, r, rad, width, colour, scale_alpha(colour, 0.24f), 50.0f, 0.62f, clip);
+}
+
+/* Liquid Glass surface: a translucent body over the compositor's blur, clearer toward the bottom, whose
+ * rim gathers light in a band that fades inward behind one crisp highlight. */
+static void draw_liquid_glass_surface(const player_app *app, draw_ctx *d, fari_rect r, float rad, uint32_t fill_top,
+                                      uint32_t fill_bottom, uint32_t tint, uint16_t clip) {
+    enum { BAND_STEPS = 6 };
     const fari_palette *p = &app->pal;
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
-    if ((p->shadow >> 24U) > 0U) {
-        push_shadow(d, r, rad, m.shadow_blur, m.shadow_y, p->shadow, clip);
+    push_shadow(d, r, rad, m.shadow_blur, m.shadow_y, p->shadow, clip);
+    push_gradient(d, r, rad, fill_top, fill_bottom, 90.0f, clip);
+    float outer = resolve_rad(r, rad);
+    float step = app->ui_scale;
+    for (int i = 0; i < BAND_STEPS; ++i) {
+        float inset = (float)(i + 1) * step;
+        float fade = 1.0f - (float)i / (float)BAND_STEPS;
+        fari_rect ring = {r.x + inset, r.y + inset, r.w - 2.0f * inset, r.h - 2.0f * inset};
+        push_lit_edge(d, ring, fmaxf(0.0f, outer - inset), step, scale_alpha(p->card_hi, fade * fade), clip);
     }
+    if (tint != p->card_border) {
+        push_border(d, r, rad, m.rim_w, tint, clip);
+        return;
+    }
+    push_specular_border(d, r, rad, m.rim_w, p->rim, scale_alpha(p->rim, 0.20f), m.rim_angle, m.rim_tail, clip);
+}
 
-    /* Translucent glass: the compositor's layer blur supplies the frost behind the alpha. */
-    push_fill(d, r, rad, fill_col, clip);
-    uint32_t sheen_top = app->theme.dark_theme ? pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0x12U)
-                                               : pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0x2EU);
-    uint32_t sheen_bot = pack_ui_rgba(0xFFU, 0xFFU, 0xFFU, 0x00U);
-    push_gradient(d, r, rad, sheen_top, sheen_bot, 90.0f, clip);
-    push_border(d, r, rad, m.border_w > 0.0f ? m.border_w : 0.5f, edge_col, clip);
-    if (m.rim_w > 0.0f && (p->rim >> 24U) > 0U) {
-        uint32_t rim_lo = blend_alpha(p->rim, 0U);
-        push_specular_border(d, (fari_rect){r.x + 0.5f, r.y + 0.5f, fmaxf(2.0f, r.w - 1.0f), fmaxf(2.0f, r.h - 1.0f)},
-                             rad > 0.5f ? rad - 0.5f : rad, m.rim_w, p->rim, rim_lo, m.rim_angle, m.rim_tail, clip);
+/* Outline of a control in the skin's own border colour. On Liquid Glass it is a lit edge. */
+static void push_control_edge(const player_app *app, draw_ctx *d, fari_rect r, float rad, float width, uint32_t colour,
+                              uint16_t clip) {
+    if (app->theme.skin == FARI_SKIN_LIQUID) {
+        push_lit_edge(d, r, rad, 1.0f, colour, clip);
+        return;
     }
+    push_border(d, r, rad, width, colour, clip);
 }
 
 static void draw_surface_card(const player_app *app, draw_ctx *d, fari_rect r, float rad, uint32_t fill_top,
@@ -10310,7 +10330,7 @@ static void draw_surface_card(const player_app *app, draw_ctx *d, fari_rect r, f
     uint32_t border = (border_override != 0U) ? border_override : p->card_border;
 
     if (app->theme.skin == FARI_SKIN_LIQUID) {
-        draw_liquid_glass_surface(app, d, r, rad, fill_top, border, clip);
+        draw_liquid_glass_surface(app, d, r, rad, fill_top, fill_bot, border, clip);
         return;
     }
     if ((p->shadow >> 24U) > 0U && m.shadow_blur > 0.0f) {
@@ -10348,7 +10368,7 @@ static void draw_skin_button(const player_app *app, draw_ctx *d, fari_rect r, fl
             push_fill(d, (fari_rect){r.x + inset, r.y + 1.0f, fmaxf(2.0f, r.w - 2.0f * inset), 1.0f}, 0.0f, p->btn_hi,
                       clip);
         }
-        push_border(d, r, rad, 1.0f, p->pri_border, clip);
+        push_control_edge(app, d, r, rad, 1.0f, p->pri_border, clip);
     } else {
         uint32_t fill = active_tint ? blend_alpha(p->accent, 42U) : p->btn_fill;
         if (hovered) {
@@ -10356,12 +10376,8 @@ static void draw_skin_button(const player_app *app, draw_ctx *d, fari_rect r, fl
         }
         uint32_t brd = active_tint ? p->accent : p->btn_border;
         push_fill(d, r, rad, fill, clip);
-        if ((p->btn_hi >> 24U) > 0U && app->theme.skin == FARI_SKIN_LIQUID) {
-            float inset = fminf(resolve_rad(r, rad), r.w * 0.25f);
-            push_fill(d, (fari_rect){r.x + inset, r.y + 1.0f, fmaxf(2.0f, r.w - 2.0f * inset), 1.0f}, 0.0f, p->btn_hi,
-                      clip);
-        }
-        push_border(d, r, rad, app->skin->metrics.border_w > 0.0f ? app->skin->metrics.border_w : 1.0f, brd, clip);
+        push_control_edge(app, d, r, rad, app->skin->metrics.border_w > 0.0f ? app->skin->metrics.border_w : 1.0f, brd,
+                          clip);
     }
 
     if (label == NULL || label[0] == '\0') {
@@ -10385,6 +10401,25 @@ static void draw_skin_button(const player_app *app, draw_ctx *d, fari_rect r, fl
     push_text_font(app, d, inner, label, font, fg, clip, 1, true);
 }
 
+/* Corner radius of the track and segments of a joined strip: capsules on Liquid Glass. */
+static float strip_radius(const player_app *app, float logical) {
+    return app->theme.skin == FARI_SKIN_LIQUID ? -1.0f : logical * app->ui_scale;
+}
+
+/* The raised segment that marks the current choice in a strip. */
+static void draw_strip_thumb(const player_app *app, draw_ctx *d, fari_rect r, bool disabled, uint16_t clip) {
+    const fari_palette *p = &app->pal;
+    float s = app->ui_scale;
+    float rad = strip_radius(app, 7.0f);
+    bool liquid = app->theme.skin == FARI_SKIN_LIQUID;
+    uint32_t fill = liquid ? p->chip_open_fill : p->btn_fill;
+    push_shadow(d, r, rad, 3.0f * s, 1.0f * s, pack_ui_rgba(0U, 0U, 0U, 0x20U), clip);
+    push_fill(d, r, rad, disabled ? blend_alpha(fill, 150U) : fill, clip);
+    if (liquid) {
+        push_lit_edge(d, r, rad, 1.0f, disabled ? scale_alpha(p->btn_border, 0.5f) : p->btn_border, clip);
+    }
+}
+
 static void draw_header_btn(const player_app *app, draw_ctx *d, fari_rect r, const char *label, bool is_close,
                             bool is_sliders, bool hovered, uint16_t clip) {
     const fari_palette *p = &app->pal;
@@ -10392,12 +10427,7 @@ static void draw_header_btn(const player_app *app, draw_ctx *d, fari_rect r, con
     float rad = m.hbtn_radius;
     uint32_t fill = hovered ? brighten_hover(p->hbtn_fill, app->theme.dark_theme) : p->hbtn_fill;
     push_fill(d, r, rad, fill, clip);
-    if (m.header == FARI_HEADER_SHEET && (p->btn_hi >> 24U) > 0U) {
-        float inset = fminf(resolve_rad(r, rad), r.w * 0.3f);
-        push_fill(d, (fari_rect){r.x + inset, r.y + 1.0f, fmaxf(2.0f, r.w - 2.0f * inset), 1.0f}, 0.0f, p->btn_hi,
-                  clip);
-    }
-    push_border(d, r, rad, m.border_w > 0.0f ? m.border_w : 1.0f, p->hbtn_border, clip);
+    push_control_edge(app, d, r, rad, m.border_w > 0.0f ? m.border_w : 1.0f, p->hbtn_border, clip);
 
     if (is_close) {
         draw_icon_close(d, r, (m.header == FARI_HEADER_SHEET ? 11.0f : 9.0f) * app->ui_scale, p->hbtn_text, clip);
@@ -10443,13 +10473,14 @@ static void draw_switch(player_app *app, draw_ctx *d, float x, float cy, bool on
         float tw = 46.0f * s;
         float th = 28.0f * s;
         float kd = 24.0f * s;
+        float kw = 29.0f * s;
         push_fill(d, (fari_rect){x, cy - th * 0.5f, tw, th}, -1.0f, track, clip);
         float kx_off = x + 2.0f * s;
-        float kx_on = x + tw - kd - 2.0f * s;
+        float kx_on = x + tw - kw - 2.0f * s;
         float kx = kx_off + (kx_on - kx_off) * t;
-        push_shadow(d, (fari_rect){kx, cy - kd * 0.5f, kd, kd}, -1.0f, 3.0f * s, 1.5f * s,
+        push_shadow(d, (fari_rect){kx, cy - kd * 0.5f, kw, kd}, -1.0f, 3.0f * s, 1.5f * s,
                     pack_ui_rgba(0U, 0U, 0U, 0x28U), clip);
-        push_fill(d, (fari_rect){kx, cy - kd * 0.5f, kd, kd}, -1.0f, p->sw_knob, clip);
+        push_fill(d, (fari_rect){kx, cy - kd * 0.5f, kw, kd}, -1.0f, p->sw_knob, clip);
     } else {
         float tw = 24.0f * s;
         float th = 14.0f * s;
@@ -10530,7 +10561,7 @@ static void draw_menu_join_card_half(const player_app *app, draw_ctx *d, fari_re
         }
     }
     if (draw_border) {
-        push_border(d, body, cr, bw, border, jclip);
+        push_control_edge(app, d, body, cr, bw, border, jclip);
     }
 }
 
@@ -10835,7 +10866,7 @@ static void push_morph_chip(const player_app *app, draw_ctx *d, fari_rect chip, 
         return;
     }
     push_fill(d, chip, cr, fill, 0U);
-    push_border(d, chip, cr, bw, border, 0U);
+    push_control_edge(app, d, chip, cr, bw, border, 0U);
 }
 
 static void draw_route_chip(player_app *app, draw_ctx *d, const fari_compose_layout *L, fari_rect chip, bool morph,
@@ -10857,7 +10888,7 @@ static void draw_route_chip(player_app *app, draw_ctx *d, const fari_compose_lay
                         0U);
         }
         push_fill(d, chip, m.chip_radius, rfill, 0U);
-        push_border(d, chip, m.chip_radius, open && app->theme.skin == FARI_SKIN_STUDIO ? 1.5f : m.border_w,
+        push_control_edge(app, d, chip, m.chip_radius, open && app->theme.skin == FARI_SKIN_STUDIO ? 1.5f : m.border_w,
                     open ? p->chip_open_border : p->chip_border, 0U);
     }
     (void)L;
@@ -10895,16 +10926,10 @@ static void draw_prep_chip(player_app *app, draw_ctx *d, const fari_compose_layo
     bool chip_hov =
         (!prep_disabled && (app->hover_hit.kind == FARI_HIT_PREP_TOGGLE || app->hover_hit.kind == FARI_HIT_PREP_SETTINGS));
     bool label_hov = (app->hover_hit.kind == FARI_HIT_PREP_SETTINGS);
-    float cr = resolve_rad(chip, m.chip_radius);
 
     uint32_t pfill = chip_hov ? brighten_hover(p->chip_fill, app->theme.dark_theme) : p->chip_fill;
     push_fill(d, chip, m.chip_radius, pfill, 0U);
-    if (app->theme.skin == FARI_SKIN_LIQUID && (p->btn_hi >> 24U) > 0U) {
-        float inset = fminf(cr, chip.w * 0.25f);
-        push_fill(d, (fari_rect){chip.x + inset, chip.y + 1.0f, fmaxf(2.0f, chip.w - 2.0f * inset), 1.0f}, 0.0f,
-                  p->btn_hi, 0U);
-    }
-    push_border(d, chip, m.chip_radius, m.border_w > 0.0f ? m.border_w : 1.0f, p->chip_border, 0U);
+    push_control_edge(app, d, chip, m.chip_radius, m.border_w > 0.0f ? m.border_w : 1.0f, p->chip_border, 0U);
 
     float pcy = chip.y + chip.h * 0.5f;
     uint32_t plbl_col = prep_disabled ? p->text3 : (label_hov ? p->accent : p->chip_name);
@@ -11104,7 +11129,7 @@ static void draw_compose_recent(const player_app *app, draw_ctx *d, const fari_c
             push_fill(d, pl, glyph_rad, pl_fill, rclip);
         }
         if ((pl_brd >> 24U) > 0U) {
-            push_border(d, pl, glyph_rad, 1.0f, pl_brd, rclip);
+            push_control_edge(app, d, pl, glyph_rad, 1.0f, pl_brd, rclip);
         }
         draw_icon_play(d, pl, s * 0.62f, pl_tri, rclip);
 
@@ -11223,7 +11248,7 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
                          (p->field_border >> 24U) > 0U)
                             ? blend_alpha(p->caret, 128U)
                             : p->field_border;
-        push_border(d, L.text_area, m.field_radius, 1.0f, fbrd, 0U);
+        push_control_edge(app, d, L.text_area, m.field_radius, 1.0f, fbrd, 0U);
     }
 
     if (app->editor != NULL) {
@@ -11336,8 +11361,8 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
         uint32_t pill_fill = 0U;
         uint32_t pill_brd = 0U;
         if (liquid) {
-            pill_fill = dark ? pack_ui_rgba(38U, 38U, 42U, 210U) : pack_ui_rgba(255U, 255U, 255U, 210U);
-            pill_brd = dark ? pack_ui_rgba(255U, 255U, 255U, 38U) : pack_ui_rgba(0U, 0U, 0U, 32U);
+            pill_fill = p->chip_fill;
+            pill_brd = p->chip_border;
         } else if (glass) {
             pill_fill = dark ? pack_ui_rgba(255U, 255U, 255U, 24U) : pack_ui_rgba(255U, 255U, 255U, 175U);
             pill_brd = dark ? pack_ui_rgba(255U, 255U, 255U, 42U) : pack_ui_rgba(255U, 255U, 255U, 220U);
@@ -11352,7 +11377,7 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
             pill_brd = blend_alpha(p->chip_border, 210U);
         }
         push_fill(d, L.text_action_pill, pill_r, pill_fill, 0U);
-        push_border(d, L.text_action_pill, pill_r, 1.0f, pill_brd, 0U);
+        push_control_edge(app, d, L.text_action_pill, pill_r, 1.0f, pill_brd, 0U);
 
         fari_text_action_metrics tm = fari_compose_text_action_metrics(&app->skin->metrics, s);
 
@@ -11933,7 +11958,7 @@ static void draw_play_button(player_app *app, draw_ctx *d, fari_rect r) {
     uint32_t fill = hov ? brighten_hover(p->btn_fill, app->theme.dark_theme) : p->btn_fill;
     push_fill(d, r, rad, fill, 0U);
     if ((p->btn_border >> 24U) > 0U) {
-        push_border(d, r, rad, 1.0f, p->btn_border, 0U);
+        push_control_edge(app, d, r, rad, 1.0f, p->btn_border, 0U);
     }
     bool stream_done = app->has_audio && pcm_stream_is_complete(&app->stream);
     fari_play_glyph glyph = fari_play_button_glyph(app->has_audio, app->paused, app->eof_reached, stream_done);
@@ -11965,8 +11990,8 @@ static void draw_speed_split(const player_app *app, draw_ctx *d, fari_rect all, 
     bool round = style == FARI_PLAYER_LIQUID || style == FARI_PLAYER_GLASS;
     float rad = round ? -1.0f : ((style == FARI_PLAYER_CONSOLE) ? 0.0f : 6.0f * app->ui_scale);
     push_fill(d, all, rad, p->btn_fill, 0U);
-    if (!round && (p->btn_border >> 24U) > 0U) {
-        push_border(d, all, rad, 1.0f, p->btn_border, 0U);
+    if (style != FARI_PLAYER_GLASS && (p->btn_border >> 24U) > 0U) {
+        push_control_edge(app, d, all, rad, 1.0f, p->btn_border, 0U);
     }
     uint32_t hov = brighten_hover(p->btn_fill, app->theme.dark_theme);
     if (app->hover_hit.kind == FARI_HIT_BTN_SPEED_DEC) {
@@ -12377,10 +12402,16 @@ static void draw_slider_row(const player_app *app, draw_ctx *d, fari_rect track,
     if (fill_w > 1.0f) {
         push_fill(d, (fari_rect){track.x, cy - bar_h * 0.5f, fill_w, bar_h}, -1.0f, p->accent, 0U);
     }
-    float kd = 13.0f * s;
-    fari_rect knob = {track.x + fill_w - kd * 0.5f, cy - kd * 0.5f, kd, kd};
-    push_fill(d, knob, -1.0f, p->sw_knob, 0U);
-    push_border(d, knob, -1.0f, 1.5f, p->accent, 0U);
+    if (app->theme.skin == FARI_SKIN_LIQUID) {
+        fari_rect thumb = {track.x + (track.w - 26.0f * s) * frac, cy - 8.0f * s, 26.0f * s, 16.0f * s};
+        push_shadow(d, thumb, -1.0f, 4.0f * s, 1.5f * s, pack_ui_rgba(0U, 0U, 0U, 0x48U), 0U);
+        push_fill(d, thumb, -1.0f, p->sw_knob, 0U);
+    } else {
+        float kd = 13.0f * s;
+        fari_rect knob = {track.x + fill_w - kd * 0.5f, cy - kd * 0.5f, kd, kd};
+        push_fill(d, knob, -1.0f, p->sw_knob, 0U);
+        push_border(d, knob, -1.0f, 1.5f, p->accent, 0U);
+    }
 
     push_text_font(app, d, (fari_rect){track.x + track.w + 8.0f * s, track.y, 44.0f * s, track.h}, readout,
                    app->skin->type.label, p->text, 0U, 2, true);
@@ -12528,20 +12559,18 @@ static void draw_settings_header(player_app *app, draw_ctx *d, const fari_settin
         } else {
             draw_header_btn(app, d, H->btn_back, NULL, false, false, app->hover_hit.kind == FARI_HIT_BTN_BACK, 0U);
             draw_icon_chevron_left(d, H->btn_back, s, p->hbtn_text, 0U);
-            float bar_r = 9.0f * s;
-            push_fill(d, H->tab_bar, bar_r, p->sw_track, 0U);
+            push_fill(d, H->tab_bar, strip_radius(app, 9.0f), p->sw_track, 0U);
             float anim_t =
                 ui_anim_sample(app, FARI_ANIM_SETTINGS_TABS, (float)app->settings_tab, FARI_UI_ANIM_SEG_MS);
             for (int i = 0; i < (int)FARI_SETTINGS_TAB_COUNT; ++i) {
                 bool on = ((fari_settings_tab)i == app->settings_tab);
                 bool hov = (app->hover_hit.kind == FARI_HIT_SETTINGS_TAB && app->hover_hit.item_index == i);
                 if (!on && hov) {
-                    push_fill(d, H->tabs[i], 7.0f * s, p->hover, 0U);
+                    push_fill(d, H->tabs[i], strip_radius(app, 7.0f), p->hover, 0U);
                 }
             }
             fari_rect pill = interp_rect_strip(H->tabs, (size_t)FARI_SETTINGS_TAB_COUNT, anim_t);
-            push_shadow(d, pill, 7.0f * s, 3.0f * s, 1.0f * s, pack_ui_rgba(0U, 0U, 0U, 0x20U), 0U);
-            push_fill(d, pill, 7.0f * s, p->btn_fill, 0U);
+            draw_strip_thumb(app, d, pill, false, 0U);
             for (int i = 0; i < (int)FARI_SETTINGS_TAB_COUNT; ++i) {
                 float prox = fmaxf(0.0f, 1.0f - fabsf((float)i - anim_t));
                 uint32_t fg = mix_argb(p->text2, p->text, prox);
@@ -12947,20 +12976,18 @@ static void draw_settings_segmented_n(player_app *app, draw_ctx *d, const fari_r
     if (sheet) {
         fari_rect track = {segs[0].x - 2.0f * s, segs[0].y - 2.0f * s,
                            (segs[count - 1U].x + segs[count - 1U].w - segs[0].x) + 4.0f * s, segs[0].h + 4.0f * s};
-        push_fill(d, track, 9.0f * s, p->sw_track, clip);
+        push_fill(d, track, strip_radius(app, 9.0f), p->sw_track, clip);
         for (size_t i = 0U; i < count; ++i) {
             bool on = ((int)i == selected_idx);
             bool dis = all_disabled || (locked_after_first && i > 0U);
             bool hov = (!dis && app->hover_hit.kind == hover_kind && app->hover_hit.item_index == (int32_t)i);
             if (!on && hov) {
-                push_fill(d, segs[i], 7.0f * s, p->hover, clip);
+                push_fill(d, segs[i], strip_radius(app, 7.0f), p->hover, clip);
             }
         }
         if (has_sel) {
             fari_rect pill = interp_rect_strip(segs, count, anim_t);
-            uint32_t pill_fill = all_disabled ? blend_alpha(p->btn_fill, 150U) : p->btn_fill;
-            push_shadow(d, pill, 7.0f * s, 3.0f * s, 1.0f * s, pack_ui_rgba(0U, 0U, 0U, 0x20U), clip);
-            push_fill(d, pill, 7.0f * s, pill_fill, clip);
+            draw_strip_thumb(app, d, pill, all_disabled, clip);
         }
         for (size_t i = 0U; i < count; ++i) {
             bool dis = all_disabled || (locked_after_first && i > 0U);
@@ -13493,7 +13520,7 @@ static void draw_settings_stepper_row(const player_app *app, draw_ctx *d, fari_r
     uint32_t dec_fill = dec_hov ? brighten_hover(p->btn_fill, app->theme.dark_theme) : p->btn_fill;
     uint32_t inc_fill = inc_hov ? brighten_hover(p->btn_fill, app->theme.dark_theme) : p->btn_fill;
     push_fill(d, dec_rect, srad, dec_fill, clip);
-    push_border(d, dec_rect, srad, 1.0f, p->btn_border, clip);
+    push_control_edge(app, d, dec_rect, srad, 1.0f, p->btn_border, clip);
     push_text_font(app, d, dec_rect, "-", app->skin->type.chip_name, (readonly || at_min) ? p->text3 : p->btn_text,
                    clip, 1, true);
 
@@ -13503,7 +13530,7 @@ static void draw_settings_stepper_row(const player_app *app, draw_ctx *d, fari_r
                    true);
 
     push_fill(d, inc_rect, srad, inc_fill, clip);
-    push_border(d, inc_rect, srad, 1.0f, p->btn_border, clip);
+    push_control_edge(app, d, inc_rect, srad, 1.0f, p->btn_border, clip);
     push_text_font(app, d, inc_rect, "+", app->skin->type.chip_name, (readonly || at_max) ? p->text3 : p->btn_text,
                    clip, 1, true);
 
