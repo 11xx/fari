@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
@@ -69,7 +70,7 @@ def overlay(runtime: Path, tmp_path: Path) -> Iterator[Overlay]:
         made = Overlay(sock)
         made.until(lambda s: s["recent_state"] == "ready")
         yield made
-        if proc.poll() is None and sock.exists():
+        with contextlib.suppress(OSError):  # the test may have stopped it already
             made.send("stop")
         assert proc.wait(timeout=10) == 0
     finally:
