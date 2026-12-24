@@ -80,3 +80,7 @@ and light themes into `${XDG_CACHE_HOME:-$HOME/.cache}/fari/shots/` using
 isolated temporary XDG directories and no Wayland display. Optional environment
 variables (`SHOTS_OUT_DIR`, `SHOTS_SIZE`, `SHOTS_PICKER_SIZE`, `SHOTS_SCALE`,
 `SHOTS_BACKDROP`, `SHOTS_SKINS`, `SHOTS_THEMES`) customize the matrix.
+
+`gui/tools/readme-images/run.sh` remakes the pictures in `docs/images`, with the
+Liquid skin captured over a desktop inside `umber-gallery`'s nested Hyprland. It
+takes the two checkouts it needs from `UMBER_GALLERY` and `UMBER_GLASS_SO`.

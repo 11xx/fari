@@ -862,3 +862,7 @@ for name, identity in (
 
 print(f"shots: wrote {count} PNGs to {out_dir}")
 PY
+
+# The fixtures ship with the shots so other tools can show the same state.
+cp "$CAT_JSON" "$OUT_DIR/catalog.json"
+cp "$PCM_FILE" "$OUT_DIR/fixture.faripcm"

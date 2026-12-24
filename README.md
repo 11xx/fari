@@ -18,10 +18,10 @@ Local synthesis (`local:kokoro`) is the default: nothing leaves the machine, ONN
 
 ## Overlay skins
 
-`fari-ui` ships five skins (Studio, Reader, Glass, Liquid, and Console), each in dark and light themes with configurable accent, opacity, scale, and corner radius.
+`fari-ui` ships five skins (Liquid by default, Studio, Reader, Glass, and Console), each in dark and light themes with configurable accent, opacity, scale, and corner radius. Liquid is real glass on Hyprland with the `hypr-umber-glass` plugin: its rim bends the desktop behind it, as below. Other compositors blur it instead.
 
 <p align="center">
-  <img alt="fari-ui skins: Studio, Reader, Glass, Liquid, and Console" src="docs/images/skins.png" width="760">
+  <img alt="fari-ui skins: Studio, Reader, Glass, and Console, then Liquid in dark and light bending the wallpaper at its rim" src="docs/images/skins.png" width="760">
 </p>
 
 ## Install
