@@ -1406,7 +1406,7 @@ fari_playback_layout fari_layout_playback(const fari_skin *skin, float s, float 
     return L;
 }
 
-fari_nowplaying_layout fari_layout_nowplaying(const fari_skin *skin, float s, float width, float height) {
+fari_nowplaying_layout fari_layout_nowplaying(const fari_skin *skin, float s, float width, float height, bool badge) {
     skin = skin_or_default(skin);
     fari_skin_metrics m = metrics_for(skin, s);
     fari_nowplaying_layout L = {0};
@@ -1433,8 +1433,12 @@ fari_nowplaying_layout fari_layout_nowplaying(const fari_skin *skin, float s, fl
     float foot_h = 32.0f * s;
     float foot_y = height - 16.0f * s - foot_h;
     float sh = 30.0f * s;
-    L.btn_forget = (fari_rect){width - pad - sh, foot_y + (foot_h - sh) * 0.5f, sh, sh};
-    split_speed_rects(s, L.btn_forget.x - 8.0f * s, foot_y + foot_h * 0.5f, sh, &L.btn_speed, &L.btn_speed_dec,
+    float speed_right = width - pad;
+    if (badge) {
+        L.btn_forget = (fari_rect){width - pad - sh, foot_y + (foot_h - sh) * 0.5f, sh, sh};
+        speed_right = L.btn_forget.x - 8.0f * s;
+    }
+    split_speed_rects(s, speed_right, foot_y + foot_h * 0.5f, sh, &L.btn_speed, &L.btn_speed_dec,
                       &L.btn_speed_mid, &L.btn_speed_inc);
     float tlw = time_label_width(skin, s);
     L.time_label = (fari_rect){L.btn_speed.x - 12.0f * s - tlw, foot_y + (foot_h - 14.0f * s) * 0.5f, tlw, 14.0f * s};
@@ -2982,7 +2986,7 @@ int fari_player_wheel_accum_steps(double *accum, fari_ui_mode mode, bool over_sp
 }
 
 static fari_hit_result hit_nowplaying(const fari_hit_ctx *c, float px, float py) {
-    fari_nowplaying_layout L = fari_layout_nowplaying(c->skin, c->scale, c->width, c->height);
+    fari_nowplaying_layout L = fari_layout_nowplaying(c->skin, c->scale, c->width, c->height, c->footer_badge);
     if (fari_rect_contains(L.btn_close, px, py)) {
         return hit(FARI_HIT_BTN_CLOSE, -1);
     }

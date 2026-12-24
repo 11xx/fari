@@ -452,16 +452,20 @@ static void test_hit_testing_and_cursor_routing(void) {
     }
 
     /* Expanded player: header play/pause aligned with pill top-right, title toggles, footer seek + speed. */
-    fari_nowplaying_layout np = fari_layout_nowplaying(studio, 1.0f, 470.0f, 300.0f);
+    fari_nowplaying_layout np = fari_layout_nowplaying(studio, 1.0f, 470.0f, 300.0f, true);
     assert(fabsf((470.0f - np.btn_play_pause.x) - ((float)pw - pl.btn_play_pause.x)) < 0.01f);
     assert(fabsf(np.btn_play_pause.y - pl.btn_play_pause.y) < 0.01f);
     assert(fabsf((470.0f - np.btn_close.x) - ((float)pw - pl.btn_close.x)) < 0.01f);
     assert(fabsf(np.btn_close.y - pl.btn_close.y) < 0.01f);
     assert(np.btn_speed.x > np.time_label.x + np.time_label.w);
     assert(np.btn_forget.x > np.btn_speed.x + np.btn_speed.w);
+    fari_nowplaying_layout plain = fari_layout_nowplaying(studio, 1.0f, 470.0f, 300.0f, false);
+    assert(fabsf((plain.btn_speed.x + plain.btn_speed.w) - (np.btn_forget.x + np.btn_forget.w)) < 0.01f);
     assert(np.time_label.x > np.progress.x + np.progress.w);
     fari_hit_ctx nctx = pctx;
     nctx.mode = FARI_MODE_NOWPLAYING;
+    nctx.footer_badge = true;
+    nctx.forget_visible = true;
     nctx.width = 470.0f;
     nctx.height = 300.0f;
     h = fari_hit_test(&nctx, np.btn_new.x + 5.0f, np.btn_new.y + 5.0f);
@@ -476,6 +480,8 @@ static void test_hit_testing_and_cursor_routing(void) {
     assert(h.kind == FARI_HIT_WAVEFORM);
     h = fari_hit_test(&nctx, np.btn_speed_mid.x + np.btn_speed_mid.w * 0.5f, np.btn_speed_mid.y + 5.0f);
     assert(h.kind == FARI_HIT_BTN_SPEED_RESET);
+    h = fari_hit_test(&nctx, np.btn_forget.x + 10.0f, np.btn_forget.y + 10.0f);
+    assert(h.kind == FARI_HIT_BTN_FORGET);
     h = fari_hit_test(&nctx, np.body.x + 30.0f, np.body.y + 20.0f);
     assert(h.kind == FARI_HIT_DRAG);
     assert(np.body.y > np.title.y + np.title.h && np.body.y + np.body.h < np.progress.y);
@@ -1651,159 +1657,47 @@ static void test_resident_socket_guard_overlong_and_dead_lock(void) {
     rmdir(rt_root);
 }
 
-static void test_liquid_glass_frame_with_and_without_backdrop(void) {
-    /* 1. Backdrop coverage helper checks panel bounds cleanly (including 1px rounding tolerance). */
-    assert(fari_liquid_backdrop_covers(100, 200, 500U, 300U, 124.0f, 224.0f, 452.0f, 252.0f));
-    assert(fari_liquid_backdrop_covers(100, 200, 500U, 300U, 99.5f, 199.5f, 501.0f, 301.0f));
-    assert(!fari_liquid_backdrop_covers(100, 200, 500U, 300U, 100.0f, 50.0f, 460.0f, 300.0f));
-    assert(!fari_liquid_backdrop_covers(100, 200, 0U, 300U, 120.0f, 220.0f, 100.0f, 100.0f));
-
-    /* 2. Build a real Liquid Glass UMBER_MATERIAL frame and render via umber_cpu with & without backdrop. */
-    enum { W = 160, H = 96 };
+/* The rim is a lens over the frame's own light: a line of light well inside the glass shows up mirrored in
+ * the rim, the middle stays as drawn, and nothing leaves the outline. */
+static void test_liquid_rim_bends_the_light_inside(void) {
+    enum { W = 200, H = 66, LINE_Y = 24 };
     char why[256] = "";
     umber_cpu *cpu = umber_cpu_open(NULL, 0, why, sizeof why);
     assert(cpu != NULL);
-
-    uint8_t *bg = calloc((size_t)W * (size_t)H * 4U, 1U);
-    uint8_t *out_fallback = calloc((size_t)W * (size_t)H * 4U, 1U);
-    uint8_t *out_glass_light = calloc((size_t)W * (size_t)H * 4U, 1U);
-    uint8_t *out_glass_dark = calloc((size_t)W * (size_t)H * 4U, 1U);
-    assert(bg != NULL && out_fallback != NULL && out_glass_light != NULL && out_glass_dark != NULL);
-
-    /* High-contrast striped XRGB8888 backdrop so rim refraction and frost are unambiguously exercised. */
-    for (int y = 0; y < H; ++y) {
-        for (int x = 0; x < W; ++x) {
-            uint32_t px = ((x / 16 + y / 12) & 1) ? 0xFFE84C3DU : 0xFF1F78D1U;
-            memcpy(bg + ((size_t)y * (size_t)W + (size_t)x) * 4U, &px, 4U);
-        }
-    }
-
-    const fari_skin *liquid = fari_skin_get(FARI_SKIN_LIQUID);
-    fari_skin_metrics m = fari_skin_metrics_scaled(&liquid->metrics, 1.0f);
-    fari_palette pal_light = {0};
-    fari_palette pal_dark = {0};
-    fari_skin_resolve_palette(liquid, false, 1.0f, 0U, &pal_light);
-    fari_skin_resolve_palette(liquid, true, 1.0f, 0U, &pal_dark);
-
+    assert(umber_cpu_set_backdrop(cpu, &(umber_cpu_backdrop){0}));
+    static uint8_t plain[W * H * 4];
+    static uint8_t rimmed[W * H * 4];
+    umber_command cmds[3] = {
+        {.kind = UMBER_FILL, .w = W, .h = H, .radii = {33.0f, 33.0f, 33.0f, 33.0f}, .colour = 0x80101010U},
+        {.kind = UMBER_FILL, .x = 60.0f, .y = LINE_Y, .w = 80.0f, .h = 6.0f, .colour = 0xFFFFFFFFU},
+        {.kind = UMBER_MATERIAL, .w = W, .h = H, .radii = {33.0f, 33.0f, 33.0f, 33.0f}},
+    };
     umber_material mat = {0};
     umber_material_placement pl = {0};
-    fari_liquid_glass_material(&pal_light, &m, pal_light.card_top, 1.25f, false, 0U, &mat, &pl);
-    assert(mat.transmission > 0.9f);
-    assert(mat.frost > 0.0f && mat.refraction > 0.0f && mat.rim_band > 0.0f);
-    assert(pl.backdrop == UMBER_BACKDROP_SCREEN);
-
-    umber_studio studio = umber_default_studio();
-    umber_command cmd_glass = {
-        .kind = UMBER_MATERIAL,
-        .x = 12.0f,
-        .y = 12.0f,
-        .w = (float)(W - 24),
-        .h = (float)(H - 24),
-        .radii = {24.0f, 24.0f, 24.0f, 24.0f},
-        .ref = 0U,
-        .plane = 0U,
-    };
-    umber_frame fr = {
-        .commands = &cmd_glass,
-        .count = 1U,
+    fari_liquid_rim(1.0f, 2U, 0U, &mat, &pl);
+    umber_frame frame = {
+        .commands = cmds,
+        .count = 2U,
         .materials = &mat,
         .material_count = 1U,
         .placements = &pl,
         .placement_count = 1U,
-        .studio = &studio,
-        .clear = 0x00000000U,
     };
+    assert(umber_cpu_draw(cpu, &frame, plain, W, H));
+    frame.count = 3U;
+    assert(umber_cpu_draw(cpu, &frame, rimmed, W, H));
 
-    /* Without backdrop: umber_cpu renders cleanly without drawing glass from backdrop. */
-    umber_cpu_target t_fb = {
-        .pixels = out_fallback,
-        .width = W,
-        .height = H,
-        .stride = (size_t)W * 4U,
-        .format = UMBER_CPU_FORMAT_ARGB8888,
-    };
-    assert(!umber_cpu_has_backdrop(cpu));
-    assert(umber_cpu_draw_target(cpu, &fr, &t_fb));
-    umber_cpu_glass_stats st0 = {0};
-    umber_cpu_glass_stats_get(cpu, &st0);
-    assert(st0.drawn == 0U);
-
-    /* With backdrop (light mode sheet): UMBER_MATERIAL draws real glass from the backdrop. */
-    umber_cpu_backdrop bd = {
-        .pixels = bg,
-        .width = W,
-        .height = H,
-        .stride = (size_t)W * 4U,
-        .format = UMBER_CPU_FORMAT_XRGB8888,
-        .x = 0,
-        .y = 0,
-    };
-    assert(umber_cpu_set_backdrop(cpu, &bd) && umber_cpu_has_backdrop(cpu));
-    umber_cpu_target t_gl = {
-        .pixels = out_glass_light,
-        .width = W,
-        .height = H,
-        .stride = (size_t)W * 4U,
-        .format = UMBER_CPU_FORMAT_ARGB8888,
-    };
-    assert(umber_cpu_draw_target(cpu, &fr, &t_gl));
-    umber_cpu_glass_stats st1 = {0};
-    umber_cpu_glass_stats_get(cpu, &st1);
-    assert(st1.drawn >= 1U && st1.cache_bytes > 0U);
-    assert(memcmp(out_fallback, out_glass_light, (size_t)W * (size_t)H * 4U) != 0);
-
-    /* Center pixel must be opaque and bright-tinted; dark compact capsule must differ from light sheet. */
-    uint32_t center_light = 0U;
-    memcpy(&center_light, out_glass_light + ((size_t)(H / 2) * (size_t)W + (size_t)(W / 2)) * 4U, 4U);
-    assert((center_light >> 24U) == 0xFFU);
-
-    fari_liquid_glass_material(&pal_dark, &m, pal_dark.card_top, 1.25f, true, 0U, &mat, &pl);
-    umber_cpu_target t_gd = {
-        .pixels = out_glass_dark,
-        .width = W,
-        .height = H,
-        .stride = (size_t)W * 4U,
-        .format = UMBER_CPU_FORMAT_ARGB8888,
-    };
-    assert(umber_cpu_draw_target(cpu, &fr, &t_gd));
-    uint32_t center_dark = 0U;
-    memcpy(&center_dark, out_glass_dark + ((size_t)(H / 2) * (size_t)W + (size_t)(W / 2)) * 4U, 4U);
-    assert((center_dark >> 24U) == 0xFFU);
-    assert(((center_light >> 16U) & 0xFFU) > ((center_dark >> 16U) & 0xFFU));
-
-    /* Also verify UMBER_LENS Liquid Glass frame path (fast interior shading) with & without offset backdrop. */
-    umber_lens lens = {0};
-    fari_liquid_glass_lens(pal_light.card_top, 1.25f, false, &lens);
-    assert(lens.backdrop == UMBER_BACKDROP_SCREEN && lens.deviation > 0.0f && lens.reach < 0.0f);
-    umber_command cmd_lens = cmd_glass;
-    cmd_lens.kind = UMBER_LENS;
-    umber_frame fr_lens = {
-        .commands = &cmd_lens,
-        .count = 1U,
-        .lenses = &lens,
-        .lens_count = 1U,
-        .clear = 0x00000000U,
-    };
-    assert(umber_cpu_draw_target(cpu, &fr_lens, &t_gl));
-    uint32_t center_lens = 0U;
-    memcpy(&center_lens, out_glass_light + ((size_t)(H / 2) * (size_t)W + (size_t)(W / 2)) * 4U, 4U);
-    assert((center_lens >> 24U) == 0xFFU);
-
-    /* Offset backdrop + clean teardown frees all glass cache bytes (zero LSan leaks). */
-    bd.x = -8;
-    bd.y = -4;
-    assert(umber_cpu_set_backdrop(cpu, &bd));
-    assert(umber_cpu_draw_target(cpu, &fr, &t_gd));
-    assert(umber_cpu_draw_target(cpu, &fr_lens, &t_gl));
-    assert(umber_cpu_set_backdrop(cpu, NULL) && !umber_cpu_has_backdrop(cpu));
-    umber_cpu_glass_stats st2 = {0};
-    umber_cpu_glass_stats_get(cpu, &st2);
-    assert(st2.cache_bytes == 0U);
-
-    free(out_glass_dark);
-    free(out_glass_light);
-    free(out_fallback);
-    free(bg);
+    int before = 0;
+    int after = 0;
+    for (int y = 0; y < 9; ++y) {
+        before += plain[(y * W + 100) * 4] > 90U ? 1 : 0;
+        after += rimmed[(y * W + 100) * 4] > 90U ? 1 : 0;
+    }
+    assert(before == 0 && after >= 1);
+    for (int y = 12; y < H - 12; ++y) {
+        assert(memcmp(plain + (y * W + 60) * 4, rimmed + (y * W + 60) * 4, 80U * 4U) == 0);
+    }
+    assert(rimmed[3] == 0U && rimmed[(W * H - 1) * 4 + 3] == 0U);
     umber_cpu_close(cpu);
 }
 
@@ -1913,7 +1807,7 @@ static void test_truncation_sweep_all_skins(void) {
             check_slot_fits(g, sk, s, "pill.speed_inc", "+", sk->type.pill_small, pl.btn_speed_inc.w, &failures);
             check_slot_fits(g, sk, s, "pill.time", "12:34 / 12:34", sk->type.pill_time, pl.time_label.w, &failures);
 
-            fari_nowplaying_layout np = fari_layout_nowplaying(sk, s, 470.0f * s, 300.0f * s);
+            fari_nowplaying_layout np = fari_layout_nowplaying(sk, s, 470.0f * s, 300.0f * s, true);
             check_slot_fits(g, sk, s, "np.btn_new", sk->metrics.lowercase ? "new" : "New", sk->type.hbtn,
                             np.btn_new.w - 6.0f * s, &failures);
             check_slot_fits(g, sk, s, "np.speed_mid", "2.25\xC3\x97", sk->type.pill_small, np.btn_speed_mid.w,
@@ -2391,10 +2285,11 @@ typedef struct light_shot {
     uint8_t *pixels;
 } light_shot;
 
-static light_shot shoot_light(const fari_light *light, fari_pixel_box box) {
+static light_shot shoot_light(const fari_light *light) {
+    fari_pixel_box box = fari_light_paint_box(light);
     light_shot shot = {.box = box, .pixels = calloc((size_t)box.width * (size_t)box.height, 4U)};
     assert(shot.pixels != NULL);
-    fari_light_paint(light, box, shot.pixels);
+    fari_light_paint(light, shot.pixels);
     return shot;
 }
 
@@ -2443,11 +2338,9 @@ static void test_liquid_light_in_its_glass(void) {
     for (int pale = 0; pale < 2; ++pale) {
         body.dark = pale == 0;
         assert(fari_light_solve(&light, &body, &idle));
-        light_shot rest = shoot_light(&light, fari_light_near_box(&light));
-        light_shot rest_far = shoot_light(&light, fari_light_far_box(&light));
+        light_shot rest = shoot_light(&light);
         assert(fari_light_solve(&light, &body, &loud));
-        light_shot peak = shoot_light(&light, fari_light_near_box(&light));
-        light_shot peak_far = shoot_light(&light, fari_light_far_box(&light));
+        light_shot peak = shoot_light(&light);
 
         /* A thin line at rest that opens under speech while its ends stay put. */
         int thin = 0;
@@ -2477,19 +2370,6 @@ static void test_liquid_light_in_its_glass(void) {
         }
         assert(white > 40 && warm > 20 && cool > 20);
 
-        /* The rim answers the light, most where the seam is close and faintly at the far end. */
-        int near_rest = light_at(&rest, 4, 18)[3];
-        int near_peak = light_at(&peak, 4, 18)[3];
-        int along_peak = light_at(&peak, 150, 0)[3];
-        int far_peak = light_at(&peak_far, PILL_W - 1, SEAM_Y)[3];
-        assert(near_peak > near_rest + 40);
-        assert(near_peak > along_peak);
-        assert(near_peak > 2 * far_peak);
-        if (!pale) {
-            assert(along_peak > 0);
-            assert(far_peak > light_at(&rest_far, PILL_W - 1, SEAM_Y)[3]);
-        }
-
         /* Nothing leaks outside the outline, and the painted region ends without an edge. */
         assert(light_at(&peak, 0, 0)[3] == 0U && light_at(&peak, 3, 63)[3] == 0U);
         int right = peak.box.x + peak.box.width - 1;
@@ -2497,9 +2377,7 @@ static void test_liquid_light_in_its_glass(void) {
             assert(light_at(&peak, right, y)[3] <= 2U);
         }
         free(rest.pixels);
-        free(rest_far.pixels);
         free(peak.pixels);
-        free(peak_far.pixels);
     }
 
     /* Once playback stops the braid comes to rest, so the overlay can stop redrawing. */
@@ -2509,10 +2387,6 @@ static void test_liquid_light_in_its_glass(void) {
     drive_light(&loud, 0.0f, false, 60);
     assert(phase == loud.light_phase);
 
-    /* A tall card has no far end for the light to reach. */
-    body.height = 420.0f;
-    assert(fari_light_solve(&light, &body, &idle));
-    assert(fari_light_far_box(&light).width == 0);
     body.width = 2.0f;
     assert(!fari_light_solve(&light, &body, &idle));
     fari_light_deinit(&light);
@@ -8537,7 +8411,7 @@ int main(void) {
     test_resident_wake_and_stale_socket_recovery();
     test_resident_hidden_startup_does_not_wake_existing();
     test_resident_socket_guard_overlong_and_dead_lock();
-    test_liquid_glass_frame_with_and_without_backdrop();
+    test_liquid_rim_bends_the_light_inside();
     test_widgets_render_and_settle();
     test_replay_glyph_choice_and_render();
     test_live_replay_at_eof_toggle_and_resume();

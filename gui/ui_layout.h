@@ -796,6 +796,7 @@ typedef struct fari_hit_ctx {
     size_t recent_count;
     bool recent_expanded;
     bool undo_visible;
+    bool footer_badge; /* the expanded player's footer ends in Forget or the ghost */
     bool forget_visible;
     /* Settings view state */
     fari_settings_tab settings_tab;
@@ -1153,7 +1154,8 @@ int32_t fari_prep_find(const fari_route_catalog *cat, const char *backend);
 /* Entry under list-relative y (scrolled), or -1. */
 int32_t fari_picker_entry_at(const fari_picker_model *model, float list_y);
 fari_playback_layout fari_layout_playback(const fari_skin *skin, float s, float width, float height);
-fari_nowplaying_layout fari_layout_nowplaying(const fari_skin *skin, float s, float width, float height);
+/* BADGE reserves the footer's far end for Forget or the ghost. */
+fari_nowplaying_layout fari_layout_nowplaying(const fari_skin *skin, float s, float width, float height, bool badge);
 /* Logical size of the widget for SKIN: wide for light bands, square for the others. */
 void fari_widget_size(const fari_skin *skin, float s, float *w, float *h);
 bool fari_job_error_shows_privacy(fari_job_state state, const char *error_class);

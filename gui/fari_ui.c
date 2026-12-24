@@ -57,7 +57,6 @@ enum {
     WIDGET_SLOT_A = 1U,
     WIDGET_SLOT_B = 2U,
     BACKDROP_SLOT = 3U,
-    WIDGET_FAR_SLOT_A = 4U, /* and 5: the far end of the glass */
     BTN_LEFT = 272U,
 };
 
@@ -443,7 +442,6 @@ typedef struct widget_state {
     uint8_t *pixels;
     size_t pixels_cap;
     uint32_t slot;
-    uint32_t far_slot;
     uint64_t last_ns;
 } widget_state;
 
@@ -4497,6 +4495,19 @@ static void format_deleted_hint(const char *title, bool lower, char *out, size_t
     out[end] = '\0';
 }
 
+/* A run started elsewhere is not this process's to stop, so its reading cannot be deleted from here. */
+static bool forget_available(const player_app *app) {
+    return app->spoken.reading_id[0] != '\0' && (!app->standalone_status || app->offscreen.enabled);
+}
+
+static bool footer_has_badge(const player_app *app) {
+    return app->spoken.unkept || forget_available(app);
+}
+
+static fari_nowplaying_layout nowplaying_layout(const player_app *app, float w, float h) {
+    return fari_layout_nowplaying(app->skin, app->ui_scale, w, h, footer_has_badge(app));
+}
+
 static uint8_t compose_text_hint_target(const player_app *app, char *out, size_t cap, bool *out_warning) {
     if (out != NULL && cap > 0U) {
         out[0] = '\0';
@@ -7372,11 +7383,6 @@ static void undo_delete(player_app *app) {
     recent_list_changed(app);
 }
 
-/* A run started elsewhere is not this process's to stop, so its reading cannot be deleted from here. */
-static bool forget_available(const player_app *app) {
-    return app->spoken.reading_id[0] != '\0' && (!app->standalone_status || app->offscreen.enabled);
-}
-
 /* Stops the reading being heard, deletes it, and returns to Compose with the offer to undo. */
 static void forget_current_reading(player_app *app) {
     if (!forget_available(app)) {
@@ -8371,7 +8377,7 @@ static fari_rect player_seek_rect(const player_app *app) {
     float w = (float)app->geom.width;
     float h = (float)app->geom.height;
     if (app->mode == FARI_MODE_NOWPLAYING) {
-        return fari_layout_nowplaying(app->skin, app->ui_scale, w, h).progress;
+        return nowplaying_layout(app, w, h).progress;
     }
     return fari_layout_playback(app->skin, app->ui_scale, w, h).progress;
 }
@@ -8380,7 +8386,7 @@ static fari_rect player_speed_rect(const player_app *app) {
     float w = (float)app->geom.width;
     float h = (float)app->geom.height;
     if (app->mode == FARI_MODE_NOWPLAYING) {
-        return fari_layout_nowplaying(app->skin, app->ui_scale, w, h).btn_speed;
+        return nowplaying_layout(app, w, h).btn_speed;
     }
     return fari_layout_playback(app->skin, app->ui_scale, w, h).btn_speed;
 }
@@ -8459,6 +8465,7 @@ static fari_hit_result hit_test_app(const player_app *app, float w, float h, flo
         .recent_count = app->recent.count,
         .recent_expanded = app->recent_expanded,
         .undo_visible = app->forget.offered,
+        .footer_badge = footer_has_badge(app),
         .forget_visible = forget_available(app),
         .settings_tab = app->settings_tab,
         .settings_sub = app->settings_sub,
@@ -8788,7 +8795,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             bool over_speed = fari_rect_contains(player_speed_rect(app), px, py);
             bool over_body = false;
             if (app->mode == FARI_MODE_NOWPLAYING) {
-                fari_nowplaying_layout np = fari_layout_nowplaying(app->skin, app->ui_scale, w, h);
+                fari_nowplaying_layout np = nowplaying_layout(app, w, h);
                 over_body = fari_rect_contains(np.body, px, py);
             }
             int wheel_zone = over_speed ? 1 : (over_body ? 2 : 0);
@@ -10566,15 +10573,19 @@ static void push_lit_edge(draw_ctx *d, fari_rect r, float rad, float width, uint
     push_specular_border(d, r, rad, width, colour, scale_alpha(colour, 0.24f), 50.0f, 0.62f, clip);
 }
 
-/* Liquid Glass surface: a translucent body over the compositor's blur, clearer toward the bottom, whose
- * rim gathers light in a band that fades inward behind one crisp highlight. */
-static void draw_liquid_glass_surface(const player_app *app, draw_ctx *d, fari_rect r, float rad, uint32_t fill_top,
-                                      uint32_t fill_bottom, uint32_t tint, uint16_t clip) {
+static void draw_liquid_glass_body(const player_app *app, draw_ctx *d, fari_rect r, float rad, uint32_t fill_top,
+                                   uint32_t fill_bottom, uint16_t clip) {
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    push_shadow(d, r, rad, m.shadow_blur, m.shadow_y, app->pal.shadow, clip);
+    push_gradient(d, r, rad, fill_top, fill_bottom, 90.0f, clip);
+}
+
+/* The rim gathers light in a band that fades inward behind one crisp highlight. */
+static void draw_liquid_glass_edge(const player_app *app, draw_ctx *d, fari_rect r, float rad, uint32_t tint,
+                                   uint16_t clip) {
     enum { BAND_STEPS = 6 };
     const fari_palette *p = &app->pal;
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
-    push_shadow(d, r, rad, m.shadow_blur, m.shadow_y, p->shadow, clip);
-    push_gradient(d, r, rad, fill_top, fill_bottom, 90.0f, clip);
     float outer = resolve_rad(r, rad);
     float step = app->ui_scale;
     for (int i = 0; i < BAND_STEPS; ++i) {
@@ -10607,7 +10618,9 @@ static void draw_surface_card(const player_app *app, draw_ctx *d, fari_rect r, f
     uint32_t border = (border_override != 0U) ? border_override : p->card_border;
 
     if (app->theme.skin == FARI_SKIN_LIQUID) {
-        draw_liquid_glass_surface(app, d, r, rad, fill_top, fill_bot, border, clip);
+        /* A translucent body over the compositor's blur, clearer toward the bottom. */
+        draw_liquid_glass_body(app, d, r, rad, fill_top, fill_bot, clip);
+        draw_liquid_glass_edge(app, d, r, rad, border, clip);
         return;
     }
     if ((p->shadow >> 24U) > 0U && m.shadow_blur > 0.0f) {
@@ -12102,9 +12115,10 @@ static uint8_t *widget_pixels(widget_state *ws, size_t need) {
 }
 
 /* Uploads the widget pixels and draws them at device position (X, Y). Uploads alternate between two
- * slots, starting at FIRST, so the changed command damages its rect on every animated frame. */
-static void push_widget_image(player_app *app, draw_ctx *d, uint32_t *slot, uint32_t first, float x, float y, int w,
-                              int h) {
+ * slots, so the changed command damages its rect on every animated frame. */
+static void push_widget_image(player_app *app, draw_ctx *d, float x, float y, int w, int h) {
+    uint32_t *slot = &app->widget.slot;
+    const uint32_t first = (uint32_t)WIDGET_SLOT_A;
     umber_cpu *cpu = app_cpu_rasterizer(app);
     uint32_t next = (*slot == first) ? first + 1U : first;
     if (cpu == NULL || d->count >= (uint32_t)MAX_DRAW_CMDS ||
@@ -12123,21 +12137,70 @@ static void push_widget_image(player_app *app, draw_ctx *d, uint32_t *slot, uint
     };
 }
 
-static void draw_light_box(player_app *app, draw_ctx *d, fari_pixel_box box, uint32_t *slot, uint32_t first, float x,
-                           float y) {
-    widget_state *ws = &app->widget;
-    if (box.width <= 0 || box.height <= 0) {
-        return;
+/* Clips to a box of whole device pixels. 0 when the clip table is full. */
+static uint16_t push_device_clip(draw_ctx *d, int x, int y, int w, int h) {
+    if (d->clip_count >= (uint32_t)MAX_DRAW_CLIPS) {
+        return 0U;
     }
-    uint8_t *pixels = widget_pixels(ws, (size_t)box.width * (size_t)box.height * 4U);
-    if (pixels == NULL) {
-        return;
-    }
-    fari_light_paint(&ws->light, box, pixels);
-    push_widget_image(app, d, slot, first, x + (float)box.x, y + (float)box.y, box.width, box.height);
+    int32_t *clip = &d->clips[d->clip_count * 4U];
+    clip[0] = x;
+    clip[1] = y;
+    clip[2] = w;
+    clip[3] = h;
+    d->clip_count += 1U;
+    return (uint16_t)d->clip_count;
 }
 
-/* The Liquid light: the seam inside R, and its reflection along the rim of the surface that holds it. */
+/* The part BOX of Umber's glass over the whole card, bending what the frame has drawn so far along the
+ * card's rim. */
+static void push_glass_rim(player_app *app, draw_ctx *d, umber_rect card, fari_pixel_box box) {
+    umber_cpu *cpu = app_cpu_rasterizer(app);
+    if (cpu == NULL || box.width <= 0 || box.height <= 0 || d->count >= (uint32_t)MAX_DRAW_CMDS ||
+        d->material_count >= (uint32_t)MAX_DRAW_MATERIALS || d->placement_count >= (uint32_t)MAX_DRAW_PLACEMENTS) {
+        return;
+    }
+    if (!umber_cpu_has_backdrop(cpu) && !umber_cpu_set_backdrop(cpu, &(umber_cpu_backdrop){0})) {
+        return;
+    }
+    uint16_t clip = push_device_clip(d, (int)card.x + box.x, (int)card.y + box.y, box.width, box.height);
+    if (clip == 0U) {
+        return;
+    }
+    fari_liquid_rim(app->ui_scale * d->scale_x, d->count, d->material_count, &d->materials[d->material_count],
+                    &d->placements[d->placement_count]);
+    float rad = resolve_rad(d->card, d->card_radius) * d->text_scale;
+    d->cmds[d->count++] = (umber_command){
+        .kind = UMBER_MATERIAL,
+        .clip = clip,
+        .x = card.x,
+        .y = card.y,
+        .w = card.w,
+        .h = card.h,
+        .radii = {rad, rad, rad, rad},
+        .ref = d->placement_count,
+    };
+    d->material_count += 1U;
+    d->placement_count += 1U;
+}
+
+/* Where the Liquid light sits in a view H tall; false when the view shows none. */
+static bool player_light_rect(const player_app *app, float w, float h, fari_rect *out) {
+    if (app->mode == FARI_MODE_NOWPLAYING) {
+        *out = nowplaying_layout(app, w, h).widget;
+        return true;
+    }
+    if (app->mode != FARI_MODE_PLAYBACK || app->job.state == FARI_JOB_REFUSED || app->job.state == FARI_JOB_FAILED) {
+        return false;
+    }
+    if (app->job.state == FARI_JOB_LOADING || app->job.state == FARI_JOB_CAPTURING) {
+        *out = fari_layout_job_status_for(app->skin, app->ui_scale, w, h, app->job.state).status_bar;
+    } else {
+        *out = fari_layout_playback(app->skin, app->ui_scale, w, h).widget;
+    }
+    return true;
+}
+
+/* The Liquid light: the seam inside R, lit in the body of the card, with the card's rim bending it. */
 static void draw_player_light(player_app *app, draw_ctx *d, fari_rect r, double playhead) {
     widget_state *ws = &app->widget;
     (void)step_player_signal(app, playhead);
@@ -12156,16 +12219,25 @@ static void draw_player_light(player_app *app, draw_ctx *d, fari_rect r, double 
     if (card.w > 4096.0f || card.h > 4096.0f || !fari_light_solve(&ws->light, &body, &ws->sig)) {
         return;
     }
-    draw_light_box(app, d, fari_light_near_box(&ws->light), &ws->slot, (uint32_t)WIDGET_SLOT_A, card.x, card.y);
-    draw_light_box(app, d, fari_light_far_box(&ws->light), &ws->far_slot, (uint32_t)WIDGET_FAR_SLOT_A, card.x,
-                   card.y);
+    fari_pixel_box box = fari_light_paint_box(&ws->light);
+    uint8_t *pixels = widget_pixels(ws, (size_t)box.width * (size_t)box.height * 4U);
+    if (box.width <= 0 || box.height <= 0 || pixels == NULL) {
+        return;
+    }
+    fari_light_paint(&ws->light, pixels);
+    /* The rim the light cannot reach comes first: nothing beneath it changes, so it stays cached. */
+    int right = box.x + box.width;
+    int bottom = box.y + box.height;
+    push_glass_rim(app, d, card, (fari_pixel_box){right, 0, (int)card.w - right, (int)card.h});
+    push_glass_rim(app, d, card, (fari_pixel_box){0, bottom, right, (int)card.h - bottom});
+    push_widget_image(app, d, card.x + (float)box.x, card.y + (float)box.y, box.width, box.height);
+    push_glass_rim(app, d, card, box);
 }
 
 /* Renders the skin's widget at the rect's device-pixel size and draws it as an image. */
 static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r, double playhead) {
     if ((fari_player_style)app->skin->metrics.player == FARI_PLAYER_LIQUID) {
-        draw_player_light(app, d, r, playhead);
-        return;
+        return; /* its light belongs to the card and is drawn with it */
     }
     umber_rect sr = umber_snap_rect(r.x + d->ox, r.y + d->oy, r.w, r.h, d->scale_x, d->scale_y);
     int pw = (int)lroundf(sr.w);
@@ -12190,7 +12262,7 @@ static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r, double
     if (!fari_widget_render(widget_kind_for(app), &st, &ws->sig, t, pw, ph, &ws->scratch, pixels)) {
         return;
     }
-    push_widget_image(app, d, &ws->slot, (uint32_t)WIDGET_SLOT_A, sr.x, sr.y, pw, ph);
+    push_widget_image(app, d, sr.x, sr.y, pw, ph);
 }
 
 static double player_progress(player_app *app, double playhead, double *out_buffered) {
@@ -12685,7 +12757,7 @@ static void draw_spoken_body(player_app *app, draw_ctx *d, fari_rect body, doubl
 static void draw_nowplaying_ui(player_app *app, draw_ctx *d, float w, float h, double playhead) {
     const fari_palette *p = &app->pal;
     float s = app->ui_scale;
-    fari_nowplaying_layout L = fari_layout_nowplaying(app->skin, s, w, h);
+    fari_nowplaying_layout L = nowplaying_layout(app, w, h);
     double buffered = 0.0;
     double progress = player_progress(app, playhead, &buffered);
 
@@ -16355,7 +16427,15 @@ static void build_view_commands(player_app *app, draw_ctx *d, float w, float h, 
     } else if (app->mode == FARI_MODE_PLAYBACK && app->job.state == FARI_JOB_FAILED) {
         border_override = blend_alpha(app->pal.error, 210U);
     }
-    draw_surface_card(app, d, card, rad, app->pal.card_top, app->pal.card_bottom, border_override, 0U);
+    fari_rect light_r = {0};
+    float settled_h = (app->morph.active && app->morph.to.height > 0U) ? (float)app->morph.to.height : h;
+    if (app->theme.skin == FARI_SKIN_LIQUID && player_light_rect(app, w, settled_h, &light_r)) {
+        draw_liquid_glass_body(app, d, card, rad, app->pal.card_top, app->pal.card_bottom, 0U);
+        draw_player_light(app, d, light_r, playhead);
+        draw_liquid_glass_edge(app, d, card, rad, app->pal.card_border, 0U);
+    } else {
+        draw_surface_card(app, d, card, rad, app->pal.card_top, app->pal.card_bottom, border_override, 0U);
+    }
 
     bool frame_morph = app->morph.active &&
                        (app->morph_kind == FARI_MORPH_MODE_SWITCH || app->morph_kind == FARI_MORPH_PILL_RESIZE) &&
@@ -16402,6 +16482,18 @@ static void build_view_commands(player_app *app, draw_ctx *d, float w, float h, 
         fari_rect grip = {w - 9.0f, h - 9.0f, 3.5f, 3.5f};
         push_fill(d, grip, 1.8f, blend_alpha(app->pal.text3, 120U), 0U);
     }
+}
+
+/* Asks for the desktop behind a translucent card to be blurred in the card's own outline, so neither its
+ * shadow nor its corners blur. Compositors without the protocol fall back to the user's layer rules. */
+static void request_card_blur(player_app *app, fari_rect card, float rad) {
+    bool translucent = (app->pal.card_top >> 24U) < 255U || (app->pal.card_bottom >> 24U) < 255U;
+    ush_layer_blur_shape shape = {
+        .rect = {.x = (int32_t)lroundf(card.x), .y = (int32_t)lroundf(card.y), .width = (int32_t)lroundf(card.w),
+                 .height = (int32_t)lroundf(card.h)},
+        .radius = (int32_t)lroundf(resolve_rad(card, rad)),
+    };
+    (void)ush_layer_surface_set_blur(app->surface, &shape, translucent ? 1U : 0U);
 }
 
 static void draw_overlay_frame(player_app *app) {
@@ -16494,6 +16586,7 @@ static void draw_overlay_frame(player_app *app) {
     };
     double frame_playhead = effective_playhead(app);
     build_view_commands(app, &d, w, h, frame_playhead);
+    request_card_blur(app, (fari_rect){draw_ox, draw_oy, w, h}, d.card_radius);
 
     umber_frame frame = {
         .commands = d.cmds,

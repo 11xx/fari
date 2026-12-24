@@ -666,83 +666,23 @@ fari_skin_metrics fari_skin_metrics_scaled(const fari_skin_metrics *m, float s) 
     return r;
 }
 
-static void unpack_umber_rgba_f4(uint32_t rgba, float out[4]) {
-    out[0] = (float)(rgba & 0xFFU) / 255.0f;
-    out[1] = (float)((rgba >> 8U) & 0xFFU) / 255.0f;
-    out[2] = (float)((rgba >> 16U) & 0xFFU) / 255.0f;
-    out[3] = (float)((rgba >> 24U) & 0xFFU) / 255.0f;
-}
-
-void fari_liquid_glass_material(const fari_palette *pal, const fari_skin_metrics *scaled_metrics, uint32_t tint_rgba,
-                                float text_scale, bool compact_capsule, uint32_t material_index,
-                                umber_material *out_mat, umber_material_placement *out_pl) {
-    float ts = (text_scale > 0.0f && isfinite(text_scale)) ? text_scale : 1.0f;
+void fari_liquid_rim(float density, uint32_t behind, uint32_t material_index, umber_material *out_mat,
+                     umber_material_placement *out_pl) {
     umber_material mat = umber_default_material();
     mat.transmission = 1.0f;
     mat.frost_space = UMBER_FROST_EXACT;
     mat.light_anchor = UMBER_ANCHOR_ELEMENT;
     mat.flags = UMBER_MATERIAL_FLAG_EXACT | UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT;
-    /* Calm diffused interior so text stays effortlessly legible, paired with a crisp refracting rim
-     * that bends the captured desktop background inward around the rounded capsule/sheet edge. */
-    mat.frost = (compact_capsule ? 6.0f : 8.5f) * ts;
-    mat.refraction = (compact_capsule ? 20.0f : 22.0f) * ts;
-    mat.rim_band = (compact_capsule ? 14.0f : 15.0f) * ts;
-    mat.rim_curve = 0.35f;
-    mat.edge_gain = 0.45f;
-    mat.rim_scatter = 0.0f;
-    mat.rim_softness = 0.0f;
-    mat.vivid = 0.50f;
+    /* Bending further than the rim is wide makes the rim mirror what lies deeper inside the glass. */
+    mat.refraction = 36.0f * density;
+    mat.rim_band = 9.0f * density;
+    mat.rim_softness = 1.5f * density;
+    mat.rim_curve = 0.0f;
+    mat.bulge = 0.0f;
     mat.studio_gain = 0.0f;
-    unpack_umber_rgba_f4(tint_rgba, mat.tint);
-    if (pal != NULL && scaled_metrics != NULL && scaled_metrics->rim_w > 0.0f && (pal->rim >> 24U) > 0U) {
-        unpack_umber_rgba_f4(pal->rim, mat.rim_light_colour);
-        unpack_umber_rgba_f4(pal->rim & 0x00FFFFFFU, mat.rim_light_colour2);
-        mat.rim_light_width = fmaxf(1.0f, scaled_metrics->rim_w * ts);
-        mat.rim_light_angle = scaled_metrics->rim_angle;
-        mat.rim_light_tail = scaled_metrics->rim_tail;
-    }
-
-    umber_material_placement pl = umber_default_placement(material_index);
-    pl.backdrop = UMBER_BACKDROP_SCREEN;
-    pl.opacity = 1.0f;
-
-    if (out_mat != NULL) {
-        *out_mat = mat;
-    }
-    if (out_pl != NULL) {
-        *out_pl = pl;
-    }
-}
-
-void fari_liquid_glass_lens(uint32_t tint_rgba, float text_scale, bool compact_capsule, umber_lens *out_lens) {
-    if (out_lens == NULL) {
-        return;
-    }
-    float ts = (text_scale > 0.0f && isfinite(text_scale)) ? text_scale : 1.0f;
-    umber_lens lens = {
-        .deviation = (compact_capsule ? 6.0f : 8.5f) * ts,
-        .reach = -(compact_capsule ? 20.0f : 22.0f) * ts,
-        .band = (compact_capsule ? 14.0f : 15.0f) * ts,
-        .scatter = 0.0f,
-        .vivid = 0.50f,
-        .opacity = 1.0f,
-        .backdrop = UMBER_BACKDROP_SCREEN,
-        .rim_curve = 0.35f,
-    };
-    unpack_umber_rgba_f4(tint_rgba, lens.tint);
-    *out_lens = lens;
-}
-
-bool fari_liquid_backdrop_covers(int32_t bd_x, int32_t bd_y, uint32_t bd_w, uint32_t bd_h, float panel_x,
-                                 float panel_y, float panel_w, float panel_h) {
-    if (bd_w == 0U || bd_h == 0U || !(panel_w > 0.0f) || !(panel_h > 0.0f) || !isfinite(panel_x) ||
-        !isfinite(panel_y) || !isfinite(panel_w) || !isfinite(panel_h)) {
-        return false;
-    }
-    double x0 = (double)bd_x - 1.0;
-    double y0 = (double)bd_y - 1.0;
-    double x1 = (double)bd_x + (double)bd_w + 1.0;
-    double y1 = (double)bd_y + (double)bd_h + 1.0;
-    return (double)panel_x >= x0 && (double)panel_y >= y0 && ((double)panel_x + (double)panel_w) <= x1 &&
-           ((double)panel_y + (double)panel_h) <= y1;
+    mat.vivid = 0.0f;
+    mat.tint[3] = 0.0f;
+    *out_mat = mat;
+    *out_pl = umber_default_placement(material_index);
+    out_pl->backdrop = behind;
 }

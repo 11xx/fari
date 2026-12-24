@@ -178,17 +178,9 @@ fari_skin_metrics fari_skin_metrics_scaled(const fari_skin_metrics *m, float s);
 /* Packs 0xRRGGBBAA into umber's red-low RGBA. */
 uint32_t fari_rgba(uint32_t rrggbbaa);
 
-/* Builds a transmissive UMBER_MATERIAL + UMBER_BACKDROP_SCREEN placement for Liquid Glass panels. */
-void fari_liquid_glass_material(const fari_palette *pal, const fari_skin_metrics *scaled_metrics, uint32_t tint_rgba,
-                                float text_scale, bool compact_capsule, uint32_t material_index,
-                                umber_material *out_mat, umber_material_placement *out_pl);
-
-/* Builds an optically equivalent UMBER_LENS referencing UMBER_BACKDROP_SCREEN for fast CPU glass shading. */
-void fari_liquid_glass_lens(uint32_t tint_rgba, float text_scale, bool compact_capsule, umber_lens *out_lens);
-
-/* Returns true iff output-local logical rect [panel_x, panel_y, panel_w, panel_h] fits within the
- * captured backdrop rect [bd_x, bd_y, bd_w, bd_h] (within 1 logical pixel rounding tolerance). */
-bool fari_liquid_backdrop_covers(int32_t bd_x, int32_t bd_y, uint32_t bd_w, uint32_t bd_h, float panel_x,
-                                 float panel_y, float panel_w, float panel_h);
+/* The clear rim of a Liquid body at DENSITY device pixels per logical pixel. It refracts what the frame
+ * drew before its command at index BEHIND. */
+void fari_liquid_rim(float density, uint32_t behind, uint32_t material_index, umber_material *out_mat,
+                     umber_material_placement *out_pl);
 
 #endif

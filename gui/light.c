@@ -13,7 +13,6 @@ static const float WAVE_NUMBER = 2.35f;
 static const float SHEET_FLOOR = 0.022f; /* a folded sheet keeps a filament's thickness */
 static const float SHEET_SPREAD = 0.085f;
 static const float LIGHT_GAIN = 2.9f;
-static const float BEVEL = 9.0f; /* logical pixels of rim that bend light */
 
 static float clamp01(float v) {
     return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
@@ -226,26 +225,6 @@ static fari_pixel_box clip_to_body(const fari_glass_body *body, float x0, float 
     };
 }
 
-static void average_down(fari_light *light) {
-    const fari_pixel_box box = light->box;
-    const int step = light->soft_step;
-    memset(light->soft, 0, (size_t)light->soft_width * (size_t)light->soft_height * CHANNELS * sizeof *light->soft);
-    const float *px = light->pixels;
-    for (int row = 0; row < box.height; ++row) {
-        float *line = light->soft + (size_t)(row / step) * (size_t)light->soft_width * CHANNELS;
-        for (int column = 0; column < box.width; ++column) {
-            float *cell = line + (size_t)(column / step) * CHANNELS;
-            for (int c = 0; c < CHANNELS; ++c) {
-                cell[c] += *px++;
-            }
-        }
-    }
-    const float share = 1.0f / (float)(step * step);
-    for (size_t i = 0; i < (size_t)light->soft_width * (size_t)light->soft_height * CHANNELS; ++i) {
-        light->soft[i] *= share;
-    }
-}
-
 static void solve_column(fari_light *light, const fari_signal *sig, int column) {
     const fari_glass_body *body = &light->body;
     const fari_pixel_box box = light->box;
@@ -279,30 +258,6 @@ static void solve_column(fari_light *light, const fari_signal *sig, int column) 
     }
 }
 
-static void gather_emitters(fari_light *light) {
-    const fari_pixel_box box = light->box;
-    const float area = 1.0f / (light->body.seam_half * light->body.seam_half);
-    for (int e = 0; e < FARI_LIGHT_EMITTERS; ++e) {
-        int x0 = box.width * e / FARI_LIGHT_EMITTERS;
-        int x1 = box.width * (e + 1) / FARI_LIGHT_EMITTERS;
-        fari_light_emitter out = {.x = (float)box.x + 0.5f * (float)(x0 + x1)};
-        for (int c = 0; c < CHANNELS; ++c) {
-            float flux = 0.0f;
-            float moment = 0.0f;
-            for (int row = 0; row < box.height; ++row) {
-                const float *px = light->pixels + ((size_t)row * (size_t)box.width + (size_t)x0) * CHANNELS + c;
-                for (int x = x0; x < x1; ++x, px += CHANNELS) {
-                    flux += *px;
-                    moment += *px * ((float)(box.y + row) + 0.5f);
-                }
-            }
-            out.rgb[c] = flux * area;
-            out.y[c] = flux > 0.0f ? moment / flux : light->body.seam_y;
-        }
-        light->emitters[e] = out;
-    }
-}
-
 bool fari_light_solve(fari_light *light, const fari_glass_body *body, const fari_signal *sig) {
     if (light == NULL || body == NULL || sig == NULL || !(body->width >= 8.0f) || !(body->height >= 8.0f) ||
         !(body->seam_half >= 4.0f) || !(body->density > 0.0f)) {
@@ -317,154 +272,43 @@ bool fari_light_solve(fari_light *light, const fari_glass_body *body, const fari
     if (light->box.width <= 0 || light->box.height <= 0) {
         return false;
     }
-    light->soft_step = (int)lroundf(fmaxf(2.0f, 3.0f * body->density));
-    light->soft_width = (light->box.width + light->soft_step - 1) / light->soft_step;
-    light->soft_height = (light->box.height + light->soft_step - 1) / light->soft_step;
-    size_t sharp = (size_t)light->box.width * (size_t)light->box.height * CHANNELS;
-    size_t soft = (size_t)light->soft_width * (size_t)light->soft_height * CHANNELS;
-    if (!reserve(light, sharp + soft)) {
+    size_t floats = (size_t)light->box.width * (size_t)light->box.height * CHANNELS;
+    if (!reserve(light, floats)) {
         return false;
     }
-    light->soft = light->pixels + sharp;
-    memset(light->pixels, 0, sharp * sizeof *light->pixels);
+    memset(light->pixels, 0, floats * sizeof *light->pixels);
     for (int column = 0; column < light->box.width; ++column) {
         solve_column(light, sig, column);
     }
-    for (size_t i = 0; i < sharp; ++i) {
+    for (size_t i = 0; i < floats; ++i) {
         light->pixels[i] *= LIGHT_GAIN;
     }
-    average_down(light);
-    gather_emitters(light);
     return true;
 }
 
-fari_pixel_box fari_light_near_box(const fari_light *light) {
+fari_pixel_box fari_light_paint_box(const fari_light *light) {
     const fari_glass_body *b = &light->body;
-    return clip_to_body(b, 0.0f, 0.0f, b->seam_x + 4.6f * b->seam_half, b->seam_y + 2.4f * b->seam_half);
+    return clip_to_body(b, 0.0f, 0.0f, b->seam_x + 3.2f * b->seam_half, b->seam_y + 2.4f * b->seam_half);
 }
 
-fari_pixel_box fari_light_far_box(const fari_light *light) {
-    const fari_glass_body *b = &light->body;
-    float width = fminf(b->radius, 40.0f * b->density);
-    bool capsule = b->height <= 2.0f * b->radius + b->density;
-    float near_end = b->seam_x + 4.6f * b->seam_half;
-    if (!capsule || b->width - width <= near_end) {
-        return (fari_pixel_box){0};
-    }
-    return clip_to_body(b, b->width - width, 0.0f, b->width, b->height);
-}
-
-typedef struct rim_point {
-    float depth;    /* distance inside the outline; negative outside */
-    float nx, ny;   /* outward normal */
-} rim_point;
-
-static rim_point locate(const fari_glass_body *b, float x, float y) {
+/* Distance inside the outline, negative outside. */
+static float depth_at(const fari_glass_body *b, float x, float y) {
     float r = fminf(b->radius, 0.5f * fminf(b->width, b->height));
-    float cx = 0.5f * b->width;
-    float cy = 0.5f * b->height;
-    float qx = fabsf(x - cx) - (cx - r);
-    float qy = fabsf(y - cy) - (cy - r);
-    float sx = x < cx ? -1.0f : 1.0f;
-    float sy = y < cy ? -1.0f : 1.0f;
+    float qx = fabsf(x - 0.5f * b->width) - (0.5f * b->width - r);
+    float qy = fabsf(y - 0.5f * b->height) - (0.5f * b->height - r);
     if (qx > 0.0f && qy > 0.0f) {
-        float len = sqrtf(qx * qx + qy * qy);
-        return (rim_point){.depth = r - len, .nx = sx * qx / len, .ny = sy * qy / len};
+        return r - sqrtf(qx * qx + qy * qy);
     }
-    if (qx > qy) {
-        return (rim_point){.depth = r - qx, .nx = sx};
-    }
-    return (rim_point){.depth = r - qy, .ny = sy};
+    return r - fmaxf(qx, qy);
 }
 
-/* The averaged light at a point of the body, nothing outside the solved box. */
-static void sample_soft(const fari_light *light, float x, float y, int c, float *out) {
-    const float inv = 1.0f / (float)light->soft_step;
-    float u = (x - (float)light->box.x) * inv + 0.5f; /* one cell of margin keeps the index positive */
-    float v = (y - (float)light->box.y) * inv + 0.5f;
-    if (u < 0.0f || v < 0.0f) {
-        return;
-    }
-    int col = (int)u;
-    int row = (int)v;
-    float fu = u - (float)col;
-    float fv = v - (float)row;
-    float weights[2][2] = {{(1.0f - fu) * (1.0f - fv), fu * (1.0f - fv)}, {(1.0f - fu) * fv, fu * fv}};
-    for (int dy = 0; dy < 2; ++dy) {
-        for (int dx = 0; dx < 2; ++dx) {
-            int sx = col + dx - 1;
-            int sy = row + dy - 1;
-            if (sx >= 0 && sy >= 0 && sx < light->soft_width && sy < light->soft_height) {
-                size_t at = (size_t)sy * (size_t)light->soft_width + (size_t)sx;
-                *out += weights[dy][dx] * light->soft[at * CHANNELS + (size_t)c];
-            }
-        }
-    }
-}
-
-/* Light reaching the rim from the whole seam, strongest where the outline faces it. */
-static void add_rim_glow(const fari_light *light, float x, float y, rim_point at, float gain, float rgb[CHANNELS]) {
-    const float inv = 1.0f / light->body.seam_half;
-    for (int e = 0; e < FARI_LIGHT_EMITTERS; ++e) {
-        const fari_light_emitter *src = &light->emitters[e];
-        float dx = (x - src->x) * inv;
-        for (int c = 0; c < CHANNELS; ++c) {
-            float dy = (y - src->y[c]) * inv;
-            float d2 = dx * dx + dy * dy + 0.02f;
-            float facing = dx * at.nx + dy * at.ny;
-            if (facing > 0.0f) {
-                rgb[c] += gain * src->rgb[c] * facing / (sqrtf(d2) * (0.45f + 0.75f * d2));
-            }
-        }
-    }
-}
-
-/* Glass carries a little light to its far end, where the curve turns it back out. */
-static void add_carried_light(const fari_light *light, rim_point at, float gain, float rgb[CHANNELS]) {
-    if (at.nx <= 0.0f) {
-        return;
-    }
-    for (int c = 0; c < CHANNELS; ++c) {
-        float flux = 0.0f;
-        float moment = 0.0f;
-        for (int e = 0; e < FARI_LIGHT_EMITTERS; ++e) {
-            flux += light->emitters[e].rgb[c];
-            moment += light->emitters[e].rgb[c] * (light->emitters[e].y[c] - light->body.seam_y);
-        }
-        float lean = flux > 0.0f ? moment / (flux * light->body.seam_half) : 0.0f;
-        rgb[c] += gain * flux * at.nx * at.nx * fmaxf(0.0f, 1.0f + 5.0f * lean * at.ny);
-    }
-}
-
-static void shade(const fari_light *light, float x, float y, rim_point at, bool far_end, float rgb[CHANNELS]) {
+static void shade(const fari_light *light, float x, float y, float rgb[CHANNELS]) {
     const fari_glass_body *b = &light->body;
-    const float bevel = BEVEL * b->density;
-    float bend = at.depth < bevel ? 1.0f - fmaxf(at.depth, 0.0f) / bevel : 0.0f;
-    bend *= bend;
-    float straight = 1.0f - smooth(0.0f, 0.7f, bend);
     int col = (int)floorf(x) - light->box.x;
     int row = (int)floorf(y) - light->box.y;
     if (col >= 0 && row >= 0 && col < light->box.width && row < light->box.height) {
         const float *px = light->pixels + ((size_t)row * (size_t)light->box.width + (size_t)col) * CHANNELS;
-        for (int c = 0; c < CHANNELS; ++c) {
-            rgb[c] = px[c] * straight;
-        }
-    }
-    if (bend > 0.0f) {
-        /* The rim looks past the pixel beneath it, toward the seam, a little further for red. */
-        float throw_px = 1.06f * b->seam_half * bend;
-        for (int c = 0; c < CHANNELS; ++c) {
-            float reach = throw_px * (1.0f + 0.07f * (1.0f - (float)c));
-            float seen = 0.0f;
-            sample_soft(light, x - at.nx * reach, y - at.ny * reach, c, &seen);
-            rgb[c] += 0.45f * (1.0f - straight) * seen;
-        }
-        if (bend > 0.15f) {
-            add_rim_glow(light, x, y, at, 0.40f * bend * bend, rgb);
-        }
-        if (far_end) {
-            add_carried_light(light, at, 0.10f * bend, rgb);
-        }
+        memcpy(rgb, px, CHANNELS * sizeof *rgb);
     }
     /* Light pools on the lower wall of the glass, so a body whose wall is far away shows no pool. */
     float wall = smooth(1.8f, 1.1f, (b->height - b->seam_y) / b->seam_half);
@@ -523,33 +367,26 @@ static float window(const fari_glass_body *b, fari_pixel_box box, float x, float
     return k;
 }
 
-void fari_light_paint(const fari_light *light, fari_pixel_box box, uint8_t *out) {
+void fari_light_paint(const fari_light *light, uint8_t *out) {
     const fari_glass_body *b = &light->body;
-    const bool far_end = (float)box.x > b->seam_x;
+    const fari_pixel_box box = fari_light_paint_box(light);
     const float exposure = b->dark ? 1.0f : 1.25f;
-    const float bevel = BEVEL * b->density;
     const float lit_x0 = b->seam_x - 1.8f * b->seam_half; /* the spill's reach, wider than the seam */
     const float lit_x1 = b->seam_x + 1.8f * b->seam_half;
     for (int row = 0; row < box.height; ++row) {
         float y = (float)(box.y + row) + 0.5f;
-        const bool level_row = y >= b->radius && y <= b->height - b->radius;
-        const bool rim_row = y < bevel || y > b->height - bevel;
         for (int column = 0; column < box.width; ++column, out += 4) {
             float x = (float)(box.x + column) + 0.5f;
             memset(out, 0, 4U);
-            float inset = level_row ? bevel : fmaxf(bevel, b->radius);
-            if (!rim_row && x > lit_x1 && x > inset && x < b->width - inset) {
+            if (x < lit_x0 || x > lit_x1) {
                 continue;
             }
-            rim_point at = locate(b, x, y);
-            if (at.depth <= -0.5f) {
-                continue;
-            }
-            if (at.depth >= bevel && (x < lit_x0 || x > lit_x1)) {
+            float depth = depth_at(b, x, y);
+            if (depth <= -0.5f) {
                 continue;
             }
             float rgb[CHANNELS] = {0.0f, 0.0f, 0.0f};
-            shade(light, x, y, at, far_end, rgb);
+            shade(light, x, y, rgb);
             for (int c = 0; c < CHANNELS; ++c) {
                 rgb[c] = 1.0f - decay(-rgb[c] * exposure);
             }
@@ -562,7 +399,7 @@ void fari_light_paint(const fari_light *light, fari_pixel_box box, uint8_t *out)
             } else {
                 alpha = tone_for_pale_body(rgb);
             }
-            uint8_t a = to_byte(alpha * clamp01(at.depth + 0.5f) * window(b, box, x, y));
+            uint8_t a = to_byte(alpha * clamp01(depth + 0.5f) * window(b, box, x, y));
             if (a == 0U) {
                 continue;
             }
