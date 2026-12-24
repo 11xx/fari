@@ -12251,11 +12251,14 @@ static void draw_player_light(player_app *app, draw_ctx *d, fari_rect r, double 
         return;
     }
     fari_light_paint(&ws->light, pixels);
-    /* The rim the light cannot reach comes first: nothing beneath it changes, so it stays cached. */
-    int right = box.x + box.width;
-    int bottom = box.y + box.height;
-    push_glass_rim(app, d, card, (fari_pixel_box){right, 0, (int)card.w - right, (int)card.h});
-    push_glass_rim(app, d, card, (fari_pixel_box){0, bottom, right, (int)card.h - bottom});
+    /* The rim the light cannot reach comes first: nothing beneath it changes, so it stays cached. Where the
+     * compositor draws the card, nothing lies beneath that rim at all. */
+    if (!app->glass_drawn) {
+        int right = box.x + box.width;
+        int bottom = box.y + box.height;
+        push_glass_rim(app, d, card, (fari_pixel_box){right, 0, (int)card.w - right, (int)card.h});
+        push_glass_rim(app, d, card, (fari_pixel_box){0, bottom, right, (int)card.h - bottom});
+    }
     push_widget_image(app, d, card.x + (float)box.x, card.y + (float)box.y, box.width, box.height);
     push_glass_rim(app, d, card, box);
 }

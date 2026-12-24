@@ -23,12 +23,15 @@ typedef struct fari_pixel_box {
     int x, y, width, height;
 } fari_pixel_box;
 
+typedef struct fari_light_cache fari_light_cache;
+
 typedef struct fari_light {
     fari_glass_body body;
     fari_pixel_box box; /* extent of the linear light in PIXELS */
     float *pixels;      /* box.width * box.height * 3 */
     size_t capacity;    /* floats behind PIXELS */
     float amp;
+    fari_light_cache *cache;
 } fari_light;
 
 void fari_light_deinit(fari_light *light);
