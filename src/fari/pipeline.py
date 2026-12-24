@@ -3185,6 +3185,7 @@ def _speak(
                     speaker_voices=tuple(speaker_voices_map.items()),
                     lexicon=lexicon_pairs,
                     seed=batch_seed,
+                    lead=should_play and batch_items[0].seq_index == 1,
                 )
                 return tuple(built_segs), req
 

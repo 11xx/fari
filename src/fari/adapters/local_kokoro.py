@@ -103,6 +103,8 @@ class LocalKokoroAdapter:
             kwargs["speed"] = request.speed
         if "device" in params and request.device:
             kwargs["device"] = request.device
+        if "lead" in params and request.lead:
+            kwargs["lead"] = True
         return kwargs
 
     @contextmanager

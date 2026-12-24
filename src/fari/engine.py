@@ -40,6 +40,11 @@ TOKENIZER = "tokenizer.json"
 
 # The longest phoneme string the model accepts in one pass.
 MAX_PHONEMES = 510
+# How much speech each opening piece holds before the next sentence end may close
+# it, when someone is waiting to hear the first one.
+LEAD_PHONEMES = (60, 100, 140, 200, 300)
+# Closing marks that stay with the sentence before them.
+BUMPS = (")", "”")
 
 # Kokoro's language codes. English goes through misaki's dictionaries; these
 # go through espeak-ng.
@@ -392,11 +397,17 @@ def tokens_to_text(tokens: list[Any]) -> str:
     return "".join(t.text + t.whitespace for t in tokens).strip()
 
 
+def ends_sentence(tokens: list[Any]) -> bool:
+    """Whether ``tokens`` stop at the end of a sentence, closing marks included."""
+    last = next((t for t in reversed(tokens) if t.phonemes and t.phonemes not in BUMPS), None)
+    return last is not None and last.phonemes in set("!.?…")
+
+
 def waterfall_last(
     tokens: list[Any],
     next_count: int,
     waterfall: tuple[str, ...] = ("!.?…", ":;", ",—"),
-    bumps: tuple[str, ...] = (")", "”"),
+    bumps: tuple[str, ...] = BUMPS,
 ) -> int:
     """Where to end a piece: after the strongest punctuation that fits."""
     for marks in waterfall:
@@ -414,12 +425,22 @@ def waterfall_last(
     return len(tokens)
 
 
-def english_pieces(tokens: list[Any]) -> Iterator[str]:
-    """Phoneme strings short enough for one pass, split as Kokoro splits them."""
+def english_pieces(tokens: list[Any], lead: bool = False) -> Iterator[str]:
+    """Phoneme strings short enough for one pass, split as Kokoro splits them.
+
+    With ``lead``, the opening pieces end at early sentence ends instead: a
+    listener waits for the whole first piece, and each following one grows
+    slowly enough to be ready before the last has finished playing.
+    """
+    targets = list(LEAD_PHONEMES) if lead else []
     held: list[Any] = []
     count = 0
     for token in tokens:
         token.phonemes = token.phonemes or ""
+        if targets and count >= targets[0] and token.phonemes not in BUMPS and ends_sentence(held):
+            yield tokens_to_phonemes(held)
+            held, count = [], 0
+            targets.pop(0)
         following = token.phonemes + (" " if token.whitespace else "")
         following_count = count + len(following.rstrip())
         if following_count > MAX_PHONEMES:
@@ -498,14 +519,15 @@ class Engine:
 
         return wait
 
-    def phonemes(self, text: str, lang: str) -> Iterator[str]:
+    def phonemes(self, text: str, lang: str, lead: bool = False) -> Iterator[str]:
         g2p = self._loaded(self._g2p, lang, lambda: load_g2p(lang)).get()
         for paragraph in re.split(r"\n+", text.strip()):
             if not paragraph.strip():
                 continue
             if lang in ENGLISH:
                 _, tokens = g2p(paragraph)
-                pieces: Iterator[str] = english_pieces(tokens)
+                pieces: Iterator[str] = english_pieces(tokens, lead)
+                lead = False
             else:
                 pieces = (g2p(group)[0] for group in sentence_groups(paragraph))
             for piece in pieces:
@@ -520,7 +542,7 @@ class Engine:
         session, vocab = self._models[device].get()
         pack = self._voices[voice].get()
         speed = np.array([float(request["speed"])], dtype=np.float32)
-        for piece in self.phonemes(request["text"], lang):
+        for piece in self.phonemes(request["text"], lang, bool(request.get("lead"))):
             ids = [0, *(vocab[p] for p in piece if p in vocab), 0]
             audio = session.run(
                 None,

@@ -76,6 +76,8 @@ class SynthesisRequest:
     speaker_voices: tuple[tuple[str, str], ...] = ()
     lexicon: tuple[tuple[str, str], ...] = ()
     seed: int | None = None
+    # Set on the opening request of a reading someone is waiting to hear.
+    lead: bool = False
 
     @property
     def text(self) -> str:

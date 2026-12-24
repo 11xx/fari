@@ -52,6 +52,22 @@ def test_a_sentence_end_is_preferred_to_a_comma():
     assert first == engine.tokens_to_phonemes(sentence(40))
 
 
+def test_a_waiting_listener_gets_short_pieces_that_grow_and_lose_nothing():
+    tokens = sentence(5) + sentence(12) + sentence(4) + sentence(25) + sentence(60) + sentence(60) + sentence(60)
+    whole = engine.tokens_to_phonemes(tokens)
+    pieces = list(engine.english_pieces(tokens, lead=True))
+    assert len(pieces[0]) < 130 and pieces[0].count(".") == 2
+    assert [len(p) for p in pieces[:3]] == sorted(len(p) for p in pieces[:3])
+    assert all(len(p) <= engine.MAX_PHONEMES and p.endswith(".") for p in pieces)
+    assert " ".join(pieces) == whole
+
+
+def test_an_opening_piece_keeps_the_closing_quote():
+    tokens = sentence(20) + [Token("”", "”")] + sentence(20)
+    first = next(engine.english_pieces(tokens, lead=True))
+    assert first.endswith(". ”")
+
+
 def test_other_languages_group_whole_sentences():
     text = "Uno. " * 200
     groups = engine.sentence_groups(text)
