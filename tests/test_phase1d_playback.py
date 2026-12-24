@@ -229,6 +229,8 @@ def test_playhead_horizon_pauses_cloud_synthesis_until_playhead_advances(monkeyp
         @contextmanager
         def frames(self, req, cancel=None):
             chunk_times.append(time.monotonic())
+            if len(chunk_times) == 1:
+                threading.Thread(target=advance_playhead, daemon=True).start()
             # 2.0s of audio per chunk
             yield iter([b"\x01\x00" * (24000 * 2)])
 
@@ -255,8 +257,6 @@ def test_playhead_horizon_pauses_cloud_synthesis_until_playhead_advances(monkeyp
     def advance_playhead():
         time.sleep(0.25)
         playhead["pos"] = 10.0
-
-    threading.Thread(target=advance_playhead, daemon=True).start()
 
     cfg = api.default_config()
     cfg["speech"]["route"] = spec.route
