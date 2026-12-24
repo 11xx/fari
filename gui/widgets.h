@@ -15,8 +15,7 @@ enum {
 };
 
 typedef enum fari_widget_kind {
-    FARI_WIDGET_SPECTRAL = 0, /* white light dispersed through glass: Liquid Glass */
-    FARI_WIDGET_VIBRANCY,     /* same optics with an indigo and rose light source: Glass */
+    FARI_WIDGET_VIBRANCY = 0, /* indigo and rose light dispersed through glass: Glass */
     FARI_WIDGET_VU,           /* VU meter with a peak LED: Studio */
     FARI_WIDGET_INK,          /* ink stroke with fading echoes: Reader */
     FARI_WIDGET_BLOCKS,       /* eight-band block spectrum: Console */
@@ -33,6 +32,11 @@ typedef struct fari_signal {
     float band_shift_hi;                   /* smoothed upper centre lean, -1..1 */
     float band_shift_lo;                   /* smoothed lower centre lean, -1..1 */
     bool band_ready;                       /* true when band_* fields have been stepped by fari_signal_step */
+    float light_amp;                       /* overall drive of the Liquid light, 0..1 */
+    float light_bands[FARI_SIGNAL_BANDS];  /* low, mid, high as the Liquid light follows them, 0..1 */
+    float light_reach[FARI_SIGNAL_BANDS];  /* how far each contour swings, in half seam lengths */
+    float light_spread;                    /* phase between neighbouring contours, radians */
+    float light_phase;                     /* running phase of the braid, radians */
     float vu;                              /* VU ballistics (300 ms) */
     float peak_hold;                       /* seconds the peak LED stays lit */
     float gain_ref;                        /* slowly decaying reference peak for gain riding */
@@ -61,17 +65,6 @@ typedef struct fari_widget_scratch {
 } fari_widget_scratch;
 
 void fari_widget_scratch_free(fari_widget_scratch *scratch);
-
-/* Light-band framing (thickness as a fraction of line length; reach and bend in thicknesses) and
- * finish (glare weight, AgX inset). Defaults reproduce a path-traced prism
- * render of the same scene at the widget's framing. */
-extern float fari_widget_band_thickness;
-extern float fari_widget_band_reach;
-extern float fari_widget_band_bend;
-extern float fari_widget_band_glow;
-extern float fari_widget_band_inset;
-extern float fari_widget_band_magnify;
-extern float fari_widget_band_exposure;
 
 /* Renders KIND into OUT (W*H straight RGBA8, tightly packed). T is seconds for idle motion. */
 bool fari_widget_render(fari_widget_kind kind, const fari_widget_style *style, const fari_signal *sig, double t,

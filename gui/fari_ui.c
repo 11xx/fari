@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include "light.h"
 #include "pcm_stream.h"
 #include "ui_layout.h"
 #include "widgets.h"
@@ -55,6 +56,7 @@ enum {
     WIDGET_SLOT_A = 1U,
     WIDGET_SLOT_B = 2U,
     BACKDROP_SLOT = 3U,
+    WIDGET_FAR_SLOT_A = 4U, /* and 5: the far end of the glass */
     BTN_LEFT = 272U,
 };
 
@@ -158,6 +160,8 @@ typedef struct draw_ctx {
     float oy;
     bool has_frame_clip;
     fari_rect frame_clip;
+    fari_rect card; /* outline of the surface being drawn, logical pixels */
+    float card_radius;
     umber *g;
 } draw_ctx;
 
@@ -432,9 +436,11 @@ typedef struct spoken_text {
 typedef struct widget_state {
     fari_signal sig;
     fari_widget_scratch scratch;
+    fari_light light;
     uint8_t *pixels;
     size_t pixels_cap;
     uint32_t slot;
+    uint32_t far_slot;
     uint64_t last_ns;
 } widget_state;
 
@@ -11687,6 +11693,7 @@ static void draw_playback_error(player_app *app, draw_ctx *d, float w, float h) 
 
 static void widget_release(widget_state *ws) {
     fari_widget_scratch_free(&ws->scratch);
+    fari_light_deinit(&ws->light);
     free(ws->pixels);
     *ws = (widget_state){0};
 }
@@ -11694,7 +11701,6 @@ static void widget_release(widget_state *ws) {
 static fari_widget_kind widget_kind_for(const player_app *app) {
     switch ((fari_player_style)app->skin->metrics.player) {
     case FARI_PLAYER_LIQUID:
-        return FARI_WIDGET_SPECTRAL;
     case FARI_PLAYER_GLASS:
         return FARI_WIDGET_VIBRANCY;
     case FARI_PLAYER_STUDIO:
@@ -11707,19 +11713,8 @@ static fari_widget_kind widget_kind_for(const player_app *app) {
     }
 }
 
-/* Renders the skin's widget at the rect's device-pixel size and draws it as an image. Uploads alternate
- * between two slots so the changed command damages the widget rect on every animated frame. */
-static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r, double playhead) {
-    umber_cpu *cpu = app_cpu_rasterizer(app);
-    if (cpu == NULL || d->count >= (uint32_t)MAX_DRAW_CMDS) {
-        return;
-    }
-    umber_rect sr = umber_snap_rect(r.x + d->ox, r.y + d->oy, r.w, r.h, d->scale_x, d->scale_y);
-    int pw = (int)lroundf(sr.w);
-    int ph = (int)lroundf(sr.h);
-    if (pw < 4 || ph < 4 || pw > 1024 || ph > 1024) {
-        return;
-    }
+/* Feeds the drive one tick of the audio at PLAYHEAD and returns the time that idle motion runs on. */
+static double step_player_signal(player_app *app, double playhead) {
     widget_state *ws = &app->widget;
     uint64_t now = mono_ns();
     bool first_tick = (ws->last_ns == 0U);
@@ -11744,15 +11739,98 @@ static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r, double
     } else {
         fari_signal_step(&ws->sig, level, bands, active, t, dt);
     }
+    return t;
+}
 
-    size_t need = (size_t)pw * (size_t)ph * 4U;
+static uint8_t *widget_pixels(widget_state *ws, size_t need) {
     if (need > ws->pixels_cap) {
         uint8_t *grown = realloc(ws->pixels, need);
         if (grown == NULL) {
-            return;
+            return NULL;
         }
         ws->pixels = grown;
         ws->pixels_cap = need;
+    }
+    return ws->pixels;
+}
+
+/* Uploads the widget pixels and draws them at device position (X, Y). Uploads alternate between two
+ * slots, starting at FIRST, so the changed command damages its rect on every animated frame. */
+static void push_widget_image(player_app *app, draw_ctx *d, uint32_t *slot, uint32_t first, float x, float y, int w,
+                              int h) {
+    umber_cpu *cpu = app_cpu_rasterizer(app);
+    uint32_t next = (*slot == first) ? first + 1U : first;
+    if (cpu == NULL || d->count >= (uint32_t)MAX_DRAW_CMDS ||
+        !umber_cpu_set_image_ex(cpu, next, w, h, app->widget.pixels, UMBER_IMAGE_TRANSPARENT)) {
+        return;
+    }
+    *slot = next;
+    d->cmds[d->count++] = (umber_command){
+        .kind = UMBER_IMAGE,
+        .x = x,
+        .y = y,
+        .w = (float)w,
+        .h = (float)h,
+        .colour = 0xFFFFFFFFU,
+        .ref = next,
+    };
+}
+
+static void draw_light_box(player_app *app, draw_ctx *d, fari_pixel_box box, uint32_t *slot, uint32_t first, float x,
+                           float y) {
+    widget_state *ws = &app->widget;
+    if (box.width <= 0 || box.height <= 0) {
+        return;
+    }
+    uint8_t *pixels = widget_pixels(ws, (size_t)box.width * (size_t)box.height * 4U);
+    if (pixels == NULL) {
+        return;
+    }
+    fari_light_paint(&ws->light, box, pixels);
+    push_widget_image(app, d, slot, first, x + (float)box.x, y + (float)box.y, box.width, box.height);
+}
+
+/* The Liquid light: the seam inside R, and its reflection along the rim of the surface that holds it. */
+static void draw_player_light(player_app *app, draw_ctx *d, fari_rect r, double playhead) {
+    widget_state *ws = &app->widget;
+    (void)step_player_signal(app, playhead);
+    umber_rect card = umber_snap_rect(d->card.x + d->ox, d->card.y + d->oy, d->card.w, d->card.h, d->scale_x,
+                                      d->scale_y);
+    fari_glass_body body = {
+        .width = card.w,
+        .height = card.h,
+        .radius = resolve_rad(d->card, d->card_radius) * d->text_scale,
+        .seam_x = (r.x + r.w * 0.5f + d->ox) * d->scale_x - card.x,
+        .seam_y = (r.y + r.h * 0.5f + d->oy) * d->scale_y - card.y,
+        .seam_half = 34.0f * app->ui_scale * d->scale_x,
+        .density = app->ui_scale * d->scale_x,
+        .dark = app->theme.dark_theme,
+    };
+    if (card.w > 4096.0f || card.h > 4096.0f || !fari_light_solve(&ws->light, &body, &ws->sig)) {
+        return;
+    }
+    draw_light_box(app, d, fari_light_near_box(&ws->light), &ws->slot, (uint32_t)WIDGET_SLOT_A, card.x, card.y);
+    draw_light_box(app, d, fari_light_far_box(&ws->light), &ws->far_slot, (uint32_t)WIDGET_FAR_SLOT_A, card.x,
+                   card.y);
+}
+
+/* Renders the skin's widget at the rect's device-pixel size and draws it as an image. */
+static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r, double playhead) {
+    if ((fari_player_style)app->skin->metrics.player == FARI_PLAYER_LIQUID) {
+        draw_player_light(app, d, r, playhead);
+        return;
+    }
+    umber_rect sr = umber_snap_rect(r.x + d->ox, r.y + d->oy, r.w, r.h, d->scale_x, d->scale_y);
+    int pw = (int)lroundf(sr.w);
+    int ph = (int)lroundf(sr.h);
+    if (pw < 4 || ph < 4 || pw > 1024 || ph > 1024) {
+        return;
+    }
+    widget_state *ws = &app->widget;
+    double t = step_player_signal(app, playhead);
+    uint8_t *pixels = widget_pixels(ws, (size_t)pw * (size_t)ph * 4U);
+    if (pixels == NULL) {
+        return;
     }
     const fari_palette *p = &app->pal;
     fari_widget_style st = {
@@ -11762,23 +11840,10 @@ static void draw_player_widget(player_app *app, draw_ctx *d, fari_rect r, double
         .alert = p->tally,
         .dark = app->theme.dark_theme,
     };
-    if (!fari_widget_render(widget_kind_for(app), &st, &ws->sig, t, pw, ph, &ws->scratch, ws->pixels)) {
+    if (!fari_widget_render(widget_kind_for(app), &st, &ws->sig, t, pw, ph, &ws->scratch, pixels)) {
         return;
     }
-    uint32_t slot = (ws->slot == (uint32_t)WIDGET_SLOT_A) ? (uint32_t)WIDGET_SLOT_B : (uint32_t)WIDGET_SLOT_A;
-    if (!umber_cpu_set_image_ex(cpu, slot, pw, ph, ws->pixels, UMBER_IMAGE_TRANSPARENT)) {
-        return;
-    }
-    ws->slot = slot;
-    d->cmds[d->count++] = (umber_command){
-        .kind = UMBER_IMAGE,
-        .x = sr.x,
-        .y = sr.y,
-        .w = (float)pw,
-        .h = (float)ph,
-        .colour = 0xFFFFFFFFU,
-        .ref = slot,
-    };
+    push_widget_image(app, d, &ws->slot, (uint32_t)WIDGET_SLOT_A, sr.x, sr.y, pw, ph);
 }
 
 static double player_progress(player_app *app, double playhead, double *out_buffered) {
@@ -15903,6 +15968,8 @@ static void build_view_commands(player_app *app, draw_ctx *d, float w, float h, 
     float rad = effective_card_radius(app, h, is_pill);
 
     fari_rect card = {0.0f, 0.0f, w, h};
+    d->card = card;
+    d->card_radius = rad;
     uint32_t border_override = 0U;
     if (app->mode == FARI_MODE_PLAYBACK && app->job.state == FARI_JOB_REFUSED) {
         border_override = blend_alpha(app->pal.warning, 210U);

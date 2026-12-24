@@ -32,6 +32,24 @@ static float approach(float cur, float target, float dt) {
     return approach_ar(cur, target, dt, 0.045f, 0.14f);
 }
 
+/* Drives the Liquid light: three contours that lie together at rest and braid as speech pushes them apart. */
+static void step_light(fari_signal *sig, float level, const float bands[FARI_SIGNAL_BANDS], bool active, float dt) {
+    float drive = active ? powf(clamp01((level - 0.03f) / 0.97f), 0.7f) : 0.0f;
+    sig->light_amp = approach_ar(sig->light_amp, drive, dt, 0.06f, 0.24f);
+    for (int k = 0; k < FARI_SIGNAL_BANDS; ++k) {
+        sig->light_bands[k] = approach_ar(sig->light_bands[k], sqrtf(bands[k]) * drive, dt, 0.05f, 0.20f);
+        float reach = 0.030f + 0.210f * (0.45f * sig->light_amp + 0.75f * sig->light_bands[k]);
+        sig->light_reach[k] = approach_ar(sig->light_reach[k], reach, dt, 0.07f, 0.26f);
+    }
+    float spread = 0.42f + 1.72f * fminf(1.0f, 1.5f * sig->light_amp);
+    sig->light_spread = approach_ar(sig->light_spread, spread, dt, 0.12f, 0.45f);
+    float drift = active ? 1.7f : 1.7f * fminf(1.0f, 4.0f * sig->light_amp);
+    sig->light_phase = fmodf(sig->light_phase + dt * (drift + 6.2f * sig->light_amp), 4.0f * 3.14159265f);
+    if (!active && sig->light_amp < 0.003f) {
+        sig->light_amp = 0.0f;
+    }
+}
+
 void fari_signal_step(fari_signal *sig, float raw_level, const float raw_bands[FARI_SIGNAL_BANDS], bool active,
                       double t, float dt) {
     if (sig == NULL) {
@@ -80,6 +98,7 @@ void fari_signal_step(fari_signal *sig, float raw_level, const float raw_bands[F
     sig->band_shift_hi = approach_sym(sig->band_shift_hi, shift_hi_t, dt, 0.210f);
     sig->band_shift_lo = approach_sym(sig->band_shift_lo, shift_lo_t, dt, 0.230f);
     sig->band_ready = true;
+    step_light(sig, lv_norm, bn, active, dt);
     for (int i = 0; i < FARI_SIGNAL_SPECTRUM; ++i) {
         float pos = (float)i / (float)(FARI_SIGNAL_SPECTRUM - 1) * 2.0f;
         int lo = (int)pos;
@@ -137,6 +156,7 @@ bool fari_signal_moving(const fari_signal *sig) {
     }
     float mx = fmaxf(sig->level, fmaxf(sig->vu, sig->peak_hold));
     mx = fmaxf(mx, fmaxf(sig->band_open_hi, sig->band_open_lo));
+    mx = fmaxf(mx, sig->light_amp);
     for (int k = 0; k < FARI_SIGNAL_BANDS; ++k) {
         mx = fmaxf(mx, sig->bands[k]);
     }
@@ -180,16 +200,12 @@ static uint8_t to_u8(float v) {
 
 enum {
     SPEC_BINS = 16,  /* 400..700 nm in 20 nm steps */
-    DEEP_BINS = 6,   /* 375/385/395 nm and 690/715/740 nm */
 };
 
 typedef struct band_tables {
     bool ready;
-    float rgb[SPEC_BINS][3];      /* CIE-integrated, normalised so the coincident sum is white */
     float vib_rgb[SPEC_BINS][3];  /* indigo and rose light source */
     float dn[SPEC_BINS];          /* dispersion, 0 at 550 nm, 1 at 400 nm */
-    float deep_rgb[DEEP_BINS][3];
-    float deep_dn[DEEP_BINS];
     bool extreme[SPEC_BINS];      /* bins >= 620 nm or <= 450 nm */
 } band_tables;
 
@@ -237,10 +253,8 @@ static void build_tables(void) {
     if (g_tables.ready) {
         return;
     }
-    double sum[3] = {0.0, 0.0, 0.0};
     double vsum[3] = {0.0, 0.0, 0.0};
     double raw[SPEC_BINS][3];
-    double lw[SPEC_BINS];
     double vw[SPEC_BINS];
     double d400 = deviation(400.0);
     for (int b = 0; b < SPEC_BINS; ++b) {
@@ -253,17 +267,11 @@ static void build_tables(void) {
                 acc[k] += rgb[k];
             }
         }
-        /* Spectral power shaping: Liquid trims the pure 540 nm green spike so its green energy
-         * rides with cyan-cerulean (476 nm) and warm amber-coral (598 nm), staying neutral white
-         * when coincident while fanning into red, amber, white, cyan and violet when dispersed.
-         * Glass keeps its indigo/rose source free of green mud with cerulean and coral shoulders. */
-        lw[b] = 0.06 + 2.35 * lobe(c, 476.0, 20.0, 15.0) + 2.25 * lobe(c, 598.0, 16.0, 22.0) +
-                0.85 * lobe(c, 418.0, 20.0, 20.0) + 0.90 * lobe(c, 652.0, 24.0, 28.0);
+        /* Indigo and rose source: cerulean and coral shoulders keep the middle free of green. */
         vw[b] = 0.02 + 1.05 * lobe(c, 434.0, 16.0, 18.0) + 0.68 * lobe(c, 476.0, 16.0, 14.0) +
                 0.60 * lobe(c, 596.0, 14.0, 18.0) + 0.68 * lobe(c, 640.0, 22.0, 28.0);
         for (int k = 0; k < 3; ++k) {
             raw[b][k] = fmax(0.0, acc[k]);
-            sum[k] += raw[b][k] * lw[b];
             vsum[k] += raw[b][k] * vw[b];
         }
         g_tables.dn[b] = (float)(deviation(c) / d400);
@@ -272,18 +280,8 @@ static void build_tables(void) {
     double vmax = fmax(vsum[0], fmax(vsum[1], vsum[2]));
     for (int b = 0; b < SPEC_BINS; ++b) {
         for (int k = 0; k < 3; ++k) {
-            g_tables.rgb[b][k] = (float)(raw[b][k] * lw[b] / sum[k]);
             g_tables.vib_rgb[b][k] = (float)(raw[b][k] * vw[b] / vmax);
         }
-    }
-    static const double deep_l[DEEP_BINS] = {375.0, 385.0, 395.0, 690.0, 715.0, 740.0};
-    static const float deep_c[DEEP_BINS][3] = {
-        {0.45f * 0.45f, 0.0f, 0.45f}, {0.45f * 0.7f, 0.0f, 0.7f}, {0.45f, 0.0f, 1.0f},
-        {1.0f, 0.0f, 0.0f},           {0.7f, 0.0f, 0.0f},         {0.45f, 0.0f, 0.0f},
-    };
-    for (int i = 0; i < DEEP_BINS; ++i) {
-        memcpy(g_tables.deep_rgb[i], deep_c[i], sizeof deep_c[i]);
-        g_tables.deep_dn[i] = (float)(deviation(deep_l[i]) / d400);
     }
     g_tables.ready = true;
 }
@@ -295,7 +293,7 @@ static float agx_curve(float x) {
     return 15.5f * x4 * x2 - 40.14f * x4 * x + 31.96f * x4 - 6.868f * x2 * x + 0.4298f * x2 + 0.1191f * x - 0.00232f;
 }
 
-static void agx(const float in[3], bool punchy, float out[3]) {
+static void agx(const float in[3], float out[3]) {
     static const float m[3][3] = {
         {0.842479062253094f, 0.0784335999999992f, 0.0792237451477643f},
         {0.0423282422610123f, 0.878468636469772f, 0.0791661274605434f},
@@ -315,14 +313,12 @@ static void agx(const float in[3], bool punchy, float out[3]) {
         ev = fminf(fmaxf(ev, min_ev), max_ev);
         v[r] = agx_curve((ev - min_ev) / (max_ev - min_ev));
     }
-    if (punchy) {
-        for (int r = 0; r < 3; ++r) {
-            v[r] = powf(fmaxf(v[r], 0.0f), 1.35f);
-        }
-        float luma = 0.2126f * v[0] + 0.7152f * v[1] + 0.0722f * v[2];
-        for (int r = 0; r < 3; ++r) {
-            v[r] = luma + 1.4f * (v[r] - luma);
-        }
+    for (int r = 0; r < 3; ++r) {
+        v[r] = powf(fmaxf(v[r], 0.0f), 1.35f);
+    }
+    float luma = 0.2126f * v[0] + 0.7152f * v[1] + 0.0722f * v[2];
+    for (int r = 0; r < 3; ++r) {
+        v[r] = luma + 1.4f * (v[r] - luma);
     }
     for (int r = 0; r < 3; ++r) {
         out[r] = clamp01(mi[r][0] * v[0] + mi[r][1] * v[1] + mi[r][2] * v[2]);
@@ -399,14 +395,11 @@ static void splat_profile(float *img, int w, int h, int x, float y0, float r, co
     }
 }
 
-/* Light-band framing and finish; the overlay uses the defaults, calibration harnesses may adjust. */
-float fari_widget_band_thickness = 0.065f;
-float fari_widget_band_reach = 3.2f;
-float fari_widget_band_bend = 2.5f;
-float fari_widget_band_glow = 0.025f;
-float fari_widget_band_inset = 0.04f;
-float fari_widget_band_exposure = -0.6f;
-float fari_widget_band_magnify = 0.5f;
+/* Light-band framing: thickness as a fraction of line length, reach in thicknesses, and glare weight. */
+static const float BAND_THICKNESS = 0.065f;
+static const float BAND_REACH = 3.2f;
+static const float BAND_GLOW = 0.025f;
+static const float BAND_MAGNIFY = 0.8f;
 
 /* End-anchored superellipse lobe: strictly unimodal and concave on (0, 1) for n >= 2 and 0 < p <= 1,
  * with no internal dips. A power warp shifts the single peak smoothly to 0.5 + shift while holding
@@ -425,7 +418,7 @@ static float superellipse_lobe(float u, float n, float p, float shift) {
     return powf(fmaxf(0.0f, 1.0f - powf(s, n)), p);
 }
 
-static bool render_light_band(bool vibrancy, const fari_widget_style *style, const fari_signal *sig, double t, int w,
+static bool render_light_band(const fari_widget_style *style, const fari_signal *sig, double t, int w,
                               int h, fari_widget_scratch *scratch, uint8_t *out) {
     (void)t;
     build_tables();
@@ -437,18 +430,18 @@ static bool render_light_band(bool vibrancy, const fari_widget_style *style, con
     }
     float *T = base;          /* all light */
     float *X = base + n * 3U; /* extreme-band light (>= 620 nm or <= 450 nm) */
-    float *Q = base + n * 6U; /* deep-end light (Liquid) */
+    float *Q = base + n * 6U; /* boosted extreme colours */
     float *tmp = base + n * 9U;
     memset(base, 0, n * 9U * sizeof *base);
 
-    const float strength = vibrancy ? 1.6f : 9.0f;
+    const float strength = 1.6f;
     const float margin = 0.05f * (float)w;
     const float len = (float)w - 2.0f * margin;
-    const float R = fari_widget_band_thickness * len; /* idle thickness at the widget's framing */
-    const float magnify = fari_widget_band_magnify + 0.30f;
+    const float R = BAND_THICKNESS * len; /* idle thickness at the widget's framing */
+    const float magnify = BAND_MAGNIFY;
     /* Keep peak reactive bloom (white core + coloured fringes) inside the widget box without clipping. */
     const float max_reach = fmaxf(R, 0.44f * (float)h - (1.0f + magnify) * R);
-    const float G = fminf(fari_widget_band_reach * R * 1.25f, max_reach);
+    const float G = fminf(BAND_REACH * R * 1.25f, max_reach);
     const float cy = 0.5f * (float)h;
 
     float open_hi = 0.0f;
@@ -500,8 +493,8 @@ static bool render_light_band(bool vibrancy, const fari_widget_style *style, con
         float sa_core = 0.5f * (sa_red + sa_vio);
         /* Flux spread during dispersion lowers flank radiance into AgX's chroma-preserving midrange
          * while keeping the idle seam (sa=0) unchanged. */
-        float flux_scale = 1.0f / (1.0f + (vibrancy ? 0.05f : 0.48f) * sa_core);
-        float(*cols)[3] = vibrancy ? g_tables.vib_rgb : g_tables.rgb;
+        float flux_scale = 1.0f / (1.0f + 0.05f * sa_core);
+        float(*cols)[3] = g_tables.vib_rgb;
         for (int b = 0; b < SPEC_BINS; ++b) {
             float dn = g_tables.dn[b];
             float sa = (dn < 0.0f) ? sa_red : sa_vio;
@@ -514,28 +507,18 @@ static bool render_light_band(bool vibrancy, const fari_widget_style *style, con
                 splat_profile(X, w, h, x, y0, r, cols[b], g);
             }
         }
-        if (!vibrancy) {
-            for (int b = 0; b < DEEP_BINS; ++b) {
-                float dn = g_tables.deep_dn[b];
-                float sa = (dn < 0.0f) ? sa_red : sa_vio;
-                float sa_thick = 0.55f * sa + 0.45f * sa_core;
-                float r = r_base * (1.0f + magnify * sa_thick);
-                splat_profile(Q, w, h, x, cy + G * sa * dn, r, g_tables.deep_rgb[b], strength * flux_scale);
-            }
-        }
     }
 
     /* Art direction: boost the extreme colours only where they have separated from the white body,
      * then let them dissipate into the dark instead of ending on a hard edge. */
-    const float boost = vibrancy ? 1.8f : 0.024f;
+    const float boost = 1.8f;
     for (size_t i = 0; i < n; ++i) {
         float lt = T[i * 3U] + T[i * 3U + 1U] + T[i * 3U + 2U] + 1e-6f;
         float le = X[i * 3U] + X[i * 3U + 1U] + X[i * 3U + 2U];
         float m = clamp01((le / lt - 0.35f) / 0.4f);
         m = m * m * (3.0f - 2.0f * m);
-        float *src = vibrancy ? X : Q;
         for (int c = 0; c < 3; ++c) {
-            Q[i * 3U + (size_t)c] = boost * m * src[i * 3U + (size_t)c];
+            Q[i * 3U + (size_t)c] = boost * m * X[i * 3U + (size_t)c];
         }
     }
     float soft = 0.3f * R;
@@ -553,24 +536,24 @@ static bool render_light_band(bool vibrancy, const fari_widget_style *style, con
     memcpy(X, T, n * 3U * sizeof *X);
     blur3(X, w, h, 1.1f * R, true, tmp);
     blur3(X, w, h, 1.1f * R, false, tmp);
-    float exposure = powf(2.0f, vibrancy ? -0.35f : fari_widget_band_exposure);
+    float exposure = powf(2.0f, -0.35f);
     const bool light_mode = (style != NULL && !style->dark);
     const float disp_gate = light_mode ? smoothstep01(0.01f, 0.14f, fmaxf(open_hi, open_lo)) : 0.0f;
     for (size_t i = 0; i < n; ++i) {
         float raw[3];
         float lin[3];
         for (int c = 0; c < 3; ++c) {
-            raw[c] = (T[i * 3U + (size_t)c] + fari_widget_band_glow * X[i * 3U + (size_t)c]) * exposure;
+            raw[c] = (T[i * 3U + (size_t)c] + BAND_GLOW * X[i * 3U + (size_t)c]) * exposure;
             lin[c] = raw[c];
         }
         /* Inset toward neutral before the curve, as Blender's AgX does, so bright light whitens. */
         float mean = (lin[0] + lin[1] + lin[2]) / 3.0f;
-        float inset = vibrancy ? 0.32f : fari_widget_band_inset;
+        float inset = 0.32f;
         for (int c = 0; c < 3; ++c) {
             lin[c] += inset * (mean - lin[c]);
         }
         float d[3];
-        agx(lin, vibrancy, d);
+        agx(lin, d);
         /* AgX maps zero light to a faint floor; treat that floor as transparent. */
         for (int c = 0; c < 3; ++c) {
             d[c] = clamp01((d[c] - 0.012f) / 0.988f);
@@ -593,29 +576,13 @@ static bool render_light_band(bool vibrancy, const fari_widget_style *style, con
             }
             float umn = fminf(fminf(u[0], u[1]), u[2]);
             float sat = 1.0f - umn;
-            /* Gate Liquid chroma by dispersion amplitude so the undispersed idle seam stays pure
-             * neutral white, and suppress the tiny green crossover on the active white core. */
-            float sat_eff = vibrancy ? sat : (sat * disp_gate);
-            if (!vibrancy) {
-                float rb_max = fmaxf(u[0], u[2]);
-                float g_excess = clamp01((u[1] - rb_max) / 0.14f);
-                float rb_overlap = smoothstep01(0.45f, 0.80f, fminf(u[0], u[2]) / fmaxf(rb_max, 1e-5f));
-                float green_core = fmaxf(g_excess, rb_overlap * smoothstep01(0.55f, 0.92f, u[1]));
-                /* Suppress the extreme-blur magenta bleed (R >= B > G) at undispersed tips. */
-                float rb_min = fminf(u[0], u[2]);
-                float mag_bleed = smoothstep01(0.75f, 0.92f, u[0] / fmaxf(u[2], 1e-5f)) *
-                                  smoothstep01(0.02f, 0.12f, rb_min - u[1]);
-                sat_eff *= (1.0f - 0.85f * green_core) * (1.0f - mag_bleed);
-            }
-            float sat_lo = vibrancy ? 0.06f : 0.24f;
-            float sat_hi = vibrancy ? 0.62f : 0.64f;
-            float s_norm = clamp01((sat_eff - sat_lo) / (sat_hi - sat_lo));
+            float sat_lo = 0.06f;
+            float sat_hi = 0.62f;
+            float s_norm = clamp01((sat - sat_lo) / (sat_hi - sat_lo));
             float sat_out = s_norm * s_norm * (3.0f - 2.0f * s_norm);
-            if (vibrancy) {
-                sat_out = 0.72f * sat + 0.28f * sat_out;
-                float core_glow = smoothstep01(0.76f, 0.96f, cover) * (1.0f - 0.50f * disp_gate);
-                sat_out *= (1.0f - 0.24f * core_glow);
-            }
+            sat_out = 0.72f * sat + 0.28f * sat_out;
+            float core_glow = smoothstep01(0.76f, 0.96f, cover) * (1.0f - 0.50f * disp_gate);
+            sat_out *= (1.0f - 0.24f * core_glow);
             float rgb[3];
             if (sat > 1e-5f) {
                 float scale = sat_out / sat;
@@ -634,17 +601,6 @@ static bool render_light_band(bool vibrancy, const fari_widget_style *style, con
                 for (int c = 0; c < 3; ++c) {
                     rgb[c] = rgb[c] + (1.0f - rgb[c]) * lift;
                 }
-            }
-            /* Liquid white core and idle seam: keep the filament axis pure white and frame only
-             * the outer achromatic skirt with a delicate cool-silver optical edge so the seam
-             * reads cleanly against white cards while vanishing once rainbow flanks open. */
-            if (!vibrancy) {
-                float achrom = (1.0f - sat_out) * (1.0f - sat_out);
-                float skirt = smoothstep01(0.03f, 0.38f, cover) * (1.0f - smoothstep01(0.54f, 0.87f, cover));
-                float rim = achrom * skirt * 0.68f;
-                rgb[0] = rgb[0] * (1.0f - rim) + 0.45f * rim;
-                rgb[1] = rgb[1] * (1.0f - rim) + 0.50f * rim;
-                rgb[2] = rgb[2] * (1.0f - rim) + 0.58f * rim;
             }
             /* High-exposure coverage boosts mid-band opacity over light surfaces while leaving
              * faint outer tails soft and unclipped at the widget box edges. */
@@ -828,8 +784,8 @@ bool fari_widget_render(fari_widget_kind kind, const fari_widget_style *style, c
     if (style == NULL || scratch == NULL || out == NULL || w <= 0 || h <= 0 || w > 1024 || h > 1024) {
         return false;
     }
-    if (kind == FARI_WIDGET_SPECTRAL || kind == FARI_WIDGET_VIBRANCY) {
-        return render_light_band(kind == FARI_WIDGET_VIBRANCY, style, sig, t, w, h, scratch, out);
+    if (kind == FARI_WIDGET_VIBRANCY) {
+        return render_light_band(style, sig, t, w, h, scratch, out);
     }
     size_t n = (size_t)w * (size_t)h;
     float *px = scratch_get(scratch, n * 4U);

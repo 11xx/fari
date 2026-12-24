@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "light.h"
 #include "pcm_stream.h"
 #include "ui_layout.h"
 #include "widgets.h"
@@ -1832,7 +1833,7 @@ static void test_widgets_render_and_settle(void) {
             .alert = fari_rgba(0xFF453AFFU),
             .dark = dark != 0,
         };
-        for (int k = FARI_WIDGET_SPECTRAL; k <= FARI_WIDGET_BLOCKS; ++k) {
+        for (int k = FARI_WIDGET_VIBRANCY; k <= FARI_WIDGET_BLOCKS; ++k) {
             memset(px, 0, sizeof px);
             assert(fari_widget_render((fari_widget_kind)k, &st, &sig, 20.5, WW, WH, &scratch, px));
             size_t lit = 0U;
@@ -1848,7 +1849,7 @@ static void test_widgets_render_and_settle(void) {
         }
     }
     fari_widget_style none = {0};
-    assert(!fari_widget_render(FARI_WIDGET_SPECTRAL, NULL, &sig, 0.0, WW, WH, &scratch, px));
+    assert(!fari_widget_render(FARI_WIDGET_VIBRANCY, NULL, &sig, 0.0, WW, WH, &scratch, px));
     assert(!fari_widget_render(FARI_WIDGET_VU, &none, &sig, 0.0, 0, 0, &scratch, px));
     fari_widget_scratch_free(&scratch);
 }
@@ -2326,7 +2327,7 @@ static uint64_t fnv1a_64_bytes(const uint8_t *buf, size_t n) {
     return h;
 }
 
-static void test_light_band_fixed_seam_and_independent_halves(void) {
+static void test_glass_light_band(void) {
     enum { WW = 58, WH = 40 };
     static uint8_t px_a[WW * WH * 4];
     static uint8_t px_b[WW * WH * 4];
@@ -2338,189 +2339,16 @@ static void test_light_band_fixed_seam_and_independent_halves(void) {
         .alert = fari_rgba(0xFF453AFFU),
         .dark = true,
     };
-
-    /* 1. Identical across different t values (travelling wave removed). */
-    fari_signal sig_both = {.level = 0.8f, .bands = {0.7f, 0.6f, 0.5f}};
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_both, 0.1, WW, WH, &scratch, px_a));
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_both, 4.7, WW, WH, &scratch, px_b));
-    assert(memcmp(px_a, px_b, sizeof px_a) == 0);
-    assert(fari_widget_render(FARI_WIDGET_VIBRANCY, &st, &sig_both, 0.1, WW, WH, &scratch, px_a));
-    assert(fari_widget_render(FARI_WIDGET_VIBRANCY, &st, &sig_both, 4.7, WW, WH, &scratch, px_b));
-    assert(memcmp(px_a, px_b, sizeof px_a) == 0);
-
-    /* 2. Low/mid energy opens the upper (red) half independently of high energy. */
-    fari_signal sig_low = {.level = 0.9f, .bands = {0.95f, 0.90f, 0.0f}};
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_low, 0.0, WW, WH, &scratch, px_a));
-    double upper_low = 0.0;
-    double lower_low = 0.0;
-    for (int y = 0; y < WH; ++y) {
-        int dy = abs(y - WH / 2);
-        if (dy < 4) {
-            continue;
-        }
-        for (int x = WW / 4; x < (WW * 3) / 4; ++x) {
-            double a = (double)px_a[((size_t)y * WW + (size_t)x) * 4U + 3U] * (double)dy;
-            if (y < WH / 2) {
-                upper_low += a;
-            } else {
-                lower_low += a;
-            }
-        }
-    }
-    assert(upper_low > lower_low * 1.5);
-
-    /* 3. High-band energy opens the lower (violet) half independently of low/mid energy. */
-    fari_signal sig_high = {.level = 0.9f, .bands = {0.0f, 0.0f, 0.95f}};
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_high, 0.0, WW, WH, &scratch, px_b));
-    double upper_hi = 0.0;
-    double lower_hi = 0.0;
-    for (int y = 0; y < WH; ++y) {
-        int dy = abs(y - WH / 2);
-        if (dy < 4) {
-            continue;
-        }
-        for (int x = WW / 4; x < (WW * 3) / 4; ++x) {
-            double a = (double)px_b[((size_t)y * WW + (size_t)x) * 4U + 3U] * (double)dy;
-            if (y < WH / 2) {
-                upper_hi += a;
-            } else {
-                lower_hi += a;
-            }
-        }
-    }
-    assert(lower_hi > upper_hi * 1.5);
-
-    /* 4. Asymmetric low vs mid drive leans upper mass gently left vs right without splitting the lobe. */
-    fari_signal sig_left = {.level = 0.95f, .bands = {0.95f, 0.0f, 0.0f}};
-    fari_signal sig_right = {.level = 0.95f, .bands = {0.0f, 0.95f, 0.0f}};
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_left, 0.0, WW, WH, &scratch, px_a));
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_right, 0.0, WW, WH, &scratch, px_b));
-    double left_a = 0.0, right_a = 0.0, left_b = 0.0, right_b = 0.0;
-    for (int y = 0; y < WH / 2 - 3; ++y) {
-        for (int x = 4; x < WW / 2 - 2; ++x) {
-            left_a += (double)px_a[((size_t)y * WW + (size_t)x) * 4U + 3U];
-            left_b += (double)px_b[((size_t)y * WW + (size_t)x) * 4U + 3U];
-        }
-        for (int x = WW / 2 + 2; x < WW - 4; ++x) {
-            right_a += (double)px_a[((size_t)y * WW + (size_t)x) * 4U + 3U];
-            right_b += (double)px_b[((size_t)y * WW + (size_t)x) * 4U + 3U];
-        }
-    }
-    assert(left_a > right_a * 1.05);
-    assert(right_b > left_b * 1.05);
-
-    /* 5. Peak reactive band expands substantially relative to idle without clipping box edges,
-     * stays a single convex opening with no middle dip, separates five spectral bands (red, amber,
-     * white, cyan/blue, violet), collapses back to idle in silence, and renders in < 2 ms. */
     fari_signal sig_idle = {0};
     fari_signal sig_peak = {.level = 1.0f, .bands = {1.0f, 1.0f, 1.0f}};
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_idle, 0.0, WW, WH, &scratch, px_a));
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_peak, 0.0, WW, WH, &scratch, px_b));
-    int idle_rows = 0, peak_rows = 0;
-    for (int y = 0; y < WH; ++y) {
-        uint8_t ma = 0U, mb = 0U;
-        for (int x = 0; x < WW; ++x) {
-            uint8_t aa = px_a[((size_t)y * WW + (size_t)x) * 4U + 3U];
-            uint8_t ab = px_b[((size_t)y * WW + (size_t)x) * 4U + 3U];
-            if (aa > ma) ma = aa;
-            if (ab > mb) mb = ab;
-        }
-        if (ma > 24U) ++idle_rows;
-        if (mb > 24U) ++peak_rows;
-    }
-    assert(peak_rows >= idle_rows * 2);
-
-    /* Single continuous opening: center column height equals or exceeds flank columns (no pinch). */
-    double col_up[WW], col_dn[WW];
-    for (int x = 0; x < WW; ++x) {
-        col_up[x] = 0.0;
-        col_dn[x] = 0.0;
-        for (int y = 0; y < WH; ++y) {
-            double a = (double)px_b[((size_t)y * WW + (size_t)x) * 4U + 3U];
-            if (y < WH / 2) {
-                col_up[x] += a;
-            } else {
-                col_dn[x] += a;
-            }
-        }
-    }
-    assert(col_up[WW / 2] >= col_up[WW / 4] && col_up[WW / 2] >= col_up[(WW * 3) / 4]);
-    assert(col_dn[WW / 2] >= col_dn[WW / 4] && col_dn[WW / 2] >= col_dn[(WW * 3) / 4]);
-
-    /* Superellipse fullness: higher squareness produces fuller shoulders relative to center. */
-    fari_signal sig_round = {.level = 0.8f, .band_open_hi = 0.7f, .band_open_lo = 0.7f, .band_square = 0.0f, .band_ready = true};
-    fari_signal sig_sq = {.level = 0.8f, .band_open_hi = 0.7f, .band_open_lo = 0.7f, .band_square = 1.0f, .band_ready = true};
-    static uint8_t px_r[WW * WH * 4];
-    static uint8_t px_s[WW * WH * 4];
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_round, 0.0, WW, WH, &scratch, px_r));
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_sq, 0.0, WW, WH, &scratch, px_s));
-    double r_sh = 0.0, r_mid = 0.0, s_sh = 0.0, s_mid = 0.0;
-    for (int y = 0; y < WH; ++y) {
-        r_sh += (double)px_r[((size_t)y * WW + (size_t)10) * 4U + 3U];
-        r_mid += (double)px_r[((size_t)y * WW + (size_t)(WW / 2)) * 4U + 3U];
-        s_sh += (double)px_s[((size_t)y * WW + (size_t)10) * 4U + 3U];
-        s_mid += (double)px_s[((size_t)y * WW + (size_t)(WW / 2)) * 4U + 3U];
-    }
-    assert((s_sh / s_mid) > (r_sh / r_mid) * 1.15);
-
-    /* Five-band spectral separation along the center column in Dark Liquid:
-     * outer red -> warm amber/coral -> white core -> cyan/blue -> outer violet. */
-    bool has_red = false, has_amber = false, has_white = false, has_cyan = false, has_violet = false;
-    for (int y = 0; y < WH; ++y) {
-        const uint8_t *p = px_b + ((size_t)y * WW + (size_t)(WW / 2)) * 4U;
-        uint8_t r = p[0], g = p[1], b = p[2], a = p[3];
-        if (a < 64U) {
-            continue;
-        }
-        if (y < WH / 2) {
-            if (r > 220U && g < 110U && b < 110U) has_red = true;
-            if (r > 220U && g > 140U && (int)g - (int)b > 35) has_amber = true;
-        } else {
-            if (b > 220U && g > 180U && (int)g - (int)r > 20) has_cyan = true;
-            if (b > 220U && r > g && (int)b - (int)g > 80) has_violet = true;
-        }
-        if (abs(y - WH / 2) <= 2 && r > 200U && g > 200U && b > 200U) has_white = true;
-    }
-    assert(has_red && has_amber && has_white && has_cyan && has_violet);
-
-    /* Top and bottom border rows remain unclipped (no hard bright edge). */
-    for (int x = 0; x < WW; ++x) {
-        assert(px_b[(size_t)x * 4U + 3U] < 96U);
-        assert(px_b[((size_t)(WH - 1) * WW + (size_t)x) * 4U + 3U] < 96U);
-    }
-
-    /* Silence collapse returns stepped signal to the idle seam. */
-    fari_signal stepped = {0};
-    float loud_bands[3] = {0.8f, 0.7f, 0.6f};
-    float zero_bands[3] = {0.0f, 0.0f, 0.0f};
-    for (int i = 0; i < 45; ++i) {
-        fari_signal_step(&stepped, 0.9f, loud_bands, true, (double)i / 60.0, 1.0f / 60.0f);
-    }
-    assert(stepped.band_open_hi > 0.5f && stepped.band_open_lo > 0.4f);
-    for (int i = 0; i < 180; ++i) {
-        fari_signal_step(&stepped, 0.0f, zero_bands, false, 1.0 + (double)i / 60.0, 1.0f / 60.0f);
-    }
-    assert(stepped.band_open_hi == 0.0f && stepped.band_open_lo == 0.0f);
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &stepped, 0.0, WW, WH, &scratch, px_r));
-    assert(memcmp(px_a, px_r, sizeof px_a) == 0);
-
-    struct timespec t0 = {0}, t1 = {0};
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int it = 0; it < 20; ++it) {
-        assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_peak, 0.0, WW, WH, &scratch, px_b));
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double avg_ms = ((double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6) / 20.0;
-    assert(avg_ms < 2.0);
-
-    /* 6. Dark-theme regression pin: Liquid dark and Glass dark stay bit-identical at fixed signals. */
     fari_signal sig_sib = {.level = 0.9f, .bands = {0.1f, 0.2f, 0.95f}};
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_idle, 0.0, WW, WH, &scratch, px_a));
-    assert(fnv1a_64_bytes(px_a, sizeof px_a) == 0x7c35ca39f1ecc2a5ULL);
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_peak, 0.0, WW, WH, &scratch, px_a));
-    assert(fnv1a_64_bytes(px_a, sizeof px_a) == 0x2d3ff9e8f206ddb1ULL);
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st, &sig_sib, 0.0, WW, WH, &scratch, px_a));
-    assert(fnv1a_64_bytes(px_a, sizeof px_a) == 0x2e87cb397a437a4fULL);
+
+    /* The band follows the drive only: no wave travels along it as time passes. */
+    assert(fari_widget_render(FARI_WIDGET_VIBRANCY, &st, &sig_peak, 0.1, WW, WH, &scratch, px_a));
+    assert(fari_widget_render(FARI_WIDGET_VIBRANCY, &st, &sig_peak, 4.7, WW, WH, &scratch, px_b));
+    assert(memcmp(px_a, px_b, sizeof px_a) == 0);
+
+    /* The dark rendering is pinned at fixed drives. */
     assert(fari_widget_render(FARI_WIDGET_VIBRANCY, &st, &sig_idle, 0.0, WW, WH, &scratch, px_a));
     assert(fnv1a_64_bytes(px_a, sizeof px_a) == 0x17b07ba96923a02dULL);
     assert(fari_widget_render(FARI_WIDGET_VIBRANCY, &st, &sig_peak, 0.0, WW, WH, &scratch, px_a));
@@ -2528,65 +2356,8 @@ static void test_light_band_fixed_seam_and_independent_halves(void) {
     assert(fari_widget_render(FARI_WIDGET_VIBRANCY, &st, &sig_sib, 0.0, WW, WH, &scratch, px_a));
     assert(fnv1a_64_bytes(px_a, sizeof px_a) == 0x8bfadbc764ccea34ULL);
 
-    /* 7. Light-theme high exposure (Liquid light and Glass light):
-     * bright, saturated dispersed colour with no muddy darkening, legible neutral white core and
-     * idle seam in Liquid light, luminous orchid/coral/indigo in Glass light, unclipped edges,
-     * silence collapse, and < 2 ms render time. */
     fari_widget_style st_light = st;
     st_light.dark = false;
-
-    /* Liquid light peak: every strongly visible center-column pixel stays near maximum value
-     * (>= 245) and separates vivid red, amber, luminous white core, cyan, and violet. */
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st_light, &sig_peak, 0.0, WW, WH, &scratch, px_b));
-    bool l_red = false, l_amber = false, l_white = false, l_cyan = false, l_violet = false;
-    for (int y = 0; y < WH; ++y) {
-        const uint8_t *p = px_b + ((size_t)y * WW + (size_t)(WW / 2)) * 4U;
-        uint8_t r = p[0], g = p[1], b = p[2], a = p[3];
-        if (a < 128U) {
-            continue;
-        }
-        uint8_t mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
-        assert(mx >= 245U);
-        if (y < WH / 2) {
-            if (r >= 250U && g < 90U && b < 90U) l_red = true;
-            if (r >= 250U && g > 140U && b < 40U) l_amber = true;
-        } else {
-            if (b >= 250U && g > 150U && r < 40U) l_cyan = true;
-            if (b >= 250U && r > 120U && (int)r - (int)g > 40) l_violet = true;
-        }
-        if (abs(y - WH / 2) <= 2 && r >= 240U && g >= 240U && b >= 240U) l_white = true;
-    }
-    assert(l_red && l_amber && l_white && l_cyan && l_violet);
-    for (int x = 0; x < WW; ++x) {
-        assert(px_b[(size_t)x * 4U + 3U] < 96U);
-        assert(px_b[((size_t)(WH - 1) * WW + (size_t)x) * 4U + 3U] < 96U);
-    }
-
-    /* Liquid light idle seam: bright white filament axis, subtle outer contrast edge for light
-     * cards, no spurious magenta/chromatic fringe, and exact collapse after silence. */
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st_light, &sig_idle, 0.0, WW, WH, &scratch, px_a));
-    bool has_white_axis = false;
-    bool has_contrast_edge = false;
-    for (int y = 0; y < WH; ++y) {
-        const uint8_t *p = px_a + ((size_t)y * WW + (size_t)(WW / 2)) * 4U;
-        uint8_t r = p[0], g = p[1], b = p[2], a = p[3];
-        if (a < 16U) {
-            continue;
-        }
-        uint8_t mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
-        uint8_t mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
-        assert((int)mx - (int)mn < 40);
-        if (abs(y - WH / 2) <= 1 && r >= 250U && g >= 250U && b >= 250U && a >= 220U) {
-            has_white_axis = true;
-        }
-        if (abs(y - WH / 2) >= 2 && abs(y - WH / 2) <= 5 && a >= 80U && mx < 220U) {
-            has_contrast_edge = true;
-        }
-    }
-    assert(has_white_axis && has_contrast_edge);
-    assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st_light, &stepped, 0.0, WW, WH, &scratch, px_r));
-    assert(memcmp(px_a, px_r, sizeof px_a) == 0);
-
     /* Glass light (vibrancy): bright high-exposure coral-red top, electric indigo-violet bottom,
      * luminous orchid idle seam, and unclipped border rows. */
     assert(fari_widget_render(FARI_WIDGET_VIBRANCY, &st_light, &sig_peak, 0.0, WW, WH, &scratch, px_b));
@@ -2610,16 +2381,140 @@ static void test_light_band_fixed_seam_and_independent_halves(void) {
     assert(fari_widget_render(FARI_WIDGET_VIBRANCY, &st_light, &sig_idle, 0.0, WW, WH, &scratch, px_a));
     const uint8_t *g_mid = px_a + ((size_t)(WH / 2) * WW + (size_t)(WW / 2)) * 4U;
     assert(g_mid[0] >= 250U && g_mid[2] >= 220U && g_mid[1] < 180U && g_mid[3] >= 220U);
-
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int it = 0; it < 20; ++it) {
-        assert(fari_widget_render(FARI_WIDGET_SPECTRAL, &st_light, &sig_peak, 0.0, WW, WH, &scratch, px_b));
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double light_avg_ms = ((double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6) / 20.0;
-    assert(light_avg_ms < 2.0);
-
     fari_widget_scratch_free(&scratch);
+}
+
+typedef struct light_shot {
+    fari_pixel_box box;
+    uint8_t *pixels;
+} light_shot;
+
+static light_shot shoot_light(const fari_light *light, fari_pixel_box box) {
+    light_shot shot = {.box = box, .pixels = calloc((size_t)box.width * (size_t)box.height, 4U)};
+    assert(shot.pixels != NULL);
+    fari_light_paint(light, box, shot.pixels);
+    return shot;
+}
+
+/* Straight RGBA at a body position; the shot must cover it. */
+static const uint8_t *light_at(const light_shot *shot, int x, int y) {
+    x -= shot->box.x;
+    y -= shot->box.y;
+    assert(x >= 0 && y >= 0 && x < shot->box.width && y < shot->box.height);
+    return shot->pixels + ((size_t)y * (size_t)shot->box.width + (size_t)x) * 4U;
+}
+
+static int bright_rows(const light_shot *shot, int x, int y0, int y1) {
+    int rows = 0;
+    for (int y = y0; y < y1; ++y) {
+        rows += light_at(shot, x, y)[3] > 110U ? 1 : 0;
+    }
+    return rows;
+}
+
+static void drive_light(fari_signal *sig, float level, bool active, int frames) {
+    float bands[FARI_SIGNAL_BANDS] = {0.8f * level, 0.6f * level, 0.5f * level};
+    for (int i = 0; i < frames; ++i) {
+        fari_signal_step(sig, level, bands, active, 0.0, 1.0f / 60.0f);
+    }
+}
+
+static void test_liquid_light_in_its_glass(void) {
+    enum { PILL_W = 470, PILL_H = 66, SEAM_X = 40, SEAM_Y = 33 };
+    fari_glass_body body = {
+        .width = (float)PILL_W,
+        .height = (float)PILL_H,
+        .radius = 33.0f,
+        .seam_x = (float)SEAM_X,
+        .seam_y = (float)SEAM_Y,
+        .seam_half = 34.0f,
+        .density = 1.0f,
+        .dark = true,
+    };
+    fari_light light = {0};
+    fari_signal idle = {0};
+    drive_light(&idle, 0.9f, true, 30);
+    drive_light(&idle, 0.0f, true, 240);
+    fari_signal loud = idle;
+    drive_light(&loud, 0.9f, true, 30);
+
+    for (int pale = 0; pale < 2; ++pale) {
+        body.dark = pale == 0;
+        assert(fari_light_solve(&light, &body, &idle));
+        light_shot rest = shoot_light(&light, fari_light_near_box(&light));
+        light_shot rest_far = shoot_light(&light, fari_light_far_box(&light));
+        assert(fari_light_solve(&light, &body, &loud));
+        light_shot peak = shoot_light(&light, fari_light_near_box(&light));
+        light_shot peak_far = shoot_light(&light, fari_light_far_box(&light));
+
+        /* A thin line at rest that opens under speech while its ends stay put. */
+        int thin = 0;
+        int open = 0;
+        for (int x = SEAM_X - 12; x <= SEAM_X + 12; ++x) {
+            thin = bright_rows(&rest, x, 14, 52) > thin ? bright_rows(&rest, x, 14, 52) : thin;
+            open = bright_rows(&peak, x, 14, 52) > open ? bright_rows(&peak, x, 14, 52) : open;
+        }
+        assert(thin >= 1 && thin <= 4);
+        assert(open >= 3 * thin && open <= 34);
+        assert(bright_rows(&peak, SEAM_X + 36, 14, 52) == 0);
+
+        /* White inside, warm and cool colour at its edges. */
+        int white = 0;
+        int warm = 0;
+        int cool = 0;
+        for (int y = 14; y < 52; ++y) {
+            for (int x = SEAM_X - 30; x <= SEAM_X + 30; ++x) {
+                const uint8_t *p = light_at(&peak, x, y);
+                if (p[3] < 110U) {
+                    continue;
+                }
+                white += (p[0] > 225U && p[1] > 225U && p[2] > 225U) ? 1 : 0;
+                warm += ((int)p[0] - (int)p[2] > 60) ? 1 : 0;
+                cool += ((int)p[2] - (int)p[0] > 60) ? 1 : 0;
+            }
+        }
+        assert(white > 40 && warm > 20 && cool > 20);
+
+        /* The rim answers the light, most where the seam is close and faintly at the far end. */
+        int near_rest = light_at(&rest, 4, 18)[3];
+        int near_peak = light_at(&peak, 4, 18)[3];
+        int along_peak = light_at(&peak, 150, 0)[3];
+        int far_peak = light_at(&peak_far, PILL_W - 1, SEAM_Y)[3];
+        assert(near_peak > near_rest + 40);
+        assert(near_peak > along_peak);
+        assert(near_peak > 2 * far_peak);
+        if (!pale) {
+            assert(along_peak > 0);
+            assert(far_peak > light_at(&rest_far, PILL_W - 1, SEAM_Y)[3]);
+        }
+
+        /* Nothing leaks outside the outline, and the painted region ends without an edge. */
+        assert(light_at(&peak, 0, 0)[3] == 0U && light_at(&peak, 3, 63)[3] == 0U);
+        int right = peak.box.x + peak.box.width - 1;
+        for (int y = 0; y < PILL_H; ++y) {
+            assert(light_at(&peak, right, y)[3] <= 2U);
+        }
+        free(rest.pixels);
+        free(rest_far.pixels);
+        free(peak.pixels);
+        free(peak_far.pixels);
+    }
+
+    /* Once playback stops the braid comes to rest, so the overlay can stop redrawing. */
+    drive_light(&loud, 0.0f, false, 600);
+    assert(!fari_signal_moving(&loud));
+    float phase = loud.light_phase;
+    drive_light(&loud, 0.0f, false, 60);
+    assert(phase == loud.light_phase);
+
+    /* A tall card has no far end for the light to reach. */
+    body.height = 420.0f;
+    assert(fari_light_solve(&light, &body, &idle));
+    assert(fari_light_far_box(&light).width == 0);
+    body.width = 2.0f;
+    assert(!fari_light_solve(&light, &body, &idle));
+    fari_light_deinit(&light);
+    assert(light.pixels == NULL);
 }
 
 static void test_cross_monitor_drag_transfer(void) {
@@ -8518,7 +8413,8 @@ int main(void) {
     test_truncation_sweep_all_skins();
     test_highlight_envelope_alignment();
     test_sentence_stepper_and_scroll_snapping();
-    test_light_band_fixed_seam_and_independent_halves();
+    test_glass_light_band();
+    test_liquid_light_in_its_glass();
     test_cross_monitor_drag_transfer();
     test_mode_state_catalog_and_persistence();
     test_status_parser_and_job_layout_hits();
