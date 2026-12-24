@@ -96,6 +96,21 @@ def test_a_voice_becomes_a_complete_request():
     }
 
 
+def test_only_a_waited_for_request_asks_for_short_opening_pieces():
+    assert VOICE.request("hello", lead=True)["lead"] is True
+    assert "lead" not in VOICE.request("hello")
+
+
+@pytest.mark.parametrize("status", [1, 0])
+def test_a_one_shot_interpreter_that_stops_early_is_named(tmp_path, status):
+    python = interpreter_exiting(tmp_path, status)
+    speech = synth.Synthesizer(voice=VOICE, python=python, use_daemon=False)
+    with pytest.raises(ConnectionError, match=f"exited with status {status}") as caught:
+        with speech.frames("Hello.") as stream:
+            list(stream)
+    assert str(python) in str(caught.value) and "fari doctor" in str(caught.value)
+
+
 def test_the_bundled_cover_ships_with_the_package():
     assert audio.bundled_cover().is_file()
 

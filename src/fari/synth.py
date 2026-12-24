@@ -83,14 +83,18 @@ class Voice:
         lang: str | None = None,
         speed: float | None = None,
         device: str | None = None,
+        lead: bool = False,
     ) -> dict[str, object]:
-        return {
+        request: dict[str, object] = {
             "text": text,
             "voice": voice or self.voice,
             "speed": self.speed if speed is None else speed,
             "lang": lang or self.lang,
             "device": device or self.device,
         }
+        if lead:
+            request["lead"] = True
+        return request
 
 
 def connect(path: Path) -> socket.socket | None:
@@ -208,6 +212,26 @@ def ensure_daemon(
             return None
 
 
+def _ended_early(process: subprocess.Popen, python: Path, error: OSError) -> ConnectionError:
+    """Name the interpreter whose output stopped before the speech was complete."""
+    try:
+        status = process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        return ConnectionError(f"{error} (synthesis interpreter {python})")
+    how = f"was stopped by signal {-status}" if status < 0 else f"exited with status {status}"
+    return ConnectionError(
+        f"the synthesis interpreter {python} {how} before finishing; run `fari doctor`"
+    )
+
+
+def _oneshot_frames(process: subprocess.Popen, python: Path) -> Iterator[bytes]:
+    assert process.stdout is not None
+    try:
+        yield from read_frames(process.stdout)
+    except ConnectionError as error:
+        raise _ended_early(process, python, error) from error
+
+
 @contextmanager
 def _oneshot(
     python: Path,
@@ -224,9 +248,12 @@ def _oneshot(
     if on_closer is not None:
         on_closer(lambda: _terminate(process))
     try:
-        with process.stdin:
-            process.stdin.write(json.dumps(request).encode("utf-8") + b"\n")
-        yield read_frames(process.stdout)
+        try:
+            with process.stdin:
+                process.stdin.write(json.dumps(request).encode("utf-8") + b"\n")
+        except BrokenPipeError as error:
+            raise _ended_early(process, python, error) from error
+        yield _oneshot_frames(process, python)
     finally:
         process.stdout.close()
         try:
@@ -289,9 +316,10 @@ class Synthesizer:
         lang: str | None = None,
         speed: float | None = None,
         device: str | None = None,
+        lead: bool = False,
     ) -> Iterator[Iterator[bytes]]:
         request = self.voice.request(
-            text, voice=voice, lang=lang, speed=speed, device=device
+            text, voice=voice, lang=lang, speed=speed, device=device, lead=lead
         )
         if self.use_daemon:
             try:
