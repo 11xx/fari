@@ -9,6 +9,7 @@ Before writing rendering, text wrapping/ellipsizing, layout, hit-testing, scroll
 - `umber`: 2D painting, optics/materials, CPU rasterizer (`umber/cpu.h`), text measurement/wrapping (`umber_measure`), and UTF-8 truncation (`umber_ellipsize`).
 - `gishur`: freestanding layout solver and clip-aware hit-testing (`gishur.h`; linked transitively via `umber-shell-host`).
 - `umber-shell`: Wayland layer surfaces, subsurfaces, desktop controls, portal appearance, Fontconfig discovery, and atomic file utilities (`umber-shell/*.h`).
+- `umber-gallery`: every visual option tried for this overlay, with the chosen one marked. New mockups are drawn there first, following its `AGENTS.md`.
 - `rotulus`: companion Wayland region and scroll capture tool invoked by `fari`.
 
 When a local workaround repeats across changes or points to a general toolkit gap, record it in the owning upstream Arc journal (or capture it in a `/consumer-study` pass) instead of silently duplicating library primitives.
