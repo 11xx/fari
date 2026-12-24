@@ -686,3 +686,23 @@ void fari_liquid_rim(float density, uint32_t behind, uint32_t material_index, um
     *out_pl = umber_default_placement(material_index);
     out_pl->backdrop = behind;
 }
+
+static float channel(uint32_t rgba, uint32_t shift) {
+    return (float)((rgba >> shift) & 0xFFU) / 255.0f;
+}
+
+ush_glass_material fari_liquid_glass(float scale, const fari_palette *p) {
+    ush_glass_material g = ush_glass_material_default();
+    umber_material *m = &g.optics;
+    m->frost_space = UMBER_FROST_EXACT;
+    m->flags |= UMBER_MATERIAL_FLAG_EXACT;
+    m->frost = 11.0f * scale;
+    m->refraction = 23.0f * scale;
+    m->rim_band = 9.0f * scale;
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        m->tint[i] = 0.5f * (channel(p->card_top, 8U * i) + channel(p->card_bottom, 8U * i));
+    }
+    g.clear_rim = 11.0f * scale;
+    g.clear_tint = 0.26f;
+    return g;
+}

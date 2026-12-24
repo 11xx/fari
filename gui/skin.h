@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <umber-shell/glass.h>
 #include <umber.h>
 
 typedef enum fari_skin_id {
@@ -182,5 +183,9 @@ uint32_t fari_rgba(uint32_t rrggbbaa);
  * drew before its command at index BEHIND. */
 void fari_liquid_rim(float density, uint32_t behind, uint32_t material_index, umber_material *out_mat,
                      umber_material_placement *out_pl);
+
+/* The Liquid body as glass drawn by the compositor, in the units of a card scaled by SCALE: a clear rim that
+ * bends the desktop around a frosted middle, tinted with the body colours of P. */
+ush_glass_material fari_liquid_glass(float scale, const fari_palette *p);
 
 #endif

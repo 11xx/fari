@@ -1659,6 +1659,23 @@ static void test_resident_socket_guard_overlong_and_dead_lock(void) {
 
 /* The rim is a lens over the frame's own light: a line of light well inside the glass shows up mirrored in
  * the rim, the middle stays as drawn, and nothing leaves the outline. */
+/* The compositor's glass carries the skin: its colours and the opacity the user set, and a rim that grows with
+ * the interface. */
+static void test_liquid_glass_follows_skin_and_scale(void) {
+    fari_palette solid = {0};
+    fari_palette faint = {0};
+    fari_skin_resolve_palette(fari_skin_get(FARI_SKIN_LIQUID), true, 1.0f, 0U, &solid);
+    fari_skin_resolve_palette(fari_skin_get(FARI_SKIN_LIQUID), true, 0.5f, 0U, &faint);
+    ush_glass_material a = fari_liquid_glass(1.0f, &solid);
+    ush_glass_material b = fari_liquid_glass(2.0f, &faint);
+    float top = (float)(solid.card_top >> 24U) / 255.0f;
+    float bottom = (float)(solid.card_bottom >> 24U) / 255.0f;
+    assert(a.optics.tint[3] < fmaxf(top, bottom) && a.optics.tint[3] > fminf(top, bottom));
+    assert(fabsf(b.optics.tint[3] - 0.5f * a.optics.tint[3]) < 0.01f);
+    assert(fabsf(b.optics.frost - 2.0f * a.optics.frost) < 1e-4f && fabsf(b.clear_rim - 2.0f * a.clear_rim) < 1e-4f);
+    assert(a.clear_rim > a.optics.rim_band && a.clear_tint < 0.5f);
+}
+
 static void test_liquid_rim_bends_the_light_inside(void) {
     enum { W = 200, H = 66, LINE_Y = 24 };
     char why[256] = "";
@@ -8411,6 +8428,7 @@ int main(void) {
     test_resident_wake_and_stale_socket_recovery();
     test_resident_hidden_startup_does_not_wake_existing();
     test_resident_socket_guard_overlong_and_dead_lock();
+    test_liquid_glass_follows_skin_and_scale();
     test_liquid_rim_bends_the_light_inside();
     test_widgets_render_and_settle();
     test_replay_glyph_choice_and_render();

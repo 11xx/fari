@@ -692,6 +692,7 @@ typedef struct player_app {
     fari_ui_anim ui_anims[FARI_MAX_UI_ANIMS];
     uint32_t active_mods;
     bool needs_redraw;
+    bool glass_drawn; /* the last frame left the card's body to the compositor */
     bool frame_requested;
     uint64_t frame_req_ms;
 
@@ -10185,6 +10186,24 @@ static void push_specular_border(draw_ctx *d, fari_rect r, float radius, float w
     };
 }
 
+/* Clears what the frame drew so far inside R. */
+static void push_punch(draw_ctx *d, fari_rect r, float radius) {
+    umber_rect sr = umber_snap_rect(r.x + d->ox, r.y + d->oy, r.w, r.h, d->scale_x, d->scale_y);
+    if (d->count >= (uint32_t)MAX_DRAW_CMDS || sr.w <= 0.0f || sr.h <= 0.0f) {
+        return;
+    }
+    float rad = resolve_rad(r, radius) * d->text_scale;
+    d->cmds[d->count++] = (umber_command){
+        .kind = UMBER_PUNCH,
+        .x = sr.x,
+        .y = sr.y,
+        .w = sr.w,
+        .h = sr.h,
+        .radii = {rad, rad, rad, rad},
+        .colour = 0xFFFFFFFFU,
+    };
+}
+
 static void push_shadow(draw_ctx *d, fari_rect r, float radius, float blur_px, float off_y, uint32_t colour,
                         uint16_t clip) {
     if (d->count >= (uint32_t)MAX_DRAW_CMDS || r.w <= 0.0f || r.h <= 0.0f || (colour >> 24U) == 0U ||
@@ -10578,6 +10597,13 @@ static void draw_liquid_glass_body(const player_app *app, draw_ctx *d, fari_rect
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     push_shadow(d, r, rad, m.shadow_blur, m.shadow_y, app->pal.shadow, clip);
     push_gradient(d, r, rad, fill_top, fill_bottom, 90.0f, clip);
+}
+
+/* The card's shadow around an empty outline: the compositor fills it with glass. */
+static void draw_card_over_glass(const player_app *app, draw_ctx *d, fari_rect r, float rad) {
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    push_shadow(d, r, rad, m.shadow_blur, m.shadow_y, app->pal.shadow, 0U);
+    push_punch(d, r, rad);
 }
 
 /* The rim gathers light in a band that fades inward behind one crisp highlight. */
@@ -16414,6 +16440,11 @@ static bool playback_visual_changed(player_app *app) {
     return false;
 }
 
+/* True when the card's body is left to the compositor, which bends the real desktop. */
+static bool compositor_draws_glass(const player_app *app) {
+    return app->theme.skin == FARI_SKIN_LIQUID && app->surface != NULL && ush_layer_has_glass(app->layer);
+}
+
 static void build_view_commands(player_app *app, draw_ctx *d, float w, float h, double playhead) {
     bool is_pill = (app->mode == FARI_MODE_PLAYBACK);
     float rad = effective_card_radius(app, h, is_pill);
@@ -16427,12 +16458,20 @@ static void build_view_commands(player_app *app, draw_ctx *d, float w, float h, 
     } else if (app->mode == FARI_MODE_PLAYBACK && app->job.state == FARI_JOB_FAILED) {
         border_override = blend_alpha(app->pal.error, 210U);
     }
+    app->glass_drawn = compositor_draws_glass(app);
     fari_rect light_r = {0};
     float settled_h = (app->morph.active && app->morph.to.height > 0U) ? (float)app->morph.to.height : h;
     if (app->theme.skin == FARI_SKIN_LIQUID && player_light_rect(app, w, settled_h, &light_r)) {
-        draw_liquid_glass_body(app, d, card, rad, app->pal.card_top, app->pal.card_bottom, 0U);
+        if (app->glass_drawn) {
+            draw_card_over_glass(app, d, card, rad);
+        } else {
+            draw_liquid_glass_body(app, d, card, rad, app->pal.card_top, app->pal.card_bottom, 0U);
+        }
         draw_player_light(app, d, light_r, playhead);
         draw_liquid_glass_edge(app, d, card, rad, app->pal.card_border, 0U);
+    } else if (app->glass_drawn) {
+        draw_card_over_glass(app, d, card, rad);
+        draw_liquid_glass_edge(app, d, card, rad, border_override != 0U ? border_override : app->pal.card_border, 0U);
     } else {
         draw_surface_card(app, d, card, rad, app->pal.card_top, app->pal.card_bottom, border_override, 0U);
     }
@@ -16494,6 +16533,16 @@ static void request_card_blur(player_app *app, fari_rect card, float rad) {
         .radius = (int32_t)lroundf(resolve_rad(card, rad)),
     };
     (void)ush_layer_surface_set_blur(app->surface, &shape, translucent ? 1U : 0U);
+}
+
+/* The body that build_view_commands left out. The blur request stays for the moment glass is withdrawn. */
+static void request_card_glass(player_app *app, fari_rect card, float rad) {
+    ush_glass_material material = fari_liquid_glass(app->ui_scale, &app->pal);
+    float r = resolve_rad(card, rad);
+    ush_glass_shape shape = {
+        .x = card.x, .y = card.y, .width = card.w, .height = card.h, .radii = {r, r, r, r}};
+    ush_glass glass = {.materials = &material, .material_count = 1U, .shapes = &shape, .shape_count = 1U};
+    (void)ush_layer_surface_set_glass(app->surface, app->glass_drawn ? &glass : NULL);
 }
 
 static void draw_overlay_frame(player_app *app) {
@@ -16587,6 +16636,7 @@ static void draw_overlay_frame(player_app *app) {
     double frame_playhead = effective_playhead(app);
     build_view_commands(app, &d, w, h, frame_playhead);
     request_card_blur(app, (fari_rect){draw_ox, draw_oy, w, h}, d.card_radius);
+    request_card_glass(app, (fari_rect){draw_ox, draw_oy, w, h}, d.card_radius);
 
     umber_frame frame = {
         .commands = d.cmds,
@@ -17859,6 +17909,9 @@ int main(int argc, char **argv) {
             }
             if (app.mapped) {
                 ush_layer_dispatch_repeat(app.layer, mono_ms());
+            }
+            if (app.glass_drawn != compositor_draws_glass(&app)) {
+                app.needs_redraw = true;
             }
         }
 
