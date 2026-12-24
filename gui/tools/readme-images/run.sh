@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # run.sh: remakes docs/images from the built fari-ui. The Liquid skin is captured inside
-# umber-gallery's nested Hyprland with the hypr-umber-glass plugin, so its rim bends a real desktop;
+# umber-gallery's nested Hyprland with the umber-glass-hyprland plugin, so its rim bends a real desktop;
 # no monitor, session, or user state is touched. Needs both checkouts (UMBER_GALLERY, UMBER_GLASS_SO).
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 gui="$(cd -- "$here/../.." && pwd)"
 bin="${FARI_UI_BIN:-$gui/build/fari-ui}"
 gallery="${UMBER_GALLERY:?set UMBER_GALLERY to an umber-gallery checkout}"
-plugin="${UMBER_GLASS_SO:?set UMBER_GLASS_SO to a built hypr-umber-glass.so}"
+plugin="${UMBER_GLASS_SO:?set UMBER_GLASS_SO to a built umber-glass-hyprland.so}"
 work="${XDG_CACHE_HOME:-$HOME/.cache}/fari/readme-images"
 mkdir -p "$work"
 
