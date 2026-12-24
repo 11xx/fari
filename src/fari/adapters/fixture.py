@@ -65,7 +65,8 @@ class FixtureAdapter:
         samples = max(1, int(round(duration * self.sample_rate)))
         if self.route == "fixture:silence":
             return b"\x00" * (samples * SAMPLE_WIDTH)
-        freq = 440.0 if seed is None else 440.0 + ((int(seed) % 12) * 20.0)
+        # The whole 31-bit seed sets the pitch, so different seeds never share a tone.
+        freq = 440.0 if seed is None else 440.0 + int(seed) / 2**31 * 220.0
         amp = 4000
         return b"".join(
             struct.pack("<h", int(amp * math.sin(2.0 * math.pi * freq * i / self.sample_rate)))

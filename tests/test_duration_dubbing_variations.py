@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from fari.adapters.fixture import FixtureAdapter
 from fari import (
     cache,
     catalog,
@@ -33,6 +34,7 @@ from fari import (
 )
 from fari.adapters import elevenlabs as elevenlabs_adapter
 from fari.adapters.contract import SynthesisRequest
+from fari.adapters.fixture import FixtureAdapter
 from fari.adapters.http_transport import HttpResponseHead, MissingPermissionError, QuotaExhaustedError
 from fari.protocol import SAMPLE_RATE, SAMPLE_WIDTH
 
@@ -874,6 +876,12 @@ def test_render_key_and_script_text_roundtrip():
         SynthesisRequest(segments=(s_no_seed, s_two), voice="Sarah", lang="en", seed=99)
     )
     assert body_dlg["seed"] == 99
+
+
+def test_every_seed_has_its_own_fixture_tone():
+    tone = FixtureAdapter("fixture:tone")
+    takes = {tone._synthesize_pcm("Are you awake yet?", seed=7 + 12 * i) for i in range(20)}
+    assert len(takes) == 20
 
 
 def test_script_vary_and_pick_cache_hit_and_non_packing(
