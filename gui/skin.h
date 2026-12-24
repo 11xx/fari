@@ -18,6 +18,8 @@ typedef enum fari_skin_id {
     FARI_SKIN_LIQUID,
     FARI_SKIN_CONSOLE,
     FARI_SKIN_COUNT,
+    /* What a new install and "Reset to defaults" show. */
+    FARI_SKIN_DEFAULT = FARI_SKIN_LIQUID,
 } fari_skin_id;
 
 /* Font roles map to umber font families; system faces keep families below FARI_FAMILY_BASE. */

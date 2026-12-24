@@ -712,7 +712,7 @@ uint32_t player_appearance_bg_with_opacity(const player_appearance *cfg) {
 
 player_appearance player_appearance_default(void) {
     player_appearance cfg = {
-        .skin = FARI_SKIN_STUDIO,
+        .skin = FARI_SKIN_DEFAULT,
         .accent_follows_skin = true,
         .radius_follows_skin = true,
         .theme_mode = FARI_THEME_SYSTEM,

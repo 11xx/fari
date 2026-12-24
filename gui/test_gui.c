@@ -684,12 +684,12 @@ static void test_mode_state_catalog_and_persistence(void) {
     assert(!reloaded_app.dark_theme);
     assert(player_appearance_set_system_light(&reloaded_app, false));
     assert(reloaded_app.dark_theme);
-    assert(player_appearance_set_skin(&reloaded_app, FARI_SKIN_LIQUID));
+    assert(player_appearance_set_skin(&reloaded_app, FARI_SKIN_CONSOLE));
     assert(player_appearance_save(&reloaded_app));
 
     player_appearance skin_reloaded = {0};
     assert(player_appearance_load(&skin_reloaded));
-    assert(skin_reloaded.skin == FARI_SKIN_LIQUID);
+    assert(skin_reloaded.skin == FARI_SKIN_CONSOLE);
 
     /* All 5 skins resolve cleanly in both light and dark modes */
     for (uint32_t s = 0U; s < (uint32_t)FARI_SKIN_COUNT; ++s) {
@@ -705,12 +705,12 @@ static void test_mode_state_catalog_and_persistence(void) {
 
     /* Reset writes clean defaults into state so legacy config copy is still ignored on next load. */
     assert(player_appearance_reset(&reloaded_app, false));
-    assert(reloaded_app.skin == FARI_SKIN_STUDIO);
+    assert(reloaded_app.skin == FARI_SKIN_LIQUID);
     assert(reloaded_app.theme_mode == FARI_THEME_SYSTEM);
     assert(reloaded_app.accent_index == 0U);
     player_appearance after_reset = {0};
     assert(player_appearance_load(&after_reset));
-    assert(after_reset.skin == FARI_SKIN_STUDIO);
+    assert(after_reset.skin == FARI_SKIN_LIQUID);
     assert(after_reset.theme_mode == FARI_THEME_SYSTEM);
     assert(after_reset.accent_index == 0U);
 
@@ -999,7 +999,7 @@ static void test_live_compose_mode_lazy_mpv_and_ipc_morph(void) {
     assert(strstr(resp, "\"dark_theme\": false") != NULL);
     assert(send_ipc(sock_path, "{\"verb\": \"reset\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"theme_mode\": \"system\"") != NULL);
-    assert(strstr(resp, "\"skin\": \"studio\"") != NULL);
+    assert(strstr(resp, "\"skin\": \"liquid\"") != NULL);
 
     assert(send_ipc(sock_path, "{\"verb\": \"customize\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"mode\": \"settings\"") != NULL);
@@ -3721,14 +3721,14 @@ static void test_live_picker_bounds_catalog_shrink_and_reset(void) {
     }
     assert(ready);
     assert(strstr(resp, "\"mode\": \"compose\"") != NULL);
-    assert(strstr(resp, "\"skin\": \"studio\"") != NULL);
+    assert(strstr(resp, "\"skin\": \"liquid\"") != NULL);
     assert(strstr(resp, "\"picker_open\": false") != NULL);
 
     /* IPC reset with the default skin already active still closes an open route dropdown. */
     assert(send_ipc(sock_path, "{\"verb\": \"picker\", \"arg\": \"open\"}\n", resp, sizeof resp));
     assert(strstr(resp, "\"picker_open\": true") != NULL);
     assert(send_ipc(sock_path, "{\"verb\": \"reset\"}\n", resp, sizeof resp));
-    assert(strstr(resp, "\"skin\": \"studio\"") != NULL);
+    assert(strstr(resp, "\"skin\": \"liquid\"") != NULL);
     assert(strstr(resp, "\"picker_open\": false") != NULL);
 
     /* Legacy prep dropdown picker args are ignored. */
