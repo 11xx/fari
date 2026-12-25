@@ -42,10 +42,18 @@ test: all build/test_gui build/test_gui_asan
 shots: all
 	FARI_UI_BIN=./build/fari-ui ./tools/shots.sh
 
-install: all
+build/fari-ui.service: desktop/fari-ui.service.in FORCE | build
+	sed 's|@PREFIX@|$(abspath $(PREFIX))|g' $< > $@
+
+.PHONY: FORCE
+FORCE:
+
+install: all build/fari-ui.service
 	mkdir -p $(PREFIX)/libexec/fari $(PREFIX)/share/fari/fonts
 	install -m 0755 build/fari-ui $(PREFIX)/libexec/fari/fari-ui
 	install -m 0644 fonts/*.ttf fonts/*-OFL.txt $(PREFIX)/share/fari/fonts/
+	install -Dm644 build/fari-ui.service $(PREFIX)/share/systemd/user/fari-ui.service
+	install -Dm644 desktop/hyprland.lua $(PREFIX)/share/fari/hyprland.lua
 
 clean:
 	rm -rf build

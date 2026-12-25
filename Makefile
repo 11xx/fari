@@ -10,7 +10,7 @@ SYNTH_ARCHIVE ?= $(SYNTH_ENV)-archive
 SETUP := ORT_DISABLE_TELEMETRY=1 PYTHONPATH=src UV="$(UV)" python3 -m fari.setup
 
 .DEFAULT_GOAL := help
-.PHONY: help install reinstall update synth synth-repair synth-rollback uninstall test doctor status gui test-gui install-gui clean-gui
+.PHONY: help install reinstall update synth synth-repair synth-rollback uninstall test doctor status gui test-gui install-gui install-service clean-gui
 
 help: ## List the targets
 	@bold=; dim=; reset=; \
@@ -66,8 +66,11 @@ gui: ## Build optional C11 desktop UI binary (fari-ui)
 test-gui: ## Build and verify optional C11 desktop UI binary
 	$(MAKE) -C gui test
 
-install-gui: ## Install optional C11 desktop UI binary into ~/.local/libexec/fari
+install-gui: ## Install the overlay, user unit and Hyprland Lua file
 	$(MAKE) -C gui install
+
+install-service: install-gui ## Register the installed overlay with the user service manager
+	systemctl --user daemon-reload
 
 clean-gui: ## Remove optional desktop UI build artifacts
 	$(MAKE) -C gui clean

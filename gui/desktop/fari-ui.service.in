@@ -1,0 +1,13 @@
+[Unit]
+Description=Fari speech overlay
+PartOf=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=exec
+ExecStart="@PREFIX@/libexec/fari/fari-ui" --mode resident --hidden --overlay
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

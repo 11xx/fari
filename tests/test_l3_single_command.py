@@ -701,4 +701,10 @@ def test_make_install_gui_installs_into_libexec(tmp_path):
     assert installed.is_file()
     assert os.access(installed, os.X_OK)
     assert not (prefix / "bin" / "fari-ui").exists()
+    unit = (prefix / "share/systemd/user/fari-ui.service").read_text()
+    assert f'ExecStart="{installed}" --mode resident --hidden --overlay' in unit
+    assert "Restart=on-failure" in unit
+    assert (prefix / "share/fari/hyprland.lua").read_bytes() == (
+        REPO_ROOT / "gui/desktop/hyprland.lua"
+    ).read_bytes()
     assert list((prefix / "share" / "fari" / "fonts").glob("*.ttf"))

@@ -35,6 +35,20 @@ make install-gui  # optional: build and install the native Wayland overlay (fari
 
 Screen-region reading (`fari region`) uses `slurp`, [`rotulus`](https://github.com/11xx/rotulus), and `tesseract`. Building `fari-ui` requires a C11 compiler, `pkg-config`, `libmpv` (>= 2.0 headers; loaded at runtime via `dlopen`), [`umber`](https://github.com/11xx/umber), [`gishur`](https://github.com/11xx/gishur), and [`umber-shell`](https://github.com/11xx/umber-shell).
 
+### Resident overlay
+
+Opening Fari wakes the existing overlay through a per-user socket. Closing the panel hides it and releases playback and rendering resources. A restart clears the in-memory draft. The local synthesizer runs separately and sleeps after its idle timeout.
+
+For systemd user sessions, run `make install-service` after installing the CLI. It includes `install-gui` and reloads the user manager. With the panel hidden and idle, run `fari stop` once to retire any manually launched instance, then `systemctl --user start fari-ui.service`. Use `systemctl --user restart fari-ui.service` to restart the overlay and `journalctl --user -u fari-ui.service` to inspect failures.
+
+On Hyprland with Lua configuration, import the [desktop settings](gui/desktop/hyprland.lua) from your configuration:
+
+```lua
+dofile(os.getenv("HOME") .. "/.local/share/fari/hyprland.lua")
+```
+
+The file applies panel blur, starts the service at login and warms the local synthesizer. Keep your own shortcut for `fari` and remove any separate `fari start` login command. On other Wayland desktops that export `WAYLAND_DISPLAY` to the user manager before starting `graphical-session.target`, use `systemctl --user enable fari-ui.service` for login startup.
+
 ## Speak and replay
 
 ```sh
