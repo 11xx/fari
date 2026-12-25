@@ -6,6 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2026.12.25] - 2026-12-25
+
+### Added
+
+- Made Liquid the default overlay skin, with real compositor glass via the
+  `hypr-umber-glass` plugin on Hyprland (compositor blur elsewhere) and a
+  braided light seam reflected across the glass rim.
+
+- Added on-demand non-retention and reading deletion from the overlay.
+
+- Added the `fari gui` subcommand alias for opening the overlay.
+
+### Changed
+
+- Start local Kokoro speech after the first sentences to cut time to first
+  audio without stalling at 2x playback.
+
+- Precompute fixed parts of the Liquid light geometry once per frame setup.
+
+### Fixed
+
+- Name the interpreter clearly when one-shot local speech stops early.
+
+- Stabilized playhead timing, fixture seed tones, and overlay shutdown in
+  tests.
+
+## [2026.12.22] - 2026-12-22
+
 ### Added
 
 - Wrap refusal and error pill text up to 3 lines with a direct Privacy
