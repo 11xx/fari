@@ -1304,6 +1304,54 @@ static void test_live_supervised_job_failure_and_back_restore(void) {
     assert(saw_failed);
     assert(strstr(resp, "unexpected boom") != NULL);
 
+    /* A malformed audio header is a player failure even if the child exits cleanly. */
+    ff = fopen(fake_tmp, "w");
+    assert(ff != NULL);
+    fputs("#!/usr/bin/env python3\n"
+          "import os, sys, struct\n"
+          "if '--pcm-fd' not in sys.argv: sys.exit(0)\n"
+          "fd = int(sys.argv[sys.argv.index('--pcm-fd') + 1])\n"
+          "os.write(fd, bytes(20))\n", ff);
+    fclose(ff);
+    assert(chmod(fake_tmp, 0755) == 0);
+    assert(rename(fake_tmp, fake_fari) == 0);
+    assert(send_ipc(sock_path, "{\"verb\":\"speak\"}\n", resp, sizeof resp));
+    for (int i = 0; i < 100; ++i) {
+        sleep_ms(20);
+        if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp) &&
+            strstr(resp, "PlaybackError") != NULL) {
+            break;
+        }
+    }
+    assert(strstr(resp, "PlaybackError") != NULL);
+
+    /* Exercise repeated libmpv loads in one process, beyond glibc's static TLS reserve. */
+    ff = fopen(fake_tmp, "w");
+    assert(ff != NULL);
+    fputs("#!/usr/bin/env python3\n"
+          "import os, sys, struct\n"
+          "if '--pcm-fd' not in sys.argv: sys.exit(0)\n"
+          "fd = int(sys.argv[sys.argv.index('--pcm-fd') + 1])\n"
+          "with os.fdopen(fd, 'wb') as out:\n"
+          "    out.write(struct.pack('<8sIHHII', b'FARIPCM1', 24000, 1, 2, 0, 48000) + bytes(48004))\n", ff);
+    fclose(ff);
+    assert(chmod(fake_tmp, 0755) == 0);
+    assert(rename(fake_tmp, fake_fari) == 0);
+    for (int cycle = 0; cycle < 16; ++cycle) {
+        assert(send_ipc(sock_path, "{\"verb\":\"speak\"}\n", resp, sizeof resp));
+        bool playing = false;
+        for (int i = 0; i < 100; ++i) {
+            sleep_ms(20);
+            if (send_ipc(sock_path, "{\"verb\":\"status\"}\n", resp, sizeof resp) &&
+                strstr(resp, "\"has_audio\": true") != NULL) {
+                playing = true;
+                break;
+            }
+        }
+        assert(playing);
+        assert(send_ipc(sock_path, "{\"verb\":\"back\"}\n", resp, sizeof resp));
+    }
+
     assert(send_ipc(sock_path, "{\"verb\": \"stop\"}\n", resp, sizeof resp));
     int wstatus = 0;
     assert(waitpid(pid, &wstatus, 0) == pid);

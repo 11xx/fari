@@ -989,7 +989,14 @@ static bool ensure_mpv_loaded(mpv_api *api) {
         h = dlopen("libmpv.so", RTLD_LAZY | RTLD_LOCAL);
     }
     if (h == NULL) {
+        fprintf(stderr, "fari-ui: cannot load libmpv: %s\n", dlerror());
         return false;
+    }
+    /* Repeatedly loading libgomp consumes static TLS slots on glibc. Pin only
+       an already loaded runtime so the rest of libmpv can still be shed. */
+    void *runtime = dlopen("libgomp.so.1", RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+    if (runtime != NULL) {
+        dlclose(runtime);
     }
     mpv_api loaded = {.handle = h};
     bool ok = load_mpv_symbol(h, "mpv_create", &loaded.create, sizeof loaded.create) &&
@@ -6471,14 +6478,15 @@ static void try_start_job_audio(player_app *app) {
     }
     if ((pfd.revents & POLLIN) != 0) {
         int fd = app->job.pcm_fd;
+        app->job.pcm_fd = -1;
         if (init_playback_from_fd(app, fd, true)) {
-            app->job.pcm_fd = -1;
             app->job.audio_started = true;
             app->job.state = FARI_JOB_PLAYING;
             morph_pill_preferred(app);
             app->needs_redraw = true;
         } else {
-            close_fd_slot(&app->job.pcm_fd);
+            set_job_error(app, FARI_JOB_FAILED, "PlaybackError",
+                          "Audio arrived but the player could not start. Check libmpv and the audio service.");
         }
     } else if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
         close_fd_slot(&app->job.pcm_fd);
