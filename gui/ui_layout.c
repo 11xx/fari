@@ -90,6 +90,8 @@ const char *fari_settings_tab_name(fari_settings_tab tab) {
         return "privacy";
     case FARI_SETTINGS_TAB_STORAGE:
         return "storage";
+    case FARI_SETTINGS_TAB_OUTPUT:
+        return "output";
     case FARI_SETTINGS_TAB_COUNT:
         break;
     }
@@ -114,6 +116,10 @@ bool fari_settings_tab_from_name(const char *name, fari_settings_tab *out) {
     }
     if (strcmp(name, "privacy") == 0 || strcmp(name, "3") == 0) {
         *out = FARI_SETTINGS_TAB_PRIVACY;
+        return true;
+    }
+    if (strcmp(name, "output") == 0 || strcmp(name, "5") == 0) {
+        *out = FARI_SETTINGS_TAB_OUTPUT;
         return true;
     }
     if (strcmp(name, "storage") == 0 || strcmp(name, "4") == 0) {
@@ -1825,8 +1831,19 @@ static float settings_switch_reset_x(const fari_skin *skin, fari_skin_metrics m,
     return right - rsz;
 }
 
+fari_sink_layout fari_layout_sinks(fari_rect body, float scale, size_t count, float scroll) {
+    float header = 52.0f * scale;
+    fari_sink_layout layout = {
+        .list = {body.x, body.y + header, body.w, fmaxf(0.0f, body.h - header)},
+        .row_h = 38.0f * scale,
+    };
+    layout.max_scroll = fmaxf(0.0f, layout.row_h * (float)count - layout.list.h);
+    layout.scroll = fminf(layout.max_scroll, fmaxf(0.0f, scroll));
+    return layout;
+}
+
 static float settings_tab_slot_w(const fari_skin *skin, float s, fari_settings_tab idx, bool active) {
-    static const size_t lens[FARI_SETTINGS_TAB_COUNT] = {10U, 4U, 6U, 7U, 7U};
+    static const size_t lens[FARI_SETTINGS_TAB_COUNT] = {5U, 4U, 6U, 7U, 7U, 6U};
     size_t ch = (idx < FARI_SETTINGS_TAB_COUNT) ? lens[idx] : 6U;
     fari_header_style hs = (fari_header_style)skin->metrics.header;
     if (hs == FARI_HEADER_PROMPT) {
@@ -1878,7 +1895,7 @@ fari_settings_header_layout fari_layout_settings_header(const fari_skin *skin, f
                 bar_w = fmaxf(100.0f, (m.pad_x + inner_w) - bar_x);
             }
             L.tab_bar = (fari_rect){bar_x, m.pad_top + (d - bar_h) * 0.5f, bar_w, bar_h};
-            static const float weights[FARI_SETTINGS_TAB_COUNT] = {0.275f, 0.145f, 0.185f, 0.195f, 0.200f};
+            static const float weights[FARI_SETTINGS_TAB_COUNT] = {0.14f, 0.13f, 0.17f, 0.19f, 0.19f, 0.18f};
             float pad = 2.0f * s;
             float inner_bw = fmaxf(40.0f, L.tab_bar.w - 2.0f * pad);
             float x = L.tab_bar.x + pad;
@@ -1898,8 +1915,8 @@ fari_settings_header_layout fari_layout_settings_header(const fari_skin *skin, f
         L.title = (fari_rect){m.pad_x, m.pad_top, left_w, m.header_h};
         if (!in_drill) {
             float x = m.pad_x;
-            if (prompt) {
-                /* Reserve room for "fari ~ " before the four tabs. */
+            if (prompt && width >= 450.0f * s) {
+                /* Reserve room for "fari ~ " before the tabs. */
                 float prompt_w = skin->type.wordmark.size * s * 0.68f * 4.0f +
                                  skin->type.hbtn.size * s * 0.68f * 2.5f + 6.0f * s;
                 x += prompt_w;
@@ -1919,7 +1936,7 @@ fari_settings_header_layout fari_layout_settings_header(const fari_skin *skin, f
                 tot_gaps = tgap * (float)(FARI_SETTINGS_TAB_COUNT - 1);
             }
             float shrink = (tot + tot_gaps > avail_tabs && tot > 1.0f)
-                               ? fmaxf(0.65f, (avail_tabs - tot_gaps) / tot)
+                               ? fmaxf(0.0f, (avail_tabs - tot_gaps) / tot)
                                : 1.0f;
             L.tab_bar = (fari_rect){x, m.pad_top, avail_tabs, m.header_h};
             for (int i = 0; i < (int)FARI_SETTINGS_TAB_COUNT; ++i) {
@@ -3152,6 +3169,17 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
                     return hit(FARI_HIT_SETTINGS_TAB, i);
                 }
             }
+        }
+
+        if (c->settings_tab == FARI_SETTINGS_TAB_OUTPUT) {
+            fari_sink_layout layout = fari_layout_sinks(H.body, c->scale, c->output_rows, c->settings_scroll);
+            if (fari_rect_contains(layout.list, px, py)) {
+                int32_t i = (int32_t)((py - layout.list.y + layout.scroll) / layout.row_h);
+                if (i >= 0 && (size_t)i < c->output_rows) {
+                    return hit(FARI_HIT_SETTINGS_OUTPUT, i);
+                }
+            }
+            return hit(FARI_HIT_NONE, -1);
         }
 
         if (c->settings_tab == FARI_SETTINGS_TAB_APPEARANCE) {
@@ -7617,6 +7645,7 @@ void fari_ui_state_load(fari_ui_state_store *store) {
     if (extract_obj_bool(buf, top_end, "recent_expanded", &rec_exp)) {
         store->recent_expanded = rec_exp;
     }
+    (void)extract_obj_string(buf, top_end, "preferred_sink", store->preferred_sink, sizeof store->preferred_sink);
     (void)extract_obj_bool(buf, top_end, "keep_nothing", &store->keep_nothing);
 
     if (outputs == NULL) {
@@ -7720,6 +7749,9 @@ bool fari_ui_state_save(const fari_ui_state_store *store) {
                 (int)fari_prune_days_clamp(store->prune_audio_days_last));
     }
     fprintf(fp, "  \"recent_expanded\": %s,\n", store->recent_expanded ? "true" : "false");
+    fputs("  \"preferred_sink\": ", fp);
+    write_json_escaped(fp, store->preferred_sink);
+    fputs(",\n", fp);
     fprintf(fp, "  \"keep_nothing\": %s,\n", store->keep_nothing ? "true" : "false");
     fputs("  \"outputs\": [\n", fp);
     for (size_t i = 0U; i < store->count; ++i) {

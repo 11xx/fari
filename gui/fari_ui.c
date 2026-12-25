@@ -201,12 +201,34 @@ typedef struct mpv_api {
     int (*set_option_string)(mpv_handle *, const char *, const char *);
     int (*set_property)(mpv_handle *, const char *, mpv_format, void *);
     int (*get_property)(mpv_handle *, const char *, mpv_format, void *);
+    void (*free_node_contents)(mpv_node *);
     int (*command)(mpv_handle *, const char **);
     mpv_event *(*wait_event)(mpv_handle *, double);
     int (*stream_cb_add_ro)(mpv_handle *, const char *, void *, mpv_stream_cb_open_ro_fn);
     void (*set_wakeup_callback)(mpv_handle *, void (*cb)(void *d), void *d);
     int (*observe_property)(mpv_handle *, uint64_t, const char *, mpv_format);
 } mpv_api;
+
+enum { MAX_SINKS = 64 };
+
+typedef struct sink_item {
+    char id[256];
+    char label[256];
+} sink_item;
+
+typedef struct sink_list {
+    sink_item items[MAX_SINKS];
+    size_t count;
+} sink_list;
+
+typedef struct sink_picker {
+    mpv_api api;
+    mpv_handle *player;
+    int wake[2];
+    bool active;
+    bool save_failed;
+    sink_list list;
+} sink_picker;
 
 typedef struct catalog_refresh {
     pid_t pid;
@@ -478,6 +500,9 @@ typedef struct player_app {
     bool pump_running;
     pthread_t pump_thread;
     mpv_api mpv_lib;
+    sink_picker picker_audio;
+    bool using_preferred;
+    bool output_failed;
     mpv_handle *mpv;
     int mpv_wake_pipe[2];
     const char *audio_device;
@@ -1005,6 +1030,7 @@ static bool ensure_mpv_loaded(mpv_api *api) {
               load_mpv_symbol(h, "mpv_set_option_string", &loaded.set_option_string, sizeof loaded.set_option_string) &&
               load_mpv_symbol(h, "mpv_set_property", &loaded.set_property, sizeof loaded.set_property) &&
               load_mpv_symbol(h, "mpv_get_property", &loaded.get_property, sizeof loaded.get_property) &&
+              load_mpv_symbol(h, "mpv_free_node_contents", &loaded.free_node_contents, sizeof loaded.free_node_contents) &&
               load_mpv_symbol(h, "mpv_command", &loaded.command, sizeof loaded.command) &&
               load_mpv_symbol(h, "mpv_wait_event", &loaded.wait_event, sizeof loaded.wait_event) &&
               load_mpv_symbol(h, "mpv_stream_cb_add_ro", &loaded.stream_cb_add_ro, sizeof loaded.stream_cb_add_ro) &&
@@ -8481,6 +8507,7 @@ static fari_hit_result hit_test_app(const player_app *app, float w, float h, flo
         .settings_show_hidden = app->settings_show_hidden,
         .settings_fallback_open = app->settings_fallback_open,
         .settings_scroll = app->settings_scroll,
+        .output_rows = app->picker_audio.list.count + 1U,
         .settings_prov_scroll = app->settings_prov_scroll,
         .settings_entry_idx = entry_idx,
         .settings_add_backend = app->settings_add_backend,
@@ -8764,6 +8791,10 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                         app->needs_redraw = true;
                     }
                 }
+            } else if (app->settings_tab == FARI_SETTINGS_TAB_OUTPUT) {
+                app->settings_scroll = fari_layout_sinks(H.body, app->ui_scale, app->picker_audio.list.count + 1U,
+                                                         app->settings_scroll + delta).scroll;
+                app->needs_redraw = true;
             } else if (app->settings_tab == FARI_SETTINGS_TAB_STORAGE) {
                 fari_clear_target armed_t =
                     fari_clear_arm_is_armed(&app->storage_clear_arm, app->storage_clear_arm.armed, mono_ms())
@@ -9256,6 +9287,18 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 morph_to_mode(app, app->prev_mode);
             } else {
                 morph_to_mode(app, app->has_audio ? FARI_MODE_PLAYBACK : FARI_MODE_COMPOSE);
+            }
+            break;
+        case FARI_HIT_SETTINGS_OUTPUT:
+            if (hit.item_index >= 0 && (size_t)hit.item_index <= app->picker_audio.list.count) {
+                const char *id = hit.item_index == 0 ? "" : app->picker_audio.list.items[hit.item_index - 1].id;
+                fari_ui_state_store next = app->state_store;
+                snprintf(next.preferred_sink, sizeof next.preferred_sink, "%s", id);
+                app->picker_audio.save_failed = !fari_ui_state_save(&next);
+                if (!app->picker_audio.save_failed) {
+                    app->state_store = next;
+                }
+                app->needs_redraw = true;
             }
             break;
         case FARI_HIT_SETTINGS_TAB:
@@ -13000,19 +13043,25 @@ static void draw_settings_header(player_app *app, draw_ctx *d, const fari_settin
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     float s = app->ui_scale;
     static const char *const tab_labels_cap[FARI_SETTINGS_TAB_COUNT] = {
-        "Appearance", "Prep", "Speech", "Privacy", "Storage",
+        "Style", "Prep", "Speech", "Privacy", "Storage", "Output",
     };
     static const char *const tab_labels_low[FARI_SETTINGS_TAB_COUNT] = {
-        "appearance", "prep", "speech", "privacy", "storage",
+        "style", "prep", "speech", "privacy", "storage", "output",
     };
     const char *const *labels = m.lowercase ? tab_labels_low : tab_labels_cap;
 
+    fari_font tab_font = app->skin->type.hbtn;
+    fari_font title_font = app->skin->type.title;
+    if (!H->in_drill && H->tab_bar.w < 350.0f * s) {
+        tab_font.size = fminf(tab_font.size, 11.0f);
+        title_font.size = fminf(title_font.size, 12.0f);
+    }
     bool sheet_hdr = (m.header == FARI_HEADER_SHEET || app->skin->metrics.player == FARI_PLAYER_GLASS);
     if (sheet_hdr) {
         if (H->in_drill) {
             draw_header_btn(app, d, H->btn_back, NULL, false, false, app->hover_hit.kind == FARI_HIT_BTN_BACK, 0U);
             draw_icon_chevron_left(d, H->btn_back, s, p->hbtn_text, 0U);
-            push_text_font(app, d, H->title, drill_title != NULL ? drill_title : "", app->skin->type.title,
+            push_text_font(app, d, H->title, drill_title != NULL ? drill_title : "", title_font,
                            p->wordmark, 0U, 1, true);
             if (drill_sub != NULL && drill_sub[0] != '\0') {
                 push_text_font(app, d, H->subtitle, drill_sub, app->skin->type.row_sub, p->text3, 0U, 1, true);
@@ -13035,29 +13084,33 @@ static void draw_settings_header(player_app *app, draw_ctx *d, const fari_settin
             for (int i = 0; i < (int)FARI_SETTINGS_TAB_COUNT; ++i) {
                 float prox = fmaxf(0.0f, 1.0f - fabsf((float)i - anim_t));
                 uint32_t fg = mix_argb(p->text2, p->text, prox);
-                push_text_font(app, d, H->tabs[i], labels[i], app->skin->type.hbtn, fg, 0U, 1, true);
+                push_text_font(app, d, H->tabs[i], labels[i], tab_font, fg, 0U, 1, true);
             }
         }
         return;
     }
 
     if (m.header == FARI_HEADER_PROMPT) {
-        float fw = push_text_font(app, d, H->title, "fari", app->skin->type.wordmark, p->wordmark, 0U, 0, true);
+        bool prefix = H->in_drill || H->tab_bar.x > H->title.x;
+        float fw = prefix ? push_text_font(app, d, H->title, "fari", app->skin->type.wordmark, p->wordmark, 0U, 0, true)
+                          : 0.0f;
         if (H->in_drill) {
             const char *pfx = (prompt_prefix != NULL && prompt_prefix[0] != '\0') ? prompt_prefix : " ~ prep / ";
             float px = H->title.x + fw + 2.0f * s;
             float rem_w = fmaxf(10.0f, (H->title.x + H->title.w) - px);
-            float pw = push_text_font(app, d, (fari_rect){px, H->title.y, rem_w, H->title.h}, pfx, app->skin->type.hbtn,
+            float pw = push_text_font(app, d, (fari_rect){px, H->title.y, rem_w, H->title.h}, pfx, tab_font,
                                       p->wordmark2, 0U, 0, true);
             if (drill_title != NULL && drill_title[0] != '\0' && px + pw < H->title.x + H->title.w - 4.0f * s) {
                 push_text_font(app, d,
                                (fari_rect){px + pw, H->title.y, fmaxf(10.0f, (H->title.x + H->title.w) - (px + pw)),
                                            H->title.h},
-                               drill_title, app->skin->type.hbtn, p->text, 0U, 0, true);
+                               drill_title, tab_font, p->text, 0U, 0, true);
             }
         } else {
-            push_text_font(app, d, (fari_rect){H->title.x + fw + 2.0f * s, H->title.y, 18.0f * s, H->title.h}, " ~",
-                           app->skin->type.hbtn, p->wordmark2, 0U, 0, true);
+            if (prefix) {
+                push_text_font(app, d, (fari_rect){H->title.x + fw + 2.0f * s, H->title.y, 18.0f * s, H->title.h},
+                               " ~", tab_font, p->wordmark2, 0U, 0, true);
+            }
             for (int i = 0; i < (int)FARI_SETTINGS_TAB_COUNT; ++i) {
                 bool on = ((fari_settings_tab)i == app->settings_tab);
                 bool hov = (app->hover_hit.kind == FARI_HIT_SETTINGS_TAB && app->hover_hit.item_index == i);
@@ -13065,9 +13118,9 @@ static void draw_settings_header(player_app *app, draw_ctx *d, const fari_settin
                     fari_rect pill = {H->tabs[i].x, H->tabs[i].y + 2.0f * s, H->tabs[i].w,
                                       fmaxf(12.0f, H->tabs[i].h - 4.0f * s)};
                     push_fill(d, pill, 2.0f * s, p->accent, 0U);
-                    push_text_font(app, d, pill, labels[i], app->skin->type.hbtn, p->on_accent, 0U, 1, true);
+                    push_text_font(app, d, pill, labels[i], tab_font, p->on_accent, 0U, 1, true);
                 } else {
-                    push_text_font(app, d, H->tabs[i], labels[i], app->skin->type.hbtn, hov ? p->text2 : p->text3, 0U,
+                    push_text_font(app, d, H->tabs[i], labels[i], tab_font, hov ? p->text2 : p->text3, 0U,
                                    1, true);
                 }
             }
@@ -13080,7 +13133,7 @@ static void draw_settings_header(player_app *app, draw_ctx *d, const fari_settin
 
     /* Wordmark header (Studio, Reader) */
     if (H->in_drill) {
-        push_text_font(app, d, H->title, drill_title != NULL ? drill_title : "", app->skin->type.title, p->wordmark, 0U,
+        push_text_font(app, d, H->title, drill_title != NULL ? drill_title : "", title_font, p->wordmark, 0U,
                        0, true);
     } else {
         bool studio = (m.select == FARI_SELECT_TALLY);
@@ -13088,7 +13141,7 @@ static void draw_settings_header(player_app *app, draw_ctx *d, const fari_settin
             bool on = ((fari_settings_tab)i == app->settings_tab);
             bool hov = (app->hover_hit.kind == FARI_HIT_SETTINGS_TAB && app->hover_hit.item_index == i);
             if (on) {
-                float drawn_w = push_text_font(app, d, H->tabs[i], labels[i], app->skin->type.title, p->wordmark, 0U, 0,
+                float drawn_w = push_text_font(app, d, H->tabs[i], labels[i], title_font, p->wordmark, 0U, 0,
                                                true);
                 if (studio) {
                     float dsz = 6.0f * s;
@@ -13100,7 +13153,7 @@ static void draw_settings_header(player_app *app, draw_ctx *d, const fari_settin
                     }
                 }
             } else {
-                push_text_font(app, d, H->tabs[i], labels[i], app->skin->type.hbtn, hov ? p->text2 : p->text3, 0U, 0,
+                push_text_font(app, d, H->tabs[i], labels[i], tab_font, hov ? p->text2 : p->text3, 0U, 0,
                                true);
             }
         }
@@ -15414,6 +15467,50 @@ static void draw_settings_storage(player_app *app, draw_ctx *d, fari_rect body) 
     }
 }
 
+static void draw_settings_output(player_app *app, draw_ctx *d, fari_rect body) {
+    float s = app->ui_scale;
+    const sink_list *list = &app->picker_audio.list;
+    const char *saved = app->state_store.preferred_sink;
+    fari_sink_layout layout = fari_layout_sinks(body, s, list->count + 1U, app->settings_scroll);
+    app->settings_scroll = layout.scroll;
+    const fari_palette *p = &app->pal;
+    bool missing = *saved != '\0';
+    uint16_t clip = push_clip(d, layout.list);
+    for (size_t i = 0; i <= list->count; ++i) {
+        bool selected = i == 0U ? *saved == '\0' : strcmp(saved, list->items[i - 1U].id) == 0;
+        missing &= !selected;
+        fari_rect row = {layout.list.x, layout.list.y + layout.row_h * (float)i - layout.scroll,
+                         layout.list.w - 6.0f * s, layout.row_h - 2.0f * s};
+        if (row.y + row.h <= layout.list.y || row.y >= layout.list.y + layout.list.h) {
+            continue;
+        }
+        bool hover = app->hover_hit.kind == FARI_HIT_SETTINGS_OUTPUT && app->hover_hit.item_index == (int32_t)i;
+        float tx = row.x;
+        draw_settings_select_row(app, d, row, selected, hover, clip, &tx);
+        const char *label = i == 0U ? "System default" : list->items[i - 1U].label;
+        push_text_font(app, d, (fari_rect){tx, row.y, row.x + row.w - tx - 8.0f * s, row.h}, label,
+                       app->skin->type.row_name, p->row_name, clip, 0, true);
+    }
+    ush_rect thumb;
+    ush_rect view = {layout.list.x, layout.list.y, layout.list.w, layout.list.h};
+    if (ush_overlay_scrollbar_handle_rect(view, layout.scroll, layout.max_scroll, layout.list.h, &thumb)) {
+        push_fill(d, (fari_rect){thumb.x, thumb.y, thumb.width, thumb.height}, -1.0f,
+                  blend_alpha(p->text2, 110U), clip);
+    }
+    const char *hint = missing ? "Output offline. Using system default."
+                               : "Use system default while the device is away.";
+    if (list->count == 0U) {
+        hint = "No PipeWire outputs detected.";
+    }
+    if (app->picker_audio.save_failed) {
+        hint = "Could not save the output preference.";
+    }
+    push_text_font(app, d, (fari_rect){body.x, body.y, body.w, 24.0f * s}, "Playback output",
+                   app->skin->type.title, p->text, 0U, 0, true);
+    push_text_font(app, d, (fari_rect){body.x, body.y + 24.0f * s, body.w, 20.0f * s}, hint,
+                   app->skin->type.row_sub, p->text2, 0U, 0, true);
+}
+
 static void draw_settings_ui(player_app *app, draw_ctx *d, float w, float h) {
     bool in_drill = (app->settings_sub != FARI_SETTINGS_SUB_NONE);
     fari_settings_header_layout H = fari_layout_settings_header(app->skin, app->ui_scale, w, h, app->settings_tab,
@@ -15493,6 +15590,8 @@ static void draw_settings_ui(player_app *app, draw_ctx *d, float w, float h) {
         }
     } else if (app->settings_tab == FARI_SETTINGS_TAB_STORAGE) {
         draw_settings_storage(app, d, H.body);
+    } else if (app->settings_tab == FARI_SETTINGS_TAB_OUTPUT) {
+        draw_settings_output(app, d, H.body);
     }
 }
 
@@ -17203,6 +17302,120 @@ static void on_mpv_wakeup(void *ctx) {
     }
 }
 
+static const char *node_string(const mpv_node *map, const char *key) {
+    if (map->format == MPV_FORMAT_NODE_MAP) {
+        const mpv_node_list *items = map->u.list;
+        for (int i = 0; i < items->num; ++i) {
+            if (strcmp(items->keys[i], key) == 0 && items->values[i].format == MPV_FORMAT_STRING) {
+                return items->values[i].u.string;
+            }
+        }
+    }
+    return "";
+}
+
+static bool read_sinks(mpv_api *api, mpv_handle *player, sink_list *list, const char *preferred) {
+    mpv_node devices = {0};
+    bool found = false;
+    if (list != NULL) {
+        list->count = 0U;
+    }
+    if (api->get_property(player, "audio-device-list", MPV_FORMAT_NODE, &devices) < 0) {
+        return false;
+    }
+    if (devices.format == MPV_FORMAT_NODE_ARRAY) {
+        const mpv_node_list *items = devices.u.list;
+        for (int i = 0; i < items->num; ++i) {
+            const mpv_node *entry = &items->values[i];
+            const char *name = node_string(entry, "name");
+            if (strncmp(name, "pipewire/", 9U) != 0 || name[9] == '\0' || strlen(name) >= sizeof list->items[0].id) {
+                continue;
+            }
+            bool selected = strcmp(preferred, name) == 0;
+            found |= selected;
+            if (list != NULL && (list->count < MAX_SINKS || selected)) {
+                size_t index = list->count < MAX_SINKS ? list->count++ : MAX_SINKS - 1U;
+                sink_item *item = &list->items[index];
+                const char *description = node_string(entry, "description");
+                snprintf(item->id, sizeof item->id, "%s", name);
+                snprintf(item->label, sizeof item->label, "%s", *description ? description : name + 9);
+            }
+        }
+    }
+    api->free_node_contents(&devices);
+    return found;
+}
+
+static void route_playback(player_app *app) {
+    char *preferred = app->state_store.preferred_sink;
+    bool available = preferred[0] != '\0' && read_sinks(&app->mpv_lib, app->mpv, NULL, preferred);
+    if (available == app->using_preferred) {
+        return;
+    }
+    char automatic[] = "auto";
+    char *target = available ? preferred : automatic;
+    if (app->mpv_lib.set_property(app->mpv, "audio-device", MPV_FORMAT_STRING, &target) >= 0) {
+        app->using_preferred = available;
+        if (!available) {
+            fari_notice_set(&app->notice, "Output offline. Using system default.", mono_ms());
+        }
+    }
+}
+
+static void close_sink_picker(sink_picker *picker) {
+    if (picker->player != NULL) {
+        picker->api.set_wakeup_callback(picker->player, NULL, NULL);
+        picker->api.terminate_destroy(picker->player);
+        picker->player = NULL;
+    }
+    close_fd_slot(&picker->wake[0]);
+    close_fd_slot(&picker->wake[1]);
+    unload_mpv(&picker->api);
+    picker->active = false;
+    picker->list.count = 0U;
+}
+
+static void poll_sink_picker(player_app *app) {
+    sink_picker *picker = &app->picker_audio;
+    if (app->mode != FARI_MODE_SETTINGS || app->settings_tab != FARI_SETTINGS_TAB_OUTPUT ||
+        (!app->mapped && !app->offscreen.enabled)) {
+        if (picker->active) {
+            close_sink_picker(picker);
+        }
+        return;
+    }
+    if (!picker->active) {
+        picker->active = true;
+        if (!ensure_mpv_loaded(&picker->api) || pipe2(picker->wake, O_CLOEXEC | O_NONBLOCK) < 0) {
+            return;
+        }
+        picker->player = picker->api.create();
+        if (picker->player == NULL || picker->api.initialize(picker->player) < 0) {
+            close_sink_picker(picker);
+            picker->active = true;
+            return;
+        }
+        picker->api.set_wakeup_callback(picker->player, on_mpv_wakeup, &picker->wake[1]);
+        (void)picker->api.observe_property(picker->player, 1U, "audio-device-list", MPV_FORMAT_NONE);
+    }
+    if (picker->player == NULL) {
+        return;
+    }
+    uint8_t drain[64];
+    while (read(picker->wake[0], drain, sizeof drain) > 0) {
+    }
+    for (;;) {
+        mpv_event *ev = picker->api.wait_event(picker->player, 0.0);
+        if (ev == NULL || ev->event_id == MPV_EVENT_NONE) {
+            break;
+        }
+        if (ev->event_id == MPV_EVENT_PROPERTY_CHANGE) {
+            (void)read_sinks(&picker->api, picker->player, &picker->list, app->state_store.preferred_sink);
+            app->needs_redraw = true;
+        }
+    }
+}
+
 static void drain_mpv_events(player_app *app) {
     if (app->mpv_wake_pipe[0] >= 0) {
         uint8_t drain[64];
@@ -17217,6 +17430,25 @@ static void drain_mpv_events(player_app *app) {
         mpv_event *ev = app->mpv_lib.wait_event(app->mpv, 0.0);
         if (ev == NULL || ev->event_id == MPV_EVENT_NONE) {
             break;
+        }
+        if (ev->event_id == MPV_EVENT_PROPERTY_CHANGE && ev->reply_userdata == 5U) {
+            route_playback(app);
+        }
+        if (ev->event_id == MPV_EVENT_END_FILE && ev->data != NULL) {
+            const mpv_event_end_file *end = ev->data;
+            if (end->reason == MPV_END_FILE_REASON_ERROR && end->error == MPV_ERROR_AO_INIT_FAILED) {
+                stop_supervised_job(app);
+                teardown_playback_pipeline(app);
+                if (!app->overlay_mode && !app->offscreen.enabled) {
+                    fprintf(stderr, "fari-ui: no shared audio output available\n");
+                    app->output_failed = true;
+                    app->quit = true;
+                    return;
+                }
+                set_job_error(app, FARI_JOB_FAILED, "AudioOutput",
+                              "No shared audio output. Check the system output and retry.");
+                return;
+            }
         }
         if (ev->event_id == MPV_EVENT_SHUTDOWN) {
             app->quit = true;
@@ -17349,6 +17581,8 @@ static bool init_playback_from_fd(player_app *app, int fd, bool close_fd) {
                                    (app->linger_forever || app->linger_seconds > 0.0) ? "yes" : "no");
     if (app->audio_device != NULL) {
         app->mpv_lib.set_option_string(app->mpv, "ao", app->audio_device);
+    } else {
+        app->mpv_lib.set_option_string(app->mpv, "ao", "pipewire,pulse");
     }
 
     if (app->mpv_lib.initialize(app->mpv) < 0 ||
@@ -17365,6 +17599,14 @@ static bool init_playback_from_fd(player_app *app, int fd, bool close_fd) {
     (void)app->mpv_lib.observe_property(app->mpv, 3U, "speed", MPV_FORMAT_DOUBLE);
     (void)app->mpv_lib.observe_property(app->mpv, 4U, "seeking", MPV_FORMAT_FLAG);
 
+    app->using_preferred = false;
+    if (app->audio_device == NULL && app->state_store.preferred_sink[0] != '\0') {
+        route_playback(app);
+        if (!app->using_preferred) {
+            fari_notice_set(&app->notice, "Preferred output unavailable. Using system default.", mono_ms());
+        }
+        (void)app->mpv_lib.observe_property(app->mpv, 5U, "audio-device-list", MPV_FORMAT_NONE);
+    }
     const char *load_cmd[] = {"loadfile", "faripcm://live", NULL};
     app->mpv_lib.command(app->mpv, load_cmd);
     return true;
@@ -17381,6 +17623,7 @@ static bool init_playback_pipeline(player_app *app) {
 int main(int argc, char **argv) {
     player_app app = {
         .mpv_wake_pipe = {-1, -1},
+        .picker_audio = {.wake = {-1, -1}},
         .ipc_fd = -1,
         .ipc_lock_fd = -1,
         .job = {.pid = -1, .status_fd = -1, .pcm_fd = -1, .stderr_fd = -1, .capture_ack_fd = -1},
@@ -17767,6 +18010,7 @@ int main(int argc, char **argv) {
             }
         }
 
+        poll_sink_picker(&app);
         struct pollfd pfds[24];
         nfds_t nfds = 0;
         int wl_idx = -1;
@@ -17783,6 +18027,9 @@ int main(int argc, char **argv) {
                 wl_idx = (int)nfds;
                 pfds[nfds++] = (struct pollfd){.fd = ush_layer_display_fd(app.layer), .events = POLLIN};
             }
+        }
+        if (app.picker_audio.wake[0] >= 0) {
+            pfds[nfds++] = (struct pollfd){.fd = app.picker_audio.wake[0], .events = POLLIN};
         }
         if (app.mpv_wake_pipe[0] >= 0) {
             pfds[nfds++] = (struct pollfd){.fd = app.mpv_wake_pipe[0], .events = POLLIN};
@@ -18078,7 +18325,8 @@ int main(int argc, char **argv) {
     if (app.ipc_lock_fd >= 0) {
         close(app.ipc_lock_fd);
     }
+    close_sink_picker(&app.picker_audio);
     teardown_playback_pipeline(&app);
     unload_mpv(&app.mpv_lib);
-    return 0;
+    return app.output_failed ? 1 : 0;
 }

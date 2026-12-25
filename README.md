@@ -49,6 +49,12 @@ dofile(os.getenv("HOME") .. "/.local/share/fari/hyprland.lua")
 
 The file applies panel blur, starts the service at login and warms the local synthesizer. Keep your own shortcut for `fari` and remove any separate `fari start` login command. On other Wayland desktops that export `WAYLAND_DISPLAY` to the user manager before starting `graphical-session.target`, use `systemctl --user enable fari-ui.service` for login startup.
 
+### Playback output
+
+In **Settings > Output**, choose **System default** to follow desktop routing, or select a preferred PipeWire output. Fari remembers the device name across restarts. When the device disappears during a reading, Fari switches to the system default and returns when the device is available again. This can send speech to speakers when headphones disconnect.
+
+The overlay uses shared PipeWire or PulseAudio playback. It leaves card profiles and exclusive devices alone. If the audio service is unavailable, restore it and retry the reading. An explicit `fari-ui --audio-device` driver overrides the picker.
+
 ## Speak and replay
 
 ```sh

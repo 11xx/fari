@@ -61,7 +61,8 @@ typedef enum fari_settings_tab {
     FARI_SETTINGS_TAB_SPEECH = 2,
     FARI_SETTINGS_TAB_PRIVACY = 3,
     FARI_SETTINGS_TAB_STORAGE = 4,
-    FARI_SETTINGS_TAB_COUNT = 5,
+    FARI_SETTINGS_TAB_OUTPUT = 5,
+    FARI_SETTINGS_TAB_COUNT = 6,
 } fari_settings_tab;
 
 typedef enum fari_settings_sub {
@@ -242,6 +243,7 @@ typedef enum fari_hit_kind {
     FARI_HIT_BTN_RESET_DEFAULTS,
     FARI_HIT_BTN_BACK,
     FARI_HIT_SETTINGS_TAB,
+    FARI_HIT_SETTINGS_OUTPUT,
     FARI_HIT_SETTINGS_RESET,
     FARI_HIT_SETTINGS_PREP_ENABLED,
     FARI_HIT_SETTINGS_ENTRY_SELECT,
@@ -804,6 +806,7 @@ typedef struct fari_hit_ctx {
     bool settings_show_hidden;
     bool settings_fallback_open;
     float settings_scroll;
+    size_t output_rows;
     float settings_prov_scroll;
     int32_t settings_entry_idx;
     int32_t settings_add_backend;
@@ -1086,6 +1089,7 @@ typedef struct fari_ui_state_store {
     int32_t prune_audio_days_last;
     bool recent_expanded;
     bool keep_nothing;
+    char preferred_sink[256];
     fari_output_state entries[FARI_MAX_SAVED_OUTPUTS];
     size_t count;
 } fari_ui_state_store;
@@ -1187,6 +1191,14 @@ fari_capture_dodge_result fari_dodge_capture_region(fari_geom cur, int32_t out_x
                                                     uint32_t out_h, int32_t rx, int32_t ry, uint32_t rw, uint32_t rh,
                                                     int32_t pad);
 fari_customize_layout fari_layout_customize(const fari_skin *skin, float s, float width, float height, bool has_back);
+typedef struct fari_sink_layout {
+    fari_rect list;
+    float row_h;
+    float scroll;
+    float max_scroll;
+} fari_sink_layout;
+
+fari_sink_layout fari_layout_sinks(fari_rect body, float scale, size_t count, float scroll);
 fari_settings_header_layout fari_layout_settings_header(const fari_skin *skin, float s, float width, float height,
                                                         fari_settings_tab active_tab, bool has_back, bool in_drill);
 fari_settings_prep_layout fari_layout_settings_prep(const fari_skin *skin, float s, fari_rect body,

@@ -723,6 +723,7 @@ static void test_mode_state_catalog_and_persistence(void) {
 
     /* 3. Overlay choices (route/setup) + per-output size/position persistence & reset. */
     fari_ui_state_store store = {0};
+    snprintf(store.preferred_sink, sizeof store.preferred_sink, "pipewire/desk.analog-stereo");
     store.has_choice_route = true;
     store.choice_is_setup = true;
     snprintf(store.choice_setup, sizeof store.choice_setup, "fast");
@@ -740,6 +741,7 @@ static void test_mode_state_catalog_and_persistence(void) {
 
     fari_ui_state_store reloaded = {0};
     fari_ui_state_load(&reloaded);
+    assert(strcmp(reloaded.preferred_sink, store.preferred_sink) == 0);
     assert(reloaded.has_choice_route && reloaded.choice_is_setup);
     assert(strcmp(reloaded.choice_setup, "fast") == 0);
     assert(strcmp(reloaded.choice_route, "local:kokoro") == 0);
@@ -1926,10 +1928,10 @@ static void test_truncation_sweep_all_skins(void) {
             float cu_h = fminf(420.0f * s, (float)cub.max_h);
             fari_customize_layout cu = fari_layout_customize(sk, s, cu_w, cu_h, true);
             static const char *const tab_cap[FARI_SETTINGS_TAB_COUNT] = {
-                "Appearance", "Prep", "Speech", "Privacy", "Storage",
+                "Style", "Prep", "Speech", "Privacy", "Storage", "Output",
             };
             static const char *const tab_low[FARI_SETTINGS_TAB_COUNT] = {
-                "appearance", "prep", "speech", "privacy", "storage",
+                "style", "prep", "speech", "privacy", "storage", "output",
             };
             const char *const *tlabs = sk->metrics.lowercase ? tab_low : tab_cap;
             for (int at = 0; at < (int)FARI_SETTINGS_TAB_COUNT; ++at) {
@@ -4592,6 +4594,19 @@ static void test_settings_view_layouts_and_hit_testing(void) {
             assert(r.kind == FARI_HIT_SETTINGS_TAB && r.item_index == t);
         }
 
+        ctx.settings_tab = FARI_SETTINGS_TAB_OUTPUT;
+        ctx.output_rows = 22U;
+        fari_sink_layout sinks = fari_layout_sinks(H.body, 1.0f, ctx.output_rows, 0.0f);
+        float sx = sinks.list.x + 30.0f;
+        float sy = sinks.list.y + 5.0f;
+        assert(fari_hit_test(&ctx, sx, sy).kind == FARI_HIT_SETTINGS_OUTPUT);
+        assert(fari_hit_test(&ctx, sx, sy).item_index == 0);
+        assert(fari_hit_test(&ctx, sx, sy - 10.0f).kind == FARI_HIT_NONE);
+        ctx.settings_scroll = 9999.0f;
+        assert(fari_hit_test(&ctx, sx, sinks.list.y + sinks.list.h - 4.0f).item_index == 21);
+        ctx.settings_scroll = 0.0f;
+        ctx.settings_tab = FARI_SETTINGS_TAB_PREP;
+
         /* Prep tab: switch, reset, row select, chevron detail, hidden unhide, add button. */
         fari_settings_prep_layout P = fari_layout_settings_prep(sk, 1.0f, H.body, &cat, false);
         assert(P.visible_count == 1U && P.hidden_count == 1U);
@@ -4871,8 +4886,8 @@ static void test_offscreen_settings_ipc_writes_resets_and_provider_pins(void) {
     assert(strstr(resp, "\"settings_tab\": \"appearance\"") != NULL);
 
     /* Visit each tab and confirm status reports the tab and fixed 420px card height. */
-    const char *tabs[4] = {"appearance", "prep", "speech", "privacy"};
-    for (int i = 0; i < 4; ++i) {
+    const char *tabs[] = {"appearance", "prep", "speech", "privacy", "storage", "output"};
+    for (int i = 0; i < FARI_SETTINGS_TAB_COUNT; ++i) {
         char req[128];
         snprintf(req, sizeof req, "{\"verb\":\"settings\",\"arg\":\"%s\"}\n", tabs[i]);
         assert(send_ipc(sock_path, req, resp, sizeof resp));
