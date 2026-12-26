@@ -137,3 +137,26 @@ def test_local_variety_stays_in_configured_language(monkeypatch, tmp_path):
         configured_voice="ff_siwis", state_path=tmp_path / "variety.json",
     )
     assert voice == "ff_siwis"
+
+
+def test_transcript_short_label_only_matches_a_unique_guest():
+    names = ["Maya", "David Morales"]
+    transcript = "David: Yes.\nMaya: Sure?\nDavid: Sure.\nDavid: Indeed."
+    assert validate.check_content_accounting(
+        transcript, "Yes. Sure? Sure. Indeed.", speaker_names=names
+    ) == (True, 0, 2)
+    brief = script.DocumentBrief(cast=[script.CastMember(name=n) for n in names])
+    caster = casting.RunCaster(
+        family="gemini", narrator_voice="Kore", roster=["Kore", "Puck", "Fenrir"],
+        pins={"David": {"voices": {"gemini": "Fenrir"}}},
+    )
+    assert brief.canonical_speaker("David") == "David Morales"
+    assert caster.assign("David Morales", brief=brief) == "Fenrir"
+    brief.ensure_speaker("David Chen")
+    assert brief.canonical_speaker("David") == "David"
+    assert caster.assign("David Chen", brief=brief) == "Puck"
+    assert not validate.extract_speaker_label_tokens("David: Hello.", [*names, "David Chen"])
+    assert not validate.extract_speaker_label_tokens("David Chen: Hello.", ["David"])
+    assert not script.speaker_alias("Officer", ["Officer Chen"])
+    assert not script.speaker_alias("John", ["John Jr."])
+    assert not script.speaker_alias("John Smith", ["John Stone"])

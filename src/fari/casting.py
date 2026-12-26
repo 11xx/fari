@@ -917,6 +917,10 @@ class RunCaster:
             chosen = self.narrator_voice
         else:
             raw_pin = cast_pin_for(self._pins, cleaned_name, self.family)
+            if not raw_pin and brief is not None:
+                alias = script.speaker_alias(cleaned_name, self._pins)
+                if alias and brief.canonical_speaker(alias).lower() == key:
+                    raw_pin = cast_pin_for(self._pins, alias, self.family)
             pinned = self._match_in_roster(raw_pin) if raw_pin else None
             if pinned is not None:
                 chosen = pinned

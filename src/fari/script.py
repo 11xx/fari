@@ -12,7 +12,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -615,6 +615,28 @@ class CastMember:
         )
 
 
+def speaker_alias(name: str, known: Iterable[str]) -> str:
+    """Match a first name to one unambiguous two-part name in the cast."""
+    if not name.strip():
+        return ""
+    first, *rest = name.lower().split()
+    if not first.isalpha() or len(rest) > 1 or first in {
+        "captain", "chief", "detective", "doctor", "dr", "guest", "host", "mr", "mrs",
+        "ms", "narrator", "officer", "professor", "speaker", "step", "note", "warning",
+    }:
+        return ""
+    matches = {n.lower(): n for n in known if n.lower().split()[:1] == [first]}
+    if len(matches) != 1:
+        return ""
+    candidate = next(iter(matches.values()))
+    suffix = rest or candidate.lower().split()[1:]
+    if len(suffix) != 1 or not suffix[0].isalpha() or suffix[0] in {"jr", "sr", "ii", "iii", "iv"}:
+        return ""
+    if rest and candidate.lower() != first:
+        return ""
+    return candidate
+
+
 @dataclass
 class DocumentBrief:
     """Scene-level context and cast assignments stored in ``brief.json``."""
@@ -674,7 +696,9 @@ class DocumentBrief:
         if existing is not None:
             return existing.name
         cleaned = " ".join(name.split())
-        return cleaned or "narrator"
+        if " " not in cleaned:
+            return speaker_alias(cleaned, (member.name for member in self.cast)) or cleaned or "narrator"
+        return cleaned
 
     def voice_hint_for(self, name: str) -> str:
         existing = self._find_member(name)

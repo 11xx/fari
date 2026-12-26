@@ -96,7 +96,9 @@ def extract_speaker_label_tokens(
         if not label_words:
             continue
         norm_label = label.lower()
-        if norm_label in known and norm_label != "narrator":
+        if norm_label == "narrator":
+            continue
+        if norm_label in known or (" " not in norm_label and script.speaker_alias(norm_label, known)):
             removable.update(label_words)
     return removable
 
