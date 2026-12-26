@@ -100,7 +100,7 @@ def _resolve_line_voice(
                 brief_pins[mname] = {"voices": {family: v_for_fam}}
         if brief_pins:
             pins = library.merge_cast_pins(brief_pins, pins)
-    scene_accent = casting.normalize_accent(str(configured.get("speech", {}).get("accent", "") or ""))
+    scene_accent = casting.scene_accent(configured["speech"], state.spec)
     roster = casting.available_roster(
         state.spec,
         daemon_python=str(configured.get("daemon", {}).get("python", "")),

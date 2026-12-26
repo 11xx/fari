@@ -10,6 +10,9 @@ from urllib.parse import urlsplit
 # quotes or brackets, or the remaining tail when a paragraph ends unpunctuated.
 SENTENCE = re.compile(r".+?(?:[.!?]+[\"')\]]*(?=\s|$)|$)", re.DOTALL)
 SENTENCE_BOUNDARY = re.compile(r"[.!?]+[\"')\]]*(?=[ \t\r\n])")
+SPEAKER_LABEL_LINE = re.compile(
+    r"^\s*([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ0-9 .'-]{0,35}):(?:\s+|$)"
+)
 CLIP_SPEC = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smc])\s*$", re.IGNORECASE)
 
 _FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$")
@@ -377,6 +380,17 @@ def unwrap(text: str) -> str:
     paragraphs = []
     for paragraph in cleaned.strip().split("\n\n"):
         lines = [" ".join(line.split()) for line in paragraph.splitlines()]
+        # Keep repeated transcript turns available to the attribution and word checks.
+        labels = [bool(SPEAKER_LABEL_LINE.match(line)) for line in lines]
+        if sum(labels) >= 2:
+            turns: list[str] = []
+            for line, labeled in zip(lines, labels):
+                if labeled or not turns:
+                    turns.append(line)
+                elif line:
+                    turns[-1] += " " + line
+            paragraphs.extend(turns)
+            continue
         joined = " ".join(line for line in lines if line)
         if joined:
             paragraphs.append(joined)
@@ -525,6 +539,28 @@ def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
 
     if tail.strip() or current_chunk:
         yield from flush_paragraph(tail.replace("\r", ""))
+
+
+def source_spans(source_text: str, parts: list[str]) -> list[tuple[int, int] | None]:
+    """Locate each chunk's approximate character span inside ``source_text``."""
+    spans: list[tuple[int, int] | None] = []
+    cursor = 0
+    for part in parts:
+        probe = part.strip()[:48]
+        if not probe:
+            spans.append(None)
+            continue
+        start = source_text.find(probe, cursor)
+        if start < 0:
+            first_word = probe.split()[0] if probe.split() else ""
+            start = source_text.find(first_word, cursor) if first_word else -1
+        if start < 0:
+            spans.append(None)
+            continue
+        end = min(len(source_text), start + len(part))
+        spans.append((start, end))
+        cursor = end
+    return spans
 
 
 def chunks(text: str, limit: int) -> list[str]:

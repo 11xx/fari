@@ -426,16 +426,15 @@ def test_gemini_payload_two_speakers_one_part_per_turn():
         assert "Ana:" not in part["text"] and "Ben:" not in part["text"]
 
 
-def test_gemini_payload_three_speakers_falls_back_to_single_voice():
+def test_gemini_payload_rejects_three_speakers():
     adapter = _gemini_adapter(voice="Kore")
     req = adapters.SynthesisRequest(
         segments=(_seg(1, "A.", speaker="x"), _seg(2, "B.", speaker="y"), _seg(3, "C.", speaker="z")),
         voice="",
         lang="a",
     )
-    payload = adapter.build_payload(req)
-    assert len(payload["contents"][0]["parts"]) == 1
-    assert "voiceConfig" in payload["generationConfig"]["speechConfig"]
+    with pytest.raises(ValueError, match="at most two speakers"):
+        adapter.build_payload(req)
 
 
 def _wav(pcm, channels=1, bits=16, rate=24000, extra=b""):

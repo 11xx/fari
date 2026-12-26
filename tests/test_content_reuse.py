@@ -723,6 +723,7 @@ def test_prep_prompt_template_digest_guard():
     """Fail if any prep prompt template string changes without bumping PREP_PROMPT_VERSION."""
     expected_digests = {
         1: "aa2f36c4b19b4589284b2059dd85b24de645d35f14be44d09ec98fea99b1d0ff",
+        2: "d430e57dd2f5a0af3efe5dced25ed0277da60b008201407350c11da47375c085",
     }
     plain = dialects.load_dialect("plain")
     snapshot = {

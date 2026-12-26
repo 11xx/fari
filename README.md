@@ -78,9 +78,23 @@ fari export --format flac --stems        # export FLAC (lossless while cached or
 
 Unchanged chunks reuse content-addressed audio and preparation caches. Run `fari init` in a project directory to create a local library root (`fari.json`, with lossless retention on by default) that can hold project-specific `cast.toml` and `lexicon.toml` files.
 
+## Voice and accent preferences
+
+`fari settings set speech.accent british` sets a global preference.
+Use `fari settings set speech.accents.gemini irish` to override it for Gemini
+or `fari settings unset speech.accents.gemini` to restore inheritance.
+For one reading, `fari speak --accent american -i chapter.txt` takes priority
+over both settings. Use `--accent natural` to clear the scene preference for
+that reading. A project can still pin individual characters. Gemini follows
+accent instructions with varying accuracy. Kokoro matches American or British
+English voices in the installed roster. Select a family default voice with
+`fari settings set speech.voices.gemini Kore`. Exact route pins take precedence.
+
 ## Where the rest is
 
-`fari --help` and `fari <command> --help` are the reference; config-backed options show their effective value across defaults, `config.toml`, `settings.toml`, and environment variables. Run `fari config explain` for every setting's origin layer and `fari doctor` to check the runtime and player.
+`fari --help` and `fari <command> --help` show the effective settings across defaults,
+`config.toml`, `settings.toml`, and environment variables.
+Run `fari config explain` for every setting's origin layer and `fari doctor` to check the runtime and player.
 
 For details beyond `--help`, see the annotated config in [docs/config.example.toml](docs/config.example.toml), the `fari-script/1` grammar in [doc/script-text.md](doc/script-text.md), and the v1 machine contract in [doc/contracts.md](doc/contracts.md).
 

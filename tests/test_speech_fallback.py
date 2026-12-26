@@ -792,17 +792,17 @@ def test_fallback_at_different_sample_rate_resamples_frames_to_run_rate_and_uses
     # Voice resolution honored [speech.voices] per route.
     assert fallback_ad_holder[0].voices_seen == ["sage"]
 
-    # Retained WAV is 24 kHz with 2.0s total (1.0s primary + 1.0s resampled 16 kHz fallback).
+    # Retained WAV is 24 kHz with 2.6s total (two 1s requests and a paragraph pause).
     assert res.run_path is not None
     with wave.open(str(res.run_path / "audio.wav"), "rb") as wav_file:
         assert wav_file.getframerate() == 24000
-        assert wav_file.getnframes() == 48000
-    assert res.audio_seconds == pytest.approx(2.0, abs=0.01)
+        assert wav_file.getnframes() == 62400
+    assert res.audio_seconds == pytest.approx(2.6, abs=0.01)
     assert len(res.timeline) == 2
     assert res.timeline[0].sample_rate == 24000
     assert res.timeline[1].sample_rate == 24000
-    assert res.timeline[1].start_sample == 24000
-    assert res.timeline[1].end_sample == 48000
+    assert res.timeline[1].start_sample == 38400
+    assert res.timeline[1].end_sample == 62400
 
 
 def test_kokoro_daemon_warms_on_primary_first_retry(monkeypatch):

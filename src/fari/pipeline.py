@@ -32,6 +32,7 @@ from . import (
     casting,
     catalog,
     config as configlib,
+    continuity,
     contract,
     credentials,
     deletion,
@@ -282,28 +283,6 @@ def _place(
     """Register an artifact with the take and return where to write it."""
     run.artifact(name, filename)
     return None if directory is None else directory / filename
-
-
-def _source_spans(source_text: str, parts: list[str]) -> list[tuple[int, int] | None]:
-    """Locate each chunk's approximate character span inside ``source_text``."""
-    spans: list[tuple[int, int] | None] = []
-    cursor = 0
-    for part in parts:
-        probe = part.strip()[:48]
-        if not probe:
-            spans.append(None)
-            continue
-        start = source_text.find(probe, cursor)
-        if start < 0:
-            first_word = probe.split()[0] if probe.split() else ""
-            start = source_text.find(first_word, cursor) if first_word else -1
-        if start < 0:
-            spans.append(None)
-            continue
-        end = min(len(source_text), start + len(part))
-        spans.append((start, end))
-        cursor = end
-    return spans
 
 
 def _peek_stream(source: Iterable[str]) -> tuple[str, Iterator[str]]:
@@ -982,7 +961,7 @@ def _prepare_route_state(
         cand_spec = loaded_catalog[route_id]
         cand_speech = cand_cfg["speech"]
         variety_mode = str(cand_speech.get("voice_variety", "off") or "off").strip().lower()
-        scene_accent = casting.normalize_accent(str(cand_speech.get("accent", "") or ""))
+        scene_accent = casting.scene_accent(cand_speech, cand_spec)
         voices_map = cand_speech.get("voices")
         explicit_voice = (
             str(voices_map.get(route_id, "") or "").strip()
@@ -997,7 +976,7 @@ def _prepare_route_state(
                 variety_mode=variety_mode,
                 accent=scene_accent,
                 explicit_voice=explicit_voice,
-                configured_voice=str(cand_speech.get("gen_voice", "") or ""),
+                configured_voice=catalog.resolve_route_voice(cand_spec, cand_speech),
                 cast_cfg=cand_cfg.get("cast"),
                 daemon_python=str(cand_cfg.get("daemon", {}).get("python", "")),
             )
@@ -2148,7 +2127,7 @@ def _speak(
         if clip is not None and clip[0] == "chars":
             units = list(textlib.clip_chars(units, int(clip[1])))
         parts_list = textlib.ramp(units, first_limit, chunk_limit)
-        spans = _source_spans(stream_source, parts_list)
+        spans = textlib.source_spans(stream_source, parts_list)
         parts_iter = parts_list
         initial_chunk_count = len(parts_list)
     else:
@@ -2371,7 +2350,7 @@ def _speak(
         if prebuilt_script is not None
         else set()
     )
-    casters: dict[tuple[str, str], casting.RunCaster] = {}
+    casters: dict[tuple[str, str, tuple[str, ...]], casting.RunCaster] = {}
     frozen_cast: dict[str, dict[str, str]] = {}
 
     player = None
@@ -2383,7 +2362,6 @@ def _speak(
     clip_hit = False
     gen_device = str(speech_config["gen_device"])
     style_text = str(speech_config.get("style", ""))
-    scene_accent = casting.normalize_accent(str(speech_config.get("accent", "") or ""))
     outcome = "complete"
     telemetry_error: BaseException | None = None
     configured_max_in_flight = max(1, min(4, int(speech_config.get("max_in_flight", 3))))
@@ -2833,6 +2811,14 @@ def _speak(
                             warm_fut = retry_warm_future
                             retry_warm_adapter = None
                             retry_warm_future = None
+                    if reused_adapter is not None and (
+                        (cand_route in loaded_catalog and casting.scene_accent(speech_config, loaded_catalog[cand_route]))
+                        or speech_config.get("voice_variety", "off") != "off"
+                        or casting.cast_pin_for(configuration.get("cast"), "narrator", "kokoro")
+                    ):
+                        # Warming the daemon does not select the narrator for this reading.
+                        _close_adapter_quietly(reused_adapter)
+                        reused_adapter = None
                     try:
                         new_state, route_notices = _prepare_route_state(
                             cand_route,
@@ -2926,7 +2912,7 @@ def _speak(
 
             def _caster_for_state(st: _RouteState) -> tuple[str, casting.RunCaster]:
                 family = casting.route_family(st.spec)
-                cache_key = (st.route, family)
+                cache_key = (family, st.voice_name, st.spec.voices)
                 caster = casters.get(cache_key)
                 if caster is None:
                     roster = casting.available_roster(
@@ -2958,7 +2944,7 @@ def _speak(
                         roster=roster,
                         pins=effective_pins,
                         spec=st.spec,
-                        accent=scene_accent,
+                        accent=casting.scene_accent(speech_config, st.spec),
                     )
                     # Reserve prior voices for unchanged active speakers so a newly
                     # added speaker in an earlier group does not displace them.
@@ -3003,6 +2989,15 @@ def _speak(
                         return int(entry.seed)
                 return None
 
+            def _delivery_for(
+                item: _PendingSegment, speaker: str, dialect: dialects.DialectProfile
+            ) -> str:
+                direction = item.delivery or casting.cast_style_for(configuration.get("cast"), speaker)
+                delivery = validate.lint_delivery(direction, expression=expression, dialect=dialect)
+                if delivery or not dialect.honors_delivery or style_text.strip() or is_prebuilt:
+                    return delivery
+                return validate.register_delivery(run_brief.register, expression=expression, dialect=dialect)
+
             def _build_segment_for_item(
                 item: _PendingSegment,
                 st: _RouteState,
@@ -3015,7 +3010,7 @@ def _speak(
                     line_id, line_alias = _resolve_line_identity(item, "narrator")
                     narr_accent = (
                         casting.cast_accent_for(configuration.get("cast"), "narrator")
-                        or scene_accent
+                        or casting.scene_accent(speech_config, st.spec)
                     )
                     narr_style = (
                         style_text.strip()
@@ -3103,12 +3098,7 @@ def _speak(
                 effective_cues = tuple(
                     c for c in item.cues if c.cue in allowed_cues
                 )
-                seg_speaker = run_brief.canonical_speaker(item.speaker)
-                seg_delivery = validate.lint_delivery(
-                    item.delivery or casting.cast_style_for(configuration.get("cast"), seg_speaker),
-                    expression=expression,
-                    dialect=route_dialect,
-                )
+                seg_delivery = _delivery_for(item, canonical_speaker, route_dialect)
                 line_id, line_alias = _resolve_line_identity(item, canonical_speaker)
                 if seg_accent and route_dialect.honors_delivery:
                     seg_delivery = casting.compose_accent_style(seg_delivery, seg_accent)
@@ -3202,16 +3192,15 @@ def _speak(
             def _rendered_item_len(
                 item: _PendingSegment,
                 route_dialect: dialects.DialectProfile,
+                st: _RouteState,
             ) -> int:
                 allowed_cues = route_dialect.allowed_cues(expression)
                 effective_cues = tuple(c for c in item.cues if c.cue in allowed_cues)
                 seg_speaker = run_brief.canonical_speaker(item.speaker)
-                seg_delivery = validate.lint_delivery(
-                    item.delivery or casting.cast_style_for(configuration.get("cast"), seg_speaker),
-                    expression=expression,
-                    dialect=route_dialect,
+                seg_delivery = _delivery_for(item, seg_speaker, route_dialect)
+                item_accent = casting.cast_accent_for(configuration.get("cast"), seg_speaker) or casting.scene_accent(
+                    speech_config, st.spec
                 )
-                item_accent = casting.cast_accent_for(configuration.get("cast"), seg_speaker) or scene_accent
                 if item_accent and route_dialect.honors_delivery:
                     seg_delivery = casting.compose_accent_style(seg_delivery, item_accent)
                 probe = script.Segment(
@@ -3244,7 +3233,36 @@ def _speak(
                 for offset in range(0, len(pcm), step):
                     yield pcm[offset : offset + step]
 
+            pauses = continuity.RequestPauses(sample_rate)
+            previous_segment: script.Segment | None = None
+            pending_text: list[dict[str, Any]] = []
+
             def _write_out_frame(
+                out_frame: bytes,
+                route_state: _RouteState,
+                *,
+                cached: bool = False,
+                capture: list[bytes] | None = None,
+            ) -> bool:
+                gap, original = pauses.feed(out_frame)
+                if not original:
+                    return False
+                if gap:
+                    before = frames_written
+                    if _write_pcm(bytes(gap * SAMPLE_WIDTH), route_state, cached=True):
+                        pauses.inserted = (frames_written - before) // SAMPLE_WIDTH
+                        return True
+                _emit_pending_text()
+                return _write_pcm(original, route_state, cached=cached, capture=capture)
+
+            def _emit_pending_text() -> None:
+                if status is not None:
+                    for event in pending_text:
+                        event["start_sample"] += pauses.inserted
+                        status.emit("text", **event)
+                pending_text.clear()
+
+            def _write_pcm(
                 out_frame: bytes,
                 route_state: _RouteState,
                 *,
@@ -3378,6 +3396,8 @@ def _speak(
                 estimated_total_samples: int = 0,
             ) -> int:
                 start_sample = frames_written // SAMPLE_WIDTH
+                source = stream_source if isinstance(stream_source, str) and not is_prebuilt else ""
+                pauses.begin(continuity.pause_ms(previous_segment, batch_segments[0], source))
                 est_ranges = (
                     _estimated_segment_ranges(
                         batch_segments, start_sample, start_sample + estimated_total_samples
@@ -3409,18 +3429,15 @@ def _speak(
                     if status is not None and text:
                         # The player shows what is actually spoken (post-prep) and lights the
                         # passage under the playhead, so each segment carries its first sample.
-                        status.emit(
-                            "text",
-                            index=item.seq_index,
-                            start_sample=seg_start,
-                            sample_rate=sample_rate,
-                            text=text[:TEXT_EVENT_CHARS],
-                            title=(
-                                item.prepared.title
-                                if (item.seq_index == 1 and item.prepared is not None)
-                                else None
-                            ),
-                        )
+                        pending_text.append({
+                            "index": item.seq_index,
+                            "start_sample": seg_start,
+                            "sample_rate": sample_rate,
+                            "text": text[:TEXT_EVENT_CHARS],
+                            "title": item.prepared.title if item.seq_index == 1 and item.prepared else None,
+                        })
+                if not pauses.needed:
+                    _emit_pending_text()
                 if script_path is not None:
                     script.write_script(script_path, segments)
                 return start_sample
@@ -3454,6 +3471,7 @@ def _speak(
                 cache_key: str = "",
                 cached: bool = False,
             ) -> None:
+                start_sample += pauses.inserted
                 end_sample = frames_written // SAMPLE_WIDTH
                 if end_sample <= start_sample:
                     return
@@ -3520,7 +3538,12 @@ def _speak(
                 captured_pcm: list[bytes] | None = None,
                 partial: bool = False,
             ) -> None:
-                nonlocal audio_cache_dirty
+                nonlocal audio_cache_dirty, previous_segment
+                if pauses.pending and not run_cancel.is_cancelled:
+                    _emit_pending_text()
+                    _write_pcm(pauses.finish(), seg_state, cached=cached, capture=captured_pcm)
+                previous_segment = batch_segments[-1]
+                start_sample += pauses.inserted
                 end_sample = frames_written // SAMPLE_WIDTH
                 batch_seconds = (end_sample - start_sample) / sample_rate
                 total_chars = sum(len(seg.text) for seg in batch_segments)
@@ -3989,7 +4012,7 @@ def _speak(
                 max_speakers, max_chars = limits
                 route_dialect = dialects.dialect_for_route(st.route, st.spec)
                 speakers = {run_brief.canonical_speaker(first.speaker).lower()}
-                total_chars = _rendered_item_len(first, route_dialect)
+                total_chars = _rendered_item_len(first, route_dialect, st)
                 while pending_segments:
                     nxt = pending_segments[0]
                     if nxt.prep_seg is None or nxt.variant > 0:
@@ -4000,7 +4023,7 @@ def _speak(
                     new_speakers = speakers | {nxt_speaker}
                     if len(new_speakers) > max_speakers:
                         break
-                    nxt_len = _rendered_item_len(nxt, route_dialect)
+                    nxt_len = _rendered_item_len(nxt, route_dialect, st)
                     sep_len = 2 if len(new_speakers) == 1 else 0
                     if total_chars + sep_len + nxt_len > max_chars:
                         break
@@ -4547,7 +4570,7 @@ def _speak(
                             if head_slot.stream_started:
                                 if not head_slot.cost_settled:
                                     actual_s = (
-                                        (frames_written // SAMPLE_WIDTH) - head_slot.start_sample
+                                        (frames_written // SAMPLE_WIDTH) - head_slot.start_sample - pauses.inserted
                                     ) / sample_rate
                                     settled = (
                                         head_slot.state.spec.actual_usd(
@@ -4819,7 +4842,7 @@ def _speak(
                             recorded = True
                         chunk_cost = getattr(active.adapter, "last_cost_usd", None)
                         end_sample = frames_written // SAMPLE_WIDTH
-                        batch_seconds = (end_sample - start_sample) / sample_rate
+                        batch_seconds = (end_sample - start_sample - pauses.inserted) / sample_rate
                         if chunk_cost is not None:
                             settled = float(chunk_cost)
                         elif active.adapter.cost_basis() == "metered":

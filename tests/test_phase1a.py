@@ -63,7 +63,7 @@ def test_script_and_timeline_artifacts_and_render_keys(tmp_path, monkeypatch):
     ]
     assert len(timeline_lines) == 2
     assert timeline_lines[0]["segment_id"] == segs[0]["id"]
-    assert timeline_lines[1]["start_sample"] == timeline_lines[0]["end_sample"]
+    assert timeline_lines[1]["start_sample"] - timeline_lines[0]["end_sample"] == pytest.approx(14400, abs=2)
     assert timeline_lines[1]["end_sample"] > timeline_lines[1]["start_sample"]
 
 

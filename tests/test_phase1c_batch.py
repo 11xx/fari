@@ -105,7 +105,7 @@ def test_batch_full_lifecycle_partial_fail_resume_verify_and_settlement(monkeypa
     assert polled.status == "submitted"
 
     # Poll 2: seg-0001 succeeds (~4s audio), seg-0002 fails plausibility (0.05s audio).
-    good_pcm = b"\x01\x00" * (24000 * 4)
+    good_pcm = b"\x00\x03" * (24000 * 4)
     tiny_pcm = b"\x01\x00" * 1200
     fake.poll_plan.append(
         BatchPollResult(
@@ -153,7 +153,9 @@ def test_batch_full_lifecycle_partial_fail_resume_verify_and_settlement(monkeypa
     assert hook_calls == [job.job_id]
     run_dir = Path(done.run_path)
     assert (run_dir / "audio.opus").exists() or (run_dir / "audio.wav").exists()
-    assert (run_dir / "timeline.jsonl").exists()
+    first, second = [json.loads(row) for row in (run_dir / "timeline.jsonl").read_text().splitlines()]
+    assert second["start_sample"] - first["end_sample"] == 14400
+    assert second["end_sample"] == 206400
     assert (run_dir / "speech.txt").exists()
     assert done.settled_usd == pytest.approx(0.0024, abs=1e-6)
 

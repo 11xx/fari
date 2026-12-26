@@ -184,6 +184,9 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
     if args.prep_enabled is not None:
         prep_cfg["enabled"] = args.prep_enabled
 
+    if getattr(args, "accent", None) is not None:
+        # A reading override follows the reading even if availability changes its route.
+        configured["speech"]["accents"] = {}
     if args.gen_voice is not None:
         active_route = str(configured["speech"].get("route") or "local:kokoro") or "local:kokoro"
         voices_map = dict(configured["speech"].get("voices") or {})
@@ -2057,6 +2060,8 @@ def preview_voice(
     speech_cfg["linger"] = "0"
     speech_cfg["gen_voice"] = canonical
     speech_cfg["voices"] = {spec.route: canonical}
+    speech_cfg["accent"] = ""
+    speech_cfg["accents"] = {}
     if spec.route == "local:kokoro":
         speech_cfg["gen_lang"] = casting.kokoro_lang_for_voice(
             canonical, str(speech_cfg.get("gen_lang", "a"))
@@ -3523,7 +3528,7 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
         help=about(
             "speech",
             "accent",
-            "preferred scene accent (for example american, british, australian)",
+            "accent for this reading, overriding backend defaults (natural to clear)",
         ),
     )
     generation.add_argument(

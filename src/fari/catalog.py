@@ -331,10 +331,44 @@ def _voice_supported(spec: RouteSpec, voice: str) -> bool:
     return _canonical_voice_name(spec, voice) is not None
 
 
+def route_family(spec_or_route: RouteSpec | str) -> str:
+    """Map a catalog ``RouteSpec`` or route id to its canonical voice family key."""
+    if isinstance(spec_or_route, RouteSpec):
+        route_id = spec_or_route.route
+        adapter = spec_or_route.adapter
+        provider = spec_or_route.provider
+        model = spec_or_route.model
+    else:
+        route_id = str(spec_or_route).strip()
+        adapter = ""
+        provider = route_id.split(":", 1)[0] if ":" in route_id else ""
+        model = route_id.split(":", 1)[1] if ":" in route_id else route_id
+
+    low_route = route_id.lower()
+    low_model = model.lower()
+    if adapter == "fixture" or provider == "fixture" or low_route.startswith("fixture:"):
+        return "fixture"
+    if adapter == "local_kokoro" or "kokoro" in low_route or "kokoro" in low_model:
+        return "kokoro"
+    if adapter == "gemini" or provider == "gemini" or "gemini" in low_route or "gemini" in low_model:
+        return "gemini"
+    if adapter == "elevenlabs" or provider == "elevenlabs" or "eleven" in low_route or "eleven" in low_model:
+        return "elevenlabs"
+    if provider == "openai":
+        return "openai"
+    if provider == "openrouter":
+        if "qwen3" in low_route or "qwen3" in low_model:
+            return "openrouter-qwen3"
+        slug = low_route.split(":", 1)[1] if ":" in low_route else low_model
+        slug = slug.split("/", 1)[-1].replace("_", "-")
+        return f"openrouter-{slug}" if slug else "openrouter"
+    return provider or "plain"
+
+
 def resolve_route_voice(spec: RouteSpec, speech_cfg: Mapping[str, Any]) -> str:
     """Resolve and validate the voice for ``spec``.
 
-    A route-targeted voice in ``speech.voices[spec.route]`` (from
+    A route or family voice in ``speech.voices`` (from
     ``[speech.voices]``, a named setup, or CLI ``--voice``) must be listed in
     ``spec.voices`` when the route declares a voice list, or preflight fails
     with the valid names. Otherwise the general ``speech.gen_voice`` applies
@@ -344,7 +378,7 @@ def resolve_route_voice(spec: RouteSpec, speech_cfg: Mapping[str, Any]) -> str:
     voices_map = speech_cfg.get("voices")
     explicit = ""
     if isinstance(voices_map, Mapping):
-        explicit = str(voices_map.get(spec.route, "") or "").strip()
+        explicit = str(voices_map.get(spec.route) or voices_map.get(route_family(spec)) or "").strip()
     if explicit:
         canonical = _canonical_voice_name(spec, explicit)
         if canonical is None:

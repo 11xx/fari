@@ -248,7 +248,7 @@ def test_gemini_direct_two_speaker_run_three_speaker_split_per_turn_style_angle_
         assert req1["contents"][0]["parts"] == [
             {
                 "text": "The note (sic) named Pneuma and Vec(T).",
-                "speechMetadata": {"speaker": "Pneuma", "style": "Pronounce Pneuma as NOO-muh"},
+                "speechMetadata": {"speaker": "Pneuma", "style": "intimate audiobook; Pronounce Pneuma as NOO-muh"},
             },
             {
                 "text": '"Pneuma!" <gasp> Xyris called (mm-hmm). <short pause>',

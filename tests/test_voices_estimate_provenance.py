@@ -251,7 +251,7 @@ def test_accent_metadata_across_rosters_and_runcaster_fallback():
     assert casting.describe_voice("elevenlabs", lady_voice).accent == "british"
     assert caster.accent_for("Lady") == "british"
 
-    # Gemini has no accent-locked voices: falls back cleanly with notice.
+    # Gemini receives the accent as direction and keeps its full roster.
     gem_spec = catalog.load_catalog()["gemini:gemini-3.8-flash-lite-tts"]
     gem_caster = casting.RunCaster(
         family="gemini",
@@ -262,7 +262,7 @@ def test_accent_metadata_across_rosters_and_runcaster_fallback():
     )
     picked = gem_caster.assign("Callum")
     assert picked in gem_spec.voices
-    assert any("scottish" in n for n in gem_caster.notices)
+    assert gem_caster.notices == []
 
 
 def test_pipeline_forwards_accent_direction_on_cloud_routes_and_selects_kokoro_accent(tmp_path, monkeypatch):

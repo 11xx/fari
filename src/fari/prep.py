@@ -39,7 +39,7 @@ from .text import clean, unwrap
 if TYPE_CHECKING:
     from .adapters.http_transport import CancelToken, PersistentHttpPool, PersistentHttpsClient
 
-PREP_PROMPT_VERSION = 1
+PREP_PROMPT_VERSION = 2
 
 INSTRUCTION = (
     "Prepare the text supplied for text-to-speech. Repair unambiguous "
@@ -2041,6 +2041,8 @@ def build_expressive_instruction(
             'one speaker (use their canonical name, not narrator plus character); otherwise use '
             '"narrator" for narration. Attribute every quoted speech to the right speaker. Put '
             'songs or poetry in their own segment with kind "verse" and preserve line breaks. '
+            "Keep attribution words in the narration. For example, in 'Go, said Elena', "
+            "Elena speaks 'Go' and the narrator reads 'said Elena'. Reuse the cast's exact names. "
             "When narration and quoted speech share one segment, keep their quotation marks. "
             "Put only pure spoken text in text, never markup or stage directions."
         ),
@@ -3136,8 +3138,9 @@ def _ensure_brief_speakers(
             if prose_seg is not None:
                 brief.narrator = brief.canonical_speaker(prose_seg.speaker)
     for seg in segments:
-        is_narr = bool(brief.narrator) and seg.speaker.lower() == brief.narrator.lower()
-        brief.ensure_speaker(seg.speaker, is_narrator=is_narr)
+        speaker = brief.canonical_speaker(seg.speaker)
+        is_narr = bool(brief.narrator) and speaker.lower() == brief.narrator.lower()
+        brief.ensure_speaker(speaker, is_narrator=is_narr)
 
 
 def _correct(
@@ -3248,6 +3251,15 @@ def _correct(
         dialect=dialect_profile,
         brief=parsed_brief,
     )
+    if validation_notice and parsed_brief is not None:
+        # Discard rejected cast assignments and pronunciation changes. A plain
+        # fallback can still establish the document's narrator and register.
+        parsed_brief = script.DocumentBrief(
+            narrator=parsed_brief.narrator,
+            register=validate.register_delivery(
+                parsed_brief.register, expression=expression, dialect=dialect_profile
+            ),
+        )
     joined_text = "\n\n".join(seg.text for seg in validated_segments) + "\n"
     units = {
         "input_chars": len(text_input),
@@ -3266,7 +3278,7 @@ def _correct(
         prep_entry=resolved_entry,
         prep_fallback_used=False,
         segments=validated_segments,
-        brief=parsed_brief if validation_notice is None else None,
+        brief=parsed_brief,
         validation_notice=validation_notice,
     )
 
@@ -3701,10 +3713,8 @@ def prepare_stream(
     chunk up front: if the listener stops playback, unsubmitted chunks are
     never sent to a paid or rate-limited preparation backend.
 
-    In expressive modes (``speakers`` and ``directed``), chunks after the first
-    wait for the first chunk's document brief before being submitted, receive
-    the brief as context, and merge newly introduced speakers and lexicon terms
-    back into the shared brief.
+    Expressive chunks inherit the complete cast and lexicon of all preceding
+    chunks. Preparation can overlap synthesis of the preceding chunk.
     """
     source = iter(chunks)
     canonical = resolve_backend(backend)
@@ -3747,7 +3757,6 @@ def prepare_stream(
         caller_cancel.register_closer(stream_cancel.cancel)
     ready: queue.Queue[tuple[str, object]] = queue.Queue()
     brief_ready = threading.Event()
-    brief_lock = threading.Lock()
     shared_brief = script.DocumentBrief()
 
     def produce() -> None:
@@ -3777,14 +3786,10 @@ def prepare_stream(
                             return
                         call_opts["is_first"] = False
                         call_opts["opening_excerpt"] = None
-                        with brief_lock:
-                            call_opts["brief_context"] = deepcopy(shared_brief)
+                        brief_ready.clear()
+                        call_opts["brief_context"] = deepcopy(shared_brief)
                 future = pool.submit(prepare, chunk, canonical, model, **call_opts)  # type: ignore[arg-type]
                 ready.put(("future", future))
-                if is_expressive and chunk_idx == 0:
-                    brief_ready.wait()
-                    if stop.is_set() or stream_cancel.is_cancelled:
-                        return
                 chunk_idx += 1
         except BaseException as exc:  # noqa: BLE001
             ready.put(("error", exc))
@@ -3792,7 +3797,6 @@ def prepare_stream(
     producer = threading.Thread(target=produce, name="fari-prep-feed", daemon=True)
     producer.start()
     try:
-        chunk_seen = 0
         while True:
             kind, payload = ready.get()
             if kind == "done":
@@ -3803,13 +3807,11 @@ def prepare_stream(
             assert isinstance(payload, concurrent.futures.Future)
             result = payload.result()
             if is_expressive:
-                with brief_lock:
-                    if result.brief is not None:
-                        shared_brief.merge(result.brief)
-                    _ensure_brief_speakers(shared_brief, result.segments)
-                    merged_snapshot = deepcopy(shared_brief)
-                if chunk_seen == 0:
-                    brief_ready.set()
+                if result.brief is not None:
+                    shared_brief.merge(result.brief)
+                _ensure_brief_speakers(shared_brief, result.segments)
+                merged_snapshot = deepcopy(shared_brief)
+                brief_ready.set()
                 result = Preparation(
                     text=result.text,
                     requested_backend=result.requested_backend,
@@ -3827,7 +3829,6 @@ def prepare_stream(
                     validation_notice=result.validation_notice,
                     cached=result.cached,
                 )
-            chunk_seen += 1
             yield result
             slots.release()
     finally:

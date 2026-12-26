@@ -14,6 +14,7 @@ import tempfile
 from typing import Any
 
 from . import catalog, engine, script, synth
+from .catalog import route_family
 
 # Canonical family ids (one per distinct voice roster) and display labels.
 FAMILY_LABELS: dict[str, str] = {
@@ -178,6 +179,7 @@ QWEN3_VOICE_ACCENTS: dict[str, str] = {
 }
 
 _ACCENT_ALIASES: dict[str, str] = {
+    "natural": "",
     "us": "american",
     "usa": "american",
     "en-us": "american",
@@ -273,38 +275,11 @@ class VoiceInfo:
         }
 
 
-def route_family(spec_or_route: catalog.RouteSpec | str) -> str:
-    """Map a catalog ``RouteSpec`` or route id to its canonical voice family key."""
-    if isinstance(spec_or_route, catalog.RouteSpec):
-        route_id = spec_or_route.route
-        adapter = spec_or_route.adapter
-        provider = spec_or_route.provider
-        model = spec_or_route.model
-    else:
-        route_id = str(spec_or_route).strip()
-        adapter = ""
-        provider = route_id.split(":", 1)[0] if ":" in route_id else ""
-        model = route_id.split(":", 1)[1] if ":" in route_id else route_id
-
-    low_route = route_id.lower()
-    low_model = model.lower()
-    if adapter == "fixture" or provider == "fixture" or low_route.startswith("fixture:"):
-        return "fixture"
-    if adapter == "local_kokoro" or "kokoro" in low_route or "kokoro" in low_model:
-        return "kokoro"
-    if adapter == "gemini" or provider == "gemini" or "gemini" in low_route or "gemini" in low_model:
-        return "gemini"
-    if adapter == "elevenlabs" or provider == "elevenlabs" or "eleven" in low_route or "eleven" in low_model:
-        return "elevenlabs"
-    if provider == "openai":
-        return "openai"
-    if provider == "openrouter":
-        if "qwen3" in low_route or "qwen3" in low_model:
-            return "openrouter-qwen3"
-        slug = low_route.split(":", 1)[1] if ":" in low_route else low_model
-        slug = slug.split("/", 1)[-1].replace("_", "-")
-        return f"openrouter-{slug}" if slug else "openrouter"
-    return provider or "plain"
+def scene_accent(speech: Mapping[str, Any], spec: catalog.RouteSpec) -> str:
+    """Resolve the preference for the backend that will synthesize this request."""
+    overrides = speech.get("accents") or {}
+    value = overrides.get(route_family(spec), speech.get("accent"))
+    return normalize_accent(str(value or ""))
 
 
 def family_label(family: str) -> str:
@@ -345,7 +320,7 @@ def describe_voice(family: str, voice_id: str) -> VoiceInfo:
             description=desc,
             gender=gender,
             lang=lang_code,
-            accent=lang_name.lower(),
+            accent=lang_name.lower() if lang_code in {"a", "b"} else "",
         )
 
     if family == "gemini":
@@ -381,6 +356,8 @@ def voice_matches_accent(info: VoiceInfo, accent: str) -> bool:
         return False
     if info.accent and normalize_accent(info.accent) == norm:
         return True
+    if info.lang and not info.accent:
+        return False
     if info.description:
         words = set(_HINT_WORD_RE.findall(info.description.lower()))
         if norm in words:
@@ -581,7 +558,7 @@ def pick_variety_voice(
     notices: list[str] = []
     norm_accent = normalize_accent(accent)
     pool = list(roster)
-    if norm_accent:
+    if norm_accent and family != "gemini":
         matched = voices_matching_accent(pool, family, norm_accent)
         if matched:
             pool = matched
@@ -622,6 +599,8 @@ def select_narrator_voice(
     norm_mode = str(variety_mode or "off").strip().lower()
     narr_accent = cast_accent_for(cast_cfg, "narrator") or normalize_accent(accent)
     narr_pin = cast_pin_for(cast_cfg, "narrator", family)
+    if family == "gemini":
+        narr_accent = ""
     roster = available_roster(
         spec,
         kokoro_model_root=kokoro_model_root,
@@ -629,11 +608,13 @@ def select_narrator_voice(
     )
     if not roster:
         return (narr_pin, []) if narr_pin else ("", [])
+    if narr_pin:
+        matched_pin = catalog._canonical_voice_name(spec, narr_pin)
+        if matched_pin and matched_pin in roster:
+            return matched_pin, []
+    if family == "kokoro" and kokoro_lang_for_voice(configured_voice, "a") not in engine.ENGLISH:
+        narr_accent = ""
     if norm_mode == "off":
-        if narr_pin:
-            matched_pin = catalog._canonical_voice_name(spec, narr_pin)
-            if matched_pin and matched_pin in roster:
-                return matched_pin, []
         if not narr_accent:
             return "", []
         current = catalog._canonical_voice_name(spec, configured_voice) if configured_voice else None
@@ -647,6 +628,12 @@ def select_narrator_voice(
             return matched[0], []
         return "", [f"no {narr_accent} voice found in {family} roster; using full roster"]
 
+    if family == "kokoro":
+        lang = kokoro_lang_for_voice(configured_voice, "a")
+        languages = engine.ENGLISH if lang in engine.ENGLISH else {lang}
+        roster = [v for v in roster if kokoro_lang_for_voice(v, "") in languages]
+        if not roster:
+            return "", ["no matching Kokoro voices available for automatic variety"]
     last_voice = load_last_voice(spec.route, environ=environ, path=state_path)
     picked, notices = pick_variety_voice(
         roster,
@@ -957,8 +944,10 @@ class RunCaster:
                 v for v in self.roster if voice_matches_accent(self._info[v], norm_accent)
             ]
             if matched_accent:
-                tiers.append(matched_accent)
-            elif norm_accent not in self._warned_accents:
+                return self._pick_from_tier(speaker_key, matched_accent, voice_hint) or self._reuse(
+                    speaker_key, matched_accent
+                )
+            if self.family != "gemini" and norm_accent not in self._warned_accents:
                 self._warned_accents.add(norm_accent)
                 self.notices.append(
                     f"no {norm_accent} voice found in {self.family} roster; using full roster"
@@ -972,7 +961,8 @@ class RunCaster:
                 alt_en = [v for v in self.roster if self._info[v].lang == other_en]
                 if alt_en:
                     tiers.append(alt_en)
-            tiers.append(list(self.roster))
+            if not tiers:
+                return self.narrator_voice
         else:
             tiers.append(list(self.roster))
 
@@ -981,8 +971,11 @@ class RunCaster:
             if picked is not None:
                 return picked
 
-        # Roster exhausted: deterministically pick a non-narrator voice when possible.
-        fallback_pool = [v for v in self.roster if v != self.narrator_voice] or list(self.roster)
+        return self._reuse(speaker_key, tiers[0])
+
+    def _reuse(self, speaker_key: str, pool: Sequence[str]) -> str:
+        """Keep exhausted casts inside the requested voice pool."""
+        fallback_pool = [v for v in pool if v != self.narrator_voice] or list(pool)
         if not fallback_pool:
             return self.narrator_voice
         seed = int.from_bytes(hashlib.sha256(speaker_key.encode("utf-8")).digest()[:8], "big")

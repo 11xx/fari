@@ -138,7 +138,12 @@
 # window = true
 # cover = ""
 
-# Per-route voice overrides: route id = voice name.
+# A family accent applies to its direct and routed models. An omitted family
+# inherits speech.accent. Use "natural" to request no accent direction.
+# For example, set gemini = "irish" and kokoro = "british" in this table.
+# [speech.accents]
+
+# Voice defaults accept family names or exact routes. A route takes precedence.
 # [speech.voices]
 # "openai:gpt-4o-mini-tts" = "sage"
 

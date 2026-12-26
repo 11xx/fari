@@ -361,7 +361,7 @@ def test_elevenlabs_adapter_streams_pcm_with_mock_server_and_neighbour_context(t
         }
         text = "First short paragraph here.\n\nSecond short paragraph here."
         result = pipeline.speak(text, cfg, today=date(2026, 12, 19), route_catalog=routes)
-        assert result.audio_seconds == pytest.approx(2.0, abs=0.05)
+        assert result.audio_seconds == pytest.approx(2.6, abs=0.05)
         assert len(received) == 2
         by_chunk = sorted(
             received,

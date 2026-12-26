@@ -17,6 +17,7 @@ from . import (
     casting,
     catalog,
     config as configlib,
+    continuity,
     credentials,
     ids,
     jobs,
@@ -354,9 +355,7 @@ def submit_job(
         voice = matched_pin if matched_pin is not None else catalog.resolve_route_voice(spec, speech_cfg)
     else:
         voice = catalog.resolve_route_voice(spec, speech_cfg)
-    narr_accent = casting.cast_accent_for(cast_cfg, "narrator") or casting.normalize_accent(
-        str(speech_cfg.get("accent", "") or "")
-    )
+    narr_accent = casting.cast_accent_for(cast_cfg, "narrator") or casting.scene_accent(speech_cfg, spec)
     narr_cast_style = casting.cast_style_for(cast_cfg, "narrator")
     style = str(speech_cfg.get("style", "") or "").strip() or narr_cast_style
     if narr_accent and "style" in spec.capabilities:
@@ -415,6 +414,7 @@ def submit_job(
 
     segments: list[jobs.JobSegment] = []
     script_segments: list[script.Segment] = []
+    spans = textlib.source_spans(source_text, parts)
     for idx, part in enumerate(parts, start=1):
         clean_part = prep.unwrap(part) if bool(resolved_cfg["prep"]["unwrap"]) else prep.clean(part)
         rkey = script.render_key(
@@ -435,6 +435,7 @@ def submit_job(
                 id=seg_id,
                 render_key=rkey,
                 text=clean_part,
+                source_span=spans[idx - 1],
                 speaker="narrator",
                 lang=lang,
                 style=style,
@@ -446,6 +447,7 @@ def submit_job(
                 id=seg_id,
                 render_key=rkey,
                 text=clean_part,
+                source_span=spans[idx - 1],
                 speaker="narrator",
                 lang=lang,
                 style=style,
@@ -514,11 +516,22 @@ def _assemble_completed_job(job: jobs.JobRecord, run_dir: Path) -> None:
             raise RuntimeError(f"segment {seg.id} failed SHA-256 verification before assembly")
         pcm_list.append((seg, data))
 
+    source_file = run_dir.parent.parent / "source.txt"
+    source = source_file.read_text(encoding="utf-8") if source_file.is_file() else ""
     sink = audio.open_sink(audio_path, job.audio_format, job.opus_bitrate)
     timeline = script.TimelineWriter(timeline_path)
     total_samples = 0
+    pauses = continuity.RequestPauses(job.sample_rate)
+    previous = None
     try:
         for seg, data in pcm_list:
+            pauses.begin(continuity.pause_ms(previous, seg, source))
+            previous = seg
+            gap, data = pauses.feed(data)
+            data += pauses.finish()
+            if sink is not None and gap:
+                sink.write(bytes(gap * SAMPLE_WIDTH))
+            total_samples += gap
             start_sample = total_samples
             if sink is not None:
                 sink.write(data)

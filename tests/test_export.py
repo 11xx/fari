@@ -336,7 +336,12 @@ def test_lossless_export_wav_flac_opus_and_batch_manifest(monkeypatch, tmp_path,
     for batch in batches:
         assert batch["complete"] is True
         assert batch["cached"] is False
-        assert batch["start_sample"] == cursor
+        gap = batch["start_sample"] - cursor
+        if cursor:
+            assert gap == pytest.approx(10800, abs=10)
+        else:
+            assert gap == 0
+        expected_pcm_parts.append(bytes(gap * 2))
         assert batch["end_sample"] > batch["start_sample"]
         assert len(batch["segment_ids"]) == 1
         cached_pcm = cache.get_audio(batch["cache_key"], 24000)
@@ -723,6 +728,7 @@ def test_lossless_export_fills_gaps_between_batches_with_silence(monkeypatch, tm
 
     # Introduce a 400-sample gap between batch 0 and batch 1 in take.json.
     batches = copy.deepcopy(take.manifest["batches"])
+    original_gap = batches[1]["start_sample"] - batches[0]["end_sample"]
     gap = 400
     for idx in range(1, len(batches)):
         batches[idx]["start_sample"] += gap
@@ -738,8 +744,8 @@ def test_lossless_export_fills_gaps_between_batches_with_silence(monkeypatch, tm
     _, pcm = _read_wav_pcm(wav_out)
     b0_end = batches[0]["end_sample"]
     b1_start = batches[1]["start_sample"]
-    assert b1_start - b0_end == gap
-    assert pcm[b0_end * 2 : b1_start * 2] == b"\x00" * (gap * 2)
+    assert b1_start - b0_end == original_gap + gap
+    assert pcm[b0_end * 2 : b1_start * 2] == bytes((original_gap + gap) * 2)
     assert len(pcm) // 2 == batches[-1]["end_sample"]
 
 

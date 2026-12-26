@@ -193,7 +193,7 @@ def test_prepare_stream_waits_for_chunk1_brief_and_merges_chunk3_speaker(monkeyp
             return prep.PrepOutput(
                 text=json.dumps(
                     {
-                        "brief": {"cast": [], "lexicon": {}},
+                        "brief": {"cast": [], "lexicon": {"Torbay": "TOR-bay"}},
                         "segments": [
                             {"speaker": "Mara", "delivery": "steady, quiet", "kind": "dialogue", "text": "Chunk two text.", "cues": []}
                         ],
@@ -242,7 +242,8 @@ def test_prepare_stream_waits_for_chunk1_brief_and_merges_chunk3_speaker(monkeyp
     assert final_brief is not None
     assert [m.name for m in final_brief.cast] == ["narrator", "Mara", "Torin"]
     assert final_brief.voice_hint_for("Torin") == "male, deep"
-    assert final_brief.lexicon == {"Oakhaven": "OAK-hay-ven", "Vael": "VAYL"}
+    assert "TOR-bay" in seen_inputs[2]
+    assert final_brief.lexicon == {"Oakhaven": "OAK-hay-ven", "Torbay": "TOR-bay", "Vael": "VAYL"}
     assert results[0].title == "Harbour Watch"
 
 

@@ -390,6 +390,8 @@ def build_region_speech_config(configured: dict[str, dict[str, Any]]) -> dict[st
     speech_cfg["speech"]["play"] = bool(configured["speech"]["play"])
     speech_cfg["speech"]["wait"] = bool(configured["speech"]["wait"])
     speech_cfg["speech"]["gen_voice"] = str(configured["speech"]["gen_voice"])
+    for key in ("accent", "accents", "voice_variety", "gen_lang"):
+        speech_cfg["speech"][key] = deepcopy(configured["speech"].get(key, configlib.DEFAULTS["speech"][key]))
     speech_cfg["speech"]["voices"] = dict(configured["speech"].get("voices") or {})
     speech_cfg["routing"]["setup"] = str(region_cfg.get("setup", "")).strip()
     region_prep = str(region_cfg.get("prep", "")).strip()

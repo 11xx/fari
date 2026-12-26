@@ -298,21 +298,22 @@ def test_window_midstream_availability_failure_keeps_audio_marks_partial_and_rep
     assert res.run_path is not None
     rate, samples = _read_wav_samples(res.run_path / "audio.wav")
     assert rate == 24000
-    assert len(samples) == 84000  # 1.0 + 0.5 + 1.0 + 1.0 = 3.5 s
+    assert len(samples) == 98400  # 3.5 s of audio plus one 0.6 s gap.
     assert samples[0] == 111 and samples[23999] == 111
     assert samples[24000] == 222 and samples[35999] == 222
     assert samples[36000] == 333 and samples[59999] == 333
-    assert samples[60000] == 444 and samples[83999] == 444
-    assert res.audio_seconds == pytest.approx(3.5, abs=0.01)
+    assert samples[60000:74400] == [0] * 14400
+    assert samples[74400] == 444 and samples[98399] == 444
+    assert res.audio_seconds == pytest.approx(4.1, abs=0.01)
 
-    # Timeline records 4 contiguous entries with the interrupted attempt marked partial.
+    # Only the last two amplitudes clear the silence floor.
     timeline_rows = _read_timeline(res.run_path)
     assert len(timeline_rows) == 4
     assert [(r["segment_id"], r["route"], r["start_sample"], r["end_sample"], r.get("partial", False)) for r in timeline_rows] == [
         ("seg-0001", primary_spec.route, 0, 24000, False),
         ("seg-0002", primary_spec.route, 24000, 36000, True),
         ("seg-0002", fallback_spec.route, 36000, 60000, False),
-        ("seg-0003", fallback_spec.route, 60000, 84000, False),
+        ("seg-0003", fallback_spec.route, 74400, 98400, False),
     ]
     assert "partial" not in timeline_rows[0]
     assert timeline_rows[1]["partial"] is True
@@ -407,18 +408,20 @@ def test_window_fast_midstream_failure_falls_back_to_kokoro_sequentially(monkeyp
     assert local_ad.calls == [1, 2, 3]
     assert res.run_path is not None
     _, samples = _read_wav_samples(res.run_path / "audio.wav")
-    assert len(samples) == 9600 + 24000 * 3
+    assert len(samples) == 9600 + 24000 * 3 + 14400 * 2
     assert samples[0] == 150 and samples[9599] == 150
     assert samples[9600] == 501 and samples[33599] == 501
-    assert samples[33600] == 502 and samples[57599] == 502
-    assert samples[57600] == 503 and samples[-1] == 503
+    assert samples[33600:48000] == [0] * 14400
+    assert samples[48000] == 502 and samples[71999] == 502
+    assert samples[72000:86400] == [0] * 14400
+    assert samples[86400] == 503 and samples[-1] == 503
 
     timeline_rows = _read_timeline(res.run_path)
     assert [(r["segment_id"], r["route"], r["start_sample"], r["end_sample"], r.get("partial", False)) for r in timeline_rows] == [
         ("seg-0001", primary_spec.route, 0, 9600, True),
         ("seg-0001", "local:kokoro", 9600, 33600, False),
-        ("seg-0002", "local:kokoro", 33600, 57600, False),
-        ("seg-0003", "local:kokoro", 57600, 81600, False),
+        ("seg-0002", "local:kokoro", 48000, 72000, False),
+        ("seg-0003", "local:kokoro", 86400, 110400, False),
     ]
     assert "Voice failed mid-sentence, repeating on Kokoro" in res.notices
     notice_evs = [e for e in status_events if e["event"] == "notice"]
@@ -493,18 +496,19 @@ def test_sequential_midstream_availability_failure_keeps_audio_resamples_and_rep
     assert res.run_path is not None
     rate, samples = _read_wav_samples(res.run_path / "audio.wav")
     assert rate == 24000
-    assert len(samples) == 84000  # 1.0 + 0.5 + 1.0 (resampled 16k->24k) + 1.0
+    assert len(samples) == 98400  # 3.5 s after resampling plus one 0.6 s gap.
     assert samples[0] == 120 and samples[23999] == 120
     assert samples[24000] == 250 and samples[35999] == 250
     assert samples[36000] == 360 and samples[59999] == 360
-    assert samples[60000] == 480 and samples[83999] == 480
+    assert samples[60000:74400] == [0] * 14400
+    assert samples[74400] == 480 and samples[98399] == 480
 
     timeline_rows = _read_timeline(res.run_path)
     assert [(r["segment_id"], r["route"], r["start_sample"], r["end_sample"], r.get("partial", False)) for r in timeline_rows] == [
         ("seg-0001", primary_spec.route, 0, 24000, False),
         ("seg-0002", primary_spec.route, 24000, 36000, True),
         ("seg-0002", fallback_spec.route, 36000, 60000, False),
-        ("seg-0003", fallback_spec.route, 60000, 84000, False),
+        ("seg-0003", fallback_spec.route, 74400, 98400, False),
     ]
     assert [(s.id, s.route) for s in res.segments] == [
         ("seg-0001", primary_spec.route),

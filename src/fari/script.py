@@ -668,6 +668,8 @@ class DocumentBrief:
         return member
 
     def canonical_speaker(self, name: str) -> str:
+        if name.strip().lower() == "narrator" and self.narrator:
+            return self.narrator
         existing = self._find_member(name)
         if existing is not None:
             return existing.name

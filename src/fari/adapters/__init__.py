@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from .. import catalog, credentials, synth
+from .. import casting, catalog, credentials, synth
 from .contract import Adapter, CancelToken, SynthesisRequest
 from .elevenlabs import ElevenLabsAdapter
 from .fixture import FixtureAdapter
@@ -43,6 +43,10 @@ def resolve(
         resolved_speech = dict(speech)
         if local_spec is not None:
             resolved_speech["gen_voice"] = catalog.resolve_route_voice(local_spec, speech)
+            if resolved_speech["gen_voice"] != speech["gen_voice"]:
+                resolved_speech["gen_lang"] = casting.kokoro_lang_for_voice(
+                    resolved_speech["gen_voice"], speech["gen_lang"]
+                )
         builder = synth.build if kokoro_builder is None else kokoro_builder
         return LocalKokoroAdapter(builder(resolved_speech, configuration["daemon"]))
     if route in FIXTURE_ROUTES:

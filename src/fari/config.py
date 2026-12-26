@@ -70,11 +70,12 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         # are pronounced, and the retained recording inherits it.
         # Kokoro voice and language:
         "gen_voice": "af_heart",
-        # Per-route voice overrides: [speech.voices] "<route>" = "<voice>".
+        # Voice defaults by family or exact route, with exact routes taking priority.
         "voices": {},
         # Automatic voice variety for quick readings: off, rotate, or random.
         "voice_variety": "off",
-        # Optional scene-wide accent preference (normalized case-insensitively).
+        # A family preference overrides the scene default for that backend.
+        "accents": {},
         "accent": "",
         "gen_speed": 1.0,
         "gen_lang": "a",

@@ -8,6 +8,7 @@ from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
 from . import dialects, script
+from .text import SPEAKER_LABEL_LINE
 
 if TYPE_CHECKING:
     from .prep import PreparedSegment
@@ -16,9 +17,6 @@ VALIDATION_FALLBACK_NOTICE = "Prep changed the wording, reading this part plainl
 
 _QUOTE_CHARS = re.compile(r'["“”«»]')
 _WORD_RE = re.compile(r"[^\W_]+(?:'[^\W_]+)*", re.UNICODE)
-_SPEAKER_LABEL_LINE = re.compile(
-    r"^\s*([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ0-9 .'-]{0,35}):(?:\s+|$)"
-)
 _FORBIDDEN_DELIVERY_CHARS = frozenset('[]<>{}()"\'“”‘’`\n\r')
 _ORDINARY_NARRATION = frozenset(
     {
@@ -88,7 +86,7 @@ def extract_speaker_label_tokens(
     known = {" ".join(name.strip().lower().split()) for name in speaker_names if name and name.strip()}
     removable: Counter[str] = Counter()
     for line in baseline.splitlines():
-        match = _SPEAKER_LABEL_LINE.match(line)
+        match = SPEAKER_LABEL_LINE.match(line)
         if not match:
             continue
         label = " ".join(match.group(1).strip().split())
@@ -98,11 +96,7 @@ def extract_speaker_label_tokens(
         if not label_words:
             continue
         norm_label = label.lower()
-        is_known = norm_label in known
-        is_short_label = 1 <= len(label.split()) <= 3 and (
-            label.isupper() or all(part[0].isupper() for part in label.split() if part[0].isalpha())
-        )
-        if is_known or is_short_label:
+        if norm_label in known and norm_label != "narrator":
             removable.update(label_words)
     return removable
 
@@ -166,6 +160,16 @@ def lint_delivery(
     if dialect_id == "elevenlabs" and _ELEVENLABS_SFX_PATTERN.search(joined):
         return ""
     return joined
+
+
+def register_delivery(register: str, *, expression: str, dialect: dialects.DialectProfile) -> str:
+    """Use a short document direction only where ordinary delivery is unspecified."""
+    direction = lint_delivery(register, expression=expression, dialect=dialect)
+    if not 2 <= len(direction.split()) <= 5:
+        return ""
+    if re.search(r"\b(?:quiet|hushed|whisper\w*|muffled|shout\w*|scream\w*)\b", direction, re.I):
+        return ""
+    return direction
 
 
 def filter_cues(
