@@ -328,3 +328,18 @@ def test_doctor_needs_slurp_only_for_other_capture_tools(tools, tmp_path: Path) 
     assert doctor() == 0
     env["FARI_REGION_CAPTURE_BIN"] = str(_write_exe(bin_dir / "othershot", ""))
     assert doctor() == 1
+
+
+def test_tesseract_runs_on_one_thread_unless_the_user_says_otherwise(monkeypatch, tmp_path):
+    seen = []
+
+    def run(cmd, **kwargs):
+        seen.append(kwargs["env"]["OMP_THREAD_LIMIT"])
+        return region.subprocess.CompletedProcess(cmd, 0, b"Text", b"")
+
+    monkeypatch.setattr(region.subprocess, "run", run)
+    monkeypatch.delenv("OMP_THREAD_LIMIT", raising=False)
+    region.tesseract_strip(tmp_path / "strip.png")
+    monkeypatch.setenv("OMP_THREAD_LIMIT", "3")
+    region.tesseract_strip(tmp_path / "strip.png")
+    assert seen == ["1", "3"]

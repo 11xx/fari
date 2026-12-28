@@ -208,7 +208,9 @@ def tesseract_strip(path: Path, language: str = "eng", psm: int = 6, *, tsv: boo
     cmd = ["tesseract", str(path), "stdout", "-l", language, "--psm", str(psm)]
     if tsv:
         cmd.append("tsv")
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    # Strips are read side by side, and Tesseract's own threads only spin against each other then.
+    env = {"OMP_THREAD_LIMIT": "1", **os.environ}
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, env=env)
     decoded = result.stdout.decode("utf-8", errors="replace")
     return decoded if tsv else clean_text(decoded)
 
