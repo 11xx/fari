@@ -22,7 +22,7 @@ def test_content_accounting_allows_speaker_labels_quotes_and_tiny_repairs():
     assert out[1].speaker == "Torin"
 
 
-def test_content_accounting_falls_back_on_invented_or_dropped_words():
+def test_invented_words_fall_back_and_dropped_narration_is_restored():
     baseline = "The harbour was still at first light and the fog clung low over the water."
 
     invented = [
@@ -54,8 +54,9 @@ def test_content_accounting_falls_back_on_invented_or_dropped_words():
     out_drop, notice_drop = validate.validate_segments(
         baseline, dropped, expression="directed", dialect=dialects.load_dialect("kokoro")
     )
-    assert notice_drop == "Prep changed the wording, reading this part plainly"
+    assert notice_drop is None
     assert len(out_drop) == 1
+    assert out_drop[0].delivery == "calm"
     assert out_drop[0].text == baseline
 
 
