@@ -1073,8 +1073,11 @@ def _build_rotulus_scroll_cmd(
         "--no-notify",
         "--overlay" if region_cfg.get("overlay", True) else "--no-overlay",
     ]
-    cmd += ["--fps", str(region_cfg.get("fps", 15.0))]
-    cmd.append("--mask-cursor" if region_cfg.get("mask_cursor", True) else "--no-mask-cursor")
+    fps = float(region_cfg.get("fps") or 0.0)
+    if fps > 0.0:
+        cmd += ["--fps", str(fps)]
+    if not is_rotulus(exe):
+        cmd.append("--mask-cursor" if region_cfg.get("mask_cursor", True) else "--no-mask-cursor")
     return cmd
 
 

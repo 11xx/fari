@@ -89,7 +89,7 @@ def test_reading_clears_the_screen_before_rotulus_selects(tools) -> None:
     assert (ocr["mode"], ocr["geometry"]) == ("single", PLACE)
     assert _kept(env) == {ocr["reading_id"]}
     (call,) = _calls(log)
-    assert call[0] == "shot" and "--geometry" not in call
+    assert call[0] == "shot" and "--geometry" not in call and call[call.index("--format") + 1] == "jxl"
     attachments = _root(env) / "readings" / ocr["reading_id"] / "attachments"
     record = json.loads((attachments / "capture.json").read_text())
     assert Path(record["path"]).parent == attachments and Path(record["path"]).is_file()
@@ -290,6 +290,19 @@ def test_only_short_region_readings_are_replaced(root: Path) -> None:
     assert not _replace(root, scrolled.id)
     assert not _replace(root, "../../etc") and not _replace(root, "reading_unknown")
     assert scrolled.path.is_dir()
+
+
+def _scroll_command(exe: str, **settings: Any) -> list[str]:
+    cfg = {**config.DEFAULTS["region"], **settings}
+    return region._build_rotulus_scroll_cmd(exe, PLACE, Path("a"), "jxl", Path("r"), Path("y"), cfg)
+
+
+def test_rotulus_keeps_its_own_frame_rate_and_cursor_handling() -> None:
+    plain = _scroll_command("/usr/bin/rotulus")
+    assert "--fps" not in plain and not [word for word in plain if "cursor" in word]
+    chosen = _scroll_command("rotulus", fps=30.0, mask_cursor=False)
+    assert chosen[chosen.index("--fps") + 1] == "30.0"
+    assert "--no-mask-cursor" in _scroll_command("scrollshot", mask_cursor=False)
 
 
 def test_an_action_is_only_implied_where_none_is_named(tmp_path: Path) -> None:

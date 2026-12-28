@@ -260,17 +260,18 @@
 # language = "eng"
 # psm = 6
 
-# Captured image format ("png" or "jxl") and scroll-capture frame rate.
-# image_format = "png"
-# fps = 15.0
+# Format of the picture kept with a capture ("jxl" or "png", both lossless) and
+# highest frame rate of a scroll capture (0 leaves it to the capture tool).
+# image_format = "jxl"
+# fps = 0.0
 
 # Outline drawn around the capture region while scrolling.
 # overlay = true
 # overlay_color = "#f6c177"
 # overlay_width = 4
 
-# Hide the cursor from captured frames, and refuse a scroll capture that lost
-# tracking instead of reading what it got.
+# Hide the cursor from captured frames (rotulus always asks for that), and refuse
+# a scroll capture that lost tracking instead of reading what it got.
 # mask_cursor = true
 # refuse_gaps = false
 

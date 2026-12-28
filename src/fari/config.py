@@ -153,8 +153,9 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "ocr": "tesseract",
         "language": "eng",
         "psm": 6,
-        "image_format": "png",
-        "fps": 15.0,
+        "image_format": "jxl",
+        # Frame rate of a scroll capture; 0 leaves it to the capture tool.
+        "fps": 0.0,
         "overlay": True,
         "overlay_color": "#f6c177",
         "overlay_width": 4,
