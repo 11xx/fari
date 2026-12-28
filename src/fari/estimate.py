@@ -392,7 +392,7 @@ def estimate_text(
                 model=target.model,
             )
             prep_usd += change_usd
-            wall_seconds = round(wall_seconds + PREP_CHUNK_SECONDS * max(1, len(prep_chunks)), 3)
+            wall_seconds = round(wall_seconds + PREP_CHUNK_SECONDS * max(1, chunk_count), 3)
             warnings.append("the changed text may be shorter or longer; everything else is estimated on the original")
     max_cost_usd = float(cfg.get("routing", {}).get("max_cost_usd", 0.25))
     guard = policy.CostGuard(
