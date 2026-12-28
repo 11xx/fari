@@ -14,6 +14,13 @@ enum {
     FARI_STEER_MAX_LINES = 3,
 };
 
+/* What one reading, or every reading, does about its voice. */
+typedef enum fari_voice_choice {
+    FARI_VOICE_SAME = 0, /* one voice for everything */
+    FARI_VOICE_MATCHING, /* a drawn voice with the preferred accent and gender */
+    FARI_VOICE_SURPRISE, /* any voice at all */
+} fari_voice_choice;
+
 /* The accent value that asks for no accent, as opposed to an unset preference. */
 #define FARI_ACCENT_NATURAL "natural"
 
@@ -33,7 +40,21 @@ typedef struct fari_fact_voice {
     char speaker[64];
     char voice[64];
     char accent[40];
+    char label[64];  /* display name, empty when unreported */
+    char about[128]; /* who the voice sounds like, empty when unreported */
+    bool drawn;      /* chance picked it */
 } fari_fact_voice;
+
+/* The accents one reading can be given, in the order they are offered. */
+typedef struct fari_accent_choice {
+    char id[40]; /* empty keeps the saved accent */
+    char label[40];
+} fari_accent_choice;
+
+typedef struct fari_accent_choices {
+    fari_accent_choice items[FARI_MAX_ACCENTS + 3];
+    size_t count;
+} fari_accent_choices;
 
 /* Lasting facts about a reading, as opposed to its passing notices. */
 typedef struct fari_reading_facts {
@@ -56,6 +77,17 @@ void fari_accent_step(const fari_accent_list *list, const char *current, int dir
 void fari_accent_label(const fari_accent_list *list, const char *id, const char *unset, char *out, size_t cap);
 /* A short warning when the route may not follow the accent ID. False when there is nothing to warn about. */
 bool fari_accent_warning(const fari_accent_list *list, const char *id, char *out, size_t cap);
+
+/* The saved accent first, then none, then every accent LIST can speak, surest first. CURRENT is always among
+ * them, so a choice made for another route stays visible. */
+void fari_accent_choices_build(const fari_accent_list *list, const char *current, fari_accent_choices *out);
+size_t fari_accent_choices_find(const fari_accent_choices *choices, const char *id);
+/* "British, female", "Surprise me", or UNSET when nothing is chosen. */
+void fari_reading_voice_label(const fari_accent_list *list, const char *accent, const char *gender, bool surprise,
+                              const char *unset, char *out, size_t cap);
+/* One line naming who speaks: "Read by a 49-year-old radio host from Winchester". NAME stands in for a voice
+ * that reports neither a description nor a label. BARE leaves "Read by" out, where the speaker is already named. */
+void fari_read_by_line(const fari_fact_voice *v, const char *name, bool bare, char *out, size_t cap);
 
 /* Whether ROUTE speaks with voices of FAMILY, by the same names as catalog.route_family in Python. */
 bool fari_route_in_family(const char *route, const char *family);

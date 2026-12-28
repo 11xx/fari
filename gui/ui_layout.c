@@ -230,8 +230,8 @@ fari_size_bounds fari_mode_bounds(fari_ui_mode mode, uint32_t output_w, uint32_t
         b.min_w = 360U;
         b.min_h = 180U;
         b.max_w = u32_min(720U, u32_max(1U, cap_w));
-        /* From 400 up, a short output still fits the text, the instruction line and every control. */
-        b.max_h = u32_min(540U, u32_max((output_h >= 400U) ? 340U : 1U, cap_h));
+        /* From 400 up, a short output still fits the text, the instruction, its voice choice and every control. */
+        b.max_h = u32_min(540U, u32_max((output_h >= 400U) ? u32_min(avail_h, 450U) : 1U, cap_h));
         b.default_w = 460U;
         b.default_h = 240U;
         break;
@@ -918,44 +918,118 @@ static float recent_expanded_box_h(const recent_metrics *rm, size_t rows) {
 }
 
 typedef struct steer_metrics {
-    float pad_x;
-    float pad_y;
-    float gap; /* between the box and the chip row */
+    float first_h; /* the line with one row of text, as tall as the chips below it */
     float line_h;
-    float accent_w;
-    float clear_w;
+    float inset;   /* between the box and the chip standing in it */
+    float gap;     /* between the box and the chip row */
+    float who_h;
+    float accents_h;
+    float note_h;
+    float row_gap;
+    float tray_pad;
 } steer_metrics;
 
 static steer_metrics steer_metrics_for(const fari_skin *skin, const fari_skin_metrics *m, float s) {
-    float em = (m->header == FARI_HEADER_PROMPT) ? 0.68f : 0.58f;
+    float line_h = skin->type.editor.size * s * 1.35f;
     return (steer_metrics){
-        .pad_x = (m->field == FARI_FIELD_RULE) ? 0.0f : fmaxf(9.0f * s, m->field_pad_x),
-        .pad_y = 7.0f * s,
+        .first_h = fmaxf(m->chip_h, line_h + 8.0f * s),
+        .line_h = line_h,
+        .inset = 5.0f * s,
         .gap = m->row_gap,
-        .line_h = skin->type.editor.size * s * 1.35f,
-        .accent_w = skin->type.pill_small.size * s * em * 10.0f + 16.0f * s,
-        .clear_w = 24.0f * s,
+        .who_h = 30.0f * s,
+        .accents_h = 28.0f * s,
+        .note_h = 16.0f * s,
+        .row_gap = 8.0f * s,
+        .tray_pad = 10.0f * s,
     };
 }
 
-static float steer_total_h(const steer_metrics *t, float text_h) {
-    return (text_h > 0.0f) ? fmaxf(text_h, t->line_h) + 2.0f * t->pad_y + t->gap : 0.0f;
+static float steer_text_box_h(const steer_metrics *t, float text_h) {
+    float extra = text_h - t->line_h * 1.25f;
+    return t->first_h + ((extra > 0.0f) ? text_h - t->line_h + t->inset : 0.0f);
 }
 
-/* Stands the instruction line in the BOX below the text. Its placement is decided here alone. */
-static void layout_steer_line(const steer_metrics *t, float s, fari_rect box, bool accent, fari_compose_layout *L) {
-    L->steer_box = box;
-    float first_h = t->line_h + 2.0f * t->pad_y;
-    float right = box.x + box.w - 5.0f * s;
-    L->btn_steer_clear = (fari_rect){right - t->clear_w, box.y, t->clear_w, first_h};
-    right = L->btn_steer_clear.x;
-    if (accent) {
-        float w = fminf(t->accent_w, box.w * 0.36f);
-        L->btn_steer_accent = (fari_rect){right - w, box.y, w, first_h};
-        right = L->btn_steer_accent.x;
+/* Height the voice choice adds below the text with its first ROWS rows. */
+static float steer_tray_h(const steer_metrics *t, int rows) {
+    float h = (rows > 0) ? t->who_h + t->tray_pad : 0.0f;
+    h += (rows > 1) ? t->row_gap + t->accents_h : 0.0f;
+    return h + ((rows > 2) ? t->row_gap + t->note_h : 0.0f);
+}
+
+static float steer_total_h(const steer_metrics *t, fari_steer_slot slot) {
+    return (slot.text_h > 0.0f) ? steer_text_box_h(t, slot.text_h) + steer_tray_h(t, slot.tray ? 3 : 0) + t->gap : 0.0f;
+}
+
+float fari_steer_height(const fari_skin *skin, float s, fari_steer_slot steer) {
+    skin = skin_or_default(skin);
+    fari_skin_metrics m = metrics_for(skin, s);
+    steer_metrics t = steer_metrics_for(skin, &m, s);
+    return steer_total_h(&t, steer);
+}
+
+/* Stands the instruction line in BOX, below the text. Its placement is decided here alone. REST_H is the height
+ * the box has when it is not moving: a moving box uncovers or hides what already stands in place. */
+static void layout_steer_line(const steer_metrics *t, const fari_skin *skin, const fari_skin_metrics *m, float s,
+                              fari_rect box, float rest_h, fari_steer_slot slot, fari_compose_layout *L) {
+    float text_box = steer_text_box_h(t, slot.text_h);
+    int rows = slot.tray ? 3 : 0;
+    while (rows > 0 && t->first_h + steer_tray_h(t, rows) > rest_h + 0.5f) {
+        --rows;
     }
-    float x = box.x + t->pad_x;
-    L->steer_inner = (fari_rect){x, box.y + t->pad_y, fmaxf(24.0f, right - 6.0f * s - x), box.h - 2.0f * t->pad_y};
+    text_box = fmaxf(t->first_h, fminf(text_box, rest_h - steer_tray_h(t, rows)));
+    L->steer_box = box;
+    float pad = fmaxf(m->chip_pad_x, 10.0f * s);
+    float icon = 15.0f * s;
+    L->steer_icon = (fari_rect){box.x + pad, box.y, icon, t->first_h};
+    float chip_h = t->first_h - 2.0f * t->inset;
+    float voice_w = (slot.voice_w > 0.0f) ? slot.voice_w : text_w(skin->type.pill_small, s, 11U) + 34.0f * s;
+    voice_w = fminf(voice_w, box.w * 0.52f);
+    L->btn_steer_voice = (fari_rect){box.x + box.w - t->inset - voice_w, box.y + t->inset, voice_w, chip_h};
+    float right = L->btn_steer_voice.x - 6.0f * s;
+    if (slot.has_text) {
+        float w = 22.0f * s;
+        L->btn_steer_clear = (fari_rect){right - w, box.y + t->inset, w, chip_h};
+        right -= w + 2.0f * s;
+    }
+    float x = L->steer_icon.x + icon + 9.0f * s;
+    /* One row stands in the middle of the line, and more rows grow down from there. */
+    float row_h = (slot.text_h > t->line_h * 1.25f) ? t->line_h : slot.text_h;
+    float pad_y = fmaxf(0.0f, (t->first_h - row_h) * 0.5f);
+    L->steer_inner = (fari_rect){x, box.y + pad_y, fmaxf(24.0f, right - x), text_box - 2.0f * pad_y};
+    float y = box.y + text_box;
+    float in = 10.0f * s;
+    if (rows > 0) {
+        float gap = 2.0f * s;
+        /* The last choice has the longest name. */
+        float unit = (box.w - 2.0f * in - 3.0f * gap) / 4.6f;
+        float sx = box.x + in;
+        for (int i = 0; i < FARI_STEER_VOICES; ++i) {
+            float w = (i + 1 == FARI_STEER_VOICES) ? unit * 1.6f : unit;
+            L->steer_who[i] = (fari_rect){sx, y, w, t->who_h};
+            sx += w + gap;
+        }
+        y += t->who_h + t->row_gap;
+    }
+    if (rows > 1) {
+        L->steer_accents = (fari_rect){box.x + in, y, box.w - 2.0f * in, t->accents_h};
+        y += t->accents_h + t->row_gap;
+    }
+    if (rows > 2) {
+        L->steer_note = (fari_rect){box.x + in + 6.0f * s, y, box.w - 2.0f * in - 12.0f * s, t->note_h};
+    }
+}
+
+float fari_layout_accent_strip(const fari_skin *skin, float s, fari_rect strip, const fari_accent_choices *choices,
+                               float scroll, fari_rect out[FARI_MAX_ACCENTS + 3]) {
+    skin = skin_or_default(skin);
+    float x = strip.x - scroll;
+    float gap = 6.0f * s;
+    for (size_t i = 0U; choices != NULL && i < choices->count; ++i) {
+        float w = text_w(skin->type.pill_small, s, strlen(choices->items[i].label)) + 22.0f * s;
+        out[i] = (fari_rect){x, strip.y, w, strip.h};
+        x += w + gap;
+    }
+    return (choices != NULL && choices->count > 0U) ? x - gap + scroll - strip.x : 0.0f;
 }
 
 fari_compose_layout fari_layout_compose_recent(const fari_skin *skin, float s, float width, float height,
@@ -1008,11 +1082,26 @@ fari_compose_layout fari_layout_compose_steer(const fari_skin *skin, float s, fl
     float field_pad_v = compose_field_pad_v(&m, &tm);
     float min_text_h = fmaxf(44.0f * s, field_pad_v + 16.0f * s);
     steer_metrics tl = steer_metrics_for(skin, &m, s);
-    float steer_h = steer_total_h(&tl, steer.text_h);
+    float steer_h = steer_total_h(&tl, steer);
+    float steer_rest_h = 0.0f;
     if (steer_h > 0.0f) {
-        /* On a short card the instruction gives up its extra lines before the text gives up its own. */
-        float room = height - (text_y + min_text_h + m.field_gap + m.chip_h + m.row_gap + m.btn_h + m.pad_bottom);
-        steer_h = fmaxf(steer_total_h(&tl, tl.line_h), fminf(steer_h, room));
+        /* On a short card the instruction gives up its extra lines, then the end of its voice choice, before the
+         * text gives up its own room. */
+        float text_line_h = fmaxf(min_text_h, field_pad_v + tl.line_h);
+        float room = height - (text_y + text_line_h + m.field_gap + m.chip_h + m.row_gap + m.btn_h + m.pad_bottom);
+        float least = tl.first_h + tl.gap;
+        /* While the line moves, its content keeps the places it has at rest. */
+        float rest_h = fmaxf(least, fminf(steer_h, room));
+        if (steer.tray && rest_h < steer_h) {
+            /* A choice that shows fewer rows is only as tall as those, and the text keeps the rest. */
+            int rows = 3;
+            while (rows > 0 && least + steer_tray_h(&tl, rows) > rest_h + 0.5f) {
+                --rows;
+            }
+            rest_h = fminf(rest_h, steer_text_box_h(&tl, steer.text_h) + steer_tray_h(&tl, rows) + tl.gap);
+        }
+        steer_rest_h = (steer.moving_h > 0.0f) ? steer_h : rest_h;
+        steer_h = (steer.moving_h > 0.0f) ? steer.moving_h : steer_rest_h;
     }
     float recent_total_h = 0.0f;
     size_t want = (recent_count > (size_t)FARI_MAX_RECENT_READINGS) ? (size_t)FARI_MAX_RECENT_READINGS : recent_count;
@@ -1081,8 +1170,10 @@ fari_compose_layout fari_layout_compose_steer(const fari_skin *skin, float s, fl
     }
 
     if (steer_h > 0.0f) {
-        float box_h = steer_h - tl.gap;
-        layout_steer_line(&tl, s, (fari_rect){m.pad_x, chips_y - tl.gap - box_h, inner_w, box_h}, steer.accent, &L);
+        float gap_now = tl.gap * fminf(1.0f, steer_h / (tl.first_h + tl.gap));
+        float box_h = steer_h - gap_now;
+        layout_steer_line(&tl, skin, &m, s, (fari_rect){m.pad_x, chips_y - steer_h, inner_w, box_h},
+                          steer_rest_h - tl.gap, steer, &L);
     }
 
     float prep_w = fminf(prep_chip_width(skin, s), inner_w * 0.45f);
@@ -1184,7 +1275,13 @@ fari_compose_layout fari_layout_compose_steer_morph(const fari_skin *skin, float
     L.btn_text_steer = rect_lerp(L_from.btn_text_steer, L_to.btn_text_steer, t);
     L.steer_box = rect_lerp(L_from.steer_box, L_to.steer_box, t);
     L.steer_inner = rect_lerp(L_from.steer_inner, L_to.steer_inner, t);
-    L.btn_steer_accent = rect_lerp(L_from.btn_steer_accent, L_to.btn_steer_accent, t);
+    L.steer_icon = rect_lerp(L_from.steer_icon, L_to.steer_icon, t);
+    L.btn_steer_voice = rect_lerp(L_from.btn_steer_voice, L_to.btn_steer_voice, t);
+    for (int i = 0; i < FARI_STEER_VOICES; ++i) {
+        L.steer_who[i] = rect_lerp(L_from.steer_who[i], L_to.steer_who[i], t);
+    }
+    L.steer_accents = rect_lerp(L_from.steer_accents, L_to.steer_accents, t);
+    L.steer_note = rect_lerp(L_from.steer_note, L_to.steer_note, t);
     L.btn_steer_clear = rect_lerp(L_from.btn_steer_clear, L_to.btn_steer_clear, t);
     L.btn_text_ghost = rect_lerp(L_from.btn_text_ghost, L_to.btn_text_ghost, t);
     L.btn_text_paste = rect_lerp(L_from.btn_text_paste, L_to.btn_text_paste, t);
@@ -1552,16 +1649,27 @@ fari_nowplaying_layout fari_layout_nowplaying_facts(const fari_skin *skin, float
         float y = body_y;
         float avail_w = width - 2.0f * pad;
         float line = 16.0f * s;
+        /* The spoken text keeps three lines before the voices take any. */
+        float body_min = 3.0f * skin->type.pill_reading.size * s * 1.75f;
+        float who_h = 0.0f;
+        for (size_t i = 0U; i < facts->cast_count; ++i) {
+            who_h = facts->cast[i].drawn ? 26.0f * s : who_h;
+        }
         if (facts->altered) {
             /* A summary too long for the room beside its mark continues on a second line. */
             float beside = avail_w - text_w(skin->type.group_note, s, 7U) - 26.0f * s;
             bool wraps = text_w(skin->type.group_note, s, strlen(facts->change_summary)) > beside;
+            /* The names of the speakers come before the rest of a long summary. */
+            float below = y + 22.0f * s + line + 6.0f * s + (float)fact_cast_lines(skin, s, avail_w, facts) * line;
+            wraps = wraps && (facts->cast_count < 2U || foot_y - 12.0f * s - (below + who_h + 9.0f * s) >= body_min);
             L.altered = (fari_rect){pad, y, avail_w, wraps ? 22.0f * s + line : 22.0f * s};
-            y += L.altered.h + 2.0f * s;
+            y += L.altered.h + 6.0f * s;
         }
-        /* The spoken text keeps three lines before the voices take any. */
         int lines = fact_cast_lines(skin, s, avail_w, facts);
-        float body_min = 3.0f * skin->type.pill_reading.size * s * 1.75f;
+        /* Several speakers are named before one of them is described. */
+        float named = (facts->cast_count > 1U) ? line : 0.0f;
+        who_h = (foot_y - 12.0f * s - (y + named + who_h + 6.0f * s) < body_min) ? 0.0f : who_h;
+        body_min += who_h;
         while (lines > 0 && foot_y - 12.0f * s - (y + (float)lines * line + 6.0f * s) < body_min) {
             --lines;
         }
@@ -1569,6 +1677,16 @@ fari_nowplaying_layout fari_layout_nowplaying_facts(const fari_skin *skin, float
             L.cast = (fari_rect){pad, y, avail_w, (float)lines * line};
             L.cast_lines = lines;
             y += L.cast.h;
+        }
+        if (who_h > 0.0f) {
+            y += (y > body_y) ? 3.0f * s : 0.0f;
+            /* The marks stand smaller than their buttons, so the last one lines up with the margin. */
+            L.btn_avoid = (fari_rect){pad + avail_w - who_h + 6.0f * s, y, who_h, who_h};
+            L.btn_keep = (fari_rect){L.btn_avoid.x - 1.0f * s - who_h, y, who_h, who_h};
+            float undo_w = text_w(skin->type.pill_small, s, 4U) + 22.0f * s;
+            L.btn_undo = (fari_rect){pad + avail_w - undo_w, y + 1.0f * s, undo_w, who_h - 2.0f * s};
+            L.who = (fari_rect){pad, y, avail_w, who_h};
+            y += who_h;
         }
         body_y = (y > body_y) ? y + 6.0f * s : body_y;
     }
@@ -2331,47 +2449,110 @@ static float estimate_wrapped_hint_h(const fari_skin *skin, float s, float width
     return (float)lines * lh + 2.0f * s;
 }
 
+static const char *const voice_choice_hints[3] = {
+    "One voice for everything you hear.",
+    "A new voice for each text, by accent and gender.",
+    "A new voice for each text, and it can be anyone.",
+};
+
+const char *fari_voice_choice_hint(fari_voice_choice choice) {
+    return voice_choice_hints[choice];
+}
+
+/* A label on the left and a value between two arrows on the right. */
+static void layout_choice_row(float s, bool sheet, fari_rect row, fari_rect *dec, fari_rect *val, fari_rect *inc) {
+    float pad = sheet ? 12.0f * s : 4.0f * s;
+    float bh = 26.0f * s;
+    float by = row.y + (row.h - bh) * 0.5f;
+    float val_w = fminf(104.0f * s, row.w * 0.30f);
+    *inc = (fari_rect){row.x + row.w - pad - bh, by, bh, bh};
+    *val = (fari_rect){inc->x - 4.0f * s - val_w, by, val_w, bh};
+    *dec = (fari_rect){val->x - 4.0f * s - bh, by, bh, bh};
+}
+
 /* Lays the voice preferences out from Y down and returns the next free Y. */
 static float layout_settings_voices(const fari_skin *skin, float s, fari_rect body, float y,
-                                    const fari_route_catalog *cat, int32_t active_fam_idx,
+                                    const fari_route_catalog *cat, fari_speech_view view,
                                     fari_settings_voices_layout *V) {
     V->family = -1;
+    V->home = -1;
     if (cat == NULL) {
         return y;
     }
     const fari_voice_prefs *vp = &cat->voice_prefs;
-    const fari_cast_family *fam =
-        (vp->has_voices || vp->has_accents) ? fari_cast_active_family(cat, active_fam_idx) : NULL;
-    if (!vp->accent.present && fam == NULL && !vp->variety.present) {
+    bool own_prefs = vp->has_voices || vp->has_accents;
+    const fari_cast_family *home = own_prefs ? fari_cast_active_family(cat, view.home) : NULL;
+    if (!vp->accent.present && !vp->gender.present && home == NULL && !vp->variety.present) {
         return y;
     }
     bool sheet = settings_uses_sheet_header(skin);
     float row_h = sheet ? 46.0f * s : 42.0f * s;
     float gap = 4.0f * s;
-    float pad = sheet ? 12.0f * s : 4.0f * s;
-    float val_w = fminf(104.0f * s, body.w * 0.30f);
-    y += 12.0f * s;
     V->group = (fari_rect){body.x, y, body.w, 18.0f * s};
     y += V->group.h + 5.0f * s;
-    float bh = 26.0f * s;
-    float inc_x = body.x + body.w - pad - bh;
-    float val_x = inc_x - 4.0f * s - val_w;
-    float dec_x = val_x - 4.0f * s - bh;
-    if (vp->accent.present) {
-        V->accent_row = (fari_rect){body.x, y, body.w, row_h};
-        float by = y + (row_h - bh) * 0.5f;
-        V->accent_dec = (fari_rect){dec_x, by, bh, bh};
-        V->accent_val = (fari_rect){val_x, by, val_w, bh};
-        V->accent_inc = (fari_rect){inc_x, by, bh, bh};
+    V->choice = fari_voice_choice_for(vp, (home != NULL) ? home->id : NULL);
+    if (vp->variety.present) {
+        float inset = sheet ? 2.0f * s : 0.0f;
+        float seg_gap = sheet ? 2.0f * s : 6.0f * s;
+        float seg_w = (body.w - 2.0f * inset - 2.0f * seg_gap) / 3.0f;
+        for (int i = 0; i < 3; ++i) {
+            V->choice_segs[i] = (fari_rect){body.x + inset + (float)i * (seg_w + seg_gap), y, seg_w, 28.0f * s};
+        }
+        y += 28.0f * s + 6.0f * s;
+        float hint_h =
+            estimate_wrapped_hint_h(skin, s, fmaxf(40.0f, body.w - 6.0f * s), voice_choice_hints[V->choice]);
+        V->choice_hint = (fari_rect){body.x + 2.0f * s, y, fmaxf(40.0f, body.w - 4.0f * s), hint_h};
+        y += hint_h + 6.0f * s;
+    }
+    if (home != NULL) {
+        V->home = (int32_t)(home - cat->cast.families);
+        if (vp->has_voices && (V->choice == FARI_VOICE_SAME || !vp->variety.present)) {
+            V->home_voice_row = (fari_rect){body.x, y, body.w, row_h};
+            y += row_h + gap;
+        }
+    }
+    if (V->choice == FARI_VOICE_MATCHING || !vp->variety.present) {
+        if (vp->accent.present) {
+            V->accent_row = (fari_rect){body.x, y, body.w, row_h};
+            layout_choice_row(s, sheet, V->accent_row, &V->accent_dec, &V->accent_val, &V->accent_inc);
+            y += row_h + gap;
+        }
+        if (vp->gender.present) {
+            V->gender_row = (fari_rect){body.x, y, body.w, row_h};
+            layout_choice_row(s, sheet, V->gender_row, &V->gender_dec, &V->gender_val, &V->gender_inc);
+            y += row_h + gap;
+        }
+        if (home != NULL && V->accent_row.h + V->gender_row.h > 0.0f) {
+            V->match_note = (fari_rect){body.x + (sheet ? 12.0f * s : 4.0f * s), y, body.w - 16.0f * s, 18.0f * s};
+            y += V->match_note.h + 2.0f * gap;
+        }
+    }
+    if (vp->avoided_count > 0U) {
+        V->avoided_row = (fari_rect){body.x, y, body.w, row_h};
+        y += row_h + gap;
+        V->avoided_shown = view.avoided ? vp->avoided_count : 0U;
+        for (size_t i = 0U; i < V->avoided_shown; ++i) {
+            float h = 34.0f * s;
+            float bw = text_w(skin->type.pill_small, s, 5U) + 22.0f * s;
+            V->avoided_rows[i] = (fari_rect){body.x, y, body.w, h};
+            V->allow_btns[i] = (fari_rect){body.x + body.w - (sheet ? 12.0f * s : 4.0f * s) - bw, y + 4.0f * s, bw,
+                                           h - 8.0f * s};
+            y += h;
+        }
+        y += view.avoided ? gap : 0.0f;
+    }
+    if (home != NULL) {
+        V->per_model_row = (fari_rect){body.x, y, body.w, row_h};
         y += row_h + gap;
     }
+    const fari_cast_family *fam = (home != NULL && view.per_model) ? fari_cast_active_family(cat, view.family) : NULL;
     if (fam != NULL) {
         V->family = (int32_t)(fam - cat->cast.families);
         V->fam_count = fari_cast_active_family_count(cat);
         if (V->fam_count > 1U) {
             float seg_gap = sheet ? 2.0f * s : 6.0f * s;
             float seg_w = (body.w - seg_gap * (float)(V->fam_count - 1U)) / (float)V->fam_count;
-            y += 4.0f * s;
+            y += 2.0f * s;
             for (size_t i = 0U; i < V->fam_count; ++i) {
                 V->fam_segs[i] = (fari_rect){body.x + (float)i * (seg_w + seg_gap), y, seg_w, 28.0f * s};
             }
@@ -2383,28 +2564,21 @@ static float layout_settings_voices(const fari_skin *skin, float s, fari_rect bo
         }
         if (vp->has_accents) {
             V->fam_accent_row = (fari_rect){body.x, y, body.w, row_h};
-            float by = y + (row_h - bh) * 0.5f;
-            V->fam_accent_dec = (fari_rect){dec_x, by, bh, bh};
-            V->fam_accent_val = (fari_rect){val_x, by, val_w, bh};
-            V->fam_accent_inc = (fari_rect){inc_x, by, bh, bh};
+            layout_choice_row(s, sheet, V->fam_accent_row, &V->fam_accent_dec, &V->fam_accent_val, &V->fam_accent_inc);
             y += row_h + gap;
         }
-    }
-    if (vp->variety.present) {
-        float h = fmaxf(row_h + 6.0f * s, 25.0f * s + 2.0f * skin->type.group_note.size * s * 1.32f);
-        V->variety_row = (fari_rect){body.x, y, body.w, h};
-        y += h + gap;
     }
     return y;
 }
 
 static fari_settings_speech_layout layout_settings_speech_inner(const fari_skin *skin, float s, fari_rect body,
                                                                 fari_rect full_body, const fari_route_catalog *cat,
-                                                                int32_t active_fam_idx) {
+                                                                fari_speech_view view) {
     fari_skin_metrics m = metrics_for(skin, s);
     fari_settings_speech_layout L = {0};
     bool sheet = settings_uses_sheet_header(skin);
-    float y = body.y + 2.0f * s;
+    float y = layout_settings_voices(skin, s, body, body.y + 2.0f * s, cat, view, &L.voices);
+    y += (L.voices.group.h > 0.0f) ? 12.0f * s : 0.0f;
     L.group_hdr = (fari_rect){body.x, y, body.w, 18.0f * s};
     L.then_try_lbl = (fari_rect){body.x + fminf(150.0f * s, body.w * 0.5f), y,
                                  fmaxf(20.0f, body.w - fminf(150.0f * s, body.w * 0.5f)), 18.0f * s};
@@ -2456,8 +2630,6 @@ static fari_settings_speech_layout layout_settings_speech_inner(const fari_skin 
         L.expr_hint = (fari_rect){body.x + 2.0f * s, y, fmaxf(40.0f, body.w - 4.0f * s), ehint_h};
         y += ehint_h;
     }
-
-    y = layout_settings_voices(skin, s, body, y, cat, active_fam_idx, &L.voices);
 
     /* 3. Cast drill-in row. */
     y += 8.0f * s;
@@ -2512,7 +2684,9 @@ static fari_settings_speech_layout layout_settings_speech_inner(const fari_skin 
     }
     L.picker_row_h = fminf(m.row_h, 44.0f * s);
     L.picker_content_h = (float)(L.cloud_count + 1U) * L.picker_row_h; /* "None" + cloud routes */
-    float py = L.route_chip.y + L.route_chip.h + 4.0f * s;
+    /* The open list needs the room below its chip, so the view moves up until the chip leads it. */
+    L.fallback_scroll = L.group_hdr.y - (body.y + 2.0f * s);
+    float py = L.route_chip.y - L.fallback_scroll + L.route_chip.h + 4.0f * s;
     float max_ph = fmaxf(L.picker_row_h + 2.0f * m.menu_pad, (full_body.y + full_body.h) - py);
     float desired_ph = L.picker_content_h + 2.0f * m.menu_pad;
     float ph = fminf(desired_ph, max_ph);
@@ -2525,16 +2699,16 @@ static fari_settings_speech_layout layout_settings_speech_inner(const fari_skin 
 
 fari_settings_speech_layout fari_layout_settings_speech(const fari_skin *skin, float s, fari_rect body,
                                                         const fari_route_catalog *cat) {
-    return fari_layout_settings_speech_family(skin, s, body, cat, 0);
+    return fari_layout_settings_speech_view(skin, s, body, cat, (fari_speech_view){0});
 }
 
-fari_settings_speech_layout fari_layout_settings_speech_family(const fari_skin *skin, float s, fari_rect body,
-                                                               const fari_route_catalog *cat, int32_t active_fam_idx) {
+fari_settings_speech_layout fari_layout_settings_speech_view(const fari_skin *skin, float s, fari_rect body,
+                                                             const fari_route_catalog *cat, fari_speech_view view) {
     skin = skin_or_default(skin);
-    fari_settings_speech_layout L = layout_settings_speech_inner(skin, s, body, body, cat, active_fam_idx);
+    fari_settings_speech_layout L = layout_settings_speech_inner(skin, s, body, body, cat, view);
     if (L.content_h > body.h + 1.0f && body.w > 120.0f * s) {
         fari_rect inset = {body.x, body.y, body.w - 8.0f * s, body.h};
-        L = layout_settings_speech_inner(skin, s, inset, body, cat, active_fam_idx);
+        L = layout_settings_speech_inner(skin, s, inset, body, cat, view);
     }
     return L;
 }
@@ -3233,8 +3407,13 @@ uint32_t fari_compose_auto_height_steer(const fari_skin *skin, float s, float co
     }
     /* The line adds its own height, so opening it never squeezes the text and closing it gives the room back. */
     steer_metrics tl = steer_metrics_for(skin, &m, s);
-    target_h += (uint32_t)lroundf(steer_total_h(&tl, steer.text_h));
+    target_h += (uint32_t)lroundf(steer_total_h(&tl, steer));
     fari_size_bounds b = fari_mode_bounds(FARI_MODE_COMPOSE, FARI_DEFAULT_OUTPUT_W, output_h);
+    if (!steer.tray) {
+        /* The last of the height a short output allows is for the voice choice alone. */
+        uint32_t usual = u32_max((output_h >= 400U) ? 340U : 1U, (uint32_t)((float)output_h * 0.6f));
+        b.max_h = u32_min(b.max_h, u32_max(b.min_h, usual));
+    }
     return u32_clamp(target_h, b.min_h, b.max_h);
 }
 
@@ -3292,7 +3471,8 @@ int fari_player_wheel_accum_steps(double *accum, fari_ui_mode mode, bool over_sp
 }
 
 static fari_hit_result hit_nowplaying(const fari_hit_ctx *c, float px, float py) {
-    fari_nowplaying_layout L = fari_layout_nowplaying(c->skin, c->scale, c->width, c->height, c->footer_badge);
+    fari_nowplaying_layout L =
+        fari_layout_nowplaying_facts(c->skin, c->scale, c->width, c->height, c->footer_badge, c->facts);
     if (fari_rect_contains(L.btn_close, px, py)) {
         return hit(FARI_HIT_BTN_CLOSE, -1);
     }
@@ -3304,6 +3484,15 @@ static fari_hit_result hit_nowplaying(const fari_hit_ctx *c, float px, float py)
     }
     if (fari_rect_contains(L.title, px, py)) {
         return hit(FARI_HIT_TITLE, -1);
+    }
+    if (c->voice_acted) {
+        if (fari_rect_contains(L.btn_undo, px, py)) {
+            return hit(FARI_HIT_VOICE_UNDO, -1);
+        }
+    } else if (fari_rect_contains(L.btn_keep, px, py)) {
+        return hit(FARI_HIT_VOICE_KEEP, -1);
+    } else if (fari_rect_contains(L.btn_avoid, px, py)) {
+        return hit(FARI_HIT_VOICE_AVOID, -1);
     }
     if (c->forget_visible && fari_rect_contains(L.btn_forget, px, py)) {
         return hit(FARI_HIT_BTN_FORGET, -1);
@@ -3377,14 +3566,30 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
         if (fari_rect_contains(L.text_area, px, py)) {
             return hit(FARI_HIT_TEXT_AREA, -1);
         }
-        if (fari_rect_contains(L.btn_steer_accent, px, py)) {
-            return hit(FARI_HIT_STEER_ACCENT, -1);
+        if (fari_rect_contains(L.btn_steer_voice, px, py)) {
+            return hit(FARI_HIT_STEER_VOICE, -1);
         }
         if (fari_rect_contains(L.btn_steer_clear, px, py)) {
             return hit(FARI_HIT_STEER_CLEAR, -1);
         }
         if (fari_rect_contains(L.steer_box, px, py)) {
-            return hit(FARI_HIT_STEER_TEXT, -1);
+            for (int32_t i = 0; i < (int32_t)FARI_STEER_VOICES; ++i) {
+                if (fari_rect_contains(L.steer_who[i], px, py)) {
+                    return hit(FARI_HIT_STEER_WHO, i);
+                }
+            }
+            if (c->accent_choices != NULL && fari_rect_contains(L.steer_accents, px, py)) {
+                fari_rect pills[FARI_MAX_ACCENTS + 3];
+                (void)fari_layout_accent_strip(c->skin, c->scale, L.steer_accents, c->accent_choices, c->accent_scroll,
+                                               pills);
+                for (size_t i = 0U; i < c->accent_choices->count; ++i) {
+                    if (fari_rect_contains(pills[i], px, py)) {
+                        return hit(FARI_HIT_STEER_ACCENT, (int32_t)i);
+                    }
+                }
+            }
+            bool below = L.steer_who[0].h > 0.0f && py >= L.steer_who[0].y;
+            return hit(below ? FARI_HIT_STEER_TRAY : FARI_HIT_STEER_TEXT, -1);
         }
         if (fari_rect_contains(L.btn_speak, px, py)) {
             return hit(FARI_HIT_BTN_SPEAK, -1);
@@ -3682,8 +3887,8 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
                 }
                 return hit(FARI_HIT_DRAG, -1);
             }
-            fari_settings_speech_layout S = fari_layout_settings_speech_family(
-                c->skin, c->scale, H.body, c->catalog, c->settings_cast_family);
+            fari_settings_speech_layout S = fari_layout_settings_speech_view(
+                c->skin, c->scale, H.body, c->catalog, c->speech_view);
             if (c->settings_fallback_open && fari_rect_contains(S.picker_panel, px, py)) {
                 if (fari_rect_contains(S.picker_list, px, py) && S.picker_row_h > 0.0f) {
                     float ly = py - S.picker_list.y + c->settings_scroll;
@@ -3697,7 +3902,7 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
                 }
                 return hit(FARI_HIT_SETTINGS_FALLBACK_PANEL, -1);
             }
-            float scroll = 0.0f;
+            float scroll = c->settings_fallback_open ? S.fallback_scroll : 0.0f;
             if (!c->settings_fallback_open && S.content_h > H.body.h + 1.0f) {
                 float max_s = fmaxf(0.0f, S.content_h - H.body.h);
                 scroll = fmaxf(0.0f, fminf(max_s, c->settings_scroll));
@@ -3727,6 +3932,31 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
                 }
             }
             const fari_settings_voices_layout *V = &S.voices;
+            for (int32_t i = 0; i < 3; ++i) {
+                if (fari_rect_contains(V->choice_segs[i], px, sy)) {
+                    return hit(FARI_HIT_SETTINGS_VOICE_CHOICE, i);
+                }
+            }
+            if (fari_rect_contains(V->home_voice_row, px, sy)) {
+                return hit(FARI_HIT_SETTINGS_DEFAULT_VOICE, 0);
+            }
+            if (fari_rect_contains(V->gender_dec, px, sy)) {
+                return hit(FARI_HIT_SETTINGS_GENDER, 0);
+            }
+            if (fari_rect_contains(V->gender_inc, px, sy) || fari_rect_contains(V->gender_val, px, sy)) {
+                return hit(FARI_HIT_SETTINGS_GENDER, 1);
+            }
+            if (fari_rect_contains(V->avoided_row, px, sy)) {
+                return hit(FARI_HIT_SETTINGS_AVOIDED, -1);
+            }
+            for (size_t i = 0U; i < V->avoided_shown; ++i) {
+                if (fari_rect_contains(V->allow_btns[i], px, sy)) {
+                    return hit(FARI_HIT_SETTINGS_ALLOW, (int32_t)i);
+                }
+            }
+            if (fari_rect_contains(V->per_model_row, px, sy)) {
+                return hit(FARI_HIT_SETTINGS_PER_MODEL, -1);
+            }
             if (fari_rect_contains(V->accent_dec, px, sy)) {
                 return hit(FARI_HIT_SETTINGS_ACCENT, 0);
             }
@@ -3739,16 +3969,13 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
                 }
             }
             if (fari_rect_contains(V->voice_row, px, sy)) {
-                return hit(FARI_HIT_SETTINGS_DEFAULT_VOICE, -1);
+                return hit(FARI_HIT_SETTINGS_DEFAULT_VOICE, 1);
             }
             if (fari_rect_contains(V->fam_accent_dec, px, sy)) {
                 return hit(FARI_HIT_SETTINGS_FAMILY_ACCENT, 0);
             }
             if (fari_rect_contains(V->fam_accent_inc, px, sy) || fari_rect_contains(V->fam_accent_val, px, sy)) {
                 return hit(FARI_HIT_SETTINGS_FAMILY_ACCENT, 1);
-            }
-            if (fari_rect_contains(V->variety_row, px, sy)) {
-                return hit(FARI_HIT_SETTINGS_VARIETY, -1);
             }
             if (fari_rect_contains(S.cast_row, px, sy)) {
                 return hit(FARI_HIT_SETTINGS_CAST_OPEN, -1);
@@ -7104,6 +7331,46 @@ static bool parse_pref_table(const char *settings, const char *settings_end, con
     return true;
 }
 
+/* Reads `speech.voices_avoided`: a table of family to a list of voices. */
+static void parse_avoided_voices(const char *settings, const char *settings_end, fari_voice_prefs *out) {
+    const char *entry = find_obj_field(settings, settings_end, "speech.voices_avoided");
+    const char *entry_end = (entry != NULL && *entry == '{') ? find_matching_brace(entry) : NULL;
+    const char *value = (entry_end != NULL) ? find_obj_field(entry, entry_end, "value") : NULL;
+    const char *value_end = (value != NULL && *value == '{') ? find_matching_brace(value) : NULL;
+    if (value_end == NULL) {
+        return;
+    }
+    const char *p = skip_ws(value + 1);
+    while (p < value_end && *p == '"') {
+        char family[32] = "";
+        if (!parse_json_str(&p, family, sizeof family)) {
+            return;
+        }
+        p = skip_ws(p);
+        if (p >= value_end || *p != ':') {
+            return;
+        }
+        p = skip_ws(p + 1);
+        const char *list_end = (*p == '[') ? find_matching_bracket(p) : NULL;
+        if (list_end == NULL) {
+            p = skip_json_value(p, value_end);
+        } else {
+            for (p = skip_ws(p + 1); p < list_end && *p == '"';) {
+                char voice[FARI_VOICE_ID_BYTES] = "";
+                if (!parse_json_str(&p, voice, sizeof voice)) {
+                    return;
+                }
+                fari_voice_avoid_put(out, family, voice, true);
+                p = skip_ws(p);
+                p = (p < list_end && *p == ',') ? skip_ws(p + 1) : p;
+            }
+            p = list_end + 1;
+        }
+        p = skip_ws(p);
+        p = (p < value_end && *p == ',') ? skip_ws(p + 1) : p;
+    }
+}
+
 static void parse_voice_prefs(const char *root, const char *root_end, fari_voice_prefs *out) {
     const char *settings = find_obj_field(root, root_end, "settings");
     const char *end = (settings != NULL && *settings == '{') ? find_matching_brace(settings) : NULL;
@@ -7111,7 +7378,9 @@ static void parse_voice_prefs(const char *root, const char *root_end, fari_voice
         return;
     }
     parse_setting_str_entry(settings, end, "speech.accent", &out->accent);
+    parse_setting_str_entry(settings, end, "speech.voice_gender", &out->gender);
     parse_setting_str_entry(settings, end, "speech.voice_variety", &out->variety);
+    parse_avoided_voices(settings, end, out);
     out->has_accents = parse_pref_table(settings, end, "speech.accents", out->accents, &out->accent_count,
                                         &out->accents_readonly);
     for (size_t i = 0U; i < out->accent_count; ++i) {
@@ -7187,10 +7456,80 @@ static void parse_reading_facts(const char *obj, const char *obj_end, fari_readi
         (void)extract_direct_string(p, end, "speaker", v.speaker, sizeof v.speaker);
         (void)extract_direct_string(p, end, "voice", v.voice, sizeof v.voice);
         (void)extract_direct_string(p, end, "accent", v.accent, sizeof v.accent);
+        (void)extract_direct_string(p, end, "label", v.label, sizeof v.label);
+        (void)extract_direct_string(p, end, "about", v.about, sizeof v.about);
+        (void)extract_direct_bool(p, end, "drawn", &v.drawn);
         if (v.speaker[0] != '\0' || v.voice[0] != '\0') {
             out->cast[out->cast_count++] = v;
         }
     }
+}
+
+fari_voice_choice fari_voice_choice_for(const fari_voice_prefs *prefs, const char *family) {
+    const char *own = fari_voice_pref_find(prefs->voices, prefs->voice_count, family);
+    if ((own != NULL && own[0] != '\0') || strcmp(prefs->variety.value, "off") == 0) {
+        return FARI_VOICE_SAME;
+    }
+    return (strcmp(prefs->variety.value, "any") == 0) ? FARI_VOICE_SURPRISE : FARI_VOICE_MATCHING;
+}
+
+static size_t avoided_find(const fari_voice_prefs *prefs, const char *family, const char *voice) {
+    size_t i = 0U;
+    while (i < prefs->avoided_count && (strcmp(prefs->avoided[i].family, family) != 0 ||
+                                        strcasecmp(prefs->avoided[i].voice, voice) != 0)) {
+        ++i;
+    }
+    return i;
+}
+
+bool fari_voice_avoided(const fari_voice_prefs *prefs, const char *family, const char *voice) {
+    return prefs != NULL && avoided_find(prefs, family, voice) < prefs->avoided_count;
+}
+
+void fari_voice_avoid_put(fari_voice_prefs *prefs, const char *family, const char *voice, bool avoid) {
+    size_t at = avoided_find(prefs, family, voice);
+    if (!avoid && at < prefs->avoided_count) {
+        --prefs->avoided_count;
+        memmove(&prefs->avoided[at], &prefs->avoided[at + 1U], (prefs->avoided_count - at) * sizeof prefs->avoided[0]);
+    } else if (avoid && at == prefs->avoided_count && at < (size_t)FARI_MAX_AVOIDED && voice[0] != '\0') {
+        copy_text(prefs->avoided[at].family, sizeof prefs->avoided[at].family, family);
+        copy_text(prefs->avoided[at].voice, sizeof prefs->avoided[at].voice, voice);
+        ++prefs->avoided_count;
+    }
+}
+
+bool fari_voice_match_count(const fari_cast_family *fam, const fari_accent_list *accents, const fari_voice_prefs *prefs,
+                            const char *accent, const char *gender, size_t *out) {
+    *out = 0U;
+    if (fam == NULL || fam->voice_count == 0U) {
+        return false;
+    }
+    bool any_accent = accent == NULL || accent[0] == '\0' || strcmp(accent, FARI_ACCENT_NATURAL) == 0;
+    bool any_gender = gender == NULL || gender[0] == '\0';
+    const fari_accent *a = any_accent ? NULL : fari_accent_find(accents, accent);
+    size_t of_gender = 0U;
+    size_t native = 0U;
+    bool says_gender = false;
+    bool says_accent = false;
+    for (size_t i = 0U; i < fam->voice_count; ++i) {
+        const fari_cast_voice *v = &fam->voices[i];
+        says_gender = says_gender || v->gender[0] != '\0';
+        says_accent = says_accent || v->accent[0] != '\0';
+        if ((!any_gender && strcasecmp(v->gender, gender) != 0) || fari_voice_avoided(prefs, fam->id, v->id)) {
+            continue;
+        }
+        ++of_gender;
+        native += (!any_accent && (strcasecmp(v->accent, accent) == 0 ||
+                                   (a != NULL && a->label[0] != '\0' && strcasecmp(v->accent, a->label) == 0)))
+                      ? 1U
+                      : 0U;
+    }
+    bool on_request = a != NULL && (strcmp(a->support, "directed") == 0 || strcmp(a->support, "unverified") == 0);
+    if ((!any_gender && !says_gender) || (!any_accent && !says_accent && !on_request)) {
+        return false;
+    }
+    *out = (any_accent || (native == 0U && on_request)) ? of_gender : native;
+    return true;
 }
 
 const char *fari_voice_pref_find(const fari_cast_family_voice *entries, size_t count, const char *family) {

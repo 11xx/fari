@@ -70,8 +70,19 @@ included in the request.
 
 `steer` opens, closes or toggles the one-reading instruction (`"arg"`) and sets
 its words (`"text"`); `reading_accent` takes an accent id, `next` or `prev`.
-Offscreen only, `key` sends a key such as `ctrl+i` or `escape`, and `click`
-presses at `"X,Y"` measured from the card's corner.
+`reading_voice` takes `usual`, `female`, `male` or `surprise`, and
+`voice_choice` opens, closes or toggles the choice below the instruction. All of
+them belong to the next reading and are never saved.
+Offscreen only, `key` sends a key such as `ctrl+i` or `escape`, `hover` moves
+the pointer to `"X,Y"` measured from the card's corner, and `click` presses
+there.
+
+### Keys for the voice
+
+In the instruction line, Down enters the voice choice, the arrows move through
+it, and Enter or Escape closes it. Alt+Up and Alt+Down step the accent without
+opening it. While a reading plays, `k` keeps the voice chance picked, `x` never
+draws it again, `u` takes either back, and Tab moves to the next speaker.
 
 ### Standard shot matrix
 

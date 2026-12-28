@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,6 +88,82 @@ bool fari_accent_warning(const fari_accent_list *list, const char *id, char *out
         return true;
     }
     return false;
+}
+
+static void choice_add(fari_accent_choices *c, const char *id, const char *label) {
+    if (c->count < sizeof c->items / sizeof c->items[0]) {
+        fari_accent_choice *slot = &c->items[c->count++];
+        snprintf(slot->id, sizeof slot->id, "%s", id);
+        snprintf(slot->label, sizeof slot->label, "%s", label);
+    }
+}
+
+size_t fari_accent_choices_find(const fari_accent_choices *choices, const char *id) {
+    for (size_t i = 0U; choices != NULL && id != NULL && i < choices->count; ++i) {
+        if (strcasecmp(choices->items[i].id, id) == 0) {
+            return i;
+        }
+    }
+    return SIZE_MAX;
+}
+
+void fari_accent_choices_build(const fari_accent_list *list, const char *current, fari_accent_choices *out) {
+    static const char *const order[] = {"native", "directed", "", "unverified"};
+    *out = (fari_accent_choices){0};
+    choice_add(out, "", "Usual");
+    choice_add(out, FARI_ACCENT_NATURAL, "Natural");
+    for (size_t k = 0U; list != NULL && k < sizeof order / sizeof order[0]; ++k) {
+        for (size_t i = 0U; i < list->count; ++i) {
+            if (strcmp(list->items[i].support, order[k]) == 0) {
+                char label[40];
+                fari_accent_label(list, list->items[i].id, "", label, sizeof label);
+                choice_add(out, list->items[i].id, label);
+            }
+        }
+    }
+    if (current != NULL && fari_accent_choices_find(out, current) == SIZE_MAX) {
+        char label[40];
+        fari_accent_label(list, current, "", label, sizeof label);
+        choice_add(out, current, label);
+    }
+}
+
+void fari_reading_voice_label(const fari_accent_list *list, const char *accent, const char *gender, bool surprise,
+                              const char *unset, char *out, size_t cap) {
+    if (surprise) {
+        snprintf(out, cap, "Surprise me");
+        return;
+    }
+    char who[16];
+    snprintf(who, sizeof who, "%s", (gender != NULL) ? gender : "");
+    if (accent == NULL || accent[0] == '\0') {
+        who[0] = (char)toupper((unsigned char)who[0]);
+        snprintf(out, cap, "%s", (who[0] != '\0') ? who : unset);
+        return;
+    }
+    char label[40];
+    fari_accent_label(list, accent, "", label, sizeof label);
+    snprintf(out, cap, "%s%s%s", label, (who[0] != '\0') ? ", " : "", who);
+}
+
+/* The article a description still needs, empty when it brings its own. */
+static const char *missing_article(const char *about) {
+    if (strncasecmp(about, "a ", 2U) == 0 || strncasecmp(about, "an ", 3U) == 0 || strncasecmp(about, "the ", 4U) == 0) {
+        return "";
+    }
+    size_t digits = strspn(about, "0123456789");
+    if (digits > 0U) {
+        bool vowel = about[0] == '8' || (digits == 2U && (strncmp(about, "11", 2U) == 0 || strncmp(about, "18", 2U) == 0));
+        return vowel ? "an " : "a ";
+    }
+    return (strchr("aeiouAEIOU", about[0]) != NULL) ? "an " : "a ";
+}
+
+void fari_read_by_line(const fari_fact_voice *v, const char *name, bool bare, char *out, size_t cap) {
+    const char *article = (v->about[0] != '\0') ? missing_article(v->about) : "";
+    const char *who = (v->about[0] != '\0') ? v->about : ((v->label[0] != '\0') ? v->label : name);
+    snprintf(out, cap, "%s%s%s", bare ? "" : "Read by ", article, who);
+    out[0] = (char)toupper((unsigned char)out[0]);
 }
 
 bool fari_route_in_family(const char *route, const char *family) {

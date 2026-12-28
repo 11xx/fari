@@ -676,6 +676,17 @@ try:
             count += 1
             send_ipc(sock, {"verb": "undo_delete"})
             time.sleep(0.45)  # a second deletion right after the first is taken for a double click
+    # The one-reading instruction with its voice choice open.
+    send_ipc(sock, {"verb": "recent", "arg": "collapse"})
+    send_ipc(sock, {"verb": "steer", "arg": "open", "text": "Summarise to three points"})
+    send_ipc(sock, {"verb": "reading_voice", "arg": "female"})
+    send_ipc(sock, {"verb": "voice_choice", "arg": "open"})
+    for skin in skins:
+        for theme in themes:
+            send_ipc(sock, {"verb": "skin", "arg": skin})
+            send_ipc(sock, {"verb": "theme", "arg": theme})
+            send_ipc(sock, {"verb": "dump", "arg": os.path.join(out_dir, f"compose-voice-{skin}-{theme}.png")})
+            count += 1
 finally:
     stop_session(proc, sock)
 

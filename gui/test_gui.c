@@ -12,6 +12,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -789,7 +790,8 @@ static void test_mode_state_catalog_and_persistence(void) {
         FARI_MODE_COMPOSE,
         (fari_geom){.margin_left = found->margin_left, .margin_top = found->margin_top, .width = found->compose_w, .height = found->compose_h},
         1280U, 720U);
-    assert(restored.width <= 720U && restored.height <= 432U);
+    /* Tall enough for the instruction with its voice choice, and no taller. */
+    assert(restored.width <= 720U && restored.height <= 450U);
     assert((uint32_t)restored.margin_left + restored.width <= 1280U - FARI_VIEWPORT_MARGIN);
     assert((uint32_t)restored.margin_top + restored.height <= 720U - FARI_VIEWPORT_MARGIN);
 
@@ -8932,6 +8934,35 @@ static void test_reading_accents_facts_and_instruction_text(void) {
     assert(fari_accent_warning(&list, "indian", note, sizeof note) && strstr(note, "Indian") != NULL);
     assert(fari_accent_warning(&list, "irish", other, sizeof other) && strstr(other, "Irish") != NULL);
 
+    /* The offered accents start with keeping the saved one, put sure ones first, and leave out what the route
+     * cannot speak unless it is the one already chosen. */
+    fari_accent_choices offer;
+    fari_accent_choices_build(&list, "", &offer);
+    assert(offer.count == 4U && offer.items[0].id[0] == '\0');
+    assert(strcmp(offer.items[1].id, FARI_ACCENT_NATURAL) == 0 && strcmp(offer.items[2].id, "british") == 0);
+    assert(strcmp(offer.items[3].id, "indian") == 0);
+    fari_accent_choices_build(&list, "irish", &offer);
+    assert(fari_accent_choices_find(&offer, "irish") < offer.count);
+    char named[64];
+    fari_reading_voice_label(&list, "british", "female", false, "Usual", named, sizeof named);
+    assert(strstr(named, "British") != NULL && strstr(named, "female") != NULL);
+    fari_reading_voice_label(&list, "", "", false, "Usual", named, sizeof named);
+    assert(strcmp(named, "Usual") == 0);
+
+    /* Whoever reads is named by the best there is: a description, a label, then the plain voice. */
+    fari_fact_voice heard = {.voice = "id-7", .label = "Winchester 7", .about = "81-year-old sailor from Hull", .drawn = true};
+    char by[200];
+    fari_read_by_line(&heard, "id-7", false, by, sizeof by);
+    assert(strcmp(by, "Read by an 81-year-old sailor from Hull") == 0);
+    fari_read_by_line(&heard, "id-7", true, by, sizeof by);
+    assert(strcmp(by, "An 81-year-old sailor from Hull") == 0);
+    heard.about[0] = '\0';
+    fari_read_by_line(&heard, "id-7", false, by, sizeof by);
+    assert(strstr(by, "Winchester 7") != NULL);
+    heard.label[0] = '\0';
+    fari_read_by_line(&heard, "id-7", false, by, sizeof by);
+    assert(strstr(by, "id-7") != NULL);
+
     assert(fari_route_in_family("local:kokoro", "kokoro"));
     assert(!fari_route_in_family("local:kokoro", "gemini"));
 
@@ -8978,7 +9009,7 @@ static void test_instruction_line_and_reading_facts_layout(void) {
         static const float widths[] = {360.0f, 440.0f};
         for (size_t wi = 0U; wi < 2U; ++wi) {
             float w = widths[wi];
-            fari_steer_slot slot = {.text_h = 18.0f, .accent = true};
+            fari_steer_slot slot = {.text_h = 18.0f, .has_text = true};
             uint32_t closed_h = fari_compose_auto_height(sk, 1.0f, 60.0f, 18.0f, 0U, 1080U);
             uint32_t open_h =
                 fari_compose_auto_height_steer(sk, 1.0f, 60.0f, 18.0f, 0U, 1080U, 0U, false, slot);
@@ -8994,8 +9025,9 @@ static void test_instruction_line_and_reading_facts_layout(void) {
             for (size_t i = 0U; i < sizeof others / sizeof others[0]; ++i) {
                 assert(!rects_meet(now.steer_box, others[i]));
             }
-            assert(!rects_meet(now.steer_inner, now.btn_steer_accent));
-            assert(!rects_meet(now.btn_steer_accent, now.btn_steer_clear));
+            assert(!rects_meet(now.steer_inner, now.btn_steer_voice));
+            assert(!rects_meet(now.btn_steer_voice, now.btn_steer_clear));
+            assert(!rects_meet(now.steer_inner, now.btn_steer_clear) && !rects_meet(now.steer_inner, now.steer_icon));
             assert(now.steer_box.x >= 0.0f && now.steer_box.x + now.steer_box.w <= w);
             assert(now.steer_inner.w > 100.0f);
 
@@ -9008,8 +9040,60 @@ static void test_instruction_line_and_reading_facts_layout(void) {
             ctx.steer = slot;
             assert(hit_centre(&ctx, now.btn_text_steer) == FARI_HIT_BTN_TEXT_STEER);
             assert(hit_centre(&ctx, now.steer_inner) == FARI_HIT_STEER_TEXT);
-            assert(hit_centre(&ctx, now.btn_steer_accent) == FARI_HIT_STEER_ACCENT);
+            assert(hit_centre(&ctx, now.btn_steer_voice) == FARI_HIT_STEER_VOICE);
             assert(hit_centre(&ctx, now.btn_steer_clear) == FARI_HIT_STEER_CLEAR);
+
+            /* The open choice grows the same box, and each of its parts answers for itself. */
+            slot.tray = true;
+            uint32_t tray_h = fari_compose_auto_height_steer(sk, 1.0f, 60.0f, 18.0f, 0U, 1080U, 0U, false, slot);
+            assert(tray_h > open_h);
+            fari_compose_layout tray =
+                fari_layout_compose_steer(sk, 1.0f, w, (float)tray_h, false, 0U, false, slot);
+            assert(fabsf(tray.text_area.h - was.text_area.h) <= 1.5f);
+            fari_accent_choices offer;
+            fari_accent_choices_build(NULL, "british", &offer);
+            fari_rect pills[FARI_MAX_ACCENTS + 3];
+            (void)fari_layout_accent_strip(sk, 1.0f, tray.steer_accents, &offer, 0.0f, pills);
+            ctx.steer = slot;
+            ctx.height = (float)tray_h;
+            ctx.accent_choices = &offer;
+            for (int i = 0; i < FARI_STEER_VOICES; ++i) {
+                fari_rect c = tray.steer_who[i];
+                fari_hit_result hit = fari_hit_test(&ctx, c.x + c.w * 0.5f, c.y + c.h * 0.5f);
+                assert(hit.kind == FARI_HIT_STEER_WHO && hit.item_index == i);
+            }
+            assert(hit_centre(&ctx, pills[1]) == FARI_HIT_STEER_ACCENT);
+            assert(hit_centre(&ctx, tray.steer_note) == FARI_HIT_STEER_TRAY);
+            assert(tray.steer_note.y + tray.steer_note.h <= tray.steer_box.y + tray.steer_box.h);
+        }
+
+        /* However short the card, the open choice stays below the text and above the controls, and leaves at
+         * least a whole line of text. */
+        for (uint32_t out_h = 400U; out_h <= 1080U; out_h += 40U) {
+            for (int rows = 1; rows <= 3; ++rows) {
+                fari_steer_slot open = {.text_h = 18.0f * (float)rows, .has_text = true, .tray = true};
+                uint32_t card = fari_compose_auto_height_steer(sk, 1.0f, 60.0f, 18.0f, 0U, out_h, 0U, false, open);
+                assert(card <= out_h);
+                /* Only the open choice may use the last of a short output. */
+                open.tray = false;
+                assert(fari_compose_auto_height_steer(sk, 1.0f, 900.0f, 18.0f, 0U, out_h, 5U, true, open) <=
+                       (out_h * 6U / 10U > 340U ? out_h * 6U / 10U : 340U));
+                open.tray = true;
+                fari_compose_layout o = fari_layout_compose_steer(sk, 1.0f, 440.0f, (float)card, false, 0U, false, open);
+                assert(!rects_meet(o.steer_box, o.text_area) && !rects_meet(o.steer_box, o.route_picker));
+                assert(o.btn_speak.y + o.btn_speak.h <= (float)card && o.text_inner.h >= 18.0f);
+                assert(o.steer_who[0].h > 0.0f);
+                float bottom = o.steer_box.y + o.steer_box.h;
+                const fari_rect parts[] = {o.steer_inner, o.steer_who[0], o.steer_accents, o.steer_note};
+                float shown = 0.0f;
+                for (size_t i = 0U; i < 4U; ++i) {
+                    assert(parts[i].h <= 0.0f || parts[i].y + parts[i].h <= bottom + 0.5f);
+                    shown = (parts[i].h > 0.0f) ? parts[i].y + parts[i].h : shown;
+                    assert(i == 0U || !rects_meet(parts[i], parts[i - 1U]));
+                }
+                /* A choice cut short keeps no empty room for the rows it leaves out. */
+                assert(bottom - shown <= 14.0f);
+            }
         }
 
         /* On an output too short for everything, the card stays inside it and the buttons stay whole. */
@@ -9039,9 +9123,34 @@ static void test_instruction_line_and_reading_facts_layout(void) {
         facts.change_summary[200] = '\0';
         fari_nowplaying_layout longer = fari_layout_nowplaying_facts(sk, 1.0f, 440.0f, 360.0f, false, &facts);
         assert(longer.altered.h > both.altered.h && longer.cast.y >= longer.altered.y + longer.altered.h);
+        /* A drawn voice is named with its two actions, and nothing takes room without one. */
+        fari_reading_facts one = {.has_cast = true, .cast_count = 1U};
+        snprintf(one.cast[0].voice, sizeof one.cast[0].voice, "bf_emma");
+        one.cast[0].drawn = true;
+        fari_nowplaying_layout who = fari_layout_nowplaying_facts(sk, 1.0f, 440.0f, 360.0f, false, &one);
+        assert(who.who.h > 0.0f && who.cast.h <= 0.0f && who.body.y >= who.who.y + who.who.h);
+        assert(!rects_meet(who.btn_keep, who.btn_avoid));
+        fari_hit_ctx pc = {0};
+        pc.mode = FARI_MODE_NOWPLAYING;
+        pc.skin = sk;
+        pc.scale = 1.0f;
+        pc.width = 440.0f;
+        pc.height = 360.0f;
+        pc.facts = &one;
+        assert(hit_centre(&pc, who.btn_keep) == FARI_HIT_VOICE_KEEP);
+        assert(hit_centre(&pc, who.btn_avoid) == FARI_HIT_VOICE_AVOID);
+        pc.voice_acted = true;
+        assert(hit_centre(&pc, who.btn_undo) == FARI_HIT_VOICE_UNDO);
+        /* A long summary shortens before the names of several speakers go. */
+        fari_reading_facts talk = facts;
+        talk.cast_count = 3U;
+        talk.cast[0].drawn = true;
+        fari_nowplaying_layout tight = fari_layout_nowplaying_facts(sk, 1.0f, 440.0f, 336.0f, false, &talk);
+        assert(tight.cast_lines > 0 && tight.who.y >= tight.cast.y + tight.cast.h);
+        assert(!rects_meet(tight.who, tight.body));
         /* A short player gives up the voices before the words. */
         fari_nowplaying_layout low = fari_layout_nowplaying_facts(sk, 1.0f, 440.0f, 190.0f, false, &facts);
-        assert(low.cast_lines == 0 && low.cast.h <= 0.0f);
+        assert(low.cast_lines == 0 && low.cast.h <= 0.0f && low.who.h <= 0.0f);
     }
 }
 
@@ -9050,10 +9159,15 @@ static const char VOICE_PREFS_SNAPSHOT[] =
     "\"speech.accent\":{\"value\":\"british\",\"origin\":\"settings\",\"config_value\":\"\"},"
     "\"speech.accents\":{\"value\":{\"gemini\":\"irish\"},\"origin\":\"settings\",\"config_value\":{}},"
     "\"speech.voices\":{\"value\":{\"kokoro\":\"bf_emma\"},\"origin\":\"settings\",\"config_value\":{}},"
+    "\"speech.voice_gender\":{\"value\":\"female\",\"origin\":\"settings\",\"config_value\":\"\"},"
+    "\"speech.voices_avoided\":{\"value\":{\"kokoro\":[\"am_adam\"]},\"origin\":\"settings\",\"config_value\":{}},"
     "\"speech.voice_variety\":{\"value\":\"off\",\"origin\":\"default\",\"config_value\":\"off\"}},"
     "\"cast\":{\"families\":["
     "{\"id\":\"kokoro\",\"label\":\"Kokoro\",\"active\":true,\"voices\":["
-    "{\"id\":\"af_heart\",\"label\":\"Heart\"},{\"id\":\"bf_emma\",\"label\":\"Emma\"}]},"
+    "{\"id\":\"af_heart\",\"label\":\"Heart\",\"gender\":\"female\",\"accent\":\"american\"},"
+    "{\"id\":\"bf_emma\",\"label\":\"Emma\",\"gender\":\"female\",\"accent\":\"british\"},"
+    "{\"id\":\"am_adam\",\"label\":\"Adam\",\"gender\":\"male\",\"accent\":\"american\"},"
+    "{\"id\":\"bm_lewis\",\"label\":\"Lewis\",\"gender\":\"male\",\"accent\":\"british\"}]},"
     "{\"id\":\"gemini\",\"label\":\"Gemini\",\"active\":true,\"voices\":[{\"id\":\"Kore\",\"label\":\"Kore\"}]}],"
     "\"pins\":{},\"summary\":{},\"expression_hints\":{}},"
     "\"items\":[{\"kind\":\"route\",\"id\":\"local:kokoro\",\"route\":\"local:kokoro\",\"name\":\"Kokoro\"}]}\n";
@@ -9068,6 +9182,28 @@ static void test_voice_preferences_layout_and_hits(void) {
     assert(fari_voice_pref_find(vp->accents, vp->accent_count, "kokoro") == NULL);
     assert(strcmp(fari_voice_pref_find(vp->voices, vp->voice_count, "kokoro"), "bf_emma") == 0);
 
+    /* A voice chosen for the family wins over drawing one, and unset means matching. */
+    assert(strcmp(vp->gender.value, "female") == 0 && vp->avoided_count == 1U);
+    fari_voice_prefs mine = *vp;
+    snprintf(mine.variety.value, sizeof mine.variety.value, "any");
+    assert(fari_voice_choice_for(&mine, "kokoro") == FARI_VOICE_SAME);
+    assert(fari_voice_choice_for(&mine, "gemini") == FARI_VOICE_SURPRISE);
+    mine.variety.value[0] = '\0';
+    assert(fari_voice_choice_for(&mine, "gemini") == FARI_VOICE_MATCHING);
+
+    /* The count follows accent, gender and the voices never wanted again. */
+    const fari_cast_family *kokoro = fari_cast_active_family(&cat, 0);
+    size_t match = 0U;
+    assert(fari_voice_match_count(kokoro, NULL, vp, "", "", &match) && match == 3U);
+    assert(fari_voice_match_count(kokoro, NULL, vp, "british", "", &match) && match == 2U);
+    assert(fari_voice_match_count(kokoro, NULL, vp, "british", "male", &match) && match == 1U);
+    assert(fari_voice_match_count(kokoro, NULL, vp, "american", "male", &match) && match == 0U);
+    fari_voice_avoid_put(&mine, "kokoro", "am_adam", false);
+    assert(!fari_voice_avoided(&mine, "kokoro", "am_adam") && fari_voice_avoided(vp, "kokoro", "am_adam"));
+    assert(fari_voice_match_count(kokoro, NULL, &mine, "american", "male", &match) && match == 1U);
+    fari_voice_avoid_put(&mine, "gemini", "am_adam", true);
+    assert(!fari_voice_avoided(&mine, "kokoro", "am_adam"));
+
     char key[160];
     assert(fari_cast_pin_key(FARI_DEFAULT_VOICE_SPEAKER, "kokoro", key, sizeof key));
     assert(strcmp(key, "speech.voices.kokoro") == 0);
@@ -9077,19 +9213,39 @@ static void test_voice_preferences_layout_and_hits(void) {
     for (int k = 0; k < FARI_SKIN_COUNT; ++k) {
         const fari_skin *sk = fari_skin_get((fari_skin_id)k);
         fari_rect body = {16.0f, 60.0f, 400.0f, 900.0f};
-        fari_settings_speech_layout with = fari_layout_settings_speech_family(sk, 1.0f, body, &cat, 1);
-        fari_settings_speech_layout without = fari_layout_settings_speech_family(sk, 1.0f, body, &bare, 1);
+        fari_speech_view view = {.home = 1, .family = 0, .per_model = true, .avoided = true};
+        fari_settings_speech_layout with = fari_layout_settings_speech_view(sk, 1.0f, body, &cat, view);
+        fari_settings_speech_layout without = fari_layout_settings_speech_view(sk, 1.0f, body, &bare, view);
         /* Settings the application does not report take no room. */
-        assert(without.voices.group.h <= 0.0f && without.voices.variety_row.h <= 0.0f);
+        assert(without.voices.group.h <= 0.0f && without.voices.choice_segs[0].h <= 0.0f);
         assert(with.content_h > without.content_h);
         const fari_settings_voices_layout *V = &with.voices;
-        assert(V->family == 1 && V->fam_count == 2U);
-        const fari_rect rows[] = {V->accent_row, V->fam_segs[0], V->voice_row, V->fam_accent_row, V->variety_row};
+        assert(V->home == 1 && V->family == 0 && V->fam_count == 2U && V->avoided_shown == 1U);
+        /* Gemini has no voice of its own and never varies: the same voice, with its picker and no accent to match. */
+        assert(V->choice == FARI_VOICE_SAME && V->home_voice_row.h > 0.0f && V->gender_row.h <= 0.0f);
+        const fari_rect rows[] = {V->choice_segs[0], V->choice_hint, V->home_voice_row, V->avoided_row,
+                                  V->avoided_rows[0], V->per_model_row, V->fam_segs[0], V->voice_row,
+                                  V->fam_accent_row};
         for (size_t i = 0U; i + 1U < sizeof rows / sizeof rows[0]; ++i) {
             assert(rows[i].h > 0.0f && rows[i + 1U].y >= rows[i].y + rows[i].h);
         }
+        view.per_model = false;
+        view.avoided = false;
+        fari_settings_speech_layout shut = fari_layout_settings_speech_view(sk, 1.0f, body, &cat, view);
+        assert(shut.voices.per_model_row.h > 0.0f && shut.voices.fam_segs[0].h <= 0.0f);
+        assert(shut.voices.avoided_row.h > 0.0f && shut.voices.avoided_shown == 0U);
+
+        snprintf(cat.voice_prefs.variety.value, sizeof cat.voice_prefs.variety.value, "random");
+        with = fari_layout_settings_speech_view(sk, 1.0f, body, &cat, view);
+        assert(V->choice == FARI_VOICE_MATCHING && V->home_voice_row.h <= 0.0f);
+        assert(V->accent_row.h > 0.0f && V->gender_row.y >= V->accent_row.y + V->accent_row.h);
+        assert(V->match_note.y >= V->gender_row.y + V->gender_row.h);
         assert(V->accent_dec.x + V->accent_dec.w <= V->accent_val.x && V->accent_val.x > body.x + 90.0f);
         assert(V->accent_val.x + V->accent_val.w <= V->accent_inc.x);
+        snprintf(cat.voice_prefs.variety.value, sizeof cat.voice_prefs.variety.value, "any");
+        with = fari_layout_settings_speech_view(sk, 1.0f, body, &cat, view);
+        assert(V->choice == FARI_VOICE_SURPRISE && V->accent_row.h <= 0.0f && V->home_voice_row.h <= 0.0f);
+        snprintf(cat.voice_prefs.variety.value, sizeof cat.voice_prefs.variety.value, "off");
     }
     fari_catalog_deinit(&cat);
     fari_catalog_deinit(&bare);
@@ -9177,6 +9333,7 @@ static void rig_start(one_reading_rig *r, const char *bin) {
           "case \"$1 $2\" in\n"
           "  'settings snapshot') cat \"$D/cat.json\"; exit;;\n"
           "  'voices --route') cat \"$D/accents.json\"; exit;;\n"
+          "  'voices '*) [ -e \"$D/refuse\" ] && exit 1; exit 0;;\n"
           "  speak*|region*) ;;\n"
           "  *) exit;;\n"
           "esac\n"
@@ -9198,6 +9355,9 @@ static void rig_start(one_reading_rig *r, const char *bin) {
           "if [ \"$mode\" = wait ]; then exec sleep 20; fi\n"
           "F='\"altered\":true,\"change_summary\":\"Shorter\",\"cast\":[{\"speaker\":\"Ana\",\"voice\":\"bf_emma\"},"
           "{\"speaker\":\"Tom\",\"voice\":\"af_heart\"}]'\n"
+          "[ \"$mode\" = drawn ] && F='\"cast\":[{\"speaker\":\"Ana\",\"voice\":\"bf_emma\",\"about\":\"sailor\","
+          "\"drawn\":true},{\"speaker\":\"Tom\",\"voice\":\"bm_lewis\",\"drawn\":true},"
+          "{\"speaker\":\"Kit\",\"voice\":\"af_heart\"}]'\n"
           "[ \"$mode\" = plain ] && F='\"altered\":false'\n"
           "say \"{\\\"event\\\":\\\"text\\\",\\\"text\\\":\\\"Hello there.\\\",\\\"start_seconds\\\":0.0,$F}\"\n"
           "say '{\"event\":\"first_audio\"}'\n"
@@ -9369,6 +9529,34 @@ static void test_offscreen_region_keeps_instruction_until_captured(void) {
     rig_stop(&r);
 }
 
+/* Clicks the middle of a control in the scrolled Speech settings, found in the layout for CAT and VIEW. */
+static void rig_click_speech(one_reading_rig *r, const fari_route_catalog *cat, fari_speech_view view,
+                             size_t rect_offset) {
+    char req[256];
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s/settled.png\"}", r->dir);
+    rig_send(r, req);
+    rig_send(r, "{\"verb\":\"status\"}");
+    double w = 0.0;
+    double h = 0.0;
+    assert(extract_json_num_field(r->resp, "width", &w) && extract_json_num_field(r->resp, "height", &h));
+    const fari_skin *sk = fari_skin_get(FARI_SKIN_LIQUID);
+    fari_rect body =
+        fari_layout_settings_header(sk, 1.0f, (float)w, (float)h, FARI_SETTINGS_TAB_SPEECH, true, false).body;
+    fari_settings_speech_layout S = fari_layout_settings_speech_view(sk, 1.0f, body, cat, view);
+    fari_rect t;
+    memcpy(&t, (const char *)&S.voices + rect_offset, sizeof t);
+    assert(t.h > 0.0f);
+    float cy = t.y + t.h * 0.5f;
+    float scroll = fminf(fmaxf(0.0f, S.content_h - body.h), fmaxf(0.0f, cy - body.y - body.h * 0.5f));
+    snprintf(req, sizeof req, "{\"verb\":\"settings_scroll\",\"arg\":\"%.1f\"}", (double)scroll);
+    rig_send(r, req);
+    snprintf(req, sizeof req, "{\"verb\":\"click\",\"arg\":\"%.1f,%.1f\"}", (double)(t.x + t.w * 0.5f),
+             (double)(cy - scroll));
+    rig_send(r, req);
+}
+
+#define VOICES_AT(field) offsetof(fari_settings_voices_layout, field)
+
 static void test_offscreen_voice_preferences_write_settings(void) {
     const char *bin = getenv("FARI_UI_BIN");
     if (bin == NULL || access(bin, X_OK) != 0) {
@@ -9378,40 +9566,157 @@ static void test_offscreen_voice_preferences_write_settings(void) {
     rig_start(&r, bin);
     rig_send(&r, "{\"verb\":\"settings_tab\",\"arg\":\"speech\"}");
     assert(rig_status(&r, "\"accents_known\": 2"));
-
-    /* Pointer: each control writes its own key. A dump settles the card before it is aimed at. */
-    char req[256];
-    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s/settled.png\"}", r.dir);
-    rig_send(&r, req);
-    rig_send(&r, "{\"verb\":\"status\"}");
-    double w = 0.0;
-    double h = 0.0;
-    assert(extract_json_num_field(r.resp, "width", &w) && extract_json_num_field(r.resp, "height", &h));
     static fari_route_catalog cat;
     assert(fari_catalog_parse_json(VOICE_PREFS_SNAPSHOT, &cat));
-    const fari_skin *sk = fari_skin_get(FARI_SKIN_LIQUID);
-    fari_rect body =
-        fari_layout_settings_header(sk, 1.0f, (float)w, (float)h, FARI_SETTINGS_TAB_SPEECH, true, false).body;
-    fari_settings_speech_layout S = fari_layout_settings_speech_family(sk, 1.0f, body, &cat, 0);
+    fari_voice_prefs *vp = &cat.voice_prefs;
+    fari_speech_view view = {0};
+
+    /* The stand-in never reports what was written, so what it says after a write must not be taken up. */
+    rig_file(&r, "cat.json", "not json");
+
+    /* Matching lets go of the family's own voice, since that one would always win. */
+    rig_click_speech(&r, &cat, view, VOICES_AT(choice_segs) + sizeof(fari_rect));
+    assert(wait_log_contains(r.log, "<settings><unset><speech.voices.kokoro>"));
+    assert(wait_log_contains(r.log, "<settings><set><speech.voice_variety><random>"));
+    fari_voice_pref_put(vp->voices, &vp->voice_count, "kokoro", NULL);
+    snprintf(vp->variety.value, sizeof vp->variety.value, "random");
+    rig_click_speech(&r, &cat, view, VOICES_AT(accent_inc));
+    assert(wait_log_contains(r.log, "<settings><set><speech.accent><irish>"));
+    rig_click_speech(&r, &cat, view, VOICES_AT(gender_inc));
+    assert(wait_log_contains(r.log, "<settings><set><speech.voice_gender><male>"));
+
+    /* A voice never wanted again is listed and can come back. */
+    rig_click_speech(&r, &cat, view, VOICES_AT(avoided_row));
+    view.avoided = true;
+    rig_click_speech(&r, &cat, view, VOICES_AT(allow_btns));
+    assert(wait_log_contains(r.log, "ARGV:<voices><allow><am_adam><--route><local:kokoro>"));
+    view.avoided = false;
+    fari_voice_avoid_put(vp, "kokoro", "am_adam", false);
+
+    /* Overrides per model stay behind one row. */
+    rig_click_speech(&r, &cat, view, VOICES_AT(per_model_row));
+    view.per_model = true;
+    rig_click_speech(&r, &cat, view, VOICES_AT(fam_accent_dec));
+    assert(wait_log_contains(r.log, "<settings><set><speech.accents.kokoro><"));
+    rig_click_speech(&r, &cat, view, VOICES_AT(per_model_row));
+    view.per_model = false;
+
+    /* Surprise asks for anyone, and Same voice brings back the voice Matching let go of. */
+    rig_click_speech(&r, &cat, view, VOICES_AT(choice_segs) + 2U * sizeof(fari_rect));
+    assert(wait_log_contains(r.log, "<settings><set><speech.voice_variety><any>"));
+    snprintf(vp->variety.value, sizeof vp->variety.value, "any");
+    rig_click_speech(&r, &cat, view, VOICES_AT(choice_segs));
+    assert(wait_log_contains(r.log, "<settings><set><speech.voices.kokoro><bf_emma>"));
+    assert(wait_log_contains(r.log, "<settings><set><speech.voice_variety><off>"));
     fari_catalog_deinit(&cat);
-    const fari_rect target[] = {S.voices.accent_inc, S.voices.fam_accent_dec, S.voices.variety_row};
-    const char *const wrote[] = {"<settings><set><speech.accent><irish>", "<settings><set><speech.accents.kokoro><",
-                                 "<settings><set><speech.voice_variety><"};
-    float max_scroll = fmaxf(0.0f, S.content_h - body.h);
-    for (size_t i = 0U; i < 3U; ++i) {
-        float cy = target[i].y + target[i].h * 0.5f;
-        float scroll = fminf(max_scroll, fmaxf(0.0f, cy - body.y - body.h * 0.5f));
-        snprintf(req, sizeof req, "{\"verb\":\"settings_scroll\",\"arg\":\"%.1f\"}", (double)scroll);
-        rig_send(&r, req);
-        snprintf(req, sizeof req, "{\"verb\":\"click\",\"arg\":\"%.1f,%.1f\"}",
-                 (double)(target[i].x + target[i].w * 0.5f), (double)(cy - scroll));
-        rig_send(&r, req);
-        assert(wait_log_contains(r.log, wrote[i]));
-    }
+
     rig_send(&r, "{\"verb\":\"settings_cast_speaker\",\"arg\":\"" FARI_DEFAULT_VOICE_SPEAKER "\"}");
     assert(strstr(r.resp, "\"settings_sub\": \"voice\"") != NULL);
     rig_send(&r, "{\"verb\":\"settings_cast_pick\",\"arg\":\"af_heart\"}");
     assert(wait_log_contains(r.log, "ARGV:<settings><set><speech.voices.kokoro><af_heart>\n"));
+    rig_stop(&r);
+}
+
+static void rig_speak(one_reading_rig *r) {
+    size_t before = rig_count(r, "ARGV:<speak>");
+    rig_send(r, "{\"verb\":\"speak\"}");
+    for (int i = 0; i < 250 && rig_count(r, "ARGV:<speak>") == before; ++i) {
+        sleep_ms(20);
+    }
+    assert(rig_count(r, "ARGV:<speak>") == before + 1U);
+}
+
+static void test_offscreen_voice_of_one_reading(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    one_reading_rig r = {0};
+    rig_start(&r, bin);
+    rig_file(&r, "mode", "plain");
+    rig_send(&r, "{\"verb\":\"open\"}");
+    rig_send(&r, "{\"verb\":\"set_text\",\"text\":\"Hello there.\"}");
+    rig_key(&r, "ctrl+i");
+    assert(rig_status(&r, "\"accents_known\": 2"));
+
+    /* Down from the instruction enters the choice, arrows work it, and Escape closes it alone. */
+    rig_key(&r, "down");
+    assert(rig_status(&r, "\"voice_choice_open\": true"));
+    rig_key(&r, "right");
+    assert(rig_status(&r, "\"reading_gender\": \"female\""));
+    rig_key(&r, "down");
+    rig_key(&r, "right");
+    assert(rig_status(&r, "\"reading_accent\": \"natural\""));
+    rig_key(&r, "escape");
+    assert(rig_status(&r, "\"voice_choice_open\": false") && strstr(r.resp, "\"steer_open\": true") != NULL);
+
+    /* A gender needs a draw to act on, because the usual voice here is a fixed one. */
+    rig_speak(&r);
+    assert(rig_count(&r, "<--accent><natural><--voice-gender><female><--voice-variety><random>") == 1U);
+    assert(rig_status(&r, "\"reading_gender\": \"\""));
+
+    /* A surprise is for anyone, so it carries neither accent nor gender. */
+    rig_send(&r, "{\"verb\":\"open\"}");
+    rig_send(&r, "{\"verb\":\"set_text\",\"text\":\"Hello there.\"}");
+    rig_send(&r, "{\"verb\":\"steer\",\"arg\":\"open\"}");
+    rig_send(&r, "{\"verb\":\"reading_accent\",\"arg\":\"british\"}");
+    rig_send(&r, "{\"verb\":\"reading_voice\",\"arg\":\"surprise\"}");
+    rig_speak(&r);
+    assert(rig_count(&r, "<--voice-variety><any>") == 1U && rig_count(&r, "<--accent>") == 1U);
+    assert(rig_count(&r, "<--voice-gender>") == 1U);
+
+    /* The next one is ordinary again, and none of it was saved. */
+    rig_send(&r, "{\"verb\":\"open\"}");
+    rig_send(&r, "{\"verb\":\"set_text\",\"text\":\"Hello there.\"}");
+    rig_speak(&r);
+    assert(rig_count(&r, "<--voice-variety>") == 2U && rig_count(&r, "<settings><set>") == 0U);
+    rig_stop(&r);
+}
+
+static void test_offscreen_drawn_voice_is_kept_or_refused(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    one_reading_rig r = {0};
+    rig_start(&r, bin);
+    rig_file(&r, "mode", "drawn");
+    rig_send(&r, "{\"verb\":\"open\"}");
+    rig_send(&r, "{\"verb\":\"set_text\",\"text\":\"Hello there.\"}");
+    rig_speak(&r);
+    assert(rig_status(&r, "\"cast_count\": 3") && rig_status(&r, "\"has_audio\": true"));
+    rig_send(&r, "{\"verb\":\"expand\"}");
+    char req[160];
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s/settled.png\"}", r.dir);
+    rig_send(&r, req);
+    size_t speaks = rig_count(&r, "ARGV:<speak>");
+
+    /* Not again answers at once, and undo takes it back. */
+    rig_key(&r, "x");
+    assert(strstr(r.resp, "\"ok\": false") == NULL);
+    assert(rig_status(&r, "\"voice_heard\": \"avoided\""));
+    assert(wait_log_contains(r.log, "ARGV:<voices><avoid><bf_emma><--route><local:kokoro><--json>"));
+    rig_key(&r, "u");
+    assert(rig_status(&r, "\"voice_heard\": \"open\""));
+    assert(wait_log_contains(r.log, "ARGV:<voices><allow><bf_emma>"));
+
+    /* Each speaker has an own decision, reached with Tab. */
+    rig_key(&r, "tab");
+    assert(rig_status(&r, "\"cast_focus\": 1"));
+    rig_key(&r, "k");
+    assert(rig_status(&r, "\"voice_heard\": \"kept\""));
+    assert(wait_log_contains(r.log, "ARGV:<voices><keep><bm_lewis>"));
+    /* Undoing a keep restores the voice the family had. */
+    rig_key(&r, "u");
+    assert(wait_log_contains(r.log, "<settings><set><speech.voices.kokoro><bf_emma>"));
+
+    /* A write that fails is not left looking done. */
+    rig_file(&r, "refuse", "");
+    rig_key(&r, "x");
+    assert(rig_status(&r, "\"voice_heard\": \"failed\""));
+
+    /* None of it touched the reading. */
+    assert(strstr(r.resp, "\"has_audio\": true") != NULL && rig_count(&r, "ARGV:<speak>") == speaks);
     rig_stop(&r);
 }
 
@@ -9438,6 +9743,8 @@ int main(void) {
     test_offscreen_instruction_belongs_to_one_reading();
     test_offscreen_region_keeps_instruction_until_captured();
     test_offscreen_voice_preferences_write_settings();
+    test_offscreen_voice_of_one_reading();
+    test_offscreen_drawn_voice_is_kept_or_refused();
     test_cross_monitor_drag_transfer();
     test_mode_state_catalog_and_persistence();
     test_status_parser_and_job_layout_hits();
