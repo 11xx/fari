@@ -260,7 +260,13 @@ def vary_line(
                 lang=base_seg.lang,
                 voice_spec=planned_request.request.voice,
                 render_params=casting.request_params(
-                    state.render_params, planned_request.request.language_code
+                    state.render_params,
+                    planned_request.request.language_code,
+                    style=(
+                        planned_request.request.style
+                        if planned_request.request.style != planned.style
+                        else None
+                    ),
                 ),
                 style=base_seg.style,
                 cues=base_seg.cues,

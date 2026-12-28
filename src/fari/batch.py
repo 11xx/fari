@@ -76,11 +76,15 @@ def segment_request(job: jobs.JobRecord, seg: jobs.JobSegment) -> SynthesisReque
         source_span=seg.source_span,
     )
     voice = seg.voice or job.voice
+    style = job.style if job.script_id else seg.style
+    if seg.request_style is not None:
+        style = seg.request_style
     return SynthesisRequest(
         segments=(line,),
         voice=voice,
         lang=seg.lang,
-        style=job.style if job.script_id else seg.style,
+        style=style,
+        no_style=seg.request_style == "",
         speaker_voices=((seg.speaker, voice),) if job.script_id else (),
         lexicon=tuple(job.lexicon.items()),
         seed=seg.seed,
@@ -307,6 +311,7 @@ def _script_lines(plan: pipeline.ScriptPlan, take_dir: Path) -> list[jobs.JobSeg
             group_title=seg.group_title,
             seed=req.request.seed,
             language_code=req.request.language_code,
+            request_style=req.request.style if req.request.style != plan.style else None,
         )
         pcm = cache.get_audio(req.cache_key, plan.sample_rate) if req.cached else None
         if pcm is not None:
@@ -433,22 +438,20 @@ def submit_job(
     picked_voice, _ = casting.select_narrator_voice(
         spec,
         accent=casting.scene_accent(speech_cfg, spec),
+        gender=str(speech_cfg.get("voice_gender") or ""),
+        avoided=casting.avoided_voices(speech_cfg, family),
         explicit_voice=configured_voice if origin == "route" else "",
         family_voice=configured_voice if origin == "family" else "",
         configured_voice=configured_voice,
         cast_cfg=cast_cfg,
     )
     voice = picked_voice or configured_voice
-    narr_accent = casting.cast_accent_for(cast_cfg, "narrator") or casting.scene_accent(speech_cfg, spec)
+    narr_accent = casting.speaker_accent(cast_cfg, "narrator", casting.scene_accent(speech_cfg, spec))
     narr_cast_style = casting.cast_style_for(cast_cfg, "narrator")
     style = str(speech_cfg.get("style", "") or "").strip() or narr_cast_style
-    if narr_accent and "style" in spec.capabilities:
-        style = casting.compose_accent_style(
-            style,
-            narr_accent,
-            support=casting.accent_support(spec, narr_accent, voice),
-            model=spec.model,
-        )
+    asked_style = style
+    if "style" in spec.capabilities:
+        style = casting.directed_style(spec, style, narr_accent, voice)
     language_code = casting.language_code(spec, narr_accent, voice)
     lang = str(speech_cfg.get("gen_lang", "a"))
     model_str = f"{spec.model}@{spec.model_revision}" if spec.model_revision else spec.model
@@ -538,6 +541,7 @@ def submit_job(
                 style=style,
                 state="pending",
                 language_code=language_code,
+                request_style="" if asked_style and not style else None,
             )
         )
         script_segments.append(

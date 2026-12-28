@@ -355,6 +355,7 @@ def apply(configuration: dict[str, Any], steered: SteerPlan) -> None:
     if steered.accent:
         speech["accent"] = casting.normalize_accent(steered.accent)
         speech["accents"] = {}
+        casting.narrow_variety(speech)
     if steered.pace is not None:
         usual = 1.0 if steered.pace_absolute else playback.saved_speed(float(speech.get("speed", 1.0)))
         speech["speed"] = round(min(MAX_SPEED, max(MIN_SPEED, usual * steered.pace)), 3)

@@ -41,8 +41,8 @@ ACCENT_IDS: dict[str, str] = {
     "West Coast": "west coast",
 }
 
-# Voices suited to narration, in order of preference. Automatic narrator choice
-# stays inside this list for an accent that has one.
+# Voices suited to narration, in order of preference, for the reading that keeps
+# one voice. Drawing a voice is not limited to them.
 NARRATORS: dict[str, dict[str, tuple[str, ...]]] = {
     "gemini": {
         "british": (
@@ -87,6 +87,22 @@ class LibraryVoice(NamedTuple):
         return ACCENT_IDS.get(self.accent, "")
 
 
+# "33-year-old Therapist from Winchester." or "Early 50s Private math tutor from Lviv."
+_ABOUT = re.compile(
+    r"(\d+-year-old|Adult|Young adult|(?:Early|Mid|Late) \d0s) ([^.]+?) from ([^.]+)\."
+)
+
+
+def about(description: str) -> str:
+    """Return who a listed voice portrays in a few words, or empty where the listing does not say."""
+    match = _ABOUT.match(description)
+    if match is None:
+        return ""
+    age, role, place = match.groups()
+    role = " ".join(w if len(w) > 1 and w.isupper() else w.lower() for w in role.split())
+    return f"{age[0].lower()}{age[1:]} {role} from {place}"
+
+
 @lru_cache(maxsize=4)
 def load(library: str) -> dict[str, LibraryVoice]:
     """Return ``{voice_id: voice}`` for a bundled library."""
@@ -121,10 +137,8 @@ def with_accent(library: str, accent: str) -> tuple[str, ...]:
 
 
 def narrators(library: str, accent: str) -> tuple[str, ...]:
-    """Return the voices automatic narrator choice may use for ``accent``."""
-    voices = with_accent(library, accent)
-    preferred = NARRATORS.get(library, {}).get(accent, ())
-    return tuple(v for v in voices if v in preferred) or voices
+    """Return the voices to prefer when one voice reads everything with ``accent``."""
+    return NARRATORS.get(library, {}).get(accent, ())
 
 
 def accents(library: str) -> list[str]:

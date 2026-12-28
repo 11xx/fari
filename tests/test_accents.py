@@ -118,15 +118,16 @@ def test_every_request_carries_the_same_language_code_and_no_accent_words(readin
 
 
 def test_an_accent_replaces_only_a_voice_nobody_chose(reading):
-    steady = set(voice_library.NARRATORS["gemini"]["british"])
+    native = set(voice_library.with_accent("gemini", "british"))
     result = reading(TEXT, accent="british")
-    assert narrator_voices(reading.sent) <= steady
+    assert narrator_voices(reading.sent) <= set(voice_library.NARRATORS["gemini"]["british"])
     cast = json.loads((result.run_path / "take.json").read_text())["cast"]
-    assert {entry["voice"] for entry in cast.values()} <= steady
+    assert {entry["voice"] for entry in cast.values()} <= native
     assert set(codes(reading.sent)) == {"en-GB"}
     kept = reading(TEXT, accent="british", voices={"gemini": "Fenrir"})
     assert narrator_voices(reading.sent) == {"Fenrir"}
-    assert any("may not hold a British accent" in notice for notice in kept.notices)
+    assert set(codes(reading.sent)) == {"en-GB"}
+    assert not any("accent" in notice for notice in kept.notices)
 
 
 def test_every_segment_carries_identical_words_where_a_model_needs_them(reading):
@@ -165,7 +166,10 @@ def test_route_accent_support(route, accent, support):
 
 def test_voice_support_and_codes_follow_the_voice():
     spec = ROUTES[LITE]
-    assert casting.accent_support(spec, "british", "Kore") == "unverified"
+    for accent in ("british", "australian", "indian"):
+        assert casting.accent_support(spec, accent, "Kore") == "directed"
+        assert casting.accent_notice(spec, accent, voice="Kore") == ""
+    assert casting.accent_support(spec, "british", "en-au-podcaster-3") == "unverified"
     assert casting.accent_support(spec, "american", "Kore") == "native"
     assert casting.accent_support(spec, "irish", "Kore") == "unverified"
     assert casting.language_code(spec, "", "en-gb-tutor-13") == "en-GB"
@@ -288,7 +292,7 @@ def test_variety_draws_from_the_native_pool(reading):
 @pytest.mark.parametrize(
     "case",
     [
-        {"interactive": False}, {"interactive": True, "prepared": False},
+        {"interactive": False}, {"interactive": False, "prepared": False},
         {"interactive": True, "voice_variety": "off"},
         {"interactive": True, "voices": {"gemini": "Kore"}}, {"interactive": True, "voices": {LITE: "Kore"}},
     ],

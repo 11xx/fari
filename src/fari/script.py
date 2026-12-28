@@ -600,8 +600,11 @@ class CastMember:
     voice_hint: str = ""
     is_narrator: bool = False
     voices: dict[str, str] = field(default_factory=dict)
-    # Set when voice variety, not a preference, chose the voice.
+    # Set when chance, not a preference, chose the voice.
     varied: bool = False
+    # Accent the speaker keeps whatever the scene asks for. "natural" leaves the
+    # voice to its own, as for one drawn without regard to accent.
+    accent: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -614,6 +617,8 @@ class CastMember:
             record["voices"] = dict(sorted(self.voices.items()))
         if self.varied:
             record["varied"] = True
+        if self.accent:
+            record["accent"] = self.accent
         return record
 
     @classmethod
@@ -634,6 +639,7 @@ class CastMember:
             is_narrator=bool(data.get("is_narrator", False)),
             voices=voices,
             varied=bool(data.get("varied", False)),
+            accent=str(data.get("accent", "") or "").strip(),
         )
 
 
@@ -758,6 +764,8 @@ class DocumentBrief:
             for fam, vid in member.voices.items():
                 if fam and vid and fam not in target.voices:
                     target.voices[fam] = vid
+                    target.varied = target.varied or member.varied
+            target.accent = target.accent or member.accent
         for word, respelling in other.lexicon.items():
             w = word.strip()
             r = respelling.strip()

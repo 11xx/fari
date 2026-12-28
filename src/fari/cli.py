@@ -133,6 +133,7 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
             "style": args.style,
             "gen_voice": args.gen_voice,
             "voice_variety": getattr(args, "voice_variety", None),
+            "voice_gender": getattr(args, "voice_gender", None),
             "accent": getattr(args, "accent", None),
             "gen_speed": args.gen_speed,
             "gen_lang": args.gen_lang,
@@ -191,6 +192,10 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
     if getattr(args, "accent", None) is not None:
         # A reading override follows the reading even if availability changes its route.
         configured["speech"]["accents"] = {}
+    if getattr(args, "voice_variety", None) is None and (
+        getattr(args, "accent", None) or getattr(args, "voice_gender", None)
+    ):
+        casting.narrow_variety(configured["speech"])
     if args.gen_voice is not None:
         active_route = str(configured["speech"].get("route") or "local:kokoro") or "local:kokoro"
         catalog.set_reading_voice(configured["speech"], active_route, args.gen_voice)
@@ -245,6 +250,7 @@ def _request_conflicts(args: argparse.Namespace) -> list[str]:
         ("clip", "--clip", False),
         ("gen_voice", "--voice/--gen-voice", False),
         ("voice_variety", "--voice-variety", False),
+        ("voice_gender", "--voice-gender", False),
         ("accent", "--accent", False),
         ("steer", "--steer", False),
         ("gen_speed", "--gen-speed", False),
@@ -897,7 +903,7 @@ def replay(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
                 emitter.identify(
                     reading_id=take.reading.id, keep="everything", **script.altered_fields(change_summary)
                 )
-                emitter.name_cast(take.manifest.get("cast") or {})
+                emitter.name_cast(casting.described_cast(take.manifest.get("cast") or {}))
                 emitter.emit("accepted", route=route_label)
                 _emit_replay_text(take, emitter)
             player_fd = audio.FdPlayer(pcm_fd, sample_rate=audio.SAMPLE_RATE)
@@ -2498,6 +2504,8 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         speech_cfg = configured.setdefault("speech", dict(config.DEFAULTS["speech"]))
         speech_cfg["accent"] = args.region_accent
         speech_cfg["accents"] = {}
+        if args.region_accent:
+            casting.narrow_variety(speech_cfg)
     if getattr(args, "window", None) is not None:
         region_cfg["window"] = args.window
     if getattr(args, "overlay", None) is not None:
@@ -2592,6 +2600,7 @@ def _collect_cli_overrides(
             "style": args.style,
             "gen_voice": args.gen_voice,
             "voice_variety": getattr(args, "voice_variety", None),
+            "voice_gender": getattr(args, "voice_gender", None),
             "accent": getattr(args, "accent", None),
             "gen_speed": args.gen_speed,
             "gen_lang": args.gen_lang,
@@ -3777,8 +3786,16 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
         help=about(
             "speech",
             "voice_variety",
-            "narrator variety: off, rotate or random; unset varies prepared readings",
+            "voice for a reading without a chosen one: off keeps one, rotate and random take one with "
+            "the preferred accent and gender, any takes any voice; unset is random when you ask for a reading",
         ),
+    )
+    generation.add_argument(
+        "--voice-gender",
+        dest="voice_gender",
+        choices=config.VOICE_GENDERS,
+        metavar="GENDER",
+        help=about("speech", "voice_gender", "preferred gender of the narrator (female or male)"),
     )
     generation.add_argument(
         "--accent",
@@ -5891,7 +5908,7 @@ def _speech_defaults() -> dict[str, Any]:
         "prep_enabled": None, "prep_backend": None, "prep_model": None, "unwrap": None,
         "chunk_chars": None, "first_chunk_chars": None, "prep_max_in_flight": None,
         "setup": None, "route": None, "fallback_route": None, "local_fallback": None, "expression": None, "style": None, "clip": None, "gen_voice": None,
-        "voice_variety": None, "accent": None, "steer": None,
+        "voice_variety": None, "voice_gender": None, "accent": None, "steer": None,
         "gen_speed": None, "gen_lang": None, "gen_device": None,
         "speed": None, "player": None, "linger": None, "window": None, "cover": None,
         "max_cost": None, "zdr": None, "allow_training": False,

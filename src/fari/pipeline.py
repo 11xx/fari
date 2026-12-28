@@ -1025,17 +1025,22 @@ def _prepare_route_state(
                 f"voice {family_entry} saved for {casting.family_label(family)} "
                 f"is not available on {route_id}"
             )
-        if scene_accent or casting.cast_entry_for(cand_cfg.get("cast"), "narrator"):
+        gender = str(cand_speech.get("voice_gender") or "")
+        avoided = casting.avoided_voices(cand_speech, family)
+        if scene_accent or gender or avoided or casting.cast_entry_for(cand_cfg.get("cast"), "narrator"):
             picked_voice, pick_notices = casting.select_narrator_voice(
                 cand_spec,
                 accent=scene_accent,
+                gender=gender,
+                avoided=avoided,
                 explicit_voice=chosen_voice if origin == "route" else "",
                 family_voice=chosen_voice if origin == "family" else "",
                 configured_voice=catalog.resolve_route_voice(cand_spec, cand_speech),
                 cast_cfg=cand_cfg.get("cast"),
                 daemon_python=str(cand_cfg.get("daemon", {}).get("python", "")),
             )
-            route_notices.extend(pick_notices)
+            if casting.variety_mode(cand_speech) != "any":
+                route_notices.extend(pick_notices)
             if picked_voice:
                 updated_voices = dict(voices_map) if isinstance(voices_map, dict) else {}
                 updated_voices[route_id] = picked_voice
@@ -1164,8 +1169,8 @@ def speak(
 ) -> Result:
     """Speak ``source_text`` (string or stream), returning once synthesis completes.
 
-    ``interactive`` marks a reading someone asked to hear, which varies the
-    narrator under expressive preparation unless the settings say otherwise.
+    ``interactive`` marks a reading someone asked to hear, which draws a voice
+    for the text unless the settings say otherwise.
 
     ``destination`` lets an embedding program own the output directory: files
     are written there and reported back, and no library record is created. Such
@@ -1271,13 +1276,7 @@ def speak(
         prep_targets = prep.resolve_prep_targets(resolved_cfg)
         requested_prep = prep_targets[0].backend or "none"
         speech_choices = resolved_cfg["speech"]
-        speech_choices["voice_variety"] = casting.variety_mode(
-            speech_choices,
-            prepared_interactively=interactive
-            and requested_prep != "none"
-            and bool(resolved_cfg.get("prep", {}).get("enabled", False))
-            and speech_choices.get("expression", "directed") != "clean",
-        )
+        speech_choices["voice_variety"] = casting.variety_mode(speech_choices, interactive=interactive)
         prep_policies = _check_prep_policies(
             resolved_cfg, priv_policy, opening, now_date, prep_targets=prep_targets
         )
@@ -2122,9 +2121,11 @@ class ScriptPlan:
     requests: list[PlannedRequest] = field(default_factory=list)
     brief: script.DocumentBrief = field(default_factory=script.DocumentBrief)
     spec: catalog.RouteSpec | None = None
-    cast: dict[str, dict[str, str]] = field(default_factory=dict)
+    cast: dict[str, dict[str, Any]] = field(default_factory=dict)
     sample_rate: int = SAMPLE_RATE
     metered: bool = False
+    # The configured baseline style. A request that sends another one says so itself.
+    style: str = ""
 
     @property
     def segments(self) -> list[script.Segment]:
@@ -2303,7 +2304,10 @@ def _speak(
     prep_cache_dirty = False
     prep_cache_dirty_lock = threading.Lock()
     midstream_fallback_occurred = False
-    narrator_varied = False
+    # Families whose narrator chance picked, and those left to their own accent.
+    narrators_drawn: set[str] = set()
+    narrators_own_accent: set[str] = set()
+    draw_text = ""
     cached_segment_ids: set[str] = set()
     daemon_config = configuration["daemon"]
     proj_lexicon = dict(project_lexicon or {})
@@ -2586,7 +2590,7 @@ def _speak(
     )
     casters: dict[tuple[str, str, tuple[str, ...], str], casting.RunCaster] = {}
     narrator_voices: dict[str, str] = {}
-    frozen_cast: dict[str, dict[str, str]] = {}
+    frozen_cast: dict[str, dict[str, Any]] = {}
 
     player = None
     spoken: list[str] = []
@@ -3174,9 +3178,10 @@ def _speak(
                     )
                     effective_pins = configuration.get("cast", {})
                     pre_reserve_names: list[str] = []
+                    drawn_before: list[str] = []
                     if run_brief.cast:
                         narr_lower = (run_brief.narrator or "narrator").strip().lower()
-                        brief_pins: dict[str, dict[str, dict[str, str]]] = {}
+                        brief_pins: dict[str, dict[str, Any]] = {}
                         for member in run_brief.cast:
                             mname = member.name.strip()
                             mlow = mname.lower()
@@ -3188,7 +3193,12 @@ def _speak(
                                 st.spec, member.voices.get(family, ""), roster
                             )
                             if voice_for_fam and voice_for_fam.lower() != st.voice_name.lower():
-                                brief_pins[mname] = {"voices": {family: voice_for_fam}}
+                                brief_pins[mname] = {
+                                    "voices": {family: voice_for_fam},
+                                    "accent": member.accent,
+                                }
+                                if member.varied and not casting.cast_pin_for(effective_pins, mname, family):
+                                    drawn_before.append(mname)
                                 pre_reserve_names.append(mname)
                         if brief_pins:
                             effective_pins = library.merge_cast_pins(brief_pins, effective_pins)
@@ -3201,6 +3211,12 @@ def _speak(
                         spec=st.spec,
                         accent=casting.scene_accent(speech_config, st.spec),
                         routes=loaded_catalog,
+                        avoided=casting.avoided_voices(speech_config, family),
+                        everything=casting.variety_mode(speech_config) == "any",
+                        # A script is also planned line by line, so its text cannot tell one reading apart.
+                        seed="" if is_prebuilt or casting.variety_mode(speech_config) == "off"
+                        else casting.text_seed(draw_text),
+                        drawn=drawn_before,
                     )
                     # Reserve prior voices for unchanged active speakers so a newly
                     # added speaker in an earlier group does not displace them.
@@ -3227,44 +3243,70 @@ def _speak(
                 A route of a family already heard keeps that voice unless its
                 own exact voice is configured.
                 """
-                nonlocal narrator_varied
+                nonlocal brief_path, draw_text
+                draw_text = draw_text or opening_text
                 family = casting.route_family(st.spec)
                 roster = casting.available_roster(
                     st.spec, daemon_python=str(daemon_config.get("python", ""))
                 )
                 cast_cfg = configuration.get("cast")
+                mode = casting.variety_mode(speech_config)
                 exact = (speech_config.get("voices") or {}).get(st.spec.route)
                 carried = "" if exact else narrator_voices.get(family, "")
+                recalled = ""
                 if not carried and not casting.narrator_is_chosen(
                     st.spec, speech_config, cast_cfg
                 ):
                     # A stored script or an earlier chapter brings its varied narrator.
-                    carried = casting.varied_narrator(run_brief, family)
-                kept = casting.usable_voice(st.spec, carried, roster)
+                    recalled = casting.varied_narrator(run_brief, family)
+                kept = casting.usable_voice(st.spec, carried or recalled, roster)
                 if kept:
                     _set_narrator(st, kept)
+                    if recalled:
+                        narrators_drawn.add(family)
+                        if any(m.is_narrator and m.accent == casting.OWN_ACCENT for m in run_brief.cast):
+                            narrators_own_accent.add(family)
                 elif st.narrator_open and not is_prebuilt:
-                    picked, _ = casting.select_narrator_voice(
+                    picked, pick_notices = casting.select_narrator_voice(
                         st.spec,
-                        variety_mode=casting.variety_mode(speech_config),
+                        variety_mode=mode,
                         accent=casting.scene_accent(speech_config, st.spec),
+                        gender=str(speech_config.get("voice_gender") or ""),
+                        avoided=casting.avoided_voices(speech_config, family),
                         configured_voice=st.voice_name,
                         voice_hint=run_brief.voice_hint_for(run_brief.narrator or "narrator"),
                         cast_cfg=cast_cfg,
                         daemon_python=str(daemon_config.get("python", "")),
-                        text=opening_text,
+                        text=draw_text,
                     )
+                    for pick_notice in pick_notices:
+                        if pick_notice not in notices:
+                            _emit_run_notice(pick_notice)
                     if picked:
                         _set_narrator(st, picked)
-                        narrator_varied = True
+                        narrators_drawn.add(family)
+                        if mode == "any" and not casting.cast_accent_for(cast_cfg, "narrator"):
+                            narrators_own_accent.add(family)
                 st.narrator_open = False
                 narrator_voices.setdefault(family, st.voice_name)
-                accent = casting.cast_accent_for(cast_cfg, "narrator") or casting.scene_accent(
-                    speech_config, st.spec
-                )
+                if family in narrators_drawn and not expressive_mode:
+                    run_brief.set_voice("narrator", family, st.voice_name, is_narrator=True)
+                    _mark_drawn_narrator("narrator", family)
+                    if brief_path is None and script_path is not None:
+                        # Only the brief says later that chance picked this voice.
+                        brief_path = script_path.parent / "brief.json"
+                        run.artifact(
+                            "brief",
+                            "brief.json"
+                            if destination is not None
+                            else f"../../scripts/{active_script_id}/brief.json",
+                        )
+                    if brief_path is not None:
+                        script.write_brief(brief_path, run_brief)
+                accent = _narrator_accent(st)
                 substituted = (
                     bool(st.spec.voice_library)
-                    and not narrator_varied
+                    and family not in narrators_drawn
                     and not casting.narrator_is_chosen(st.spec, speech_config, cast_cfg)
                     and st.voice_name not in st.spec.voices
                 )
@@ -3278,31 +3320,53 @@ def _speak(
                 if notice and notice not in notices:
                     _emit_run_notice(notice)
 
-            def _with_accent(delivery: str, accent: str, voice: str, st: _RouteState) -> str:
-                return casting.compose_accent_style(
-                    delivery,
-                    accent,
-                    support=casting.accent_support(st.spec, accent, voice),
-                    model=st.spec.model,
+            def _mark_drawn_narrator(name: str, family: str) -> None:
+                member = run_brief.ensure_speaker(name)
+                member.varied = True
+                if family in narrators_own_accent:
+                    member.accent = casting.OWN_ACCENT
+
+            def _is_narrator(speaker: str) -> bool:
+                return speaker.lower() in {"narrator", run_brief.narrator.lower()}
+
+            def _accent_for(speaker: str, family: str, caster: casting.RunCaster) -> str:
+                """Return the accent asked of a speaker who already has a voice."""
+                if _is_narrator(speaker) and family in narrators_own_accent:
+                    return ""
+                return caster.accent_for(speaker)
+
+            def _narrator_accent(st: _RouteState) -> str:
+                if casting.route_family(st.spec) in narrators_own_accent:
+                    return ""
+                return casting.speaker_accent(
+                    configuration.get("cast"), "narrator", casting.scene_accent(speech_config, st.spec)
                 )
 
             def _render_params_for(accent: str, voice: str, st: _RouteState) -> dict[str, Any]:
-                code = casting.language_code(st.spec, accent, voice)
-                return casting.request_params(st.render_params, code)
+                return casting.request_params(
+                    st.render_params,
+                    casting.language_code(st.spec, accent, voice),
+                    style=casting.baseline_style(st.spec, style_text, accent, voice),
+                )
 
-            def _accent_needs(speaker: str, st: _RouteState) -> tuple[str, bool]:
-                """Return the language code a speaker needs, and whether the voice does without it."""
+            def _accent_needs(speaker: str, st: _RouteState) -> tuple[str, bool, str | None]:
+                """Return a speaker's language code, whether the voice does without it, and its baseline style."""
                 if not st.spec.voice_library:
-                    return "", False
-                _, caster = _caster_for_state(st)
+                    return "", False, None
+                family, caster = _caster_for_state(st)
                 voice = caster.assign(
                     speaker,
                     voice_hint=run_brief.voice_hint_for(speaker),
-                    is_narrator=speaker.lower() in {"narrator", run_brief.narrator.lower()},
+                    is_narrator=_is_narrator(speaker),
                 )
-                accent = caster.accent_for(speaker)
-                native = bool(accent) and casting.accent_support(st.spec, accent, voice) == "native"
-                return casting.language_code(st.spec, accent, voice), native
+                accent = _accent_for(speaker, family, caster)
+                # A voice asked for no accent has only its own.
+                native = not accent or casting.accent_support(st.spec, accent, voice) == "native"
+                return (
+                    casting.language_code(st.spec, accent, voice),
+                    native,
+                    casting.baseline_style(st.spec, style_text, accent, voice),
+                )
 
             def _audible_accent(accent: str, voice: str, st: _RouteState) -> str:
                 support = casting.accent_support(st.spec, accent, voice)
@@ -3364,16 +3428,15 @@ def _speak(
                 seg_seed = _seed_for_item(item)
                 if item.prep_seg is None:
                     line_id, line_alias = _resolve_line_identity(item, "narrator")
-                    narr_accent = (
-                        casting.cast_accent_for(configuration.get("cast"), "narrator")
-                        or casting.scene_accent(speech_config, st.spec)
-                    )
+                    narr_accent = _narrator_accent(st)
                     narr_style = (
                         style_text.strip()
                         or casting.cast_style_for(configuration.get("cast"), "narrator")
                     )
                     seg_style = (
-                        _with_accent(narr_style, narr_accent, st.voice_name, st)
+                        casting.directed_style(
+                            st.spec, direction.strip(narr_style), narr_accent, st.voice_name
+                        )
                         if route_dialect.honors_delivery
                         else narr_style
                     )
@@ -3410,45 +3473,47 @@ def _speak(
                         variant=item.variant,
                         variations=item.variations,
                     )
-                    narr_entry: dict[str, str] = {
+                    narr_entry: dict[str, Any] = {
                         "family": casting.route_family(st.spec),
                         "voice": st.voice_name,
                     }
+                    if narr_entry["family"] in narrators_drawn:
+                        narr_entry["drawn"] = True
                     if _audible_accent(narr_accent, st.voice_name, st):
                         narr_entry["accent"] = narr_accent
                     frozen_cast["narrator"] = narr_entry
                     if status is not None:
-                        status.name_cast(frozen_cast)
+                        status.name_cast(casting.described_cast(frozen_cast))
                     return seg, st.voice_name, st.lang_code
 
                 family, caster = _caster_for_state(st)
                 prev_notice_count = len(caster.notices)
                 canonical_speaker = run_brief.canonical_speaker(item.speaker)
-                is_narr = (
-                    bool(run_brief.narrator)
-                    and canonical_speaker.lower() == run_brief.narrator.lower()
-                ) or canonical_speaker.lower() == "narrator"
+                is_narr = _is_narrator(canonical_speaker)
                 seg_voice = caster.assign(
                     canonical_speaker,
                     voice_hint=run_brief.voice_hint_for(canonical_speaker),
                     is_narrator=is_narr,
                     brief=run_brief,
                 )
-                if is_narr and narrator_varied:
-                    run_brief.ensure_speaker(canonical_speaker).varied = True
+                drawn = family in narrators_drawn if is_narr else caster.was_drawn(canonical_speaker)
+                if is_narr and drawn:
+                    _mark_drawn_narrator(canonical_speaker, family)
                 for cast_notice in caster.notices[prev_notice_count:]:
                     if cast_notice not in notices:
                         _emit_run_notice(cast_notice)
-                seg_accent = caster.accent_for(canonical_speaker)
-                speaker_entry: dict[str, str] = {
+                seg_accent = _accent_for(canonical_speaker, family, caster)
+                speaker_entry: dict[str, Any] = {
                     "family": family,
                     "voice": seg_voice,
                 }
                 if _audible_accent(seg_accent, seg_voice, st):
                     speaker_entry["accent"] = seg_accent
+                if drawn:
+                    speaker_entry["drawn"] = True
                 frozen_cast[canonical_speaker] = speaker_entry
                 if status is not None:
-                    status.name_cast(frozen_cast)
+                    status.name_cast(casting.described_cast(frozen_cast))
                 if brief_path is not None:
                     script.write_brief(brief_path, run_brief)
                 seg_lang = (
@@ -3462,8 +3527,8 @@ def _speak(
                 )
                 seg_delivery = _delivery_for(item, canonical_speaker, route_dialect)
                 line_id, line_alias = _resolve_line_identity(item, canonical_speaker)
-                if seg_accent and route_dialect.honors_delivery:
-                    seg_delivery = _with_accent(seg_delivery, seg_accent, seg_voice, st)
+                if route_dialect.honors_delivery:
+                    seg_delivery = casting.directed_style(st.spec, seg_delivery, seg_accent, seg_voice)
                 seg = script.Segment(
                     id=f"seg-{item.seq_index:04d}",
                     render_key=script.render_key(
@@ -3533,13 +3598,20 @@ def _speak(
                     for seg in built_segs
                 }
                 batch_seed = _seed_for_item(batch_items[0]) if len(batch_items) == 1 else None
+                held_style = casting.baseline_style(
+                    st.spec,
+                    style_text,
+                    frozen_cast.get(built_segs[0].speaker, {}).get("accent", ""),
+                    first_voice,
+                )
                 req = SynthesisRequest(
                     segments=tuple(built_segs),
                     voice=first_voice,
                     lang=first_lang,
                     speed=st.gen_speed,
                     device=gen_device,
-                    style=style_text,
+                    style=style_text if held_style is None else held_style,
+                    no_style=held_style == "",
                     previous_text=batch_items[0].previous_text,
                     next_text=batch_items[-1].next_text,
                     speaker_voices=tuple(speaker_voices_map.items()),
@@ -3559,8 +3631,8 @@ def _speak(
                 effective_cues = tuple(c for c in item.cues if c.cue in allowed_cues)
                 seg_speaker = run_brief.canonical_speaker(item.speaker)
                 seg_delivery = _delivery_for(item, seg_speaker, route_dialect)
-                item_accent = casting.cast_accent_for(configuration.get("cast"), seg_speaker) or casting.scene_accent(
-                    speech_config, st.spec
+                item_accent = casting.speaker_accent(
+                    configuration.get("cast"), seg_speaker, casting.scene_accent(speech_config, st.spec)
                 )
                 if item_accent and route_dialect.honors_delivery:
                     # The voice is not cast yet, so allow for the direction it may need.
@@ -3583,7 +3655,9 @@ def _speak(
                 st: _RouteState,
             ) -> packing.Unit:
                 speaker = run_brief.canonical_speaker(item.speaker)
-                code, native = ("", False) if item.prep_seg is None else _accent_needs(speaker, st)
+                code, native, style = (
+                    ("", False, None) if item.prep_seg is None else _accent_needs(speaker, st)
+                )
                 return packing.Unit(
                     speaker=speaker.lower(),
                     chars=_rendered_item_len(item, route_dialect, st),
@@ -3594,6 +3668,7 @@ def _speak(
                     alone=item.prep_seg is None or item.variant > 0,
                     language_code=code,
                     native_accent=native,
+                    style=style,
                 )
 
             def _audio_cache_can_read(st: _RouteState) -> bool:
@@ -5492,6 +5567,7 @@ def _speak(
         plan.spec = active.spec
         plan.cast = dict(frozen_cast)
         plan.sample_rate = sample_rate
+        plan.style = style_text
         plan.metered = active.adapter.cost_basis() == "metered"
         return Result(
             speech="",

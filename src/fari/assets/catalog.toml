@@ -327,10 +327,13 @@ voice_library = "gemini"
 default_voice = "Kore"
 voices = ["Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia", "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi", "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat"]
 
-# A studio voice asked for another accent can lose it for a whole request, so
-# only the accent they are made with is marked as holding.
+# Accents a studio voice was heard to hold with its language code, given a
+# delivery without the words listed in direction.py.
 [routes."gemini:gemini-3.8-flash-lite-tts".accents]
 american = "directed"
+british = "directed"
+australian = "directed"
+indian = "directed"
 
 [routes."gemini:gemini-3.8-flash-lite-tts".promotion]
 input_price = 0.0000005
@@ -387,6 +390,9 @@ voices = ["Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Aoede",
 
 [routes."gemini:gemini-3.8-flash-tts".accents]
 american = "directed"
+british = "directed"
+australian = "directed"
+indian = "directed"
 
 [routes."gemini:gemini-3.8-flash-tts".promotion]
 input_price = 0.0000005

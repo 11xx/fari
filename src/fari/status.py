@@ -100,7 +100,7 @@ class StatusEmitter:
         self._started = time.monotonic()
         self.terminal_emitted = False
         self._identity: dict[str, Any] = {}
-        self._cast: list[dict[str, str]] = []
+        self._cast: list[dict[str, Any]] = []
 
     def identify(
         self,
@@ -119,13 +119,13 @@ class StatusEmitter:
         }
         self._identity = {key: value for key, value in named.items() if value is not None}
 
-    def name_cast(self, cast: Mapping[str, Mapping[str, str]]) -> None:
+    def name_cast(self, cast: Mapping[str, Mapping[str, Any]]) -> None:
         """Name who speaks with which voice on every later event."""
         self._cast = [
             {
                 "speaker": speaker,
                 "voice": entry.get("voice", ""),
-                **({"accent": entry["accent"]} if entry.get("accent") else {}),
+                **{key: entry[key] for key in ("accent", "label", "about", "drawn") if entry.get(key)},
             }
             for speaker, entry in cast.items()
         ]
@@ -221,7 +221,7 @@ class MultiStatusEmitter:
                 reading_id=reading_id, keep=keep, altered=altered, change_summary=change_summary
             )
 
-    def name_cast(self, cast: Mapping[str, Mapping[str, str]]) -> None:
+    def name_cast(self, cast: Mapping[str, Mapping[str, Any]]) -> None:
         for emitter in self._emitters:
             emitter.name_cast(cast)
 
