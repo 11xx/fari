@@ -58,6 +58,7 @@ from . import (
     script,
     script_text,
     status as status_mod,
+    steer,
     subtitles as subtitles_mod,
     synth,
     telemetry,
@@ -244,6 +245,7 @@ def _request_conflicts(args: argparse.Namespace) -> list[str]:
         ("gen_voice", "--voice/--gen-voice", False),
         ("voice_variety", "--voice-variety", False),
         ("accent", "--accent", False),
+        ("steer", "--steer", False),
         ("gen_speed", "--gen-speed", False),
         ("gen_lang", "--lang/--gen-lang", False),
         ("gen_device", "--device/--gen-device", False),
@@ -272,6 +274,18 @@ def _request_conflicts(args: argparse.Namespace) -> list[str]:
         elif val is not None:
             conflicts.append(label)
     return conflicts
+
+
+def _steer_plan(args: argparse.Namespace) -> steer.SteerPlan | None:
+    """Read ``--steer``, leaving out whatever a dedicated flag already decides."""
+    planned = steer.as_plan(getattr(args, "steer", None))
+    if planned is None:
+        return None
+    return planned.yielding(
+        direction=getattr(args, "style", None) is not None,
+        pace=getattr(args, "speed", None) is not None,
+        accent=getattr(args, "accent", None) is not None,
+    )
 
 
 def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
@@ -330,6 +344,7 @@ def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> in
             root=getattr(args, "root", None),
             keep=getattr(args, "keep", None),
             no_pack=getattr(args, "no_pack", None),
+            steer=_steer_plan(args),
         )
     finally:
         if owned_emitter and emitter is not None:
@@ -757,10 +772,15 @@ def replay(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
         if recording is None:
             raise FileNotFoundError(f"take {take.id} kept no audio")
         print(f"{take.id}  {take.title}", file=sys.stderr)
+        change_summary = script.read_change_summary(take.script_path)
+        if change_summary is not None:
+            print(f"fari: the text of this reading was changed: {change_summary}", file=sys.stderr)
         route_label = take.route or "replay"
         if pcm_fd is not None:
             if emitter is not None:
-                emitter.identify(reading_id=take.reading.id, keep="everything")
+                emitter.identify(
+                    reading_id=take.reading.id, keep="everything", **script.altered_fields(change_summary)
+                )
                 emitter.emit("accepted", route=route_label)
                 _emit_replay_text(take, emitter)
             player_fd = audio.FdPlayer(pcm_fd, sample_rate=audio.SAMPLE_RATE)
@@ -1379,6 +1399,7 @@ def estimate_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]
             route=route_override,
             prep_override=prep_override,
             batch=batch_mode,
+            steer=_steer_plan(args),
         )
     else:
         if words:
@@ -1393,6 +1414,7 @@ def estimate_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]
             route=route_override,
             prep_override=prep_override,
             batch=batch_mode,
+            steer=_steer_plan(args),
         )
     if args.json:
         cli_output.emit_success(payload)
@@ -1632,7 +1654,11 @@ def script_edit_cmd(args: argparse.Namespace, configured: dict[str, dict[str, An
             is_narrator=(seg.speaker.strip().lower() == "narrator"),
         )
     new_dir = reading.add_script(new_script_id, parent=source_script_id)
-    script.write_script(new_dir / "script.json", new_segments)
+    script.write_script(
+        new_dir / "script.json",
+        new_segments,
+        change_summary=script.read_change_summary(parent_dir / "script.json"),
+    )
     script.write_brief(new_dir / "brief.json", new_brief)
 
     if getattr(args, "render", False):
@@ -3532,6 +3558,15 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
         ),
     )
     generation.add_argument(
+        "--steer",
+        metavar="TEXT",
+        help=(
+            "one instruction for this reading, in your own words: tone, pace and accent "
+            '("slower, warm, British accent"), or a change to the text ("summarize, skip the part on Venice"), '
+            "which needs a preparation model; --style, --speed and --accent win over it"
+        ),
+    )
+    generation.add_argument(
         "--gen-speed",
         type=float,
         metavar="RATE",
@@ -4574,6 +4609,7 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         metavar="BACKEND",
         help="preparation backend override (or none)",
     )
+    estimate_parser.add_argument("--steer", default=None, metavar="TEXT", help="instruction for the reading; a change to the text adds one preparation call")
     estimate_parser.add_argument("--max-cost", type=float, default=None, metavar="USD", help="budget ceiling override")
     estimate_parser.add_argument("--zdr", action=argparse.BooleanOptionalAction, default=None, help="require zero data retention")
     estimate_parser.add_argument("--batch", action="store_true", default=False, help="estimate using batch pricing")
@@ -5523,7 +5559,7 @@ def _speech_defaults() -> dict[str, Any]:
         "prep_enabled": None, "prep_backend": None, "prep_model": None, "unwrap": None,
         "chunk_chars": None, "first_chunk_chars": None, "prep_max_in_flight": None,
         "setup": None, "route": None, "fallback_route": None, "local_fallback": None, "expression": None, "style": None, "clip": None, "gen_voice": None,
-        "voice_variety": None, "accent": None,
+        "voice_variety": None, "accent": None, "steer": None,
         "gen_speed": None, "gen_lang": None, "gen_device": None,
         "speed": None, "player": None, "linger": None, "window": None, "cover": None,
         "max_cost": None, "zdr": None, "allow_training": False,

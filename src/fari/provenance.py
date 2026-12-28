@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__ as FARI_VERSION
-from . import catalog, library, prep
+from . import catalog, library, prep, script
 
 PROVENANCE_SCHEMA = "fari.provenance/1"
 PROVENANCE_FILENAME = "provenance.json"
@@ -174,6 +174,13 @@ def _source_summary(
     else:
         audio_seconds = 0.0
 
+    changed_text: str | None = None
+    if take.script_path is not None:
+        try:
+            changed_text = (take.script_path.parent / "changed.txt").read_text(encoding="utf-8")
+        except OSError:
+            changed_text = None
+
     summary: dict[str, Any] = {
         "source_kind": str(take.manifest.get("source", "")),
         "source_sha256": source_sha256,
@@ -181,8 +188,13 @@ def _source_summary(
         "segment_count": seg_count,
         "audio_seconds": audio_seconds,
     }
+    if changed_text is not None:
+        summary["changed_sha256"] = "sha256:" + hashlib.sha256(changed_text.encode("utf-8")).hexdigest()
+        summary["changed_chars"] = len(changed_text)
     if include_text and raw_text is not None:
         summary["text"] = raw_text
+        if changed_text is not None:
+            summary["changed_text"] = changed_text
     return summary
 
 
@@ -359,6 +371,7 @@ def build_take_provenance(
         "fari_version": FARI_VERSION,
         "ai_generated": True,
         "disclosure": disclosure,
+        **script.altered_fields(script.read_change_summary(take.script_path)),
         "synthesizer": {
             "route": route_id,
             "provider": provider,

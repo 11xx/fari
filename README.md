@@ -90,6 +90,22 @@ accent instructions with varying accuracy. Kokoro matches American or British
 English voices in the installed roster. Select a family default voice with
 `fari settings set speech.voices.gemini Kore`. Exact route pins take precedence.
 
+## Steering one reading
+
+`--steer` takes one instruction in your own words:
+
+```sh
+fari speak --steer "slower, warm, British accent" -i chapter.txt
+fari speak --prep --steer "summarize, skip the part on Venice" -i article.md
+```
+
+Tone, pace and accent are understood locally and cost nothing. Pace changes the
+playback speed, not the recording. A change to the text needs a preparation
+model and runs before the reading starts. If it fails, nothing is read, and the
+original is always kept beside the changed text. `--style`, `--speed` and
+`--accent` win over the instruction. `fari estimate --steer TEXT` includes the
+cost of the change.
+
 ## Where the rest is
 
 `fari --help` and `fari <command> --help` show the effective settings across defaults,

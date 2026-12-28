@@ -23,7 +23,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import catalog, config as configlib, errors, ids, library, pipeline, policy, status as status_mod, telemetry, usage
+from . import catalog, config as configlib, errors, ids, library, pipeline, policy, status as status_mod, steer as steer_mod, telemetry, usage
 
 CONTRACT_SCHEMA = "rotulus/capture-1"
 
@@ -770,6 +770,7 @@ def speak_captured_record(
     operation_key: str | None = None,
     tags: dict[str, str] | None = None,
     request_digest: str | None = None,
+    steer: steer_mod.SteerPlan | None = None,
     today: date | None = None,
     route_catalog: dict[str, catalog.RouteSpec] | None = None,
     status: status_mod.StatusEmitter | None = None,
@@ -863,6 +864,7 @@ def speak_captured_record(
                 operation_key=operation_key,
                 tags=tags,
                 request_digest=request_digest,
+                steer=steer,
             )
         called_pipeline = True
         return pipeline.speak(
@@ -884,6 +886,7 @@ def speak_captured_record(
             operation_key=operation_key,
             tags=tags,
             request_digest=request_digest,
+            steer=steer,
         )
     except BaseException as err:
         if not called_pipeline:
@@ -907,6 +910,7 @@ def ingest_capture(
     operation_key: str | None = None,
     tags: dict[str, str] | None = None,
     request_digest: str | None = None,
+    steer: steer_mod.SteerPlan | None = None,
     today: date | None = None,
     route_catalog: dict[str, catalog.RouteSpec] | None = None,
     status: status_mod.StatusEmitter | None = None,
@@ -943,6 +947,7 @@ def ingest_capture(
             operation_key=operation_key,
             tags=tags,
             request_digest=request_digest,
+            steer=steer,
             today=today,
             route_catalog=route_catalog,
             status=status,
@@ -976,6 +981,7 @@ def ingest_capture(
         operation_key=operation_key,
         tags=tags,
         request_digest=request_digest,
+        steer=steer,
         today=today,
         route_catalog=route_catalog,
         status=status,

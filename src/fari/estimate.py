@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import catalog, config as configlib, credentials, library, policy, prep, text as textlib
+from . import catalog, config as configlib, credentials, errors, library, policy, prep, steer as steer_mod, text as textlib
 
 ESTIMATE_SCHEMA = "fari.estimate/1"
 
@@ -150,6 +150,7 @@ def estimate_text(
     route_catalog: dict[str, catalog.RouteSpec] | None = None,
     declared_tier: str | None = None,
     known_balance_usd: float | None = None,
+    steer: steer_mod.SteerPlan | None = None,
 ) -> dict[str, Any]:
     """Estimate duration, wall time, cost, budget fit, and policy warnings without rendering."""
     cfg = deepcopy(dict(configuration))
@@ -320,6 +321,25 @@ def estimate_text(
         if prep_enabled and prep_backend in prep.BACKEND_SPECS
         else 0.0
     )
+    change_usd: float | None = None
+    if steer is not None and steer.notice:
+        warnings.append(steer.notice)
+    if steer is not None and steer.change:
+        change_usd = 0.0
+        try:
+            target = steer_mod.change_targets(prep.resolve_prep_targets(cfg), chars)[0]
+        except (errors.FariError, ValueError) as err:
+            warnings.append(str(err))
+        else:
+            change_usd = prep.estimate_prep_usd(
+                target.backend,
+                len(steer_mod.change_input(text, steer.change)),
+                declared_tier=prep_tier,
+                model=target.model,
+            )
+            prep_usd += change_usd
+            wall_seconds = round(wall_seconds + PREP_CHUNK_SECONDS * max(1, len(prep_chunks)), 3)
+            warnings.append("the changed text may be shorter or longer; everything else is estimated on the original")
     max_cost_usd = float(cfg.get("routing", {}).get("max_cost_usd", 0.25))
     guard = policy.CostGuard(
         route=spec,
@@ -371,6 +391,7 @@ def estimate_text(
         "estimated_wall_seconds": wall_seconds,
         "estimated_synth_usd": round(synth_usd, 6),
         "estimated_prep_usd": round(prep_usd, 6),
+        **({"estimated_change_usd": round(change_usd, 6)} if change_usd is not None else {}),
         "estimated_total_usd": total_usd,
         "cost_basis": cost_basis,
         "max_cost_usd": round(max_cost_usd, 6),
@@ -422,6 +443,7 @@ def estimate_ref(
     route_catalog: dict[str, catalog.RouteSpec] | None = None,
     declared_tier: str | None = None,
     known_balance_usd: float | None = None,
+    steer: steer_mod.SteerPlan | None = None,
 ) -> dict[str, Any]:
     """Estimate cost and duration for an existing take, reading, or script reference."""
     take = library.find_take_for_ref(root, ref)
@@ -438,5 +460,6 @@ def estimate_ref(
         route_catalog=route_catalog,
         declared_tier=declared_tier,
         known_balance_usd=known_balance_usd,
+        steer=steer,
     )
     return result

@@ -376,7 +376,11 @@ def vary_line(
         updated_segments[target_idx] = updated_target
         new_script_id = ids.new_id("script")
         new_dir = reading.add_script(new_script_id, parent=script_id)
-        script.write_script(new_dir / "script.json", updated_segments)
+        script.write_script(
+            new_dir / "script.json",
+            updated_segments,
+            change_summary=script.read_change_summary(script_file),
+        )
         if brief is not None:
             script.write_brief(new_dir / "brief.json", brief)
 
@@ -456,7 +460,11 @@ def pick_variation(
     updated_segments[target_idx] = updated_target
     new_script_id = ids.new_id("script")
     new_dir = reading.add_script(new_script_id, parent=script_id)
-    script.write_script(new_dir / "script.json", updated_segments)
+    script.write_script(
+        new_dir / "script.json",
+        updated_segments,
+        change_summary=script.read_change_summary(script_file),
+    )
     if brief is not None:
         script.write_brief(new_dir / "brief.json", brief)
 

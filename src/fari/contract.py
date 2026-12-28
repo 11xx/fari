@@ -22,6 +22,7 @@ from . import (
     script as script_mod,
     script_text,
     status as status_mod,
+    steer as steer_mod,
     text as textlib,
 )
 
@@ -60,6 +61,7 @@ SPEAK_REQUEST_FIELDS: frozenset[str] = frozenset(
         "expression",
         "speed",
         "prep",
+        "steer",
         "clip",
         "play",
     }
@@ -109,6 +111,8 @@ SPEAK_RESULT_FIELDS: frozenset[str] = frozenset(
         "replayed",
     }
 )
+# Present only when the spoken text differs from its source.
+SPEAK_RESULT_OPTIONAL_FIELDS: frozenset[str] = frozenset({"altered", "change_summary"})
 USAGE_FIELDS: frozenset[str] = frozenset({"synth_usd", "prep_usd", "total_usd", "chars"})
 
 
@@ -719,6 +723,18 @@ def validate_speak_request(request: Mapping[str, Any]) -> dict[str, Any]:
                 )
             prep_val["entry"] = raw_prep["entry"]
 
+    steer_val: str | None = None
+    if "steer" in request:
+        raw_steer = request["steer"]
+        if not isinstance(raw_steer, str):
+            raise errors.FariError(errors.INVALID_REQUEST, "field 'steer' must be a string")
+        if len(raw_steer) > steer_mod.MAX_INSTRUCTION_CHARS:
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"field 'steer' must be at most {steer_mod.MAX_INSTRUCTION_CHARS} characters",
+            )
+        steer_val = raw_steer.strip() or None
+
     clip_val: str | None = None
     if "clip" in request:
         raw_clip = request["clip"]
@@ -775,6 +791,8 @@ def validate_speak_request(request: Mapping[str, Any]) -> dict[str, Any]:
         normalized["speed"] = speed_val
     if prep_val is not None:
         normalized["prep"] = prep_val
+    if steer_val is not None:
+        normalized["steer"] = steer_val
     if clip_val is not None:
         normalized["clip"] = clip_val
     return normalized
@@ -814,6 +832,9 @@ def compute_request_digest(
         "prep": prep_norm,
         "clip": normalized.get("clip"),
     }
+    if normalized.get("steer") is not None:
+        # Present only when given, so requests without it keep their digest.
+        payload["steer"] = normalized["steer"]
     if resolved_capture is not None:
         payload["capture"] = resolved_capture
     elif resolved_script is not None:
@@ -846,6 +867,7 @@ def build_speak_result(
     tags: Mapping[str, str] | None = None,
     request_digest: str | None = None,
     replayed: bool = False,
+    change_summary: str | None = None,
 ) -> dict[str, Any]:
     """Assemble the canonical ``fari.speak-result/1`` payload."""
     fallbacks_list: list[dict[str, Any]] = []
@@ -882,6 +904,7 @@ def build_speak_result(
         "tags": {str(k): str(v) for k, v in sorted((tags or {}).items())},
         "request_digest": request_digest,
         "replayed": bool(replayed),
+        **script_mod.altered_fields(change_summary),
     }
 
 
@@ -921,6 +944,7 @@ def _reconstruct_receipt_from_take(take: library.Take, *, replayed: bool) -> dic
         tags=take.tags,
         request_digest=op.get("request_digest"),
         replayed=replayed,
+        change_summary=script_mod.read_change_summary(take.script_path),
     )
 
 
@@ -1199,6 +1223,9 @@ def execute_speak_request(
 
     active_route = str(cfg.get("speech", {}).get("route") or "local:kokoro")
     try:
+        steer_plan = steer_mod.as_plan(normalized.get("steer"))
+        if steer_plan is not None:
+            steer_plan = steer_plan.yielding(pace=normalized.get("speed") is not None)
         if resolved_capture is not None:
             _, _, result = region.ingest_capture(
                 resolved_capture,
@@ -1213,6 +1240,7 @@ def execute_speak_request(
                 operation_key=op_key,
                 tags=tags,
                 request_digest=digest,
+                steer=steer_plan,
                 today=today,
                 route_catalog=route_catalog,
                 status=status,
@@ -1240,6 +1268,7 @@ def execute_speak_request(
                 operation_key=op_key,
                 tags=tags,
                 request_digest=digest,
+                steer=steer_plan,
             )
         else:
             assert resolved_text is not None
@@ -1261,6 +1290,7 @@ def execute_speak_request(
                 operation_key=op_key,
                 tags=tags,
                 request_digest=digest,
+                steer=steer_plan,
             )
     except BaseException as err:
         if reserved_take is not None and reserved_take.manifest.get("phase") in library.LIVE_PHASES:
@@ -1285,6 +1315,7 @@ __all__ = [
     "SPEAK_REQUEST_FIELDS",
     "SPEAK_REQUEST_SCHEMA",
     "SPEAK_RESULT_FIELDS",
+    "SPEAK_RESULT_OPTIONAL_FIELDS",
     "TAG_KEY_PATTERN",
     "USAGE_FIELDS",
     "build_speak_result",
