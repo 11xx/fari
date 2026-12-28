@@ -1,8 +1,28 @@
 import shutil
+import socket
 import tempfile
 from pathlib import Path
 
 import pytest
+
+
+_connect = socket.socket.connect
+
+
+def _connect_locally(self, address):
+    """Refuse internet hosts, as a machine without a network would."""
+    if self.family in {socket.AF_INET, socket.AF_INET6} and address[0] not in {"127.0.0.1", "::1", "localhost"}:
+        raise ConnectionRefusedError(f"tests may not connect to {address[0]}")
+    return _connect(self, address)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def no_network():
+    """No test reaches a provider, not even to warm a connection up."""
+    patch = pytest.MonkeyPatch()
+    patch.setattr(socket.socket, "connect", _connect_locally)
+    yield
+    patch.undo()
 
 
 @pytest.fixture(autouse=True)
