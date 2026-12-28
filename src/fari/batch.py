@@ -22,6 +22,7 @@ from . import (
     ids,
     jobs,
     library,
+    packing,
     policy,
     prep,
     script,
@@ -320,9 +321,8 @@ def submit_job(
         tier_warning=cred.tier_warning,
     )
 
-    chunk_limit = min(int(resolved_cfg["prep"]["chunk_chars"]), spec.max_chars)
-    if chunk_limit == configlib.DEFAULTS["prep"]["chunk_chars"]:
-        chunk_limit = min(spec.chunk_chars, spec.max_chars)
+    # Nobody waits for the opening, so every request takes the later size.
+    chunk_limit = packing.resolve(spec, resolved_cfg).ramp[1]
     parts = textlib.chunks(source_text, chunk_limit)
     if not parts:
         raise ValueError("no text chunks to submit")

@@ -2106,15 +2106,9 @@ def _speak(
     )
     expressive_mode = (is_prebuilt or prep_enabled) and expression in {"speakers", "directed"}
 
-    chunk_limit = int(prep_config["chunk_chars"])
-    first_limit = int(prep_config["first_chunk_chars"])
-    if not is_prebuilt and not prep_enabled and not active.spec.is_local:
-        if chunk_limit == configlib.DEFAULTS["prep"]["chunk_chars"]:
-            chunk_limit = active.spec.chunk_chars
-        if first_limit == configlib.DEFAULTS["prep"]["first_chunk_chars"]:
-            first_limit = active.spec.first_chunk_chars
-        chunk_limit = min(chunk_limit, active.spec.max_chars)
-        first_limit = min(first_limit, chunk_limit)
+    first_limit, chunk_limit = packing.resolve(
+        active.spec, configuration, prepared=is_prebuilt or prep_enabled
+    ).ramp
 
     spans: list[tuple[int, int] | None] = []
     parts_list: list[str] = []
@@ -4009,7 +4003,7 @@ def _speak(
                 if not _ensure_pending_segments():
                     return None
                 st = active if state is None else state
-                policy_for_route = packing.resolve(st.spec, speech_config, no_pack=no_pack)
+                policy_for_route = packing.resolve(st.spec, configuration, no_pack=no_pack)
                 route_dialect = dialects.dialect_for_route(st.route, st.spec)
                 units = (_packing_unit(item, route_dialect, st) for item in pending_segments)
                 opening = pending_segments[0].seq_index == 1

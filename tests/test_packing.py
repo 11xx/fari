@@ -13,7 +13,7 @@ SOLO = PackingPolicy(True, 1, 4000, break_on_delivery=True, opening_grows=False)
 
 
 def _policy(route, **speech):
-    return packing.resolve(catalog.load_catalog()[route], speech)
+    return packing.resolve(catalog.load_catalog()[route], {**config.DEFAULTS, "speech": speech})
 
 
 def _dialogue(turns, chars=60, questions=()):
@@ -29,7 +29,7 @@ def test_policies_come_from_the_route_and_one_override():
     assert _policy("openai:gpt-4o-mini-tts").break_on_delivery
     assert not _policy("openrouter:eleven-v4").break_on_delivery
     assert not _policy("local:kokoro").grouping
-    assert not packing.resolve(catalog.load_catalog()[LITE], no_pack=True).grouping
+    assert not packing.resolve(catalog.load_catalog()[LITE], config.DEFAULTS, no_pack=True).grouping
 
 
 def test_the_turn_limit_reads_from_the_environment(tmp_path):

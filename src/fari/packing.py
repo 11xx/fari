@@ -6,6 +6,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from . import config as configlib
+
 if TYPE_CHECKING:
     from .catalog import RouteSpec
 
@@ -44,28 +46,49 @@ class PackingPolicy:
     max_turns: int = 0
     # Set where one instruction directs the whole request.
     break_on_delivery: bool = False
+    # Characters of source in the opening chunk and in each later one. Chunks are
+    # what preparation sees, and a request never spans two of them.
+    ramp: tuple[int, int] = (300, 2400)
     # Whether the opening request may hold more than its first segment.
     opening_grows: bool = True
 
 
 def resolve(
     spec: RouteSpec,
-    speech: Mapping[str, Any] | None = None,
+    configuration: Mapping[str, Any],
     *,
+    prepared: bool = False,
     no_pack: bool = False,
 ) -> PackingPolicy:
-    """Return the request limits of ``spec`` under the ``[speech]`` settings."""
+    """Return the request limits of ``spec``.
+
+    Prepared text is chunked for the preparation model. Unprepared text goes
+    straight to a cloud route in chunks of the size the route prefers.
+    """
     # Imported here because dialects resolves routes through the catalog.
     from . import dialects
 
-    override = int((speech or {}).get("max_turns_per_request", -1))
+    speech, prep = configuration["speech"], configuration["prep"]
+    override = int(speech.get("max_turns_per_request", -1))
     turns = spec.max_turns_per_request if override < 0 else override
+    defaults = configlib.DEFAULTS["prep"]
+    first, later = int(prep["first_chunk_chars"]), int(prep["chunk_chars"])
+    if not prepared and not spec.is_local:
+        if later == defaults["chunk_chars"]:
+            later = spec.chunk_chars
+        if first == defaults["first_chunk_chars"]:
+            first = spec.first_chunk_chars
+        later = min(later, spec.max_chars)
+        first = min(first, later)
+    ramp = (first, later)
     caps = spec.capabilities
     if not no_pack:
         if spec.adapter in {"gemini", "fixture"} and "multi_speaker_2" in caps:
-            return PackingPolicy(True, 2, spec.max_chars, turns)
+            return PackingPolicy(True, 2, spec.max_chars, turns, ramp=ramp)
         if spec.adapter in {"elevenlabs", "fixture"} and "multi_speaker_10" in caps:
-            return PackingPolicy(True, 10, min(spec.max_chars, DIALOGUE_MAX_CHARS), turns)
+            return PackingPolicy(
+                True, 10, min(spec.max_chars, DIALOGUE_MAX_CHARS), turns, ramp=ramp
+            )
         if spec.adapter == "openai_speech":
             channel = dialects.dialect_for_route(spec.route, spec).delivery_channel
             return PackingPolicy(
@@ -73,11 +96,12 @@ def resolve(
                 1,
                 spec.max_chars,
                 break_on_delivery=channel == "instructions",
+                ramp=ramp,
                 opening_grows=False,
             )
     # Local Kokoro stays alone: it speaks paragraphs separately either way, and
     # one segment per request keeps exact line timings and reusable audio.
-    return PackingPolicy(False, 1, spec.max_chars)
+    return PackingPolicy(False, 1, spec.max_chars, ramp=ramp)
 
 
 def _turns(units: Sequence[Unit]) -> int:
