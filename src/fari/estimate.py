@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from datetime import date
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
-from . import catalog, config as configlib, credentials, errors, library, policy, prep, steer as steer_mod, text as textlib
+from . import (
+    catalog,
+    config as configlib,
+    credentials,
+    errors,
+    library,
+    packing,
+    policy,
+    prep,
+    script,
+    steer as steer_mod,
+    text as textlib,
+)
 
 ESTIMATE_SCHEMA = "fari.estimate/1"
 
@@ -31,22 +44,57 @@ def _privacy_policy(configuration: Mapping[str, Any]) -> policy.PrivacyPolicy:
     )
 
 
-def _split_chunks(raw_text: str, first_chars: int, chunk_chars: int) -> list[str]:
-    cleaned = raw_text.strip()
-    if not cleaned:
-        return []
-    first_limit = max(1, int(first_chars))
-    later_limit = max(1, int(chunk_chars))
-    if len(cleaned) <= first_limit:
-        return [cleaned]
-    head_parts = textlib.chunks(cleaned, first_limit)
-    if not head_parts:
-        return []
-    first = head_parts[0]
-    remainder = cleaned[len(first) :].lstrip()
-    if not remainder:
-        return [first]
-    return [first, *textlib.chunks(remainder, later_limit)]
+class _Segment(NamedTuple):
+    text: str
+    speaker: str = "narrator"
+    delivery: str = ""
+    kind: str = script.DEFAULT_KIND
+    group: int = 0
+
+
+def _predict_segments(parts: Sequence[str]) -> list[_Segment]:
+    """Guess what preparation makes of ``parts``: one segment per paragraph or labelled turn.
+
+    Quoted speech inside prose stays with its paragraph, because only the
+    preparation model can tell who is speaking.
+    """
+    labels: Counter[str] = Counter()
+    paragraphs = [
+        (group, paragraph) for group, part in enumerate(parts, 1) for paragraph in part.split("\n\n") if paragraph.strip()
+    ]
+    matches = [textlib.SPEAKER_LABEL_LINE.match(paragraph) for _, paragraph in paragraphs]
+    labels.update(match.group(1).strip().lower() for match in matches if match)
+    segments = []
+    for (group, paragraph), match in zip(paragraphs, matches):
+        # A label used once is as likely to be prose, such as "Note:".
+        if match and labels[match.group(1).strip().lower()] > 1:
+            spoken = paragraph[match.end() :].strip()
+            segments.append(_Segment(spoken, match.group(1).strip(), kind="dialogue", group=group))
+            continue
+        heading = len(paragraph) <= 80 and paragraph.rstrip()[-1].isalnum()
+        segments.append(_Segment(paragraph, kind="heading" if heading else script.DEFAULT_KIND, group=group))
+    return segments
+
+
+def _request_count(grouping: packing.PackingPolicy, segments: Sequence[_Segment]) -> int:
+    """Count the requests that speak ``segments`` in order."""
+    return len(
+        packing.plan(
+            grouping,
+            [
+                packing.Unit(
+                    speaker=segment.speaker.lower(),
+                    chars=len(piece),
+                    group=segment.group,
+                    delivery=segment.delivery,
+                    heading=segment.kind == "heading",
+                    question=packing.asks(piece),
+                )
+                for segment in segments
+                for piece, _ in script.split_text_with_cues(segment.text, (), grouping.max_chars)
+            ],
+        )
+    )
 
 
 def _safe_resolve_tier(
@@ -145,6 +193,8 @@ def estimate_text(
     route: str | None = None,
     prep_override: str | None = None,
     segment_count: int | None = None,
+    script_segments: Sequence[_Segment] | None = None,
+    no_pack: bool = False,
     batch: bool = False,
     today: date | None = None,
     route_catalog: dict[str, catalog.RouteSpec] | None = None,
@@ -287,16 +337,20 @@ def estimate_text(
     words = len(text.split())
 
     speech_cfg = cfg.get("speech", {})
-    default_chunk = int(configlib.DEFAULTS["prep"]["chunk_chars"])
-    default_first = int(configlib.DEFAULTS["prep"]["first_chunk_chars"])
-    cfg_chunk = int(prep_cfg.get("chunk_chars", default_chunk))
-    cfg_first = int(prep_cfg.get("first_chunk_chars", default_first))
-    synth_chunk_limit = min(spec.chunk_chars if cfg_chunk == default_chunk else cfg_chunk, spec.max_chars)
-    synth_first_limit = min(spec.first_chunk_chars if cfg_first == default_first else cfg_first, spec.max_chars)
-    synth_chunks = _split_chunks(text, synth_first_limit, synth_chunk_limit)
-    chunk_count = len(synth_chunks)
-
-    prep_chunks = _split_chunks(text, cfg_first, cfg_chunk) if prep_enabled else []
+    grouping = packing.resolve(spec, cfg, prepared=prep_enabled and not batch, no_pack=no_pack)
+    first_limit, chunk_limit = grouping.ramp
+    units = textlib.chunks(text, chunk_limit)
+    parts = units if batch else textlib.ramp(units, first_limit, chunk_limit)
+    chunk_count = len(parts)
+    expressive = str(speech_cfg.get("expression", "directed")).strip().lower() in {"speakers", "directed"}
+    if script_segments is not None:
+        requests = _request_count(grouping, script_segments)
+    elif batch or not prep_enabled:
+        requests = chunk_count
+    elif expressive:
+        requests = _request_count(grouping, _predict_segments(parts))
+    else:
+        requests = sum(len(script.split_text_with_cues(part, (), grouping.max_chars)) for part in parts)
     segments = int(segment_count) if (segment_count is not None and segment_count >= 0) else chunk_count
 
     audio_seconds = round(chars / max(spec.chars_per_second, 1.0), 3) if chars > 0 else 0.0
@@ -309,10 +363,10 @@ def estimate_text(
     wall_seconds = _estimate_wall_seconds(
         spec,
         audio_seconds=audio_seconds,
-        chunk_count=chunk_count,
+        chunk_count=requests,
         synth_concurrency=synth_concurrency,
         prep_enabled=prep_enabled,
-        prep_chunk_count=len(prep_chunks),
+        prep_chunk_count=chunk_count if prep_enabled else 0,
         prep_concurrency=prep_concurrency,
     )
 
@@ -387,6 +441,7 @@ def estimate_text(
         "words": words,
         "segments": segments,
         "chunks": chunk_count,
+        "requests": requests,
         "estimated_audio_seconds": audio_seconds,
         "estimated_wall_seconds": wall_seconds,
         "estimated_synth_usd": round(synth_usd, 6),
@@ -431,6 +486,16 @@ def load_ref_text(take: library.Take) -> tuple[str, int | None]:
     return "", segment_count
 
 
+def _script_segments(take: library.Take) -> list[_Segment] | None:
+    """Read the speakers, directions and groups a retained script already settled."""
+    try:
+        doc = json.loads(take.script_path.read_text(encoding="utf-8")) if take.script_path else None
+        recorded = [script.Segment.from_dict(raw) for raw in doc["segments"]] if doc else []
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    return [_Segment(s.text, s.speaker, s.style, s.kind, s.group) for s in recorded] or None
+
+
 def estimate_ref(
     root: Path,
     ref: str,
@@ -455,6 +520,8 @@ def estimate_ref(
         route=effective_route,
         prep_override=prep_override,
         segment_count=seg_count,
+        script_segments=None if batch else _script_segments(take),
+        no_pack=library.load_project_settings(root).get("no_pack") is True,
         batch=batch,
         today=today,
         route_catalog=route_catalog,

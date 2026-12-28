@@ -85,6 +85,7 @@ class RouteSpec:
     max_chars: int = 4000
     chunk_chars: int = 1200
     first_chunk_chars: int = 300
+    max_turns_per_request: int = 0  # speaker turns; 0 means no limit
     chars_per_second: float = 15.0
     price_unit: str = "none"  # "none" | "per_char" | "per_token" | "per_audio_second"
     standard_price: float = 0.0
@@ -284,6 +285,7 @@ def _parse_route(route_id: str, raw: dict[str, Any]) -> RouteSpec:
         max_chars=int(raw.get("max_chars", 4000)),
         chunk_chars=int(raw.get("chunk_chars", 1200)),
         first_chunk_chars=int(raw.get("first_chunk_chars", 300)),
+        max_turns_per_request=int(raw.get("max_turns_per_request", 0)),
         chars_per_second=float(raw.get("chars_per_second", 15.0)),
         price_unit=str(raw.get("price_unit", "none")),
         standard_price=float(raw.get("standard_price", 0.0)),

@@ -645,6 +645,7 @@ funds, returning inside the `fari.result/1` envelope:
 - `prep_backend`: canonical preparation backend name or `"none"`.
 - `prep_enabled`: boolean indicating whether preparation is active in the estimate.
 - `chars`, `words`, `segments`, `chunks`: input size counts.
+- `requests`: optional predicted number of synthesis requests under the route's grouping limits. With preparation enabled it assumes one segment per paragraph or labelled turn.
 - `estimated_audio_seconds`: estimated spoken duration derived from `chars` and the route's `chars_per_second`.
 - `estimated_wall_seconds`: rough wall-clock estimate accounting for local vs cloud throughput, chunk concurrency, and preparation when enabled.
 - `estimated_synth_usd`, `estimated_prep_usd`, `estimated_total_usd`: estimated USD spend components and sum.

@@ -40,6 +40,7 @@ from . import (
     errors,
     ids,
     library,
+    packing,
     playback as playback_mod,
     policy,
     prep,
@@ -2249,15 +2250,9 @@ def _speak(
     )
     expressive_mode = (is_prebuilt or prep_enabled) and expression in {"speakers", "directed"}
 
-    chunk_limit = int(prep_config["chunk_chars"])
-    first_limit = int(prep_config["first_chunk_chars"])
-    if not is_prebuilt and not prep_enabled and not active.spec.is_local:
-        if chunk_limit == configlib.DEFAULTS["prep"]["chunk_chars"]:
-            chunk_limit = active.spec.chunk_chars
-        if first_limit == configlib.DEFAULTS["prep"]["first_chunk_chars"]:
-            first_limit = active.spec.first_chunk_chars
-        chunk_limit = min(chunk_limit, active.spec.max_chars)
-        first_limit = min(first_limit, chunk_limit)
+    first_limit, chunk_limit = packing.resolve(
+        active.spec, configuration, prepared=is_prebuilt or prep_enabled
+    ).ramp
 
     spans: list[tuple[int, int] | None] = []
     parts_list: list[str] = []
@@ -3335,16 +3330,6 @@ def _speak(
                 )
                 return tuple(built_segs), req
 
-            def _packing_limits(st: _RouteState) -> tuple[int, int] | None:
-                """Return ``(max_speakers, max_rendered_chars)`` for routes that pack runs, else ``None``."""
-                if no_pack:
-                    return None
-                if st.spec.adapter in {"gemini", "fixture"} and "multi_speaker_2" in st.spec.capabilities:
-                    return 2, st.spec.max_chars
-                if st.spec.adapter in {"elevenlabs", "fixture"} and "multi_speaker_10" in st.spec.capabilities:
-                    return 10, min(st.spec.max_chars, 2000)
-                return None
-
             def _rendered_item_len(
                 item: _PendingSegment,
                 route_dialect: dialects.DialectProfile,
@@ -3368,6 +3353,22 @@ def _speak(
                     cues=effective_cues,
                 )
                 return len(dialects.render_segment_text(probe, route_dialect))
+
+            def _packing_unit(
+                item: _PendingSegment,
+                route_dialect: dialects.DialectProfile,
+                st: _RouteState,
+            ) -> packing.Unit:
+                speaker = run_brief.canonical_speaker(item.speaker)
+                return packing.Unit(
+                    speaker=speaker.lower(),
+                    chars=_rendered_item_len(item, route_dialect, st),
+                    group=item.chunk_index,
+                    delivery=_delivery_for(item, speaker, route_dialect),
+                    heading=item.kind == "heading",
+                    question=packing.asks(item.text),
+                    alone=item.prep_seg is None or item.variant > 0,
+                )
 
             def _audio_cache_can_read(st: _RouteState) -> bool:
                 return (
@@ -4158,36 +4159,12 @@ def _speak(
                 if not _ensure_pending_segments():
                     return None
                 st = active if state is None else state
-                first = pending_segments.popleft()
-                batch: list[_PendingSegment] = [first]
-                if first.prep_seg is None or first.variant > 0:
-                    return batch
-                limits = _packing_limits(st)
-                if limits is None:
-                    return batch
-                max_speakers, max_chars = limits
+                policy_for_route = packing.resolve(st.spec, configuration, no_pack=no_pack)
                 route_dialect = dialects.dialect_for_route(st.route, st.spec)
-                speakers = {run_brief.canonical_speaker(first.speaker).lower()}
-                total_chars = _rendered_item_len(first, route_dialect, st)
-                while pending_segments:
-                    nxt = pending_segments[0]
-                    if nxt.prep_seg is None or nxt.variant > 0:
-                        break
-                    if nxt.chunk_index != first.chunk_index:
-                        break
-                    nxt_speaker = run_brief.canonical_speaker(nxt.speaker).lower()
-                    new_speakers = speakers | {nxt_speaker}
-                    if len(new_speakers) > max_speakers:
-                        break
-                    nxt_len = _rendered_item_len(nxt, route_dialect, st)
-                    sep_len = 2 if len(new_speakers) == 1 else 0
-                    if total_chars + sep_len + nxt_len > max_chars:
-                        break
-                    pending_segments.popleft()
-                    batch.append(nxt)
-                    speakers = new_speakers
-                    total_chars += nxt_len
-                return batch
+                units = (_packing_unit(item, route_dialect, st) for item in pending_segments)
+                opening = pending_segments[0].seq_index == 1
+                count = packing.take(policy_for_route, units, opening=opening)
+                return [pending_segments.popleft() for _ in range(count)]
 
             def _estimate_chunk_audio_s(text: str, spec: catalog.RouteSpec) -> float:
                 cleaned = text.strip()
@@ -4326,7 +4303,7 @@ def _speak(
                     for s in in_flight_slots.values()
                 ) + sum(s.estimated_audio_s for s in retry_slots.values())
                 ahead = (synthesized + buffered_s + in_flight_est_s) - playhead
-                if ahead + next_est_s <= horizon_seconds:
+                if packing.within_horizon(ahead, next_est_s, horizon_seconds):
                     return True
                 # Allow one chunk when nothing is in flight or buffered and playback
                 # is caught up, so a chunk longer than horizon_seconds cannot deadlock.
