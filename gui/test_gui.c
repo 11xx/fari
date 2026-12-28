@@ -9158,9 +9158,9 @@ static const char VOICE_PREFS_SNAPSHOT[] =
     "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\",\"settings\":{"
     "\"speech.accent\":{\"value\":\"british\",\"origin\":\"settings\",\"config_value\":\"\"},"
     "\"speech.accents\":{\"value\":{\"gemini\":\"irish\"},\"origin\":\"settings\",\"config_value\":{}},"
-    "\"speech.voices\":{\"value\":{\"kokoro\":\"bf_emma\"},\"origin\":\"settings\",\"config_value\":{}},"
+    "\"speech.voices\":{\"value\":{\"kokoro\":\"bf_emma\",\"local:kokoro\":\"bf_emma\",\"gemini:gemini-3.8-flash-tts-preview\":\"Kore\"},\"origin\":\"settings\",\"config_value\":{}},"
     "\"speech.voice_gender\":{\"value\":\"female\",\"origin\":\"settings\",\"config_value\":\"\"},"
-    "\"speech.voices_avoided\":{\"value\":{\"kokoro\":[\"am_adam\"]},\"origin\":\"settings\",\"config_value\":{}},"
+    "\"speech.voices_avoided\":{\"value\":{\"gemini\":[],\"kokoro\":[\"am_adam\"]},\"origin\":\"settings\",\"config_value\":{}},"
     "\"speech.voice_variety\":{\"value\":\"off\",\"origin\":\"default\",\"config_value\":\"off\"}},"
     "\"cast\":{\"families\":["
     "{\"id\":\"kokoro\",\"label\":\"Kokoro\",\"active\":true,\"voices\":["
@@ -9186,10 +9186,16 @@ static void test_voice_preferences_layout_and_hits(void) {
     assert(strcmp(vp->gender.value, "female") == 0 && vp->avoided_count == 1U);
     fari_voice_prefs mine = *vp;
     snprintf(mine.variety.value, sizeof mine.variety.value, "any");
-    assert(fari_voice_choice_for(&mine, "kokoro") == FARI_VOICE_SAME);
-    assert(fari_voice_choice_for(&mine, "gemini") == FARI_VOICE_SURPRISE);
+    assert(fari_voice_choice_for(&mine, NULL, "kokoro") == FARI_VOICE_SAME);
+    /* An exact route entry decides for that route alone. */
+    assert(strcmp(fari_saved_voice(vp, "gemini:gemini-3.8-flash-tts-preview", "gemini"), "Kore") == 0);
+    assert(fari_voice_choice_for(&mine, "gemini:gemini-3.8-flash-tts-preview", "gemini") == FARI_VOICE_SAME);
+    assert(fari_saved_voice(vp, "gemini:other", "gemini") == NULL);
+    assert(fari_voice_choice_for(&mine, NULL, "gemini") == FARI_VOICE_SURPRISE);
+    snprintf(mine.variety.value, sizeof mine.variety.value, "rotate");
+    assert(fari_voice_choice_for(&mine, NULL, "gemini") == FARI_VOICE_MATCHING);
     mine.variety.value[0] = '\0';
-    assert(fari_voice_choice_for(&mine, "gemini") == FARI_VOICE_MATCHING);
+    assert(fari_voice_choice_for(&mine, NULL, "gemini") == FARI_VOICE_MATCHING);
 
     /* The count follows accent, gender and the voices never wanted again. */
     const fari_cast_family *kokoro = fari_cast_active_family(&cat, 0);
@@ -9577,8 +9583,10 @@ static void test_offscreen_voice_preferences_write_settings(void) {
     /* Matching lets go of the family's own voice, since that one would always win. */
     rig_click_speech(&r, &cat, view, VOICES_AT(choice_segs) + sizeof(fari_rect));
     assert(wait_log_contains(r.log, "<settings><unset><speech.voices.kokoro>"));
+    assert(wait_log_contains(r.log, "<settings><unset><speech.voices.local:kokoro>"));
     assert(wait_log_contains(r.log, "<settings><set><speech.voice_variety><random>"));
     fari_voice_pref_put(vp->voices, &vp->voice_count, "kokoro", NULL);
+    fari_voice_pref_put(vp->voices, &vp->voice_count, "local:kokoro", NULL);
     snprintf(vp->variety.value, sizeof vp->variety.value, "random");
     rig_click_speech(&r, &cat, view, VOICES_AT(accent_inc));
     assert(wait_log_contains(r.log, "<settings><set><speech.accent><irish>"));
@@ -9649,6 +9657,8 @@ static void test_offscreen_voice_of_one_reading(void) {
     assert(rig_status(&r, "\"reading_accent\": \"natural\""));
     rig_key(&r, "escape");
     assert(rig_status(&r, "\"voice_choice_open\": false") && strstr(r.resp, "\"steer_open\": true") != NULL);
+    /* A saved voice reads whatever this reading asks for, and the choice says so. */
+    assert(strstr(r.resp, "\"reading_voice_overruled\": true") != NULL);
 
     /* A gender needs a draw to act on, because the usual voice here is a fixed one. */
     rig_speak(&r);
@@ -9690,11 +9700,15 @@ static void test_offscreen_drawn_voice_is_kept_or_refused(void) {
     snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s/settled.png\"}", r.dir);
     rig_send(&r, req);
     size_t speaks = rig_count(&r, "ARGV:<speak>");
+    /* The stand-in never reports what was written, so what it says after a write must not be taken up. */
+    rig_file(&r, "cat.json", "not json");
 
     /* Not again answers at once, and undo takes it back. */
     rig_key(&r, "x");
     assert(strstr(r.resp, "\"ok\": false") == NULL);
     assert(rig_status(&r, "\"voice_heard\": \"avoided\""));
+    /* It is also the saved voice, which refusing does not change, so it is never claimed to be gone. */
+    assert(strstr(r.resp, "\"voice_saved\": true") != NULL);
     assert(wait_log_contains(r.log, "ARGV:<voices><avoid><bf_emma><--route><local:kokoro><--json>"));
     rig_key(&r, "u");
     assert(rig_status(&r, "\"voice_heard\": \"open\""));
@@ -9706,8 +9720,10 @@ static void test_offscreen_drawn_voice_is_kept_or_refused(void) {
     rig_key(&r, "k");
     assert(rig_status(&r, "\"voice_heard\": \"kept\""));
     assert(wait_log_contains(r.log, "ARGV:<voices><keep><bm_lewis>"));
-    /* Undoing a keep restores the voice the family had. */
+    assert(strstr(r.resp, "\"voice_saved\": true") != NULL);
+    /* Undoing a keep restores the voices the family and the exact route had. */
     rig_key(&r, "u");
+    assert(wait_log_contains(r.log, "<settings><set><speech.voices.local:kokoro><bf_emma>"));
     assert(wait_log_contains(r.log, "<settings><set><speech.voices.kokoro><bf_emma>"));
 
     /* A write that fails is not left looking done. */

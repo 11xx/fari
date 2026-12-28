@@ -2490,7 +2490,7 @@ static float layout_settings_voices(const fari_skin *skin, float s, fari_rect bo
     float gap = 4.0f * s;
     V->group = (fari_rect){body.x, y, body.w, 18.0f * s};
     y += V->group.h + 5.0f * s;
-    V->choice = fari_voice_choice_for(vp, (home != NULL) ? home->id : NULL);
+    V->choice = fari_voice_choice_for(vp, view.route, (home != NULL) ? home->id : NULL);
     if (vp->variety.present) {
         float inset = sheet ? 2.0f * s : 0.0f;
         float seg_gap = sheet ? 2.0f * s : 6.0f * s;
@@ -7465,9 +7465,16 @@ static void parse_reading_facts(const char *obj, const char *obj_end, fari_readi
     }
 }
 
-fari_voice_choice fari_voice_choice_for(const fari_voice_prefs *prefs, const char *family) {
-    const char *own = fari_voice_pref_find(prefs->voices, prefs->voice_count, family);
-    if ((own != NULL && own[0] != '\0') || strcmp(prefs->variety.value, "off") == 0) {
+const char *fari_saved_voice(const fari_voice_prefs *prefs, const char *route, const char *family) {
+    const char *own = fari_voice_pref_find(prefs->voices, prefs->voice_count, route);
+    if (own == NULL || own[0] == '\0') {
+        own = fari_voice_pref_find(prefs->voices, prefs->voice_count, family);
+    }
+    return (own != NULL && own[0] != '\0') ? own : NULL;
+}
+
+fari_voice_choice fari_voice_choice_for(const fari_voice_prefs *prefs, const char *route, const char *family) {
+    if (fari_saved_voice(prefs, route, family) != NULL || strcmp(prefs->variety.value, "off") == 0) {
         return FARI_VOICE_SAME;
     }
     return (strcmp(prefs->variety.value, "any") == 0) ? FARI_VOICE_SURPRISE : FARI_VOICE_MATCHING;

@@ -449,9 +449,12 @@ typedef enum heard_state {
 typedef struct heard_voice {
     char voice[64];
     char family[32];
+    char route[96];
     heard_state state;
-    bool had_own;
-    char own[FARI_VOICE_ID_BYTES]; /* the family's voice before this one was kept */
+    /* What keeping it replaced: the voices saved for the family and for the exact route, empty when unset. */
+    char own[FARI_VOICE_ID_BYTES];
+    char route_own[FARI_VOICE_ID_BYTES];
+    bool was_avoided;
 } heard_voice;
 
 /* Text the speak job reports as it synthesizes (post-prep when prep ran), plus its wrapped layout. */
@@ -1596,8 +1599,11 @@ static void heard_write_failed(player_app *app, const settings_write_item *item)
             if (hv->state == HEARD_AVOIDED) {
                 fari_voice_avoid_put(&app->catalog.voice_prefs, hv->family, hv->voice, false);
             } else if (hv->state == HEARD_KEPT) {
-                fari_voice_pref_put(app->catalog.voice_prefs.voices, &app->catalog.voice_prefs.voice_count, hv->family,
-                                    hv->had_own ? hv->own : NULL);
+                fari_voice_prefs *vp = &app->catalog.voice_prefs;
+                fari_voice_pref_put(vp->voices, &vp->voice_count, hv->family, (hv->own[0] != '\0') ? hv->own : NULL);
+                fari_voice_pref_put(vp->voices, &vp->voice_count, hv->route,
+                                    (hv->route_own[0] != '\0') ? hv->route_own : NULL);
+                fari_voice_avoid_put(vp, hv->family, hv->voice, hv->was_avoided);
             }
             hv->state = HEARD_FAILED;
         }
@@ -4028,6 +4034,10 @@ static void settings_cast_apply_local_pin(fari_cast_snapshot *cast, const char *
     }
 }
 
+static const char *compose_route(const player_app *app);
+static void settings_do_set(player_app *app, const char *key, const char *value);
+static void settings_do_unset(player_app *app, const char *key);
+
 static void settings_cast_pick_voice(player_app *app, const char *voice_arg) {
     if (app->settings_cast_speaker[0] == '\0') {
         return;
@@ -4041,7 +4051,16 @@ static void settings_cast_pick_voice(player_app *app, const char *voice_arg) {
         return;
     }
     bool is_auto = (voice_arg == NULL || voice_arg[0] == '\0' || strcmp(voice_arg, "auto") == 0);
+    /* An entry for the exact route would go on hiding the family's voice, so it follows. */
+    fari_voice_prefs *vp = &app->catalog.voice_prefs;
+    const char *route = compose_route(app);
+    char exact_key[128] = "";
+    if (editing_default_voice(app) && fari_route_in_family(route, fam->id) &&
+        fari_voice_pref_find(vp->voices, vp->voice_count, route) != NULL) {
+        snprintf(exact_key, sizeof exact_key, "speech.voices.%s", route);
+    }
     if (is_auto) {
+        settings_do_unset(app, exact_key);
         if (editing_default_voice(app)) {
             fari_voice_pref_put(app->catalog.voice_prefs.voices, &app->catalog.voice_prefs.voice_count, fam->id, NULL);
         } else {
@@ -4065,6 +4084,9 @@ static void settings_cast_pick_voice(player_app *app, const char *voice_arg) {
             settings_cast_apply_local_pin(&app->catalog.cast, app->settings_cast_speaker, fam->id, resolved_id);
         }
         queue_settings_set(app, key, resolved_id);
+        if (exact_key[0] != '\0') {
+            settings_do_set(app, exact_key, resolved_id);
+        }
     }
     if (settings_leave_default_voice(app)) {
         return;
@@ -4526,13 +4548,21 @@ static void settings_choose_voices(player_app *app, fari_voice_choice choice) {
         return;
     }
     if (home != NULL && !vp->voices_readonly) {
-        char key[64];
+        char key[128];
+        const char *route = compose_route(app);
+        const char *own = fari_saved_voice(vp, route, home->id);
         snprintf(key, sizeof key, "speech.voices.%s", home->id);
-        const char *own = fari_voice_pref_find(vp->voices, vp->voice_count, home->id);
         if (choice != FARI_VOICE_SAME && own != NULL) {
             snprintf(app->own_voice_before, sizeof app->own_voice_before, "%s", own);
             snprintf(app->own_voice_family, sizeof app->own_voice_family, "%s", home->id);
-            settings_do_unset(app, key);
+            /* Both the family's voice and the exact route's would go on winning over a drawn one. */
+            if (fari_voice_pref_find(vp->voices, vp->voice_count, home->id) != NULL) {
+                settings_do_unset(app, key);
+            }
+            if (fari_voice_pref_find(vp->voices, vp->voice_count, route) != NULL) {
+                snprintf(key, sizeof key, "speech.voices.%s", route);
+                settings_do_unset(app, key);
+            }
         } else if (choice == FARI_VOICE_SAME && own == NULL && app->own_voice_before[0] != '\0' &&
                    strcmp(app->own_voice_family, home->id) == 0) {
             settings_do_set(app, key, app->own_voice_before);
@@ -4861,6 +4891,7 @@ static int32_t home_family(const player_app *app) {
 
 static fari_speech_view speech_view(const player_app *app) {
     return (fari_speech_view){.home = home_family(app),
+                              .route = compose_route(app),
                               .family = app->per_model_family,
                               .per_model = app->show_per_model,
                               .avoided = app->show_avoided};
@@ -4870,8 +4901,23 @@ static bool reading_voice_set(const player_app *app) {
     return app->reading_accent[0] != '\0' || app->reading_gender[0] != '\0' || app->reading_surprise;
 }
 
+/* The saved voice that reads whatever gender or surprise this reading asks for, or NULL. */
+static const char *reading_voice_overruled(const player_app *app) {
+    if (app->reading_gender[0] == '\0' && !app->reading_surprise) {
+        return NULL;
+    }
+    const fari_cast_family *home = fari_cast_active_family(&app->catalog, home_family(app));
+    const char *own = fari_saved_voice(&app->catalog.voice_prefs, compose_route(app), (home != NULL) ? home->id : NULL);
+    return (own != NULL && home != NULL) ? fari_cast_voice_label(home, own) : own;
+}
+
 static bool reading_voice_warning(const player_app *app, char *out, size_t cap) {
     out[0] = '\0';
+    const char *own = reading_voice_overruled(app);
+    if (own != NULL) {
+        snprintf(out, cap, "Your saved voice, %s, still reads", own);
+        return true;
+    }
     return !app->reading_surprise &&
            fari_accent_warning(route_accents(app, compose_route(app)), app->reading_accent, out, cap);
 }
@@ -4882,6 +4928,9 @@ static const char *reading_voice_doubt(const player_app *app) {
     char note[96];
     if (!reading_voice_warning(app, note, sizeof note)) {
         return NULL;
+    }
+    if (reading_voice_overruled(app) != NULL) {
+        return "saved voice reads";
     }
     const fari_accent *a = fari_accent_find(list, app->reading_accent);
     return (a != NULL && strcmp(a->support, "unavailable") == 0) ? "not here" : "may not hold";
@@ -5029,9 +5078,14 @@ static int32_t heard_speaker(const player_app *app) {
     return -1;
 }
 
+/* The route that speaks the text on show. */
+static const char *heard_route(const player_app *app) {
+    return (app->spoken.route[0] != '\0') ? app->spoken.route : compose_route(app);
+}
+
 static const char *voice_family(const player_app *app, const char *voice) {
     const fari_cast_snapshot *cast = &app->catalog.cast;
-    const char *route = (app->spoken.route[0] != '\0') ? app->spoken.route : compose_route(app);
+    const char *route = heard_route(app);
     for (size_t i = 0U; i < cast->family_count; ++i) {
         if (fari_route_in_family(route, cast->families[i].id)) {
             return cast->families[i].id;
@@ -5043,6 +5097,12 @@ static const char *voice_family(const player_app *app, const char *voice) {
         }
     }
     return "";
+}
+
+/* Whether VOICE is the saved one, which reads even when it is never drawn. */
+static bool voice_is_saved(const player_app *app, const char *voice) {
+    const char *saved = fari_saved_voice(&app->catalog.voice_prefs, heard_route(app), voice_family(app, voice));
+    return saved != NULL && strcasecmp(saved, voice) == 0;
 }
 
 /* The decision about the described voice, or NULL while there is none. */
@@ -5087,13 +5147,20 @@ static void heard_decide(player_app *app, heard_state state) {
         return;
     }
     fari_voice_prefs *vp = &app->catalog.voice_prefs;
-    const char *route = (app->spoken.route[0] != '\0') ? app->spoken.route : compose_route(app);
+    const char *route = heard_route(app);
     hv->state = state;
     if (state == HEARD_KEPT) {
         const char *own = fari_voice_pref_find(vp->voices, vp->voice_count, hv->family);
-        hv->had_own = own != NULL;
-        snprintf(hv->own, sizeof hv->own, "%s", hv->had_own ? own : "");
+        const char *exact = fari_voice_pref_find(vp->voices, vp->voice_count, route);
+        snprintf(hv->own, sizeof hv->own, "%s", (own != NULL) ? own : "");
+        snprintf(hv->route_own, sizeof hv->route_own, "%s", (exact != NULL) ? exact : "");
+        snprintf(hv->route, sizeof hv->route, "%s", route);
+        hv->was_avoided = fari_voice_avoided(vp, hv->family, voice);
         fari_voice_pref_put(vp->voices, &vp->voice_count, hv->family, voice);
+        if (exact != NULL) {
+            fari_voice_pref_put(vp->voices, &vp->voice_count, route, voice);
+        }
+        fari_voice_avoid_put(vp, hv->family, voice, false);
         queue_settings_op(app, SETTINGS_OP_VOICE_KEEP, voice, route);
     } else {
         fari_voice_avoid_put(vp, hv->family, voice, true);
@@ -5112,17 +5179,25 @@ static void heard_undo(player_app *app) {
         return;
     }
     if (hv->state == HEARD_KEPT) {
-        char key[64];
+        char key[128];
         snprintf(key, sizeof key, "speech.voices.%s", hv->family);
-        if (hv->had_own) {
+        if (hv->own[0] != '\0') {
             settings_do_set(app, key, hv->own);
         } else {
             settings_do_unset(app, key);
         }
+        if (hv->route_own[0] != '\0') {
+            snprintf(key, sizeof key, "speech.voices.%s", hv->route);
+            settings_do_set(app, key, hv->route_own);
+        }
+        if (hv->was_avoided) {
+            fari_voice_avoid_put(&app->catalog.voice_prefs, hv->family, hv->voice, true);
+            queue_settings_op(app, SETTINGS_OP_VOICE_AVOID, hv->voice, hv->route);
+        }
     } else if (hv->state == HEARD_AVOIDED) {
         fari_voice_avoid_put(&app->catalog.voice_prefs, hv->family, hv->voice, false);
         queue_settings_op(app, SETTINGS_OP_VOICE_ALLOW, hv->voice,
-                          (app->spoken.route[0] != '\0') ? app->spoken.route : compose_route(app));
+                          heard_route(app));
     }
     hv->state = HEARD_OPEN;
     app->needs_redraw = true;
@@ -7304,7 +7379,7 @@ static void prepare_one_reading(player_app *app) {
     app->once.surprise = app->reading_surprise;
     /* A gender is a trait of a drawn voice, so it needs a drawing even where the usual voice is fixed. */
     const fari_cast_family *home = fari_cast_active_family(&app->catalog, home_family(app));
-    bool fixed = fari_voice_choice_for(&app->catalog.voice_prefs, (home != NULL) ? home->id : NULL) == FARI_VOICE_SAME;
+    bool fixed = fari_voice_choice_for(&app->catalog.voice_prefs, compose_route(app), (home != NULL) ? home->id : NULL) == FARI_VOICE_SAME;
     if (app->reading_surprise) {
         snprintf(app->once.variety, sizeof app->once.variety, "any");
     } else if (app->reading_gender[0] != '\0' && fixed) {
@@ -8760,7 +8835,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"keep_nothing\": %s, \"reading_id\": \"%s\", \"unkept\": %s, \"undo_offered\": %s, "
                      "\"steer_open\": %s, \"steer_focused\": %s, \"steer_len\": %zu, \"reading_accent\": \"%s\", "
                      "\"reading_gender\": \"%s\", \"reading_surprise\": %s, \"voice_choice_open\": %s, "
-                     "\"voice_heard\": \"%s\", \"cast_focus\": %d, "
+                     "\"reading_voice_overruled\": %s, \"voice_heard\": \"%s\", \"voice_saved\": %s, \"cast_focus\": %d, "
                      "\"accents_known\": %zu, \"altered\": %s, \"cast_count\": %zu, "
                      "\"settings_error\": \"%s\", "
                      "\"last_skin_switch_ms\": %.3f, \"mapped\": %s, \"resident\": %s, \"has_audio\": %s, "
@@ -8791,7 +8866,10 @@ static void handle_ipc_client(player_app *app, int fd) {
                      app->steer_open ? "true" : "false", steer_has_focus(app) ? "true" : "false",
                      (app->steer_editor != NULL) ? ush_text_area_text(app->steer_editor).len : (size_t)0U, esc_accent,
                      app->reading_gender, app->reading_surprise ? "true" : "false", app->voice_tray ? "true" : "false",
-                     heard_names[heard_state_now(app)], (int)heard_speaker(app),
+                     reading_voice_overruled(app) != NULL ? "true" : "false", heard_names[heard_state_now(app)],
+                     (heard_speaker(app) >= 0 && voice_is_saved(app, app->spoken.facts.cast[heard_speaker(app)].voice))
+                         ? "true" : "false",
+                     (int)heard_speaker(app),
                      (route_accents(app, compose_route(app)) != NULL) ? route_accents(app, compose_route(app))->count
                                                                       : (size_t)0U,
                      app->spoken.facts.altered ? "true" : "false", app->spoken.facts.cast_count,
@@ -12981,7 +13059,7 @@ static void draw_voice_tray(player_app *app, draw_ctx *d, const fari_compose_lay
         const char *accent = (app->reading_accent[0] != '\0') ? app->reading_accent
                                                               : ((own != NULL) ? own : vp->accent.value);
         const char *gender = (app->reading_gender[0] != '\0') ? app->reading_gender : vp->gender.value;
-        if (app->reading_surprise) {
+        if (app->reading_surprise && !warn) {
             snprintf(note, sizeof note, "%s", m.lowercase ? "anyone at all, for this reading" : "Anyone at all, for this reading");
         } else if (!warn && !reading_voice_set(app)) {
             snprintf(note, sizeof note, "%s", m.lowercase ? "for this reading only" : "For this reading only");
@@ -14502,8 +14580,11 @@ static void draw_voice_heard(const player_app *app, draw_ctx *d, const fari_nowp
         snprintf(line, sizeof line, "Kept as your voice");
         col = p->text;
     } else if (state == HEARD_AVOIDED) {
-        snprintf(line, sizeof line, "You will not hear this voice again");
-        col = p->text;
+        /* Refusing a voice only keeps it from being drawn, and a saved one is not drawn. */
+        bool stays = voice_is_saved(app, v->voice);
+        snprintf(line, sizeof line, "%s",
+                 stays ? "Still your saved voice, so it keeps reading" : "You will not hear this voice again");
+        col = stays ? p->warning : p->text;
     } else if (v->drawn && hover == FARI_HIT_VOICE_KEEP) {
         snprintf(line, sizeof line, "Keep this voice");
         col = p->text;
@@ -14514,7 +14595,12 @@ static void draw_voice_heard(const player_app *app, draw_ctx *d, const fari_nowp
         snprintf(line, sizeof line, "That could not be saved");
         col = p->warning;
     } else {
-        fari_read_by_line(v, fact_voice_label(app, v), app->spoken.facts.cast_count > 1U, line, sizeof line);
+        /* A line too long for the card gives up its first words before the place it ends in. */
+        bool bare = app->spoken.facts.cast_count > 1U;
+        fari_read_by_line(v, fact_voice_label(app, v), bare, line, sizeof line);
+        if (!bare && measure_text_logical_w(app, d, line, app->skin->type.group_note) > L->btn_keep.x - 4.0f * s - L->who.x) {
+            fari_read_by_line(v, fact_voice_label(app, v), true, line, sizeof line);
+        }
     }
     line[0] = low ? (char)tolower((unsigned char)line[0]) : line[0];
     float right = done ? L->btn_undo.x : (v->drawn ? L->btn_keep.x : L->who.x + L->who.w);
@@ -15744,11 +15830,11 @@ static void draw_settings_open_row(const player_app *app, draw_ctx *d, fari_rect
                    note, app->skin->type.row_sub, p->row_sub, clip, 0, true);
 }
 
-/* The voice saved for FAM by name, with its accent and gender in OUT. NULL when the model picks its own. */
-static const char *own_voice(const player_app *app, const fari_cast_family *fam, char *out, size_t cap) {
+/* The voice saved for ROUTE or FAM by name, with its accent and gender in OUT. NULL when the model picks its own. */
+static const char *own_voice(const player_app *app, const char *route, const fari_cast_family *fam, char *out,
+                             size_t cap) {
     out[0] = '\0';
-    const fari_voice_prefs *vp = &app->catalog.voice_prefs;
-    const char *own = fari_voice_pref_find(vp->voices, vp->voice_count, fam->id);
+    const char *own = fari_saved_voice(&app->catalog.voice_prefs, route, fam->id);
     if (own == NULL) {
         return NULL;
     }
@@ -15790,7 +15876,7 @@ static void draw_settings_voices(player_app *app, draw_ctx *d, const fari_settin
                           app->skin->type.group_note, p->text3, clip);
     }
     if (V->home_voice_row.h > 0.0f && home != NULL) {
-        const char *name = own_voice(app, home, note, sizeof note);
+        const char *name = own_voice(app, compose_route(app), home, note, sizeof note);
         if (name == NULL) {
             name = low ? "the model's own voice" : "The model's own voice";
             snprintf(note, sizeof note, "%s", low ? "choose another" : "Choose another");
@@ -15895,7 +15981,7 @@ static void draw_settings_voices(player_app *app, draw_ctx *d, const fari_settin
     if (V->voice_row.h > 0.0f) {
         snprintf(label, sizeof label, "%s voice", fam_name);
         char detail[160];
-        const char *name = own_voice(app, fam, detail, sizeof detail);
+        const char *name = own_voice(app, NULL, fam, detail, sizeof detail);
         if (name == NULL) {
             snprintf(note, sizeof note, "%s", low ? "as chosen above" : "As chosen above");
         } else {

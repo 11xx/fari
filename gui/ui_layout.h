@@ -642,6 +642,7 @@ typedef struct fari_settings_add_layout {
 /* Which parts of the voice settings are shown. */
 typedef struct fari_speech_view {
     int32_t home;   /* active family of the chosen model */
+    const char *route; /* the chosen model, whose own saved voice goes before its family's */
     int32_t family; /* active family shown under "Per model" */
     bool per_model;
     bool avoided;
@@ -1127,7 +1128,7 @@ typedef struct fari_cast_family {
 } fari_cast_family;
 
 typedef struct fari_cast_family_voice {
-    char family[32];
+    char family[96]; /* a family, or one exact route */
     char voice[FARI_VOICE_ID_BYTES];
 } fari_cast_family_voice;
 
@@ -1583,8 +1584,10 @@ bool fari_key_browse_parse_json(const char *json, char *status_out, size_t statu
 const char *fari_voice_pref_find(const fari_cast_family_voice *entries, size_t count, const char *family);
 /* What CHOICE does, in a few plain words. */
 const char *fari_voice_choice_hint(fari_voice_choice choice);
-/* What happens for FAMILY: a voice of its own always wins over drawing one. */
-fari_voice_choice fari_voice_choice_for(const fari_voice_prefs *prefs, const char *family);
+/* The voice saved for ROUTE itself, else for its FAMILY, or NULL. Either may be NULL. */
+const char *fari_saved_voice(const fari_voice_prefs *prefs, const char *route, const char *family);
+/* What happens on ROUTE: a saved voice always wins over drawing one. */
+fari_voice_choice fari_voice_choice_for(const fari_voice_prefs *prefs, const char *route, const char *family);
 bool fari_voice_avoided(const fari_voice_prefs *prefs, const char *family, const char *voice);
 void fari_voice_avoid_put(fari_voice_prefs *prefs, const char *family, const char *voice, bool avoid);
 /* Voices FAM can draw with ACCENT and GENDER, either of them empty for no preference. ACCENTS tells which
