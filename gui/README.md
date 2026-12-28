@@ -68,6 +68,11 @@ picker transitions, spoken-text scroll easing, and initial playback widget
 smoothing settle to their end state before rendering unless `"settle":false` is
 included in the request.
 
+`steer` opens, closes or toggles the one-reading instruction (`"arg"`) and sets
+its words (`"text"`); `reading_accent` takes an accent id, `next` or `prev`.
+Offscreen only, `key` sends a key such as `ctrl+i` or `escape`, and `click`
+presses at `"X,Y"` measured from the card's corner.
+
 ### Standard shot matrix
 
 ```sh
