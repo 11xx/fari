@@ -794,11 +794,14 @@ def select_narrator_voice(
     state_path: Path | None = None,
     environ: Mapping[str, str] | None = None,
     rng: random.Random | None = None,
+    text: str = "",
 ) -> tuple[str, list[str]]:
     """Resolve the narrator voice, or an empty string to keep the configured one.
 
     An explicit voice wins, then the narrator's cast pin, then the family's
     saved voice. Only without any of them do the accent and variety choose.
+    A random choice made for ``text`` is the same whenever that text is read
+    again, so a repeated reading keeps its voice and reuses its audio.
     """
     if explicit_voice.strip():
         return "", []
@@ -846,6 +849,10 @@ def select_narrator_voice(
     pinned = pinned_voices(spec, cast_cfg)
     pool = [v for v in pool if v not in pinned] or pool
     last_voice = load_last_voice(spec.route, environ=environ, path=state_path)
+    if norm_mode == "random" and rng is None and text:
+        last_voice = ""
+        rng = random.Random(hashlib.sha256(" ".join(text.split()).encode("utf-8")).digest())
+        pool = sorted(pool)
     picked, pick_notices = pick_variety_voice(
         pool, family=family, mode=norm_mode, last_voice=last_voice, rng=rng
     )

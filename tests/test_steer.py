@@ -441,3 +441,24 @@ def test_inline_dialects_use_the_baseline_only_where_a_segment_has_no_delivery(c
     )
     result = pipeline.speak(text, cfg, steer="warm")
     assert [segment.style for segment in result.segments] == ["warm", "urgent, tense"]
+
+
+def test_a_summary_that_only_cuts_is_refused(monkeypatch):
+    original = "\n\n".join(f"Paragraph {n} says something about the harbour and its gates." for n in range(20))
+    replies = iter([original.replace("Paragraph 3", "Part 3"), "The harbour has gates."])
+    sent = []
+
+    def fake(message, *args, **kwargs):
+        sent.append(message)
+        return prep.PrepOutput(text=json.dumps({"text": next(replies), "summary": "Summarized."}))
+
+    monkeypatch.setitem(prep.CORRECTORS, "openrouter", fake)
+    target = prep.PrepTarget(entry_id="", backend="openrouter", model="m")
+
+    def change():
+        return steer.change_text(original, "summarize, skip Venice", [target], timeout=5, api_keys={}, declared_tiers={})
+
+    with pytest.raises(steer.ChangeFailed, match="not a summary"):
+        change()
+    assert change().text.strip() == "The harbour has gates."
+    assert "- skip Venice" in sent[0]

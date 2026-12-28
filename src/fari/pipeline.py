@@ -3221,7 +3221,7 @@ def _speak(
                     st.lang_code = casting.kokoro_lang_for_voice(voice, st.lang_code)
                     st.identity["lang"] = st.lang_code
 
-            def _settle_narrator(st: _RouteState) -> None:
+            def _settle_narrator(st: _RouteState, opening_text: str = "") -> None:
                 """Fix the narrator for the rest of the reading, before its first segment.
 
                 A route of a family already heard keeps that voice unless its
@@ -3252,6 +3252,7 @@ def _speak(
                         voice_hint=run_brief.voice_hint_for(run_brief.narrator or "narrator"),
                         cast_cfg=cast_cfg,
                         daemon_python=str(daemon_config.get("python", "")),
+                        text=opening_text,
                     )
                     if picked:
                         _set_narrator(st, picked)
@@ -4297,7 +4298,7 @@ def _speak(
                     if prepared.brief is not None and expressive_mode:
                         run_brief.merge(prepared.brief)
                     if not narrator_voices:
-                        _settle_narrator(active)
+                        _settle_narrator(active, opening_excerpt or prepared.text)
 
                     if not expressive_mode:
                         pieces = (

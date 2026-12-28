@@ -246,8 +246,8 @@ def test_one_reading_voice_wins_on_sibling_routes_without_being_saved():
 def test_interactive_variety_follows_the_brief_and_lasts_the_reading(reading):
     reading.brief["cast"] = [{"name": "narrator", "voice_hint": "male, dry"}]
     seen = []
-    for _ in range(3):
-        result = reading(TEXT, interactive=True)
+    for number in range(8):
+        result = reading(TEXT.replace("still", f"still {number}"), interactive=True)
         voices = narrator_voices(reading.sent)
         assert len(voices) == 1 and len(reading.sent) > 2
         seen.append(voices.pop())
@@ -255,7 +255,16 @@ def test_interactive_variety_follows_the_brief_and_lasts_the_reading(reading):
         manifest = json.loads((result.run_path / "take.json").read_text())
         assert manifest["synthesizer"]["voice"] == manifest["cast"]["narrator"]["voice"] == seen[-1]
         assert casting.varied_narrator(result.brief, "gemini") == seen[-1]
-    assert seen[0] != seen[1] != seen[2]
+    assert len(set(seen)) > 1
+
+
+def test_a_repeated_varied_reading_keeps_its_voice_and_audio(reading):
+    first = reading(TEXT, interactive=True)
+    voices = narrator_voices(reading.sent)
+    reading("Something else is read in between.", interactive=True)
+    again = reading(TEXT, interactive=True)
+    assert len(voices) == 1
+    assert len(again.cached_segment_ids) == len(first.segments)
 
 
 def test_variety_draws_from_the_native_pool(reading):
