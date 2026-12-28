@@ -1047,7 +1047,7 @@ def _build_snapshot_cast(
         specs = by_family[fam]
         roster_spec = _roster_rep(fam, specs)
         narr_spec = _narrator_rep(fam, specs)
-        voices_out = [casting.describe_voice(fam, v).to_dict() for v in roster_spec.voices]
+        voices_out = [casting.describe_voice(fam, v).to_dict() for v in casting.all_voices(roster_spec)]
         families_out.append(
             {
                 "id": fam,
@@ -1439,6 +1439,16 @@ def prep_snapshot_items(
     return out
 
 
+def saved_speed(fallback: float) -> float:
+    """Return the listening speed ``fari-ui`` remembers, or ``fallback`` when it has none."""
+    try:
+        raw = json.loads((configlib.state_dir() / "player.json").read_text(encoding="utf-8"))
+        value = float(raw["speed"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return fallback
+    return value if 0.25 <= value <= 4.0 else fallback
+
+
 def write_ui_snapshot(
     configured: dict[str, Any],
     *,
@@ -1455,7 +1465,8 @@ def write_ui_snapshot(
     )
     path = catalog_cache_path()
     tmp = path.with_name(f".ui-catalog.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    # Written before a reading plays, so it takes the encoder's fast path without indentation.
+    tmp.write_text(json.dumps(snapshot, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, path)
     return path
 

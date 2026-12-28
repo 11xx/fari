@@ -554,10 +554,27 @@ class Segment:
         )
 
 
-def write_script(path: Path, segments: list[Segment]) -> None:
+def altered_fields(change_summary: str | None) -> dict[str, Any]:
+    """Mark content that differs from its source; empty when the text is as given."""
+    return {} if change_summary is None else {"altered": True, "change_summary": change_summary}
+
+
+def read_change_summary(path: Path | None) -> str | None:
+    """Return a script's change summary, or ``None`` when its text was not changed."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8")) if path is not None else None
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict) or payload.get("altered") is not True:
+        return None
+    return str(payload.get("change_summary") or "")
+
+
+def write_script(path: Path, segments: list[Segment], *, change_summary: str | None = None) -> None:
     """Write ``script.json`` atomically."""
     payload = {
         "schema": SCRIPT_SCHEMA,
+        **altered_fields(change_summary),
         "segments": [segment.to_dict() for segment in segments],
     }
     temporary = path.with_suffix(".json.tmp")

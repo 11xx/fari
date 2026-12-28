@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import re
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from .. import direction
+from ..dialects import DialectProfile, render_segment_text
 from ..script import Segment
 
 
@@ -84,6 +87,38 @@ class SynthesisRequest:
     @property
     def text(self) -> str:
         return "\n\n".join(segment.text for segment in self.segments if segment.text)
+
+
+def merge_directions(pieces: Iterable[str]) -> str:
+    """Join directions in order, leaving out any that another one already states.
+
+    An accent worded to lead comes first whatever style surrounds it.
+    """
+    stated = list(dict.fromkeys(piece.strip() for piece in pieces if piece.strip()))
+    return direction.join(
+        piece
+        for piece in stated
+        if not any(
+            len(other) > len(piece)
+            and re.search(rf"(?:^|;\s*){re.escape(piece)}(?:\s*;|$)", other, re.IGNORECASE)
+            for other in stated
+        )
+    )
+
+
+def render_passage(segments: Sequence[Segment], dialect: DialectProfile) -> str:
+    """Render one voice's segments as paragraphs, tagging a direction only where it changes.
+
+    An inline direction holds until another replaces it, so repeating it on the
+    next paragraph would direct the same words twice.
+    """
+    rendered = []
+    standing = ""
+    for segment in segments:
+        style = segment.style.strip()
+        rendered.append(render_segment_text(segment, dialect, include_delivery=style != standing))
+        standing = style
+    return "\n\n".join(rendered)
 
 
 class Adapter(Protocol):

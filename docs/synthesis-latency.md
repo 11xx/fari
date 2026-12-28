@@ -71,3 +71,18 @@ Each PCM result is compared with the first CPU result by digest, sample-count
 difference and, for equal lengths, root mean square error relative to full
 scale. Silence and incomplete samples fail the trial. Numerical agreement on
 one passage cannot establish perceptual quality across voices or languages.
+
+## Request scheduling model
+
+`benchmarks/request_schedule.py` replays preparation times, first-byte times
+and synthesis rates in simulated time, without a network or a player. It
+reports first audio, the least headroom when a later request begins, and the
+silences heard at 1x, 1.5x and 2x playback for several source chunk sizes.
+Equal inputs give equal results.
+
+```sh
+uv run python benchmarks/request_schedule.py --prep 1.5,3 --first-byte 2 --rate 3,5
+```
+
+Preparation time does not depend on chunk size in the model, so pass longer
+`--prep` values when judging a large opening chunk.

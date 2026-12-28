@@ -78,6 +78,29 @@ fari export --format flac --stems        # export FLAC (lossless while cached or
 
 Unchanged chunks reuse content-addressed audio and preparation caches. Run `fari init` in a project directory to create a local library root (`fari.json`, with lossless retention on by default) that can hold project-specific `cast.toml` and `lexicon.toml` files.
 
+## Work on a longer project
+
+A project keeps several chapters on one cast and one set of pronunciations. Nothing is synthesized until you ask for it.
+
+```sh
+fari init                                            # once, in the project directory
+fari project prepare one.md two.md                   # chapters become scripts
+fari cast list --evidence                            # who speaks, on which lines, and in which voice
+fari cast audition Mara --voice Leda --voice Kore    # hear one of Mara's own lines
+fari cast set Mara --family gemini --voice Leda      # keep the choice for the project
+fari lexicon set Tavreth "TAV-reth"                  # in every chapter
+fari project render --dry-run                        # the lines to synthesize and the estimated cost
+fari project render                                  # synthesize only those lines, then check the joins
+fari script vary one --line mara-02 --count 3 --out-dir takes
+fari script pick one --line mara-02 --variant 2      # stays chosen while the line's text stays the same
+fari project set format wav                          # also loudness, sample_rate, stems, subtitles
+fari export one                                      # uses those project settings
+```
+
+After a change to a pronunciation, a voice, a delivery (`fari script edit one`) or the source text (`fari project prepare`), run `fari project render` again. Only the affected lines and the joins beside them change. `fari project check` lists the silence, clipped edges and level jump at every join.
+
+For a cheaper overnight run on a route with batch support, `fari batch submit --ref one` sends the lines that have no audio yet, and `fari batch fetch latest` returns the audio to those lines.
+
 ## Voice and accent preferences
 
 `fari settings set speech.accent british` sets a global preference.
@@ -98,6 +121,22 @@ and return to the general default with `fari settings unset speech.voices.gemini
 Exact route pins take precedence. Interactive readings with expressive
 preparation otherwise vary the narrator. `fari settings set speech.voice_variety off`
 keeps the default voice.
+
+## Steering one reading
+
+`--steer` takes one instruction in your own words:
+
+```sh
+fari speak --steer "slower, warm, British accent" -i chapter.txt
+fari speak --prep --steer "summarize, skip the part on Venice" -i article.md
+```
+
+Tone, pace and accent are understood locally and cost nothing. Pace changes the
+playback speed, not the recording. A change to the text needs a preparation
+model and runs before the reading starts. If it fails, nothing is read, and the
+original is always kept beside the changed text. `--style`, `--speed` and
+`--accent` win over the instruction. `fari estimate --steer TEXT` includes the
+cost of the change.
 
 ## Where the rest is
 

@@ -268,7 +268,7 @@ typedef struct voice_preview_proc {
     int stderr_fd;
     char stderr_buf[256];
     size_t stderr_len;
-    char voice_id[48];
+    char voice_id[FARI_VOICE_ID_BYTES];
 } voice_preview_proc;
 
 typedef enum providers_state {
@@ -664,7 +664,8 @@ typedef struct player_app {
     int32_t settings_add_effort;
     int32_t settings_cast_family;
     char settings_cast_speaker[64];
-    int32_t settings_voice_cursor;
+    int32_t settings_voice_cursor; /* voice index in the family, or FARI_VOICE_AUTO or FARI_VOICE_NONE */
+    char settings_voice_filter[FARI_PICKER_FILTER_BYTES]; /* as typed; the family holds the rows it leaves */
     int32_t settings_key_idx;
     char settings_key_provider[32];
     fari_key_store_kind settings_key_store_tab;
@@ -1149,6 +1150,79 @@ static void apply_catalog_selection(player_app *app, const char *preserve_route,
 
 static void picker_rebuild(player_app *app, bool snap_to_selected);
 static void picker_force_close(player_app *app);
+static void picker_ensure_cursor_visible(player_app *app);
+static void refresh_hover_at_pointer(player_app *app);
+static bool voice_list_open(const player_app *app);
+static void voice_list_sync(player_app *app, bool reveal);
+static void voice_list_select_pinned(player_app *app);
+static void settings_open_cast(player_app *app, const char *family_arg);
+static fari_settings_voice_layout voice_list_layout(player_app *app);
+
+/* What the open lists point at, by name, so it survives the catalog being replaced. */
+typedef struct list_anchor {
+    char route_id[96];
+    bool route_is_setup;
+    char family[32];
+    char voice[FARI_VOICE_ID_BYTES];
+    bool voice_visible;
+} list_anchor;
+
+static list_anchor list_anchor_take(player_app *app) {
+    list_anchor a = {0};
+    if (app->picker_open && app->picker_cursor < app->picker_model.count) {
+        const fari_picker_entry *e = &app->picker_model.entries[app->picker_cursor];
+        if (e->kind == FARI_PICKER_ITEM && (size_t)e->index < app->catalog.count) {
+            snprintf(a.route_id, sizeof a.route_id, "%s", app->catalog.items[e->index].id);
+            a.route_is_setup = app->catalog.items[e->index].is_setup;
+        }
+    }
+    const fari_cast_family *fam = fari_cast_active_family(&app->catalog, app->settings_cast_family);
+    if (fam != NULL) {
+        snprintf(a.family, sizeof a.family, "%s", fam->id);
+    }
+    if (fam != NULL && voice_list_open(app)) {
+        fari_settings_voice_layout VL = voice_list_layout(app);
+        int32_t cur = app->settings_voice_cursor;
+        if (cur >= 0 && (size_t)cur < fam->voice_count) {
+            snprintf(a.voice, sizeof a.voice, "%s", fam->voices[cur].id);
+        }
+        float scroll = fari_settings_voice_clamp_scroll(&VL, app->settings_scroll);
+        a.voice_visible = fari_settings_voice_reveal(&VL, cur, scroll) == scroll;
+    }
+    return a;
+}
+
+static void list_anchor_restore(player_app *app, const list_anchor *a) {
+    if (a->route_id[0] != '\0') {
+        for (size_t i = 0U; i < app->picker_model.count; ++i) {
+            const fari_picker_entry *e = &app->picker_model.entries[i];
+            if (e->kind == FARI_PICKER_ITEM && app->catalog.items[e->index].is_setup == a->route_is_setup &&
+                strcmp(app->catalog.items[e->index].id, a->route_id) == 0) {
+                app->picker_cursor = i;
+                picker_ensure_cursor_visible(app);
+                break;
+            }
+        }
+    }
+    int32_t fam_idx = fari_cast_find_active_family(&app->catalog, a->family);
+    app->settings_cast_family = (fam_idx >= 0) ? fam_idx : 0;
+    if (!voice_list_open(app)) {
+        return;
+    }
+    if (a->family[0] == '\0') {
+        voice_list_select_pinned(app); /* the voices arrived after the list was opened */
+        return;
+    }
+    if (fam_idx < 0) {
+        settings_open_cast(app, "");
+        return;
+    }
+    if (a->voice[0] != '\0') {
+        int32_t at = fari_cast_voice_find(fari_cast_active_family(&app->catalog, fam_idx), a->voice);
+        app->settings_voice_cursor = (at >= 0) ? at : FARI_VOICE_AUTO;
+    }
+    voice_list_sync(app, a->voice_visible);
+}
 
 static void reconcile_picker_after_catalog(player_app *app) {
     if (!app->picker_open) {
@@ -1181,7 +1255,9 @@ static bool catalog_file_stamp(const char *path, int64_t *out_mtime_ns, int64_t 
     return true;
 }
 
+/* Takes over what `next` owns. */
 static void apply_reloaded_catalog(player_app *app, const fari_route_catalog *next) {
+    list_anchor anchor = list_anchor_take(app);
     char prev_route[96] = "";
     char prev_setup[96] = "";
     const fari_route_item *cur = current_route_item(app);
@@ -1192,13 +1268,18 @@ static void apply_reloaded_catalog(player_app *app, const fari_route_catalog *ne
             snprintf(prev_route, sizeof prev_route, "%s", cur->route);
         }
     }
+    fari_catalog_deinit(&app->catalog);
     app->catalog = *next;
     apply_catalog_selection(app, prev_route, prev_setup);
     reconcile_picker_after_catalog(app);
+    list_anchor_restore(app, &anchor);
+    refresh_hover_at_pointer(app);
     app->needs_redraw = true;
 }
 
 static void load_app_catalog(player_app *app) {
+    list_anchor anchor = list_anchor_take(app);
+    fari_catalog_deinit(&app->catalog);
     fari_catalog_init_fallback(&app->catalog);
     app->catalog_file_mtime_ns = 0;
     app->catalog_file_size = -1;
@@ -1237,6 +1318,8 @@ static void load_app_catalog(player_app *app) {
     }
     apply_catalog_selection(app, NULL, NULL);
     reconcile_picker_after_catalog(app);
+    list_anchor_restore(app, &anchor);
+    refresh_hover_at_pointer(app);
 }
 
 static void stop_catalog_refresh(player_app *app) {
@@ -1341,7 +1424,7 @@ static void poll_catalog_refresh(player_app *app) {
     if (app->refresh.fd >= 0) {
         for (;;) {
             if (app->refresh.len + 4096U >= app->refresh.cap) {
-                if (app->refresh.cap >= 256U * 1024U) {
+                if (app->refresh.cap >= 2U * 1024U * 1024U) {
                     close(app->refresh.fd);
                     app->refresh.fd = -1;
                     break;
@@ -1697,13 +1780,33 @@ static void drain_preview_stderr(player_app *app) {
     }
 }
 
+/* Silences a preview at once. The CLI and the player it started share a process group, so the sound
+ * stops even while the CLI is still cleaning up; one that does not finish in time is killed. */
+static void end_preview_group(player_app *app) {
+    pid_t pid = app->voice_preview.pid;
+    app->voice_preview.pid = -1;
+    if (pid <= 0) {
+        return;
+    }
+    (void)kill(-pid, SIGTERM);
+    int st = 0;
+    for (int i = 0; i < 100; ++i) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid || (r < 0 && errno != EINTR)) {
+            return;
+        }
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 10000000L};
+        nanosleep(&ts, NULL);
+    }
+    (void)kill(-pid, SIGKILL);
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+}
+
 static void stop_voice_preview(player_app *app) {
     if (app->voice_preview.pid > 0) {
-        (void)kill(app->voice_preview.pid, SIGTERM);
-        int st = 0;
-        while (waitpid(app->voice_preview.pid, &st, 0) < 0 && errno == EINTR) {
-        }
-        app->voice_preview.pid = -1;
+        end_preview_group(app);
+        app->needs_redraw = true;
     }
     if (app->voice_preview.stderr_fd >= 0) {
         close(app->voice_preview.stderr_fd);
@@ -1731,6 +1834,7 @@ static void start_voice_preview(player_app *app, const char *family_id, const ch
         return;
     }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
             (void)dup2(devnull, STDIN_FILENO);
@@ -1751,7 +1855,7 @@ static void start_voice_preview(player_app *app, const char *family_id, const ch
         }
         char bin_buf[256];
         char fam_buf[48];
-        char vox_buf[64];
+        char vox_buf[FARI_VOICE_ID_BYTES];
         snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
         snprintf(fam_buf, sizeof fam_buf, "%s", family_id);
         snprintf(vox_buf, sizeof vox_buf, "%s", voice_id);
@@ -1766,6 +1870,7 @@ static void start_voice_preview(player_app *app, const char *family_id, const ch
         set_fd_nonblock(errpipe[0]);
         app->voice_preview.stderr_fd = errpipe[0];
     }
+    (void)setpgid(pid, pid);
     app->voice_preview.pid = pid;
     snprintf(app->voice_preview.voice_id, sizeof app->voice_preview.voice_id, "%s", voice_id);
     app->needs_redraw = true;
@@ -1799,33 +1904,6 @@ static void poll_voice_preview(player_app *app) {
         app->voice_preview.voice_id[0] = '\0';
         app->needs_redraw = true;
     }
-}
-
-static void drain_voice_preview(player_app *app) {
-    uint64_t deadline = mono_ms() + 1000U;
-    while (app->voice_preview.pid > 0) {
-        drain_preview_stderr(app);
-        int st = 0;
-        pid_t r = waitpid(app->voice_preview.pid, &st, WNOHANG);
-        if (r == app->voice_preview.pid || (r < 0 && errno != EINTR)) {
-            app->voice_preview.pid = -1;
-            break;
-        }
-        if (mono_ms() >= deadline) {
-            (void)kill(app->voice_preview.pid, SIGTERM);
-            while (waitpid(app->voice_preview.pid, &st, 0) < 0 && errno == EINTR) {
-            }
-            app->voice_preview.pid = -1;
-            break;
-        }
-        struct timespec ts = {.tv_sec = 0, .tv_nsec = 10000000L};
-        nanosleep(&ts, NULL);
-    }
-    if (app->voice_preview.stderr_fd >= 0) {
-        close(app->voice_preview.stderr_fd);
-        app->voice_preview.stderr_fd = -1;
-    }
-    app->voice_preview.voice_id[0] = '\0';
 }
 
 static void stop_provider_fetch(player_app *app) {
@@ -3548,6 +3626,63 @@ static fari_rect interp_rect_strip(const fari_rect *rects, size_t count, float t
     };
 }
 
+static bool voice_list_open(const player_app *app) {
+    return app->settings_tab == FARI_SETTINGS_TAB_SPEECH && app->settings_sub == FARI_SETTINGS_SUB_VOICE;
+}
+
+static void sync_skin_state(player_app *app);
+
+static fari_settings_voice_layout voice_list_layout(player_app *app) {
+    sync_skin_state(app);
+    fari_settings_header_layout H = fari_layout_settings_header(
+        app->skin, app->ui_scale, (float)app->geom.width, (float)app->geom.height, app->settings_tab,
+        app->has_prev_mode, true);
+    return fari_layout_settings_voice(app->skin, app->ui_scale, H.body, &app->catalog, app->settings_cast_family,
+                                      app->settings_cast_speaker);
+}
+
+static void voice_list_reset(player_app *app) {
+    app->settings_voice_cursor = FARI_VOICE_AUTO;
+    app->settings_voice_filter[0] = '\0';
+}
+
+/* Brings cursor, scroll and hover back in line after the rows changed. */
+static void voice_list_sync(player_app *app, bool reveal) {
+    if (!voice_list_open(app)) {
+        return;
+    }
+    const fari_cast_family *fam = fari_cast_active_family(&app->catalog, app->settings_cast_family);
+    if (fam != NULL) {
+        fari_cast_family_set_filter(&app->catalog.cast.families[fam - app->catalog.cast.families],
+                                    app->settings_voice_filter);
+    }
+    fari_settings_voice_layout VL = voice_list_layout(app);
+    int32_t cur = fari_settings_voice_resolve(&VL, app->settings_voice_cursor);
+    reveal = reveal || cur != app->settings_voice_cursor;
+    app->settings_voice_cursor = cur;
+    app->settings_scroll = reveal ? fari_settings_voice_reveal(&VL, cur, app->settings_scroll)
+                                  : fari_settings_voice_clamp_scroll(&VL, app->settings_scroll);
+    refresh_hover_at_pointer(app);
+    app->needs_redraw = true;
+}
+
+static void voice_list_set_filter(player_app *app, const char *filter) {
+    snprintf(app->settings_voice_filter, sizeof app->settings_voice_filter, "%s", filter);
+    voice_list_sync(app, true);
+}
+
+/* Puts the cursor on the voice pinned for the open speaker, or on "auto". */
+static void voice_list_select_pinned(player_app *app) {
+    voice_list_reset(app);
+    voice_list_sync(app, true);
+    app->settings_scroll = 0.0f;
+    fari_settings_voice_layout VL = voice_list_layout(app);
+    if (VL.pinned_voice_idx >= 0) {
+        app->settings_voice_cursor = VL.pinned_voice_idx;
+    }
+    voice_list_sync(app, true);
+}
+
 static void settings_switch_tab(player_app *app, fari_settings_tab tab) {
     if (tab >= FARI_SETTINGS_TAB_COUNT) {
         tab = FARI_SETTINGS_TAB_APPEARANCE;
@@ -3557,7 +3692,7 @@ static void settings_switch_tab(player_app *app, fari_settings_tab tab) {
     app->settings_sub = FARI_SETTINGS_SUB_NONE;
     app->settings_entry_id[0] = '\0';
     app->settings_cast_speaker[0] = '\0';
-    app->settings_voice_cursor = 0;
+    voice_list_reset(app);
     app->settings_fallback_open = false;
     app->settings_scroll = 0.0f;
     app->settings_prov_scroll = 0.0f;
@@ -3589,7 +3724,7 @@ static void settings_open_cast(player_app *app, const char *family_arg) {
     app->settings_sub = FARI_SETTINGS_SUB_CAST;
     app->settings_fallback_open = false;
     app->settings_cast_speaker[0] = '\0';
-    app->settings_voice_cursor = 0;
+    voice_list_reset(app);
     app->settings_scroll = 0.0f;
     stop_voice_preview(app);
     int32_t fam_idx = 0;
@@ -3632,6 +3767,9 @@ static void settings_set_cast_family(player_app *app, const char *arg) {
     app->settings_cast_family = target;
     app->settings_scroll = 0.0f;
     stop_voice_preview(app);
+    if (voice_list_open(app)) {
+        voice_list_select_pinned(app);
+    }
     app->needs_redraw = true;
 }
 
@@ -3650,22 +3788,7 @@ static void settings_open_cast_speaker(player_app *app, const char *speaker_name
     snprintf(app->settings_cast_speaker, sizeof app->settings_cast_speaker, "%s", speaker_name);
     app->settings_scroll = 0.0f;
     stop_voice_preview(app);
-
-    /* Position keyboard cursor on the current pin, or on "auto" (0) when unpinned. */
-    int32_t cursor = 0;
-    const fari_cast_family *fam = fari_cast_active_family(&app->catalog, app->settings_cast_family);
-    if (fam != NULL) {
-        const char *pinned = fari_cast_pin_find(&app->catalog, speaker_name, fam->id);
-        if (pinned != NULL && pinned[0] != '\0') {
-            for (size_t i = 0U; i < fam->voice_count; ++i) {
-                if (strcmp(fam->voices[i].id, pinned) == 0 || strcmp(fam->voices[i].label, pinned) == 0) {
-                    cursor = (int32_t)i + 1;
-                    break;
-                }
-            }
-        }
-    }
-    app->settings_voice_cursor = cursor;
+    voice_list_select_pinned(app);
     app->needs_redraw = true;
 }
 
@@ -3795,11 +3918,9 @@ static void settings_cast_pick_voice(player_app *app, const char *voice_arg) {
     } else {
         /* Resolve label or id against the family roster when present. */
         const char *resolved_id = voice_arg;
-        for (size_t i = 0U; i < fam->voice_count; ++i) {
-            if (strcmp(fam->voices[i].id, voice_arg) == 0 || strcmp(fam->voices[i].label, voice_arg) == 0) {
-                resolved_id = fam->voices[i].id;
-                break;
-            }
+        int32_t at = fari_cast_voice_find(fam, voice_arg);
+        if (at >= 0) {
+            resolved_id = fam->voices[at].id;
         }
         if (fari_cast_is_narrator_voice_for_speaker(&app->catalog, fam->id, app->settings_cast_speaker, resolved_id)) {
             return;
@@ -3811,7 +3932,7 @@ static void settings_cast_pick_voice(player_app *app, const char *voice_arg) {
     ui_anims_reset_except(app, FARI_ANIM_SETTINGS_TABS);
     app->settings_sub = FARI_SETTINGS_SUB_CAST;
     app->settings_cast_speaker[0] = '\0';
-    app->settings_voice_cursor = 0;
+    voice_list_reset(app);
     app->settings_scroll = 0.0f;
     app->needs_redraw = true;
 }
@@ -3825,11 +3946,9 @@ static void settings_cast_preview_voice(player_app *app, const char *voice_arg) 
         return;
     }
     const char *resolved_id = voice_arg;
-    for (size_t i = 0U; i < fam->voice_count; ++i) {
-        if (strcmp(fam->voices[i].id, voice_arg) == 0 || strcmp(fam->voices[i].label, voice_arg) == 0) {
-            resolved_id = fam->voices[i].id;
-            break;
-        }
+    int32_t at = fari_cast_voice_find(fam, voice_arg);
+    if (at >= 0) {
+        resolved_id = fam->voices[at].id;
     }
     start_voice_preview(app, fam->id, resolved_id);
 }
@@ -3840,7 +3959,7 @@ static void settings_go_back_drill(player_app *app) {
         ui_anims_reset_except(app, FARI_ANIM_SETTINGS_TABS);
         app->settings_sub = FARI_SETTINGS_SUB_CAST;
         app->settings_cast_speaker[0] = '\0';
-        app->settings_voice_cursor = 0;
+        voice_list_reset(app);
         app->settings_scroll = 0.0f;
         app->needs_redraw = true;
     } else if (app->settings_sub == FARI_SETTINGS_SUB_CAST) {
@@ -3884,46 +4003,26 @@ static void settings_open_key_detail_by_provider(player_app *app, const char *pr
     }
 }
 
-static void sync_skin_state(player_app *app);
+static void voice_list_move(player_app *app, int delta) {
+    if (!voice_list_open(app)) {
+        return;
+    }
+    fari_settings_voice_layout VL = voice_list_layout(app);
+    app->settings_voice_cursor = fari_settings_voice_step(&VL, app->settings_voice_cursor, delta);
+    voice_list_sync(app, true);
+}
 
-static void settings_cast_move_voice_cursor(player_app *app, int dir) {
-    if (app->settings_tab != FARI_SETTINGS_TAB_SPEECH || app->settings_sub != FARI_SETTINGS_SUB_VOICE) {
-        return;
-    }
-    sync_skin_state(app);
-    fari_settings_header_layout H = fari_layout_settings_header(
-        app->skin, app->ui_scale, (float)app->geom.width, (float)app->geom.height, app->settings_tab,
-        app->has_prev_mode, true);
-    fari_settings_voice_layout VL = fari_layout_settings_voice(
-        app->skin, app->ui_scale, H.body, &app->catalog, app->settings_cast_family, app->settings_cast_speaker);
-    int32_t total = (int32_t)VL.voice_count + 1;
-    if (total <= 1) {
-        app->settings_voice_cursor = 0;
-        return;
-    }
-    int32_t cur = app->settings_voice_cursor;
-    for (int32_t step = 0; step < total; ++step) {
-        cur += (dir > 0) ? 1 : -1;
-        if (cur < 0) {
-            cur = total - 1;
-        } else if (cur >= total) {
-            cur = 0;
-        }
-        if (cur == 0 || (cur - 1) != VL.narrator_voice_idx) {
-            app->settings_voice_cursor = cur;
-            float row_top = (float)cur * VL.row_h;
-            float row_bot = row_top + VL.row_h;
-            if (row_top < app->settings_scroll) {
-                app->settings_scroll = row_top;
-            } else if (row_bot > app->settings_scroll + VL.list.h) {
-                app->settings_scroll = row_bot - VL.list.h;
-            }
-            float max_s = fmaxf(0.0f, VL.content_h - VL.list.h);
-            app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll));
-            app->needs_redraw = true;
-            return;
-        }
-    }
+static void voice_list_page(player_app *app, int dir) {
+    fari_settings_voice_layout VL = voice_list_layout(app);
+    voice_list_move(app, dir * (int)fmaxf(2.0f, VL.list.h / VL.row_h));
+}
+
+static void voice_list_wheel(player_app *app, float delta) {
+    fari_settings_voice_layout VL = voice_list_layout(app);
+    float from = fari_settings_voice_clamp_scroll(&VL, app->settings_scroll);
+    app->settings_scroll = fari_settings_voice_clamp_scroll(&VL, from + delta);
+    refresh_hover_at_pointer(app);
+    app->needs_redraw = true;
 }
 
 static void settings_open_entry_detail(player_app *app, const char *entry_id) {
@@ -4871,8 +4970,14 @@ static size_t picker_selected_entry(const player_app *app) {
     return pm->count;
 }
 
-static void picker_rebuild(player_app *app, bool snap_to_selected) {
+/* Lays the dropdown out for the current catalog, filter and card. The cursor stays on its route. */
+static void picker_layout_update(player_app *app, bool snap_to_selected) {
     sync_skin_state(app);
+    int32_t cursor_item = -1;
+    if (app->picker_cursor < app->picker_model.count &&
+        app->picker_model.entries[app->picker_cursor].kind == FARI_PICKER_ITEM) {
+        cursor_item = (int32_t)app->picker_model.entries[app->picker_cursor].index;
+    }
     fari_picker_build(&app->catalog, app->picker_filter, app->skin, app->ui_scale, &app->picker_model);
     float max_picker_h = (float)app->output_h * 0.60f;
     fari_compose_layout cl = fari_layout_compose_recent(app->skin, app->ui_scale, (float)app->geom.width,
@@ -4890,23 +4995,32 @@ static void picker_rebuild(player_app *app, bool snap_to_selected) {
                                             room_below, row);
 
     size_t first_item = app->picker_model.count;
-    for (size_t i = 0U; i < app->picker_model.count; ++i) {
-        if (app->picker_model.entries[i].kind == FARI_PICKER_ITEM) {
-            first_item = i;
-            break;
+    size_t kept_item = app->picker_model.count;
+    for (size_t i = app->picker_model.count; i > 0U; --i) {
+        const fari_picker_entry *e = &app->picker_model.entries[i - 1U];
+        if (e->kind == FARI_PICKER_ITEM) {
+            first_item = i - 1U;
+            kept_item = ((int32_t)e->index == cursor_item) ? i - 1U : kept_item;
         }
     }
     size_t sel_entry = picker_selected_entry(app);
     if (snap_to_selected && sel_entry < app->picker_model.count) {
         app->picker_cursor = sel_entry;
-    } else if (app->picker_cursor >= app->picker_model.count ||
-               app->picker_model.entries[app->picker_cursor].kind != FARI_PICKER_ITEM) {
+    } else if (kept_item < app->picker_model.count) {
+        app->picker_cursor = kept_item;
+    } else {
         app->picker_cursor = (sel_entry < app->picker_model.count) ? sel_entry : first_item;
     }
     picker_ensure_cursor_visible(app);
-    if (app->menu_surface != NULL && !app->picker_layout.above) {
-        apply_surface_geometry(app, true);
-    }
+}
+
+/* Lays an open dropdown out again and gives the overlay surface the room it now needs, on whichever
+ * side it opens and whether or not it has a surface of its own. */
+static void picker_rebuild(player_app *app, bool snap_to_selected) {
+    picker_layout_update(app, snap_to_selected);
+    apply_surface_geometry(app, true);
+    refresh_hover_at_pointer(app);
+    app->needs_redraw = true;
 }
 
 static void compute_surface_geom(const player_app *app, int32_t *out_left, int32_t *out_top, uint32_t *out_w,
@@ -5030,7 +5144,7 @@ static void picker_set_open(player_app *app, bool open) {
     if (open) {
         reset_compose_text_hint(app);
         refresh_output_metrics(app);
-        picker_rebuild(app, true);
+        picker_layout_update(app, true);
         if (!was_open) {
             menu_open(app);
         }
@@ -5197,6 +5311,7 @@ static void apply_skin_change(player_app *app, fari_skin_id new_skin, bool persi
         apply_surface_geometry(app, true);
     }
     app->needs_redraw = true;
+    voice_list_sync(app, true);
 }
 
 static void restore_ui_state_for_output(player_app *app) {
@@ -5345,6 +5460,9 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
         app->saved_nowplaying_h = save_g.height;
     }
     fari_ui_mode old_mode = app->mode;
+    if (old_mode == FARI_MODE_SETTINGS) {
+        stop_voice_preview(app);
+    }
     app->prev_mode = old_mode;
     app->has_prev_mode = true;
     app->mode = next_mode;
@@ -5793,6 +5911,7 @@ static void apply_replay(player_app *app) {
     if (app->mpv == NULL || app->mpv_lib.set_property == NULL || !app->has_audio) {
         return;
     }
+    stop_voice_preview(app);
     apply_seek_abs(app, 0.0);
     int flag = 0;
     app->mpv_lib.set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &flag);
@@ -5813,6 +5932,9 @@ static void apply_toggle_pause(player_app *app) {
         return;
     }
     int flag = app->paused ? 0 : 1;
+    if (flag == 0) {
+        stop_voice_preview(app);
+    }
     app->mpv_lib.set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &flag);
     app->paused = flag != 0;
     app->needs_redraw = true;
@@ -5854,6 +5976,7 @@ static void close_fd_slot(int *fd) {
 }
 
 static void stop_supervised_job(player_app *app) {
+    stop_voice_preview(app);
     close_fd_slot(&app->job.status_fd);
     close_fd_slot(&app->job.pcm_fd);
     close_fd_slot(&app->job.stderr_fd);
@@ -6618,72 +6741,49 @@ static int stage_compose_text_fd(ush_text_view tv) {
     return tfd;
 }
 
+static void args_option_fd(fari_args *args, const char *name, int fd) {
+    char buf[16];
+    snprintf(buf, sizeof buf, "%d", fd);
+    fari_args_option(args, name, buf);
+}
+
+static void args_option_cost(fari_args *args, double max_cost_usd) {
+    if (max_cost_usd > 0.0 && isfinite(max_cost_usd)) {
+        char buf[32];
+        snprintf(buf, sizeof buf, "%.2f", max_cost_usd);
+        fari_args_option(args, "--max-cost", buf);
+    }
+}
+
 static pid_t spawn_supervised_speak_child(int tfd, int status_pipe[2], int pcm_pipe[2], int stderr_pipe[2],
                                           const fari_route_item *item, const char *prep_val,
                                           const char *prep_model, double max_cost_override_usd, bool keep_nothing) {
-    char bin_buf[256];
-    char model_buf[128] = "";
-    char route_buf[128] = "";
-    char prep_buf[64] = "";
-    char max_cost_buf[32] = "";
-    char status_fd_buf[16];
-    char pcm_fd_buf[16];
-    snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
-    snprintf(prep_buf, sizeof prep_buf, "%s", prep_val);
-    snprintf(status_fd_buf, sizeof status_fd_buf, "%d", status_pipe[1]);
-    snprintf(pcm_fd_buf, sizeof pcm_fd_buf, "%d", pcm_pipe[1]);
+    fari_args args = {0};
+    fari_args_add(&args, fari_cli_bin());
+    fari_args_add(&args, "speak");
+    fari_args_option(&args, "--source", "overlay");
+    fari_args_option(&args, "--surface", "overlay");
+    args_option_fd(&args, "--status-fd", status_pipe[1]);
+    args_option_fd(&args, "--pcm-fd", pcm_pipe[1]);
+    fari_args_option(&args, "--prep", prep_val);
+    if (strcmp(prep_val, "none") != 0) {
+        fari_args_option(&args, "--prep-model", prep_model);
+    }
+    if (item != NULL) {
+        fari_args_option(&args, item->is_setup ? "--setup" : "--route", item->id);
+    }
+    args_option_cost(&args, max_cost_override_usd);
+    fari_args_option(&args, "--keep", keep_nothing ? "nothing" : NULL);
 
-    char *argv[26];
-    int argc = 0;
-    char arg_speak[] = "speak";
-    char arg_source[] = "--source";
-    char arg_overlay[] = "overlay";
-    char arg_surface[] = "--surface";
-    char arg_status_fd[] = "--status-fd";
-    char arg_pcm_fd[] = "--pcm-fd";
-    char arg_prep[] = "--prep";
-    char arg_setup[] = "--setup";
-    char arg_route[] = "--route";
-    char arg_prep_model[] = "--prep-model";
-    char arg_max_cost[] = "--max-cost";
-    char arg_keep[] = "--keep";
-    char arg_nothing[] = "nothing";
-
-    argv[argc++] = bin_buf;
-    argv[argc++] = arg_speak;
-    argv[argc++] = arg_source;
-    argv[argc++] = arg_overlay;
-    argv[argc++] = arg_surface;
-    argv[argc++] = arg_overlay;
-    argv[argc++] = arg_status_fd;
-    argv[argc++] = status_fd_buf;
-    argv[argc++] = arg_pcm_fd;
-    argv[argc++] = pcm_fd_buf;
-    argv[argc++] = arg_prep;
-    argv[argc++] = prep_buf;
-    if (strcmp(prep_val, "none") != 0 && prep_model != NULL && prep_model[0] != '\0') {
-        snprintf(model_buf, sizeof model_buf, "%s", prep_model);
-        argv[argc++] = arg_prep_model;
-        argv[argc++] = model_buf;
+    char *const *argv = fari_args_argv(&args);
+    if (argv == NULL) {
+        fari_args_free(&args);
+        errno = ENOMEM;
+        return -1;
     }
-    if (item != NULL && item->id[0] != '\0') {
-        snprintf(route_buf, sizeof route_buf, "%s", item->id);
-        argv[argc++] = item->is_setup ? arg_setup : arg_route;
-        argv[argc++] = route_buf;
-    }
-    if (max_cost_override_usd > 0.0 && isfinite(max_cost_override_usd)) {
-        snprintf(max_cost_buf, sizeof max_cost_buf, "%.2f", max_cost_override_usd);
-        argv[argc++] = arg_max_cost;
-        argv[argc++] = max_cost_buf;
-    }
-    if (keep_nothing) {
-        argv[argc++] = arg_keep;
-        argv[argc++] = arg_nothing;
-    }
-    argv[argc] = NULL;
-
     pid_t child = fork();
     if (child != 0) {
+        fari_args_free(&args);
         return child;
     }
     (void)dup2(tfd, STDIN_FILENO);
@@ -6808,63 +6908,35 @@ static void submit_compose_speak(player_app *app) {
 static pid_t spawn_supervised_recent_child(const char *reading_id, bool is_replay, int status_pipe[2], int pcm_pipe[2],
                                            int stderr_pipe[2], const fari_route_item *item,
                                            double max_cost_override_usd) {
-    char bin_buf[256];
-    char id_buf[64];
-    char route_buf[128] = "";
-    char max_cost_buf[32] = "";
-    char status_fd_buf[16];
-    char pcm_fd_buf[16];
-    snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
-    snprintf(id_buf, sizeof id_buf, "%s", reading_id);
-    snprintf(status_fd_buf, sizeof status_fd_buf, "%d", status_pipe[1]);
-    snprintf(pcm_fd_buf, sizeof pcm_fd_buf, "%d", pcm_pipe[1]);
-
-    char *argv[20];
-    int argc = 0;
-    char arg_replay[] = "replay";
-    char arg_script[] = "script";
-    char arg_render[] = "render";
-    char arg_surface[] = "--surface";
-    char arg_overlay[] = "overlay";
-    char arg_status_fd[] = "--status-fd";
-    char arg_pcm_fd[] = "--pcm-fd";
-    char arg_setup[] = "--setup";
-    char arg_route[] = "--route";
-    char arg_max_cost[] = "--max-cost";
-
-    argv[argc++] = bin_buf;
+    fari_args args = {0};
+    fari_args_add(&args, fari_cli_bin());
     if (is_replay) {
-        argv[argc++] = arg_replay;
-        argv[argc++] = id_buf;
-        argv[argc++] = arg_status_fd;
-        argv[argc++] = status_fd_buf;
-        argv[argc++] = arg_pcm_fd;
-        argv[argc++] = pcm_fd_buf;
+        fari_args_add(&args, "replay");
+        fari_args_add(&args, reading_id);
     } else {
-        argv[argc++] = arg_script;
-        argv[argc++] = arg_render;
-        argv[argc++] = id_buf;
-        argv[argc++] = arg_surface;
-        argv[argc++] = arg_overlay;
-        argv[argc++] = arg_status_fd;
-        argv[argc++] = status_fd_buf;
-        argv[argc++] = arg_pcm_fd;
-        argv[argc++] = pcm_fd_buf;
-        if (item != NULL && item->id[0] != '\0') {
-            snprintf(route_buf, sizeof route_buf, "%s", item->id);
-            argv[argc++] = item->is_setup ? arg_setup : arg_route;
-            argv[argc++] = route_buf;
-        }
-        if (max_cost_override_usd > 0.0 && isfinite(max_cost_override_usd)) {
-            snprintf(max_cost_buf, sizeof max_cost_buf, "%.2f", max_cost_override_usd);
-            argv[argc++] = arg_max_cost;
-            argv[argc++] = max_cost_buf;
-        }
+        fari_args_add(&args, "script");
+        fari_args_add(&args, "render");
+        fari_args_add(&args, reading_id);
+        fari_args_option(&args, "--surface", "overlay");
     }
-    argv[argc] = NULL;
+    args_option_fd(&args, "--status-fd", status_pipe[1]);
+    args_option_fd(&args, "--pcm-fd", pcm_pipe[1]);
+    if (!is_replay) {
+        if (item != NULL) {
+            fari_args_option(&args, item->is_setup ? "--setup" : "--route", item->id);
+        }
+        args_option_cost(&args, max_cost_override_usd);
+    }
 
+    char *const *argv = fari_args_argv(&args);
+    if (argv == NULL) {
+        fari_args_free(&args);
+        errno = ENOMEM;
+        return -1;
+    }
     pid_t child = fork();
     if (child != 0) {
+        fari_args_free(&args);
         return child;
     }
     int devnull_in = open("/dev/null", O_RDONLY);
@@ -7022,74 +7094,33 @@ static void bypass_cost_and_retry(player_app *app) {
 static pid_t spawn_supervised_region_child(bool scroll_mode, int status_pipe[2], int pcm_pipe[2], int stderr_pipe[2],
                                            int ack_pipe[2], const fari_route_item *item, const char *prep_val,
                                            const char *prep_model, double max_cost_override_usd, bool keep_nothing) {
-    char bin_buf[256];
-    char route_buf[128] = "";
-    char prep_buf[64] = "";
-    char model_buf[128] = "";
-    char max_cost_buf[32] = "";
-    char status_fd_buf[16];
-    char pcm_fd_buf[16];
-    char ack_fd_buf[16];
-    snprintf(bin_buf, sizeof bin_buf, "%s", fari_cli_bin());
-    snprintf(prep_buf, sizeof prep_buf, "%s", prep_val);
-    snprintf(status_fd_buf, sizeof status_fd_buf, "%d", status_pipe[1]);
-    snprintf(pcm_fd_buf, sizeof pcm_fd_buf, "%d", pcm_pipe[1]);
-    snprintf(ack_fd_buf, sizeof ack_fd_buf, "%d", ack_pipe[0]);
+    fari_args args = {0};
+    fari_args_add(&args, fari_cli_bin());
+    fari_args_add(&args, "region");
+    fari_args_add(&args, scroll_mode ? "scroll" : "single");
+    fari_args_option(&args, "--surface", "overlay");
+    args_option_fd(&args, "--status-fd", status_pipe[1]);
+    args_option_fd(&args, "--pcm-fd", pcm_pipe[1]);
+    args_option_fd(&args, "--capture-ack-fd", ack_pipe[0]);
+    fari_args_option(&args, "--prep", prep_val);
+    if (strcmp(prep_val, "none") != 0) {
+        fari_args_option(&args, "--prep-model", prep_model);
+    }
+    if (item != NULL) {
+        fari_args_option(&args, item->is_setup ? "--setup" : "--route", item->id);
+    }
+    args_option_cost(&args, max_cost_override_usd);
+    fari_args_option(&args, "--keep", keep_nothing ? "nothing" : NULL);
 
-    char *argv[30];
-    int argc = 0;
-    char arg_region[] = "region";
-    char arg_action_single[] = "single";
-    char arg_action_scroll[] = "scroll";
-    char arg_surface[] = "--surface";
-    char arg_overlay[] = "overlay";
-    char arg_status_fd[] = "--status-fd";
-    char arg_pcm_fd[] = "--pcm-fd";
-    char arg_ack_fd[] = "--capture-ack-fd";
-    char arg_prep[] = "--prep";
-    char arg_prep_model[] = "--prep-model";
-    char arg_setup[] = "--setup";
-    char arg_route[] = "--route";
-    char arg_max_cost[] = "--max-cost";
-    char arg_keep[] = "--keep";
-    char arg_nothing[] = "nothing";
-
-    argv[argc++] = bin_buf;
-    argv[argc++] = arg_region;
-    argv[argc++] = scroll_mode ? arg_action_scroll : arg_action_single;
-    argv[argc++] = arg_surface;
-    argv[argc++] = arg_overlay;
-    argv[argc++] = arg_status_fd;
-    argv[argc++] = status_fd_buf;
-    argv[argc++] = arg_pcm_fd;
-    argv[argc++] = pcm_fd_buf;
-    argv[argc++] = arg_ack_fd;
-    argv[argc++] = ack_fd_buf;
-    argv[argc++] = arg_prep;
-    argv[argc++] = prep_buf;
-    if (strcmp(prep_val, "none") != 0 && prep_model != NULL && prep_model[0] != '\0') {
-        snprintf(model_buf, sizeof model_buf, "%s", prep_model);
-        argv[argc++] = arg_prep_model;
-        argv[argc++] = model_buf;
+    char *const *argv = fari_args_argv(&args);
+    if (argv == NULL) {
+        fari_args_free(&args);
+        errno = ENOMEM;
+        return -1;
     }
-    if (item != NULL && item->id[0] != '\0') {
-        snprintf(route_buf, sizeof route_buf, "%s", item->id);
-        argv[argc++] = item->is_setup ? arg_setup : arg_route;
-        argv[argc++] = route_buf;
-    }
-    if (max_cost_override_usd > 0.0 && isfinite(max_cost_override_usd)) {
-        snprintf(max_cost_buf, sizeof max_cost_buf, "%.2f", max_cost_override_usd);
-        argv[argc++] = arg_max_cost;
-        argv[argc++] = max_cost_buf;
-    }
-    if (keep_nothing) {
-        argv[argc++] = arg_keep;
-        argv[argc++] = arg_nothing;
-    }
-    argv[argc] = NULL;
-
     pid_t child = fork();
     if (child != 0) {
+        fari_args_free(&args);
         return child;
     }
     int devnull_in = open("/dev/null", O_RDONLY);
@@ -7593,6 +7624,7 @@ static void handle_ipc_client(player_app *app, int fd) {
         if (playback_at_end(app)) {
             apply_replay(app);
         } else {
+            stop_voice_preview(app);
             if (app->mpv != NULL && app->mpv_lib.set_property != NULL) {
                 int f = 0;
                 app->mpv_lib.set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &f);
@@ -7768,6 +7800,10 @@ static void handle_ipc_client(player_app *app, int fd) {
         settings_cast_pick_voice(app, arg);
     } else if (strcmp(verb, "settings_cast_preview") == 0 && has_arg) {
         settings_cast_preview_voice(app, arg);
+    } else if (strcmp(verb, "settings_cast_filter") == 0) {
+        voice_list_set_filter(app, has_arg ? arg : "");
+    } else if (strcmp(verb, "settings_cast_move") == 0 && has_arg) {
+        voice_list_move(app, (int)strtol(arg, NULL, 10));
     } else if (strcmp(verb, "settings_storage_arm") == 0 && has_arg) {
         if (strcmp(arg, "audio") == 0) {
             app->storage_clear_arm.armed = FARI_CLEAR_AUDIO;
@@ -7794,6 +7830,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                 app->settings_scroll = fmaxf(0.0f, sv);
             }
         }
+        voice_list_sync(app, false);
         app->needs_redraw = true;
     } else if (strcmp(verb, "theme") == 0 && has_arg) {
         fari_theme_mode tm = FARI_THEME_SYSTEM;
@@ -7824,8 +7861,6 @@ static void handle_ipc_client(player_app *app, int fd) {
             if (app->picker_open && extract_json_string(req, "filter", filt, sizeof filt)) {
                 snprintf(app->picker_filter, sizeof app->picker_filter, "%s", filt);
                 picker_rebuild(app, false);
-                apply_surface_geometry(app, true);
-                app->needs_redraw = true;
             }
         }
     } else if (strcmp(verb, "set_text") == 0) {
@@ -8018,6 +8053,15 @@ static void handle_ipc_client(player_app *app, int fd) {
     char esc_cast_spk[160] = "";
     escape_json_str((cast_fam != NULL) ? cast_fam->id : "", esc_cast_fam, sizeof esc_cast_fam);
     escape_json_str(app->settings_cast_speaker, esc_cast_spk, sizeof esc_cast_spk);
+    char esc_voice[2 * FARI_VOICE_ID_BYTES] = "";
+    char esc_preview[2 * FARI_VOICE_ID_BYTES] = "";
+    int32_t voice_cur = voice_list_open(app) ? app->settings_voice_cursor : FARI_VOICE_NONE;
+    if (cast_fam != NULL && voice_cur >= 0 && (size_t)voice_cur < cast_fam->voice_count) {
+        escape_json_str(cast_fam->voices[voice_cur].id, esc_voice, sizeof esc_voice);
+    } else if (voice_cur == FARI_VOICE_AUTO) {
+        snprintf(esc_voice, sizeof esc_voice, "auto");
+    }
+    escape_json_str(app->voice_preview.voice_id, esc_preview, sizeof esc_preview);
     char esc_settings_err[320] = "";
     escape_json_str(app->settings_err_msg, esc_settings_err, sizeof esc_settings_err);
     escape_json_str(raw_title, esc_title, sizeof esc_title);
@@ -8032,6 +8076,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "{\"ok\": true, \"mode\": \"%s\", \"skin\": \"%s\", \"picker_open\": %s, "
                      "\"settings_tab\": \"%s\", \"settings_sub\": \"%s\", "
                      "\"settings_cast_family\": \"%s\", \"settings_cast_speaker\": \"%s\", "
+                     "\"settings_voice\": \"%s\", \"voice_preview\": \"%s\", \"settings_scroll\": %.1f, "
                      "\"settings_providers_state\": \"%s\", \"settings_providers_count\": %zu, "
                      "\"settings_storage_state\": \"%s\", "
                      "\"recent_state\": \"%s\", \"recent_count\": %zu, \"recent_expanded\": %s, "
@@ -8055,7 +8100,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"seekable_ranges\": [{\"start\": 0.0, \"end\": %.3f}]}\n",
                      fari_mode_name(app->mode), fari_skin_id_name(app->theme.skin), app->picker_open ? "true" : "false",
                      fari_settings_tab_name(app->settings_tab), esc_settings_sub,
-                     esc_cast_fam, esc_cast_spk,
+                     esc_cast_fam, esc_cast_spk, esc_voice, esc_preview, (double)app->settings_scroll,
                      providers_state_name(app->providers.state), app->providers.count,
                      storage_state_name(app->storage.state),
                      recent_state_name(app->recent_fetch.state), app->recent.count,
@@ -8747,13 +8792,8 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                         app->needs_redraw = true;
                     }
                 } else if (app->settings_sub == FARI_SETTINGS_SUB_VOICE) {
-                    fari_settings_voice_layout VL = fari_layout_settings_voice(
-                        app->skin, app->ui_scale, H.body, &app->catalog, app->settings_cast_family,
-                        app->settings_cast_speaker);
-                    if (fari_rect_contains(VL.list, px, py) && VL.content_h > VL.list.h + 1.0f) {
-                        float max_s = fmaxf(0.0f, VL.content_h - VL.list.h);
-                        app->settings_scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll + delta));
-                        app->needs_redraw = true;
+                    if (fari_rect_contains(voice_list_layout(app).list, px, py)) {
+                        voice_list_wheel(app, delta);
                     }
                 } else {
                     fari_settings_speech_layout S =
@@ -8814,6 +8854,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             if (app->picker_open && fari_rect_contains(app->picker_layout.panel, px, py)) {
                 app->picker_scroll += (float)ev->axis_value * 3.0f;
                 picker_clamp_scroll(app);
+                refresh_hover_at_pointer(app);
                 app->needs_redraw = true;
                 return;
             }
@@ -9675,6 +9716,63 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
     }
 }
 
+static void voice_list_key(player_app *app, const ush_layer_key_event *ev) {
+    const fari_cast_family *fam = fari_cast_active_family(&app->catalog, app->settings_cast_family);
+    int32_t cur = app->settings_voice_cursor;
+    const char *voice = (fam != NULL && cur >= 0 && (size_t)cur < fam->voice_count) ? fam->voices[cur].id : NULL;
+    int jump = (fam != NULL) ? (int)fam->voice_count + 1 : 1;
+    char filter[FARI_PICKER_FILTER_BYTES];
+    snprintf(filter, sizeof filter, "%s", app->settings_voice_filter);
+    size_t len = strlen(filter);
+    switch (ev->key) {
+    case USH_KEY_UP:
+        voice_list_move(app, -1);
+        return;
+    case USH_KEY_DOWN:
+        voice_list_move(app, 1);
+        return;
+    case USH_KEY_PAGE_UP:
+        voice_list_page(app, -1);
+        return;
+    case USH_KEY_PAGE_DOWN:
+        voice_list_page(app, 1);
+        return;
+    case USH_KEY_HOME:
+        voice_list_move(app, -jump - 1);
+        return;
+    case USH_KEY_END:
+        voice_list_move(app, jump + 1);
+        return;
+    case USH_KEY_ENTER:
+        if (voice != NULL) {
+            settings_cast_pick_voice(app, voice);
+        } else if (cur == FARI_VOICE_AUTO) {
+            settings_cast_pick_voice(app, "auto");
+        }
+        return;
+    case USH_KEY_SPACE:
+        settings_cast_preview_voice(app, voice);
+        return;
+    case USH_KEY_DELETE:
+        settings_cast_pick_voice(app, "auto");
+        return;
+    case USH_KEY_BACKSPACE:
+        if (len > 0U) {
+            filter[((ev->mods & USH_MOD_CTRL) != 0U) ? 0U : umber_grapheme_prev(filter, len, len)] = '\0';
+            voice_list_set_filter(app, filter);
+        }
+        return;
+    default:
+        break;
+    }
+    if (ev->utf8_len > 0U && (ev->mods & (USH_MOD_CTRL | USH_MOD_ALT | USH_MOD_SUPER)) == 0U &&
+        (unsigned char)ev->utf8[0] >= 0x20U && ev->utf8[0] != 0x7f && len + ev->utf8_len < sizeof filter) {
+        memcpy(filter + len, ev->utf8, ev->utf8_len);
+        filter[len + ev->utf8_len] = '\0';
+        voice_list_set_filter(app, filter);
+    }
+}
+
 static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
     player_app *app = user_data;
     if (ev->kind == USH_LAYER_KEY_ENTER) {
@@ -9715,6 +9813,8 @@ static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
             } else if (app->settings_fallback_open) {
                 app->settings_fallback_open = false;
                 app->needs_redraw = true;
+            } else if (voice_list_open(app) && app->settings_voice_filter[0] != '\0') {
+                voice_list_set_filter(app, "");
             } else if (app->settings_sub != FARI_SETTINGS_SUB_NONE) {
                 settings_go_back_drill(app);
             } else if (app->has_prev_mode) {
@@ -9765,36 +9865,8 @@ static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
                 return;
             }
         }
-        if (app->settings_tab == FARI_SETTINGS_TAB_SPEECH && app->settings_sub == FARI_SETTINGS_SUB_VOICE) {
-            const fari_cast_family *fam = fari_cast_active_family(&app->catalog, app->settings_cast_family);
-            if (ev->key == USH_KEY_UP) {
-                settings_cast_move_voice_cursor(app, -1);
-                return;
-            }
-            if (ev->key == USH_KEY_DOWN) {
-                settings_cast_move_voice_cursor(app, 1);
-                return;
-            }
-            if (ev->key == USH_KEY_ENTER) {
-                if (app->settings_voice_cursor <= 0) {
-                    settings_cast_pick_voice(app, "auto");
-                } else if (fam != NULL && (size_t)(app->settings_voice_cursor - 1) < fam->voice_count) {
-                    settings_cast_pick_voice(app, fam->voices[app->settings_voice_cursor - 1].id);
-                }
-                return;
-            }
-            if (ev->key == USH_KEY_SPACE) {
-                if (fam != NULL && app->settings_voice_cursor > 0 &&
-                    (size_t)(app->settings_voice_cursor - 1) < fam->voice_count) {
-                    settings_cast_preview_voice(app, fam->voices[app->settings_voice_cursor - 1].id);
-                }
-                return;
-            }
-            if ((ev->mods & (USH_MOD_CTRL | USH_MOD_ALT | USH_MOD_SUPER)) == 0U && ev->utf8_len == 1U &&
-                (ev->utf8[0] == 'u' || ev->utf8[0] == 'U')) {
-                settings_cast_pick_voice(app, "auto");
-                return;
-            }
+        if (voice_list_open(app)) {
+            voice_list_key(app, ev);
             return;
         }
         if (app->settings_tab == FARI_SETTINGS_TAB_PREP && app->settings_sub == FARI_SETTINGS_SUB_ADD &&
@@ -9905,8 +9977,6 @@ static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
                 size_t prev = ((ev->mods & USH_MOD_CTRL) != 0U) ? 0U : umber_grapheme_prev(app->picker_filter, len, len);
                 app->picker_filter[prev] = '\0';
                 picker_rebuild(app, false);
-                apply_surface_geometry(app, true);
-                app->needs_redraw = true;
             }
             return;
         }
@@ -9917,8 +9987,6 @@ static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
                 memcpy(app->picker_filter + len, ev->utf8, ev->utf8_len);
                 app->picker_filter[len + ev->utf8_len] = '\0';
                 picker_rebuild(app, false);
-                apply_surface_geometry(app, true);
-                app->needs_redraw = true;
             }
             return;
         }
@@ -14531,30 +14599,32 @@ static void draw_settings_voice(const player_app *app, draw_ctx *d, fari_rect bo
         app->skin, s, body, &app->catalog, app->settings_cast_family, app->settings_cast_speaker);
     const fari_cast_family *fam = (VL.catalog_family >= 0) ? &app->catalog.cast.families[VL.catalog_family] : NULL;
 
-    /* Group header: "Voice" + "<family> voices" */
+    /* Group header: "Voice", then what is typed, or how to filter; the count stands at the right. */
     const char *vtitle = m.lowercase ? "voice" : "Voice";
     float vtw = push_text_font(app, d, VL.group_hdr, vtitle, app->skin->type.group, p->group, 0U, 0, true);
-    if (fam != NULL && VL.group_hdr.x + vtw + 14.0f * s < VL.group_hdr.x + VL.group_hdr.w) {
-        char note[64];
-        const char *flbl = fam->label[0] != '\0' ? fam->label : fam->id;
-        if (m.lowercase) {
-            char low[40];
-            size_t n = strlen(flbl);
-            if (n >= sizeof low) {
-                n = sizeof low - 1U;
-            }
-            for (size_t i = 0U; i < n; ++i) {
-                low[i] = (char)tolower((unsigned char)flbl[i]);
-            }
-            low[n] = '\0';
-            snprintf(note, sizeof note, "%s voices", low);
+    if (fam != NULL) {
+        char count[48];
+        if (fam->filter[0] != '\0') {
+            snprintf(count, sizeof count, "%zu of %zu", VL.row_count, VL.voice_count);
         } else {
-            snprintf(note, sizeof note, "%s voices", flbl);
+            snprintf(count, sizeof count, "%zu", VL.voice_count);
         }
-        push_text_font(app, d,
-                       (fari_rect){VL.group_hdr.x + vtw + 8.0f * s, VL.group_hdr.y,
-                                   fmaxf(20.0f, VL.group_hdr.w - vtw - 8.0f * s), VL.group_hdr.h},
-                       note, app->skin->type.group_note, p->group_note, 0U, 0, true);
+        fari_font nf = app->skin->type.group_note;
+        float cw = measure_text_logical_w(app, d, count, nf) + 2.0f * s;
+        float right = VL.group_hdr.x + VL.group_hdr.w;
+        push_text_font(app, d, (fari_rect){right - cw, VL.group_hdr.y, cw, VL.group_hdr.h}, count, nf, p->group_note,
+                       0U, 0, true);
+        fari_rect fr = {VL.group_hdr.x + vtw + 8.0f * s, VL.group_hdr.y, 0.0f, VL.group_hdr.h};
+        fr.w = fmaxf(20.0f, right - cw - 8.0f * s - fr.x);
+        if (app->settings_voice_filter[0] == '\0') {
+            push_text_font(app, d, fr, m.lowercase ? "type a name, gender or accent" : "Type a name, gender or accent",
+                           nf, p->group_note, 0U, 0, true);
+        } else {
+            float tw = push_text_font(app, d, fr, app->settings_voice_filter, nf, p->text, 0U, 0, true);
+            push_fill(d, (fari_rect){fminf(fr.x + tw + 1.5f * s, fr.x + fr.w), fr.y + 3.0f * s, fmaxf(1.0f, 1.2f * s),
+                                     fr.h - 6.0f * s},
+                      0.0f, p->accent, 0U);
+        }
     }
 
     /* Scrollable voice list */
@@ -14565,25 +14635,29 @@ static void draw_settings_voice(const player_app *app, draw_ctx *d, fari_rect bo
     uint16_t lclip = push_clip(d, VL.list);
     bool needs_scroll = VL.content_h > VL.list.h + 1.0f;
     float max_s = fmaxf(0.0f, VL.content_h - VL.list.h);
-    float scroll = fmaxf(0.0f, fminf(max_s, app->settings_scroll));
+    float scroll = fari_settings_voice_clamp_scroll(&VL, app->settings_scroll);
     float right_inset = needs_scroll ? 8.0f * s : 0.0f;
-    size_t total_rows = VL.voice_count + 1U;
+    if (VL.row_count == 0U) {
+        push_text_font(app, d, (fari_rect){VL.list.x, VL.list.y, VL.list.w, fminf(VL.row_h, VL.list.h)},
+                       m.lowercase ? "no voice matches" : "No voice matches", app->skin->type.row_sub, p->row_sub, lclip,
+                       1, true);
+    }
 
-    for (size_t ri = 0U; ri < total_rows; ++ri) {
+    for (size_t ri = (size_t)(scroll / VL.row_h); ri < VL.row_count; ++ri) {
         float ry = VL.list.y + (float)ri * VL.row_h - scroll;
-        if (ry + VL.row_h < VL.list.y || ry > VL.list.y + VL.list.h) {
-            continue;
+        if (ry > VL.list.y + VL.list.h) {
+            break;
         }
         if (sheet && ri > 0U) {
             push_fill(d, (fari_rect){VL.list.x + 12.0f * s, ry, fmaxf(10.0f, VL.list.w - 24.0f * s), 1.0f}, 0.0f,
                       p->divider, lclip);
         }
-        bool is_auto = (ri == 0U);
-        int32_t vi = is_auto ? -1 : (int32_t)(ri - 1U);
+        int32_t vi = fari_settings_voice_at_row(&VL, ri);
+        bool is_auto = (vi < 0);
         bool is_narr = (!is_auto && vi == VL.narrator_voice_idx);
         bool is_pinned = (!is_auto && vi == VL.pinned_voice_idx);
         bool is_sel = is_auto ? (VL.pinned_voice_idx < 0) : is_pinned;
-        bool is_cursor = ((int32_t)ri == app->settings_voice_cursor);
+        bool is_cursor = (vi == app->settings_voice_cursor);
         bool is_hov_row = (!is_narr &&
                            ((app->hover_hit.kind == FARI_HIT_SETTINGS_VOICE_PICK && app->hover_hit.item_index == vi) ||
                             (app->hover_hit.kind == FARI_HIT_SETTINGS_VOICE_PREVIEW &&
@@ -14627,7 +14701,10 @@ static void draw_settings_voice(const player_app *app, draw_ctx *d, fari_rect bo
         }
 
         const char *name = is_auto ? "auto" : (fam->voices[vi].label[0] != '\0' ? fam->voices[vi].label : fam->voices[vi].id);
-        const char *desc = is_auto ? "chosen per reading" : fam->voices[vi].description;
+        char desc[160] = "chosen per reading";
+        if (!is_auto) {
+            fari_cast_voice_detail(&fam->voices[vi], desc, sizeof desc);
+        }
         uint32_t ncol = is_narr ? blend_alpha(p->text3, 130U) : p->row_name;
         uint32_t scol = is_narr ? blend_alpha(p->text3, 115U) : p->row_sub;
         float aw = fmaxf(20.0f, right - tx);
@@ -14636,7 +14713,7 @@ static void draw_settings_voice(const player_app *app, draw_ctx *d, fari_rect bo
             /* Single-line Console row: "Aoede  breezy" */
             float nw = push_text_font(app, d, (fari_rect){tx, row.y, aw, row.h}, name, app->skin->type.row_name, ncol,
                                       lclip, 0, true);
-            if (desc != NULL && desc[0] != '\0' && tx + nw + 10.0f * s < right) {
+            if (desc[0] != '\0' && tx + nw + 10.0f * s < right) {
                 push_text_font(app, d,
                                (fari_rect){tx + nw + 8.0f * s, row.y, fmaxf(12.0f, right - (tx + nw + 8.0f * s)), row.h},
                                desc, app->skin->type.row_sub, scol, lclip, 0, true);
@@ -14654,7 +14731,7 @@ static void draw_settings_voice(const player_app *app, draw_ctx *d, fari_rect bo
                     push_fill(d, dot, -1.0f, p->sel_mark, lclip);
                 }
             }
-            if (desc != NULL && desc[0] != '\0') {
+            if (desc[0] != '\0') {
                 float sub_y = row.y + row.h * 0.5f;
                 push_text_font(app, d, (fari_rect){tx, sub_y, aw, fmaxf(12.0f, row.y + row.h - sub_y - 2.0f * s)},
                                desc, app->skin->type.row_sub, scol, lclip, 0, true);
@@ -14682,7 +14759,7 @@ static void draw_settings_voice(const player_app *app, draw_ctx *d, fari_rect bo
     /* Keyboard shortcut footer on skins with kbd_hints (Console). */
     if (VL.kbd_hint.w > 40.0f) {
         push_fill(d, (fari_rect){VL.kbd_hint.x, VL.kbd_divider_y, VL.kbd_hint.w, 1.0f}, 0.0f, p->divider, 0U);
-        static const char *const keys[4] = {"enter", "space", "u", "esc"};
+        static const char *const keys[4] = {"enter", "space", "del", "esc"};
         static const char *const acts[4] = {" pin", " preview", " unpin", " back"};
         float kx = VL.kbd_hint.x;
         float max_x = VL.kbd_hint.x + VL.kbd_hint.w;
@@ -16211,6 +16288,7 @@ static void unmap_surface_for_capture(player_app *app) {
 }
 
 static void hide_overlay_surface(player_app *app) {
+    stop_voice_preview(app);
     if (!app->mapped && app->surface == NULL &&
         (app->cpu_target == NULL || ush_layer_cpu_target_is_shed(app->cpu_target)) && !app->has_audio &&
         app->job.pid <= 0 && app->mpv_lib.handle == NULL) {
@@ -18302,7 +18380,7 @@ int main(int argc, char **argv) {
     stop_supervised_job(&app);
     fari_forget_finish(&app.forget, fari_cli_bin());
     drain_settings_writer(&app);
-    drain_voice_preview(&app);
+    stop_voice_preview(&app);
     stop_provider_fetch(&app);
     stop_key_browse_all(&app);
     stop_key_action(&app);
@@ -18328,5 +18406,6 @@ int main(int argc, char **argv) {
     close_sink_picker(&app.picker_audio);
     teardown_playback_pipeline(&app);
     unload_mpv(&app.mpv_lib);
+    fari_catalog_deinit(&app.catalog);
     return app.output_failed ? 1 : 0;
 }

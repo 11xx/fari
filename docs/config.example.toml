@@ -134,6 +134,10 @@
 # For cloud routes, how many synthesis requests run at once (1 to 4).
 # max_in_flight = 3
 
+# Most speaker turns spoken by one multi-speaker request: -1 uses the route's
+# own limit from the catalog, 0 removes the limit.
+# max_turns_per_request = -1
+
 # Show the player window (artwork, controls, elapsed time), and the artwork it
 # shows; empty uses the artwork shipped with fari.
 # window = true

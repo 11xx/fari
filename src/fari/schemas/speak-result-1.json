@@ -113,6 +113,12 @@
     },
     "replayed": {
       "type": "boolean"
+    },
+    "altered": {
+      "const": true
+    },
+    "change_summary": {
+      "type": "string"
     }
   },
   "additionalProperties": false

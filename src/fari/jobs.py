@@ -59,10 +59,21 @@ class JobSegment:
     actual_usd: float = 0.0
     error: str = ""
     language_code: str = ""
+    voice: str = ""
+    line_id: str = ""
+    alias: str = ""
+    group: int | None = None
+    group_title: str = ""
+    seed: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        line = {
+            name: getattr(self, name)
+            for name in ("voice", "line_id", "alias", "group", "group_title", "seed", "language_code")
+            if getattr(self, name) not in ("", None)
+        }
         return {
-            **({"language_code": self.language_code} if self.language_code else {}),
+            **line,
             "id": self.id,
             "render_key": self.render_key,
             "text": self.text,
@@ -110,6 +121,12 @@ class JobSegment:
             actual_usd=float(data.get("actual_usd", 0.0)),
             error=str(data.get("error", "")),
             language_code=str(data.get("language_code", "")),
+            voice=str(data.get("voice", "")),
+            line_id=str(data.get("line_id", "")),
+            alias=str(data.get("alias", "")),
+            group=data.get("group"),
+            group_title=str(data.get("group_title", "")),
+            seed=data.get("seed"),
         )
 
 
@@ -141,6 +158,8 @@ class JobRecord:
     verify_report: dict[str, Any] = field(default_factory=dict)
     segments: list[JobSegment] = field(default_factory=list)
     schema: str = JOB_SCHEMA
+    script_id: str = ""
+    lexicon: dict[str, str] = field(default_factory=dict)
 
     def segment_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -176,6 +195,7 @@ class JobRecord:
             "verify_hook": self.verify_hook,
             "verify_report": dict(self.verify_report),
             "segments": [seg.to_dict() for seg in self.segments],
+            **({"script_id": self.script_id, "lexicon": dict(self.lexicon)} if self.script_id else {}),
         }
 
     @classmethod
@@ -210,6 +230,8 @@ class JobRecord:
             verify_hook=str(data.get("verify_hook", "none")),
             verify_report=dict(data.get("verify_report", {})),
             segments=[JobSegment.from_dict(s) for s in data.get("segments", [])],
+            script_id=str(data.get("script_id", "")),
+            lexicon=dict(data.get("lexicon", {})),
         )
 
 

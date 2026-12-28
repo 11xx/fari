@@ -10,12 +10,12 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from .. import casting, dialects, direction
+from .. import casting, dialects
 from ..catalog import RouteSpec
 from ..credentials import ResolvedCredential
 from ..protocol import SAMPLE_WIDTH
 from . import http_transport
-from .contract import CancelToken, SynthesisRequest
+from .contract import CancelToken, SynthesisRequest, merge_directions
 from .http_transport import (
     DEFAULT_MAX_RETRIES,
     HttpRequestError,
@@ -165,7 +165,7 @@ class GeminiTTSAdapter:
                 rendered_text = dialects.render_segment_text(seg, dialect, include_delivery=False)
                 metadata: dict[str, str] = {"speaker": seg.speaker}
                 lex_guide = dialects.lexicon_guide_for_text(seg.text, request.lexicon)
-                style = _compose_style(base_style, [seg.style, lex_guide])
+                style = merge_directions([base_style, seg.style, lex_guide])
                 if style:
                     metadata["style"] = style
                 parts.append({"text": rendered_text, "speechMetadata": metadata})
@@ -184,7 +184,7 @@ class GeminiTTSAdapter:
                     rendered_text = dialects.render_segment_text(seg, dialect, include_delivery=False)
                     part: dict[str, Any] = {"text": rendered_text}
                     lex_guide = dialects.lexicon_guide_for_text(seg.text, request.lexicon)
-                    style = _compose_style(base_style, [seg.style, lex_guide])
+                    style = merge_directions([base_style, seg.style, lex_guide])
                     if style:
                         part["speechMetadata"] = {"style": style}
                     parts.append(part)
@@ -195,7 +195,7 @@ class GeminiTTSAdapter:
                 )
                 part = {"text": rendered_text}
                 lex_guide = dialects.lexicon_guide_for_text(request.text, request.lexicon)
-                style = _compose_style(base_style, [*(seg.style for seg in non_empty), lex_guide])
+                style = merge_directions([base_style, *(seg.style for seg in non_empty), lex_guide])
                 if style:
                     part["speechMetadata"] = {"style": style}
                 parts = [part]
@@ -434,11 +434,6 @@ def _iter_sse_json(
             if value.startswith(" "):
                 value = value[1:]
             data_lines.append(value)
-
-
-def _compose_style(base: str, styles: Any) -> str:
-    """Join a route style and segment delivery directions into one style string."""
-    return direction.join([base, *(str(item) for item in styles)])
 
 
 def inline_pcm(data: bytes, mime_type: str = "") -> bytes:

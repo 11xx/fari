@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from fari import adapters, casting, catalog, cli, config, contract, credentials, direction, pipeline, prep, script
+from fari import adapters, casting, catalog, cli, config, contract, credentials, direction, packing, pipeline, playback, prep, script
 from fari.adapters.gemini import GeminiTTSAdapter
 from fari.adapters.http_transport import HttpRequestError
 
@@ -158,9 +158,35 @@ def test_voice_support_and_codes_follow_the_voice():
     assert casting.language_code(spec, "", "en-gb-tutor-13") == "en-GB"
     assert casting.language_code(spec, "irish", "en-ie-podcaster-1") == ""
     assert casting.language_code(ROUTES[ROUTED], "british", "Kore") == ""
-    assert casting.can_share_request(spec, [("british", "Kore"), ("british", "Puck")])
-    assert not casting.can_share_request(spec, [("british", "Kore"), ("australian", "Puck")])
-    assert casting.can_share_request(spec, [("british", "en-gb-tutor-13"), ("irish", "en-ie-podcaster-1")])
+
+
+def test_speakers_needing_different_codes_do_not_share_a_request():
+    policy = packing.PackingPolicy(True, 2, 4000)
+
+    def unit(speaker, code, native=False):
+        return packing.Unit(speaker, 200, language_code=code, native_accent=native)
+
+    assert packing.take(policy, [unit("a", "en-GB"), unit("b", "en-GB")]) == 2
+    assert packing.take(policy, [unit("a", "en-GB"), unit("b", "en-AU")]) == 1
+    assert packing.take(policy, [unit("a", "en-GB", True), unit("b", "", True)]) == 2
+
+
+def test_a_plan_resolves_the_same_voices_and_codes_as_the_render(reading):
+    result = reading(TEXT, accent="british", interactive=True)
+    cfg = deepcopy(config.DEFAULTS)
+    cfg["speech"].update(route=LITE, play=False, local_fallback=False, accent="british")
+    cfg["routing"]["zdr"] = False
+    plan = pipeline.plan_script(result.segments, result.brief, cfg, root=result.root)
+    assert {r.request.language_code for r in plan.requests} == {"en-GB"}
+    assert [s.render_key for s in plan.segments] == [s.render_key for s in result.segments]
+
+
+def test_snapshot_offers_the_whole_library_within_the_overlay_limit():
+    snapshot = playback.build_ui_snapshot(config.load()[0])
+    gemini = next(f for f in snapshot["cast"]["families"] if f["id"] == "gemini")
+    assert {"irish", "british", "american"} <= {v["accent"] for v in gemini["voices"]}
+    assert len(gemini["voices"]) > 2000
+    assert len(json.dumps(snapshot, indent=2, ensure_ascii=False).encode()) < 1_200_000
 
 
 def test_accent_without_a_code_takes_a_native_voice_and_says_so_once(reading):

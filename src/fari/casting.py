@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import json
@@ -279,6 +279,8 @@ class VoiceInfo:
             "id": self.id,
             "label": self.label,
             "description": self.description,
+            "gender": self.gender,
+            "accent": self.accent,
         }
 
     def to_catalog_dict(self, family: str) -> dict[str, str]:
@@ -318,6 +320,13 @@ def native_voices(
         *voices_matching_accent(listed, route_family(spec), norm),
         *voice_library.with_accent(spec.voice_library, norm),
     ]
+
+
+def all_voices(spec: catalog.RouteSpec) -> list[str]:
+    """Return the catalog voices of ``spec`` and then the rest of its library, English first."""
+    featured = {v.lower() for v in spec.voices}
+    library = voice_library.load(spec.voice_library) if spec.voice_library else {}
+    return [*spec.voices, *(v for v in library if v not in featured)]
 
 
 def usable_voice(spec: catalog.RouteSpec, voice: str, roster: Sequence[str]) -> str:
@@ -375,18 +384,6 @@ def language_code(spec: catalog.RouteSpec, accent: str, voice: str) -> str:
         code = listed.language_code
         return code if direction.accepts_code(code, spec.model) else ""
     return direction.language_code(norm, spec.model)
-
-
-def can_share_request(spec: catalog.RouteSpec, speakers: Iterable[tuple[str, str]]) -> bool:
-    """Report whether ``(accent, voice)`` speakers keep their accents in one request.
-
-    A request carries one language code. Speakers who need different ones can
-    only share it when every voice has its accent natively and needs none.
-    """
-    pairs = set(speakers)
-    if len({language_code(spec, accent, voice) for accent, voice in pairs}) <= 1:
-        return True
-    return all(accent and accent_support(spec, accent, voice) == "native" for accent, voice in pairs)
 
 
 def request_params(params: Mapping[str, Any], code: str) -> dict[str, Any]:

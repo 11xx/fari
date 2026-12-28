@@ -90,6 +90,12 @@ class LibraryError(ValueError):
     """Raised when a library root, project marker, or layout invariant fails."""
 
 
+EXPORT_SETTINGS = {
+    "format": ("flac", "wav", "opus"),
+    "subtitles": ("srt", "vtt", "ass", "json"),
+}
+
+
 @dataclass(frozen=True)
 class ResolvedRoot:
     """Resolved library root path paired with how it was chosen."""
@@ -287,12 +293,18 @@ def _validate_project_settings(raw: Any, root: Path) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise LibraryError(f"{root}: invalid settings in {MARKER}: expected a JSON object")
     out: dict[str, Any] = dict(raw)
-    for bool_key in ("lossless", "no_pack"):
+    for bool_key in ("lossless", "no_pack", "stems"):
         if bool_key in out and out[bool_key] is not None:
             if not isinstance(out[bool_key], bool):
                 raise LibraryError(
                     f"{root}: invalid settings.{bool_key} in {MARKER}: expected a boolean"
                 )
+    for name, allowed_values in EXPORT_SETTINGS.items():
+        if out.get(name) is not None and out[name] not in allowed_values:
+            raise LibraryError(
+                f"{root}: invalid settings.{name} {out[name]!r} in {MARKER}; "
+                f"expected {', '.join(allowed_values)}"
+            )
     if "keep" in out and out["keep"] is not None:
         keep_val = str(out["keep"]).strip().lower()
         if keep_val not in KEEP_LEVELS:
@@ -558,6 +570,42 @@ def save_project_settings(
         return dict(validated)
 
 
+def load_chapters(root: Path) -> list[dict[str, str]]:
+    """Return the project's ordered chapters whose readings still exist."""
+    if not os.path.lexists(root / MARKER):
+        return []
+    raw = read_project_manifest(root).get("chapters")
+    return [
+        {str(k): str(v) for k, v in entry.items()}
+        for entry in (raw if isinstance(raw, list) else [])
+        if isinstance(entry, dict)
+        and entry.get("source")
+        and entry.get("reading_id")
+        and (root / "readings" / str(entry["reading_id"]) / "reading.json").is_file()
+    ]
+
+
+def save_chapters(root: Path, chapters: list[dict[str, str]]) -> None:
+    """Record the ordered chapters (source path, reading, last prepared script)."""
+    with root_lock(root):
+        doc = read_project_manifest(root)
+        doc["chapters"] = chapters
+        write_json_atomic(root / MARKER, doc, durable=True)
+
+
+def find_chapter(root: Path, reference: str) -> dict[str, str] | None:
+    """Match a chapter by source path, file name, or file name without its suffix."""
+    ref = reference.strip()
+    for label in (str, lambda src: Path(src).name, lambda src: Path(src).stem):
+        matches = [ch for ch in load_chapters(root) if label(ch["source"]) == ref]
+        if len(matches) > 1:
+            names = ", ".join(ch["source"] for ch in matches)
+            raise ValueError(f"{ref!r} matches several chapters: {names}")
+        if matches:
+            return matches[0]
+    return None
+
+
 def ensure_initialized(
     root: Path,
     *,
@@ -737,8 +785,20 @@ def format_cast_toml(cast_data: Mapping[str, Any]) -> str:
 
 def save_project_cast(root: Path, cast_data: Mapping[str, Any]) -> Path:
     """Atomically write (or remove when empty) project-level ``cast.toml`` under ``root_lock``."""
-    path = cast_path(root)
-    text = format_cast_toml(cast_data)
+    return _write_project_toml(root, cast_path(root), format_cast_toml(cast_data))
+
+
+def save_project_lexicon(root: Path, words: Mapping[str, str]) -> Path:
+    """Atomically write (or remove when empty) project-level ``lexicon.toml``."""
+    lines = [
+        f"{json.dumps(str(word), ensure_ascii=False)} = {json.dumps(str(words[word]), ensure_ascii=False)}"
+        for word in sorted(words, key=lambda w: str(w).lower())
+    ]
+    text = "\n".join(["[words]", *lines]) + "\n" if lines else ""
+    return _write_project_toml(root, root / LEXICON_FILE, text)
+
+
+def _write_project_toml(root: Path, path: Path, text: str) -> Path:
     with root_lock(root):
         if not text:
             path.unlink(missing_ok=True)
@@ -749,7 +809,7 @@ def save_project_cast(root: Path, cast_data: Mapping[str, Any]) -> Path:
                 mode="w",
                 encoding="utf-8",
                 dir=root,
-                prefix=f".{CAST_FILE}.",
+                prefix=f".{path.name}.",
                 suffix=".tmp",
                 delete=False,
             ) as handle:
@@ -2204,6 +2264,9 @@ def find_reading_for_ref(root: Path, reference: str = "latest") -> tuple[Reading
     if (candidate / "reading.json").is_file():
         reading = Reading.open_path(candidate.resolve())
         return reading, None
+    chapter = find_chapter(root, reference)
+    if chapter is not None:
+        return Reading.open(root, chapter["reading_id"]), None
 
     if not os.path.lexists(root / MARKER):
         raise FileNotFoundError(f"no reading or take matches {reference!r}")

@@ -308,6 +308,8 @@ sample_rate = 24000
 max_chars = 4000
 chunk_chars = 1200
 first_chunk_chars = 300
+# Voices bleed into each other when many short turns share a request.
+max_turns_per_request = 6
 chars_per_second = 15.0
 price_unit = "per_token"
 standard_input_price = 0.000001
@@ -365,6 +367,8 @@ sample_rate = 24000
 max_chars = 4000
 chunk_chars = 1200
 first_chunk_chars = 300
+# Voices bleed into each other when many short turns share a request.
+max_turns_per_request = 6
 chars_per_second = 15.0
 price_unit = "per_token"
 standard_input_price = 0.000001

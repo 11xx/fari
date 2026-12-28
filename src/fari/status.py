@@ -101,9 +101,21 @@ class StatusEmitter:
         self.terminal_emitted = False
         self._identity: dict[str, Any] = {}
 
-    def identify(self, *, reading_id: str | None = None, keep: str | None = None) -> None:
-        """Name the reading, and how much of it is kept, on every later event."""
-        named = {"reading_id": reading_id, "keep": keep}
+    def identify(
+        self,
+        *,
+        reading_id: str | None = None,
+        keep: str | None = None,
+        altered: bool | None = None,
+        change_summary: str | None = None,
+    ) -> None:
+        """Name the reading, how much is kept, and any change to its text on every later event."""
+        named = {
+            "reading_id": reading_id,
+            "keep": keep,
+            "altered": altered,
+            "change_summary": change_summary,
+        }
         self._identity = {key: value for key, value in named.items() if value is not None}
 
     @classmethod
@@ -182,9 +194,18 @@ class MultiStatusEmitter:
     def terminal_emitted(self) -> bool:
         return any(e.terminal_emitted for e in self._emitters)
 
-    def identify(self, *, reading_id: str | None = None, keep: str | None = None) -> None:
+    def identify(
+        self,
+        *,
+        reading_id: str | None = None,
+        keep: str | None = None,
+        altered: bool | None = None,
+        change_summary: str | None = None,
+    ) -> None:
         for emitter in self._emitters:
-            emitter.identify(reading_id=reading_id, keep=keep)
+            emitter.identify(
+                reading_id=reading_id, keep=keep, altered=altered, change_summary=change_summary
+            )
 
     def emit(self, event: str, **fields: Any) -> None:
         for emitter in self._emitters:

@@ -1,0 +1,12 @@
+id = "qwen3"
+version = 1
+label = "Qwen3"
+max_speakers = 1
+honors_delivery = true
+delivery_channel = "instructions"
+reads_inline_tags = false
+cues = []
+examples = [
+  '{"speaker": "narrator", "delivery": "", "kind": "prose", "text": "The harbour was still.", "cues": []}',
+  '{"speaker": "Mara", "delivery": "tense, measured", "kind": "dialogue", "text": "Listen. Did you hear that?", "cues": []}',
+]

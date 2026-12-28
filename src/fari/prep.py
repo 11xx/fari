@@ -31,185 +31,26 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from . import cache, credentials, dialects, script, telemetry, validate
+from .prompts import (
+    EXPRESSIVE_CODEX_SCHEMA,
+    EXPRESSIVE_GEMINI_SCHEMA,
+    HARNESS_SYSTEM_PROMPT,
+    INSTRUCTION,
+    JSON_SHAPE,
+    OPENING_EXCERPT_CHARS as OPENING_EXCERPT_CHARS,
+    TEXT_SCHEMA,
+    TITLE_INSTRUCTION,
+    build_expressive_instruction,
+    build_expressive_user_text,
+    prompt_identity,
+)
 from .text import clean, unwrap
 
 if TYPE_CHECKING:
     from .adapters.http_transport import CancelToken, PersistentHttpPool, PersistentHttpsClient
-
-PREP_PROMPT_VERSION = 2
-
-INSTRUCTION = (
-    "Prepare the text supplied for text-to-speech. Repair unambiguous "
-    "transcription damage (such as a standalone | where grammar requires the "
-    "pronoun I) and leave clean, natural spoken prose free of leftover markup. "
-    "Preserve every name, unusual word, archaic or nonstandard spelling, "
-    "number, capitalization choice, and punctuation mark. Never paraphrase, "
-    "summarize, add, remove, censor, or modernize content. Reproduce the "
-    "entire text; never omit or deduplicate repeated passages. Preserve "
-    "paragraph boundaries. Return only the result."
-)
-
-# JSON-mode backends also name the passage, so a player can show a title instead of the
-# opening words. Harness backends and Codex's strict schema return the text alone.
-TITLE_INSTRUCTION = (
-    " Also give the passage a short title of two to six words, in the passage's own "
-    "language, as \"title\"."
-)
-JSON_SHAPE = f'{INSTRUCTION}{TITLE_INSTRUCTION} Return JSON of the form {{"text": ..., "title": ...}}.'
-
-TEXT_SCHEMA = {
-    "type": "object",
-    "properties": {"text": {"type": "string"}},
-    "required": ["text"],
-    "additionalProperties": False,
-}
-
-OPENING_EXCERPT_CHARS = 2000
-
-EXPRESSIVE_BASE_INSTRUCTION = (
-    "Prepare the text supplied for text-to-speech. Repair unambiguous "
-    "transcription damage (such as a standalone | where grammar requires the "
-    "pronoun I) and leave clean, natural spoken prose free of leftover markup. "
-    "Preserve every name, unusual word, archaic or nonstandard spelling, "
-    "number, capitalization choice, and punctuation mark. Never paraphrase, "
-    "summarize, add, remove, censor, or modernize content. Reproduce the "
-    "entire text; never omit or deduplicate repeated passages. Preserve "
-    "paragraph boundaries."
-)
-
-EXPRESSIVE_GEMINI_SCHEMA: dict[str, object] = {
-    "type": "object",
-    "properties": {
-        "title": {"type": "string"},
-        "brief": {
-            "type": "object",
-            "properties": {
-                "kind": {"type": "string"},
-                "register": {"type": "string"},
-                "narrator": {"type": "string"},
-                "cast": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": {"type": "string"},
-                            "voice_hint": {"type": "string"},
-                        },
-                        "required": ["name"],
-                    },
-                },
-                "lexicon": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "word": {"type": "string"},
-                            "respelling": {"type": "string"},
-                        },
-                        "required": ["word", "respelling"],
-                    },
-                },
-            },
-        },
-        "segments": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "speaker": {"type": "string"},
-                    "delivery": {"type": "string"},
-                    "kind": {"type": "string"},
-                    "text": {"type": "string"},
-                    "cues": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "at": {"type": "integer"},
-                                "cue": {"type": "string"},
-                            },
-                            "required": ["at", "cue"],
-                        },
-                    },
-                },
-                "required": ["speaker", "delivery", "kind", "text", "cues"],
-            },
-        },
-    },
-    "required": ["segments"],
-}
-
-EXPRESSIVE_CODEX_SCHEMA: dict[str, object] = {
-    "type": "object",
-    "properties": {
-        "title": {"type": "string"},
-        "brief": {
-            "type": "object",
-            "properties": {
-                "kind": {"type": "string"},
-                "register": {"type": "string"},
-                "narrator": {"type": "string"},
-                "cast": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": {"type": "string"},
-                            "voice_hint": {"type": "string"},
-                        },
-                        "required": ["name", "voice_hint"],
-                        "additionalProperties": False,
-                    },
-                },
-                "lexicon": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "word": {"type": "string"},
-                            "respelling": {"type": "string"},
-                        },
-                        "required": ["word", "respelling"],
-                        "additionalProperties": False,
-                    },
-                },
-            },
-            "required": ["kind", "register", "narrator", "cast", "lexicon"],
-            "additionalProperties": False,
-        },
-        "segments": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "speaker": {"type": "string"},
-                    "delivery": {"type": "string"},
-                    "kind": {"type": "string"},
-                    "text": {"type": "string"},
-                    "cues": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "at": {"type": "integer"},
-                                "cue": {"type": "string"},
-                            },
-                            "required": ["at", "cue"],
-                            "additionalProperties": False,
-                        },
-                    },
-                },
-                "required": ["speaker", "delivery", "kind", "text", "cues"],
-                "additionalProperties": False,
-            },
-        },
-    },
-    "required": ["title", "brief", "segments"],
-    "additionalProperties": False,
-}
 
 GEMINI_HOST = "generativelanguage.googleapis.com"
 GROQ_HOST = "api.groq.com"
@@ -315,8 +156,6 @@ OPENCODE_ZDR_FREE_MODELS: frozenset[str] = frozenset(
     {"opencode/deepseek-v4.1-flash-free"}
 )
 
-HARNESS_SYSTEM_PROMPT = "You are a text transformation script. Output only the requested result."
-
 # Loopback SSH value injected by ACP wrappers; clearing it keeps standalone
 # `agy` from misdetecting a remote SSH session.
 LOOPBACK_SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0"
@@ -333,6 +172,8 @@ ANTIGRAVITY_SETTINGS = json.dumps(
     },
     separators=(",", ":"),
 )
+
+Parsed = TypeVar("Parsed")
 
 RETRIABLE = (
     OSError,
@@ -1968,16 +1809,31 @@ def _run_process(
         env=env,
         start_new_session=True,
     ) as process:
-        try:
-            output, _ = process.communicate(text, timeout=timeout)
-        except subprocess.TimeoutExpired as error:
+        def kill() -> None:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+        # The command leads its own session, so an interrupt reaches it only from here.
+        cancel = _ACTIVE_CANCEL.get()
+        if cancel is not None:
+            cancel.register_closer(kill)
+        try:
+            output, _ = process.communicate(text, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            kill()
             partial, _ = process.communicate()
             error.output = partial
             raise
+        except BaseException:
+            kill()
+            raise
+        finally:
+            if cancel is not None:
+                cancel.unregister_closer(kill)
+        if cancel is not None and cancel.is_cancelled:
+            raise InterruptedError("cancelled")
         return process.returncode, output
 
 
@@ -2025,83 +1881,6 @@ _HTTP_EFFORT_MAP: dict[str, str] = {
     "medium": "medium",
     "high": "high",
 }
-
-
-def build_expressive_instruction(
-    expression: str,
-    dialect: dialects.DialectProfile,
-    *,
-    is_first: bool = True,
-) -> str:
-    """Build the compact expressive prep prompt with verbatim rules, listening-bar rules, and dialect profile."""
-    parts = [
-        EXPRESSIVE_BASE_INSTRUCTION,
-        (
-            "Split CHUNK into ordered JSON segments. A first-person narrator who also speaks is "
-            'one speaker (use their canonical name, not narrator plus character); otherwise use '
-            '"narrator" for narration. Attribute every quoted speech to the right speaker. Put '
-            'songs or poetry in their own segment with kind "verse" and preserve line breaks. '
-            "Keep attribution words in the narration. For example, in 'Go, said Elena', "
-            "Elena speaks 'Go' and the narrator reads 'said Elena'. Reuse the cast's exact names. "
-            "When narration and quoted speech share one segment, keep their quotation marks. "
-            "Put only pure spoken text in text, never markup or stage directions."
-        ),
-    ]
-    if expression == "speakers":
-        parts.append('Leave delivery as "" and cues as [].')
-    else:
-        parts.append(
-            "Split a speaker's turn into consecutive segments when the mood or pace shifts. "
-            "Set delivery to 2 to 5 plain words of tone or pace, or empty string for ordinary "
-            'narration. Put allowed point cues only in cues as {"at": <char offset into text>, "cue": "<name>"}.'
-        )
-    parts.append(dialect.prompt_block(expression))
-    if is_first:
-        parts.append(
-            'Return JSON only: {"title": "<2-6 words>", '
-            '"brief": {"kind": "...", "register": "...", "narrator": "<narrator name>", '
-            '"cast": [{"name": "...", "voice_hint": "short phrase like female, warm"}], '
-            '"lexicon": {"word": "respelling"}}, '
-            '"segments": [{"speaker": "...", "delivery": "...", '
-            '"kind": "prose|dialogue|heading|verse|footnote|code", "text": "...", '
-            '"cues": [{"at": 0, "cue": "pause"}]}]}.'
-        )
-    else:
-        parts.append(
-            'Return JSON only: {"brief": {"cast": [{"name": "...", "voice_hint": "..."}], '
-            '"lexicon": {}}, "segments": [{"speaker": "...", "delivery": "...", '
-            '"kind": "prose|dialogue|heading|verse|footnote|code", "text": "...", '
-            '"cues": []}]}. Keep canonical speaker names from the document brief, use the '
-            "brief's narrator name for narration, and include in brief only newly introduced "
-            "speakers or lexicon terms."
-        )
-    return "\n\n".join(parts)
-
-
-def build_expressive_user_text(
-    chunk: str,
-    *,
-    opening_excerpt: str | None = None,
-    brief_context: script.DocumentBrief | None = None,
-) -> str:
-    """Format the user message for an expressive prep chunk with optional excerpt or brief context."""
-    if opening_excerpt:
-        excerpt = opening_excerpt[:OPENING_EXCERPT_CHARS].strip()
-        return (
-            "OPENING EXCERPT (read-only context for the document brief; segment only CHUNK below):\n"
-            f"{excerpt}\n\n"
-            "CHUNK:\n"
-            f"{chunk}"
-        )
-    if brief_context is not None:
-        ctx_json = json.dumps(brief_context.prompt_context(), ensure_ascii=False)
-        return (
-            "DOCUMENT BRIEF (read-only context; keep canonical speaker names):\n"
-            f"{ctx_json}\n\n"
-            "CHUNK:\n"
-            f"{chunk}"
-        )
-    return f"CHUNK:\n{chunk}"
 
 
 def extract_first_json_object(raw: str) -> dict[str, Any]:
@@ -2573,6 +2352,7 @@ def codex(
     *,
     effort: str = "lowest",
     instruction: str | None = None,
+    response_schema: Mapping[str, object] | None = None,
 ) -> PrepOutput:
     executable = shutil.which("codex")
     if not executable:
@@ -2582,6 +2362,8 @@ def codex(
         schema_path = root / "schema.json"
         output_path = root / "output.json"
         schema_obj = TEXT_SCHEMA if instruction is None else EXPRESSIVE_CODEX_SCHEMA
+        if response_schema is not None:
+            schema_obj = dict(response_schema)
         schema_path.write_text(json.dumps(schema_obj), encoding="utf-8")
         command = build_codex_argv(
             executable, model, schema_path, output_path, effort=effort, instruction=instruction
@@ -2766,9 +2548,12 @@ def build_groq_body(
     effort: str = "lowest",
     *,
     instruction: str | None = None,
+    max_output_tokens: int | None = None,
 ) -> dict[str, object]:
     """Build JSON request body for Groq chat completions."""
     max_toks = max(1024, len(text)) if instruction is None else max(2048, len(text) * 3)
+    if max_output_tokens is not None:
+        max_toks = max_output_tokens
     body: dict[str, object] = {
         "model": model,
         "temperature": 0,
@@ -2801,11 +2586,12 @@ def groq(
     api_key: str | None = None,
     effort: str = "lowest",
     instruction: str | None = None,
+    max_output_tokens: int | None = None,
 ) -> str | PrepOutput:
     key = _resolve_http_key("groq", api_key)
     payload = _post(
         GROQ_ENDPOINT,
-        build_groq_body(text, model, effort=effort, instruction=instruction),
+        build_groq_body(text, model, effort=effort, instruction=instruction, max_output_tokens=max_output_tokens),
         {"Authorization": f"Bearer {key}"},
         timeout,
     )
@@ -2824,9 +2610,11 @@ def build_gemini_body(
     effort: str = "lowest",
     *,
     instruction: str | None = None,
+    response_schema: Mapping[str, object] | None = None,
+    max_output_tokens: int | None = None,
 ) -> dict[str, object]:
     """Build JSON request body for Gemini generateContent."""
-    response_schema: dict[str, object] = (
+    schema: dict[str, object] = (
         {
             "type": "object",
             "properties": {"text": {"type": "string"}, "title": {"type": "string"}},
@@ -2835,13 +2623,17 @@ def build_gemini_body(
         if instruction is None
         else EXPRESSIVE_GEMINI_SCHEMA
     )
+    if response_schema is not None:
+        schema = {k: v for k, v in response_schema.items() if k != "additionalProperties"}
     gen_cfg: dict[str, object] = {
         "temperature": 0,
         "responseMimeType": "application/json",
         # Gemini accepts the OpenAPI subset, which has no
         # additionalProperties, so it cannot reuse TEXT_SCHEMA verbatim.
-        "responseSchema": response_schema,
+        "responseSchema": schema,
     }
+    if max_output_tokens is not None:
+        gen_cfg["maxOutputTokens"] = max_output_tokens
     if effort_supported("gemini", model):
         gen_cfg["thinkingConfig"] = {"thinkingLevel": _HTTP_EFFORT_MAP[validate_effort(effort)]}
     return {
@@ -2861,12 +2653,21 @@ def gemini(
     api_key: str | None = None,
     effort: str = "lowest",
     instruction: str | None = None,
+    response_schema: Mapping[str, object] | None = None,
+    max_output_tokens: int | None = None,
 ) -> str | PrepOutput:
     key = _resolve_http_key("gemini", api_key)
     base = GEMINI_HOST.rstrip("/") if "://" in GEMINI_HOST else f"https://{GEMINI_HOST}"
     payload = _post(
         f"{base}/v1beta/models/{model}:generateContent?key={key}",
-        build_gemini_body(text, model, effort=effort, instruction=instruction),
+        build_gemini_body(
+            text,
+            model,
+            effort=effort,
+            instruction=instruction,
+            response_schema=response_schema,
+            max_output_tokens=max_output_tokens,
+        ),
         {},
         timeout,
     )
@@ -2886,6 +2687,7 @@ def build_openrouter_body(
     *,
     pin: PrepPin | str | None = None,
     instruction: str | None = None,
+    max_output_tokens: int | None = None,
     zdr: bool = True,
     allow_training: bool = False,
 ) -> dict[str, object]:
@@ -2910,6 +2712,8 @@ def build_openrouter_body(
         provider["allow_fallbacks"] = True
 
     max_toks = max(1024, len(text)) if instruction is None else max(2048, len(text) * 3)
+    if max_output_tokens is not None:
+        max_toks = max_output_tokens
     body: dict[str, object] = {
         "model": model,
         "temperature": 0,
@@ -2943,6 +2747,7 @@ def openrouter(
     pin: PrepPin | str | None = None,
     on_response: Callable[[Mapping[str, Any]], Any] | None = None,
     instruction: str | None = None,
+    max_output_tokens: int | None = None,
     zdr: bool = True,
     allow_training: bool = False,
 ) -> str | PrepOutput:
@@ -2953,6 +2758,7 @@ def openrouter(
         effort=effort,
         pin=pin,
         instruction=instruction,
+        max_output_tokens=max_output_tokens,
         zdr=zdr,
         allow_training=allow_training,
     )
@@ -3002,9 +2808,12 @@ def build_openai_body(
     effort: str = "lowest",
     *,
     instruction: str | None = None,
+    max_output_tokens: int | None = None,
 ) -> dict[str, object]:
     """Build JSON request body for OpenAI chat completions."""
     max_toks = max(1024, len(text)) if instruction is None else max(2048, len(text) * 3)
+    if max_output_tokens is not None:
+        max_toks = max_output_tokens
     body: dict[str, object] = {
         "model": model,
         "temperature": 0,
@@ -3033,11 +2842,12 @@ def openai(
     api_key: str | None = None,
     effort: str = "lowest",
     instruction: str | None = None,
+    max_output_tokens: int | None = None,
 ) -> str | PrepOutput:
     key = _resolve_http_key("openai", api_key)
     payload = _post(
         OPENAI_ENDPOINT,
-        build_openai_body(text, model, effort=effort, instruction=instruction),
+        build_openai_body(text, model, effort=effort, instruction=instruction, max_output_tokens=max_output_tokens),
         {"Authorization": f"Bearer {key}"},
         timeout,
     )
@@ -3092,6 +2902,8 @@ def _call_corrector(
     instruction: str | None = None,
     zdr: bool = True,
     allow_training: bool = False,
+    response_schema: Mapping[str, object] | None = None,
+    max_output_tokens: int | None = None,
 ) -> PrepOutput:
     fn = CORRECTORS[backend]
     params = inspect.signature(fn).parameters
@@ -3110,6 +2922,10 @@ def _call_corrector(
         kwargs["zdr"] = zdr
     if "allow_training" in params:
         kwargs["allow_training"] = allow_training
+    if response_schema is not None and "response_schema" in params:
+        kwargs["response_schema"] = response_schema
+    if max_output_tokens is not None and "max_output_tokens" in params:
+        kwargs["max_output_tokens"] = max_output_tokens
     raw = fn(text_input, resolved_model, timeout, **kwargs)
     if isinstance(raw, PrepOutput):
         return raw
@@ -3134,9 +2950,12 @@ def _ensure_brief_speakers(
         if has_generic:
             brief.narrator = "narrator"
         else:
-            prose_seg = next((seg for seg in segments if seg.kind == "prose"), None)
-            if prose_seg is not None:
-                brief.narrator = brief.canonical_speaker(prose_seg.speaker)
+            # Several people sharing the prose are a conversation, not one narrator.
+            tellers = {
+                brief.canonical_speaker(seg.speaker) for seg in segments if seg.kind == "prose"
+            }
+            if len(tellers) == 1:
+                brief.narrator = tellers.pop()
     for seg in segments:
         speaker = brief.canonical_speaker(seg.speaker)
         is_narr = bool(brief.narrator) and speaker.lower() == brief.narrator.lower()
@@ -3184,7 +3003,7 @@ def _correct(
         text_input = build_expressive_user_text(
             baseline,
             opening_excerpt=opening_excerpt if is_first else None,
-            brief_context=brief_context if not is_first else None,
+            brief_context=brief_context,
         )
 
     settle: Callable[[float], None] | None = None
@@ -3244,12 +3063,14 @@ def _correct(
         candidate, expression=expression
     )
     assert dialect_profile is not None
+    parsed_segments = validate.unify_short_names(parsed_segments, parsed_brief, context=brief_context)
     validated_segments, validation_notice = validate.validate_segments(
         baseline,
         parsed_segments,
         expression=expression,
         dialect=dialect_profile,
         brief=parsed_brief,
+        context=brief_context,
     )
     if validation_notice and parsed_brief is not None:
         # Discard rejected cast assignments and pronunciation changes. A plain
@@ -3281,6 +3102,84 @@ def _correct(
         brief=parsed_brief,
         validation_notice=validation_notice,
     )
+
+
+# Largest text sent whole in one call, by backend. A rewrite can be as long as its
+# source, so the ceiling leaves room for both sides of the exchange.
+WHOLE_TEXT_MAX_CHARS = 60_000
+WHOLE_TEXT_BACKEND_MAX_CHARS: dict[str, int] = {"groq": 24_000}
+
+
+def whole_text_limit(backend: str) -> int:
+    """Return how many characters ``backend`` may be given to rewrite in one call."""
+    return WHOLE_TEXT_BACKEND_MAX_CHARS.get(resolve_backend(backend), WHOLE_TEXT_MAX_CHARS)
+
+
+def transform(
+    message: str,
+    instruction: str,
+    response_schema: Mapping[str, object],
+    target: PrepTarget,
+    parse: Callable[[str], Parsed],
+    *,
+    timeout: float,
+    api_key: str | None = None,
+    declared_tier: str = "unknown",
+    budget_hook: Callable[..., Callable[[float], None]] | None = None,
+    cancel: CancelToken | None = None,
+    zdr: bool = True,
+    allow_training: bool = False,
+    billed: list[Preparation] | None = None,
+) -> Parsed:
+    """Send one whole text to one entry and return its parsed reply.
+
+    The output budget and the timeout grow with the text. A reply is charged and
+    added to ``billed`` before it is parsed, because an unusable reply still costs.
+    """
+    backend = resolve_backend(target.backend)
+    model = target.model or DEFAULT_MODELS.get(backend, "")
+    settle = budget_hook(backend, len(message), model) if budget_hook is not None else None
+    spent = 0.0
+    token = _ACTIVE_CANCEL.set(cancel)
+    try:
+        guard = _as_pin_guard(target.pin, target.entry_id, model) if backend == "openrouter" else None
+        pin = guard.active_pin(api_key=api_key) if guard is not None else None
+        output = _call_corrector(
+            backend,
+            message,
+            model,
+            max(timeout, min(600.0, 60.0 + len(message) / 100)),
+            api_key=api_key,
+            effort=target.effort,
+            pin=pin,
+            on_response=guard.check_response if guard is not None and pin is not None else None,
+            instruction=instruction,
+            zdr=zdr,
+            allow_training=allow_training,
+            response_schema=response_schema,
+            max_output_tokens=max(4096, len(message) // 2 + 2048),
+        )
+        spent = estimate_prep_usd(backend, len(message), declared_tier=declared_tier, model=model)
+    finally:
+        _ACTIVE_CANCEL.reset(token)
+        if settle is not None:
+            settle(spent)
+    if billed is not None:
+        billed.append(
+            Preparation(
+                text="",
+                requested_backend=backend,
+                applied_backend=backend,
+                accepted=True,
+                model=model,
+                usage_units={"input_chars": len(message), "output_chars": len(output.text), **output.usage_units},
+                session_ref=output.session_ref,
+                prep_entry=target.entry_id,
+            )
+        )
+    if cancel is not None and cancel.is_cancelled:
+        raise InterruptedError("cancelled")
+    return parse(output.text)
 
 
 def _as_pin_guard(
@@ -3420,16 +3319,15 @@ def _prep_cache_key_for(
         effort=effort,
         entry_id=entry_id,
         expression=expression,
-        dialect_name=dialect_profile.id if dialect_profile is not None else "",
-        dialect_version=dialect_profile.version if dialect_profile is not None else 0,
+        capability=dialect_profile.identity() if dialect_profile is not None else "",
         is_first=bool(is_first),
-        prompt_version=PREP_PROMPT_VERSION,
+        prompt_identity=prompt_identity(expression, dialect_profile, is_first=is_first),
         opening_excerpt=(
             opening_excerpt if (is_expressive and is_first and opening_excerpt) else None
         ),
         brief_context=(
             brief_context.prompt_context()
-            if (is_expressive and not is_first and brief_context is not None)
+            if (is_expressive and brief_context is not None)
             else None
         ),
     )
@@ -3715,9 +3613,14 @@ def prepare_stream(
 
     Expressive chunks inherit the complete cast and lexicon of all preceding
     chunks. Preparation can overlap synthesis of the preceding chunk.
+
+    ``dialect`` may be a callable returning the current capability profile. It is
+    read as each chunk is submitted, so chunks prepared after a route change are
+    written for the route that will speak them.
     """
     source = iter(chunks)
     canonical = resolve_backend(backend)
+    known_brief = options.pop("known_brief", None)
     if not canonical or canonical == "none":
         for chunk in source:
             yield prepare(chunk, "none", model, **options)  # type: ignore[arg-type]
@@ -3745,6 +3648,7 @@ def prepare_stream(
     caller_cancel = stream_options.pop("cancel", None)
     stream_options.pop("brief_context", None)
     stream_options.pop("is_first", None)
+    current_dialect = stream_options.pop("dialect", None)
 
     from .adapters.contract import CancelToken as _CancelToken
 
@@ -3758,6 +3662,8 @@ def prepare_stream(
     ready: queue.Queue[tuple[str, object]] = queue.Queue()
     brief_ready = threading.Event()
     shared_brief = script.DocumentBrief()
+    if isinstance(known_brief, script.DocumentBrief):
+        shared_brief.merge(known_brief)
 
     def produce() -> None:
         try:
@@ -3779,7 +3685,7 @@ def prepare_stream(
                     if chunk_idx == 0:
                         call_opts["is_first"] = True
                         call_opts["opening_excerpt"] = opening_excerpt
-                        call_opts["brief_context"] = None
+                        call_opts["brief_context"] = deepcopy(known_brief)
                     else:
                         brief_ready.wait()
                         if stop.is_set() or stream_cancel.is_cancelled:
@@ -3788,6 +3694,7 @@ def prepare_stream(
                         call_opts["opening_excerpt"] = None
                         brief_ready.clear()
                         call_opts["brief_context"] = deepcopy(shared_brief)
+                    call_opts["dialect"] = current_dialect() if callable(current_dialect) else current_dialect
                 future = pool.submit(prepare, chunk, canonical, model, **call_opts)  # type: ignore[arg-type]
                 ready.put(("future", future))
                 chunk_idx += 1

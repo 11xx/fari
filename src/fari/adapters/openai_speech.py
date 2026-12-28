@@ -10,13 +10,13 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from .. import dialects, direction
+from .. import dialects
 from ..catalog import RouteSpec
 from ..credentials import ResolvedCredential
 from ..policy import PolicyError
 from ..protocol import SAMPLE_WIDTH
 from . import http_transport
-from .contract import CancelToken, SynthesisRequest
+from .contract import CancelToken, SynthesisRequest, merge_directions, render_passage
 from .http_transport import (
     DEFAULT_MAX_RETRIES,
     HttpRequestError,
@@ -212,9 +212,7 @@ class OpenAISpeechAdapter:
     def build_payload(self, request: SynthesisRequest) -> dict[str, Any]:
         dialect = dialects.dialect_for_route(self.route, self.spec)
         non_empty = [seg for seg in request.segments if seg.text]
-        rendered_input = "\n\n".join(
-            dialects.render_segment_text(seg, dialect) for seg in non_empty
-        )
+        rendered_input = render_passage(non_empty, dialect)
         payload: dict[str, Any] = {
             "model": self.spec.model,
             "input": rendered_input,
@@ -222,14 +220,12 @@ class OpenAISpeechAdapter:
             "response_format": "pcm",
         }
         if "style" in self.spec.capabilities and dialect.delivery_channel == "instructions":
-            base_style = (request.style or self.style).strip()
-            pieces: list[str] = [base_style] if base_style else []
-            pieces.extend(seg.style.strip() for seg in non_empty if seg.style.strip())
+            pieces = [request.style or self.style, *(seg.style for seg in non_empty)]
             if dialect.id == "gemini" and request.lexicon:
                 lex_guide = dialects.lexicon_guide_for_text(request.text, request.lexicon)
                 if lex_guide:
                     pieces.append(lex_guide)
-            instructions = direction.join(pieces)
+            instructions = merge_directions(pieces)
             if instructions:
                 payload["instructions"] = instructions
         if self.spec.provider == "openrouter":

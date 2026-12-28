@@ -7,10 +7,10 @@ rebuilds the Gemini table.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from functools import lru_cache
 from importlib import resources
 import re
+from typing import NamedTuple
 
 COLUMNS = ("id", "display_name", "language_code", "accent", "gender", "pitch", "persona", "description")
 PITCHES = ("low", "medium", "high")
@@ -68,8 +68,7 @@ NARRATORS: dict[str, dict[str, tuple[str, ...]]] = {
 _LIBRARY_ID = re.compile(r"[a-z]{2,3}-[a-z0-9]+-[a-z0-9-]+")
 
 
-@dataclass(frozen=True)
-class LibraryVoice:
+class LibraryVoice(NamedTuple):
     id: str
     display_name: str
     language_code: str

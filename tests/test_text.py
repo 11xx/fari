@@ -1,3 +1,5 @@
+import pytest
+
 from fari import text
 
 
@@ -146,3 +148,24 @@ def test_clean_fixture_plain_prose_is_unchanged():
         "| went to the harbour at 08:30 (see section 4.2, bf_emma).\n"
     )
     assert text.clean(prose) == prose
+
+
+@pytest.mark.parametrize("heading", ["## The storm", "The storm\n---", "The storm", "## Why now?"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_heading_opens_the_chunk_of_its_text(heading, stream):
+    body = "Rain fell all night. " * 6
+    source = f"{body}\n\n{heading}\n\n{body}"
+    title = text.unwrap(heading).strip()
+    units = text.iter_chunks([source] if stream else source, 300)
+    for first in (20, 60, 140, 160, 300):
+        chunks = list(text.iter_ramp(list(units) if first == 20 else text.chunks(source, 300), first, 300))
+        assert " ".join(" ".join(chunks).split()) == " ".join(text.unwrap(source).split())
+        assert not any(chunk.endswith(title) for chunk in chunks)
+        assert all(len(chunk) <= 300 for chunk in chunks)
+
+
+def test_opening_heading_takes_only_the_sentences_that_fit():
+    paragraph = "One two three four. " * 40
+    chunks = text.ramp(text.chunks(f"# Title\n\n{paragraph}", 2400), 100, 2400)
+    assert chunks[0].startswith("Title\n\nOne two") and len(chunks[0]) <= 100
+    assert len(chunks) == 2
