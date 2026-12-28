@@ -214,6 +214,15 @@ def plan(policy: PackingPolicy, units: Sequence[Unit]) -> list[int]:
     return counts
 
 
+def within_horizon(ahead: float, audio: float, horizon: float) -> bool:
+    """Whether a request for ``audio`` seconds may go out with ``ahead`` seconds unheard.
+
+    A request counts for at most half the horizon. One that lasts longer than
+    the horizon is then sent with half of it still to play, not into silence.
+    """
+    return ahead + min(audio, horizon / 2) <= horizon
+
+
 def asks(text: str) -> bool:
     """Whether ``text`` ends on a question."""
     return text.rstrip(" \t\r\n\"')]\u201d\u2019").endswith("?")

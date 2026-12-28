@@ -4147,7 +4147,7 @@ def _speak(
                     for s in in_flight_slots.values()
                 ) + sum(s.estimated_audio_s for s in retry_slots.values())
                 ahead = (synthesized + buffered_s + in_flight_est_s) - playhead
-                if ahead + next_est_s <= horizon_seconds:
+                if packing.within_horizon(ahead, next_est_s, horizon_seconds):
                     return True
                 # Allow one chunk when nothing is in flight or buffered and playback
                 # is caught up, so a chunk longer than horizon_seconds cannot deadlock.
