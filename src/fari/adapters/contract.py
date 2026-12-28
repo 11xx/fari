@@ -9,6 +9,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from .. import direction
 from ..dialects import DialectProfile, render_segment_text
 from ..script import Segment
 
@@ -80,6 +81,8 @@ class SynthesisRequest:
     seed: int | None = None
     # Set on the opening request of a reading someone is waiting to hear.
     lead: bool = False
+    # BCP-47 code for engines that take one beside the direction, or empty.
+    language_code: str = ""
 
     @property
     def text(self) -> str:
@@ -87,9 +90,12 @@ class SynthesisRequest:
 
 
 def merge_directions(pieces: Iterable[str]) -> str:
-    """Join directions in order, leaving out any that another one already states."""
+    """Join directions in order, leaving out any that another one already states.
+
+    An accent worded to lead comes first whatever style surrounds it.
+    """
     stated = list(dict.fromkeys(piece.strip() for piece in pieces if piece.strip()))
-    return "; ".join(
+    return direction.join(
         piece
         for piece in stated
         if not any(

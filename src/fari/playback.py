@@ -1047,7 +1047,7 @@ def _build_snapshot_cast(
         specs = by_family[fam]
         roster_spec = _roster_rep(fam, specs)
         narr_spec = _narrator_rep(fam, specs)
-        voices_out = [casting.describe_voice(fam, v).to_dict() for v in roster_spec.voices]
+        voices_out = [casting.describe_voice(fam, v).to_dict() for v in casting.all_voices(roster_spec)]
         families_out.append(
             {
                 "id": fam,
@@ -1465,7 +1465,8 @@ def write_ui_snapshot(
     )
     path = catalog_cache_path()
     tmp = path.with_name(f".ui-catalog.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    # Written before a reading plays, so it takes the encoder's fast path without indentation.
+    tmp.write_text(json.dumps(snapshot, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, path)
     return path
 

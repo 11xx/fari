@@ -13,7 +13,7 @@ import re
 import tempfile
 from typing import Any
 
-from . import catalog, engine, script, synth
+from . import catalog, direction, engine, script, synth, voice_library
 from .catalog import route_family
 
 # Canonical family ids (one per distinct voice roster) and display labels.
@@ -43,6 +43,10 @@ KOKORO_LANGUAGES: dict[str, str] = {
     "j": "Japanese",
     "p": "Portuguese",
     "z": "Mandarin",
+}
+
+KOKORO_LANGUAGE_TAGS: dict[str, str] = {
+    "a": "en", "b": "en", "e": "es", "f": "fr", "h": "hi", "i": "it", "j": "ja", "p": "pt", "z": "zh",
 }
 
 KOKORO_GENDERS: dict[str, str] = {
@@ -173,9 +177,10 @@ ELEVENLABS_VOICE_ACCENTS: dict[str, str] = {
     "Bill": "american",
 }
 
-QWEN3_VOICE_ACCENTS: dict[str, str] = {
-    "ono_anna": "japanese",
-    "sohee": "korean",
+# Languages these voices natively speak, which says nothing about an English accent.
+QWEN3_VOICE_LANGUAGES: dict[str, str] = {
+    "ono_anna": "ja",
+    "sohee": "ko",
 }
 
 _ACCENT_ALIASES: dict[str, str] = {
@@ -195,10 +200,29 @@ _ACCENT_ALIASES: dict[str, str] = {
     "aussie": "australian",
     "ie": "irish",
     "en-ie": "irish",
+    "england": "british",
+    "winchester": "british",
+    "ireland": "irish",
+    "dublin": "irish",
+    "australia": "australian",
+    "scotland": "scottish",
+    "glasgow": "scottish",
+    "glaswegian": "scottish",
+    "india": "indian",
+    "canada": "canadian",
+    "en-ca": "canadian",
+    "en-nz": "new zealand",
+    "kiwi": "new zealand",
+    "en-za": "south african",
+    "south africa": "south african",
+    "geordie": "newcastle",
+    "scouse": "liverpool",
+    "mancunian": "manchester",
     "scot": "scottish",
     "en-sc": "scottish",
     "in": "indian",
     "en-in": "indian",
+    "indian english": "indian",
     "es": "spanish",
     "fr": "french",
     "hi": "hindi",
@@ -223,26 +247,16 @@ def normalize_accent(accent: str) -> str:
     return _ACCENT_ALIASES.get(cleaned, cleaned)
 
 
-def accent_direction(accent: str) -> str:
-    """Return a concise cloud delivery instruction for ``accent``, or empty string."""
-    norm = normalize_accent(accent)
-    if not norm or norm == "neutral":
-        return ""
-    article = "an" if norm[0] in "aeiou" else "a"
-    return f"Speak with {article} {norm} accent"
+def accent_direction(accent: str, *, support: str = "directed", model: str = "") -> str:
+    """Return the delivery instruction for ``accent``, or empty string."""
+    return compose_accent_style("", accent, support=support, model=model)
 
 
-def compose_accent_style(base_style: str, accent: str) -> str:
-    """Append ``accent_direction(accent)`` to ``base_style`` when not already present."""
-    direction = accent_direction(accent)
-    base = str(base_style or "").strip()
-    if not direction:
-        return base
-    if not base:
-        return direction
-    if direction.lower() in base.lower() or f"{normalize_accent(accent)} accent" in base.lower():
-        return base
-    return f"{base}; {direction}"
+def compose_accent_style(
+    base_style: str, accent: str, *, support: str = "directed", model: str = ""
+) -> str:
+    """Join ``base_style`` with the direction for ``accent``."""
+    return direction.compose(base_style, normalize_accent(accent), support=support, model=model)
 
 
 @dataclass(frozen=True)
@@ -253,14 +267,20 @@ class VoiceInfo:
     label: str
     description: str
     gender: str = ""
+    # Engine language code where the voice id carries one.
     lang: str = ""
+    # English accent, empty for voices without one.
     accent: str = ""
+    # Language tag of a voice made for one language, empty for multilingual voices.
+    language: str = ""
 
     def to_dict(self) -> dict[str, str]:
         return {
             "id": self.id,
             "label": self.label,
             "description": self.description,
+            "gender": self.gender,
+            "accent": self.accent,
         }
 
     def to_catalog_dict(self, family: str) -> dict[str, str]:
@@ -270,16 +290,175 @@ class VoiceInfo:
             "family": family,
             "gender": self.gender,
             "lang": self.lang,
+            "language": self.language,
             "accent": self.accent,
             "description": self.description,
         }
 
 
 def scene_accent(speech: Mapping[str, Any], spec: catalog.RouteSpec) -> str:
-    """Resolve the preference for the backend that will synthesize this request."""
-    overrides = speech.get("accents") or {}
-    value = overrides.get(route_family(spec), speech.get("accent"))
-    return normalize_accent(str(value or ""))
+    """Resolve the accent for the backend that will synthesize this request.
+
+    A voice family's entry comes before the global one. An empty entry inherits
+    and "natural" asks for no accent.
+    """
+    shared = (speech.get("accents") or {}).get(route_family(spec))
+    return normalize_accent(str(shared or speech.get("accent") or ""))
+
+
+def native_voices(
+    spec: catalog.RouteSpec, accent: str, roster: Sequence[str] | None = None
+) -> list[str]:
+    """Return every voice of ``spec`` that natively has ``accent``.
+
+    ``roster`` narrows the catalog voices to the usable ones. Voices from the
+    route's library follow them.
+    """
+    norm = normalize_accent(accent)
+    listed = spec.voices if roster is None else roster
+    return [
+        *voices_matching_accent(listed, route_family(spec), norm),
+        *voice_library.with_accent(spec.voice_library, norm),
+    ]
+
+
+def all_voices(spec: catalog.RouteSpec) -> list[str]:
+    """Return the catalog voices of ``spec`` and then the rest of its library, English first."""
+    featured = {v.lower() for v in spec.voices}
+    library = voice_library.load(spec.voice_library) if spec.voice_library else {}
+    return [*spec.voices, *(v for v in library if v not in featured)]
+
+
+def usable_voice(spec: catalog.RouteSpec, voice: str, roster: Sequence[str]) -> str:
+    """Return the canonical id of ``voice`` when ``spec`` can speak with it, or empty string."""
+    canonical = catalog._canonical_voice_name(spec, voice.strip()) if voice.strip() else None
+    if canonical is None:
+        return ""
+    if canonical in roster or voice_library.find(spec.voice_library, canonical) is not None:
+        return canonical
+    return ""
+
+
+def closest_voice(spec: catalog.RouteSpec, voices: Sequence[str], reference: str) -> str:
+    """Return the voice most like ``reference``, by gender and then pitch."""
+    family = route_family(spec)
+    gender = describe_voice(family, reference).gender
+    pitches = voice_library.PITCHES
+
+    def distance(voice: str) -> tuple[bool, int]:
+        pair = [voice_library.pitch(spec.voice_library, v) for v in (voice, reference)]
+        steps = abs(pitches.index(pair[0]) - pitches.index(pair[1])) if set(pair) <= set(pitches) else 0
+        return describe_voice(family, voice).gender != gender, steps
+
+    return min(voices, key=distance)
+
+
+def accent_support(spec: catalog.RouteSpec, accent: str, voice: str = "") -> str:
+    """Return how ``spec`` delivers ``accent``, one of ``direction.SUPPORT_LEVELS``.
+
+    Without ``voice`` the answer covers the whole voice pool. With one it says
+    what that voice needs, so a pool with a few native voices still directs the
+    others where the engine takes directions.
+    """
+    norm = normalize_accent(accent)
+    if voice:
+        native = voice_matches_accent(describe_voice(route_family(spec), voice), norm)
+    else:
+        native = bool(native_voices(spec, norm))
+    if native:
+        return "native"
+    declared = dict(spec.accents).get(norm, "")
+    if declared and declared != "native":
+        return declared
+    return "unverified" if {"style", "audio_tags"} & set(spec.capabilities) else "unavailable"
+
+
+def language_code(spec: catalog.RouteSpec, accent: str, voice: str) -> str:
+    """Return the language code a request for ``voice`` with ``accent`` sends, or empty.
+
+    A library voice brings its own code unless another accent is asked of it.
+    """
+    norm = normalize_accent(accent)
+    listed = voice_library.find(spec.voice_library, voice)
+    if listed is not None and norm in {"", listed.accent_id}:
+        code = listed.language_code
+        return code if direction.accepts_code(code, spec.model) else ""
+    return direction.language_code(norm, spec.model)
+
+
+def request_params(params: Mapping[str, Any], code: str) -> dict[str, Any]:
+    """Return render parameters that tell apart audio made with a language code."""
+    return {**params, "language_code": code} if code else dict(params)
+
+
+def accents_for_route(spec: catalog.RouteSpec) -> list[dict[str, str]]:
+    """List the accents offered for ``spec`` with their level of support."""
+    ids = dict.fromkeys(
+        [
+            *direction.COMMON,
+            *(accent for accent, _ in spec.accents),
+            *voice_library.accents(spec.voice_library),
+        ]
+    )
+    return [
+        {"id": a, "label": direction.label(a), "support": accent_support(spec, a)} for a in ids
+    ]
+
+
+def accent_notice(
+    spec: catalog.RouteSpec,
+    accent: str,
+    *,
+    voice: str = "",
+    substituted: bool = False,
+    routes: Mapping[str, catalog.RouteSpec] | None = None,
+) -> str:
+    """Say what an accent the route cannot simply apply means for a reading, or nothing.
+
+    ``substituted`` marks a voice taken for the accent in place of the default.
+
+    A voice made for another language has no English accent to miss.
+    """
+    norm = normalize_accent(accent)
+    if not norm or norm == "neutral":
+        return ""
+    family = route_family(spec)
+    if voice and describe_voice(family, voice).language not in {"", "en"}:
+        return ""
+    label = direction.label(norm)
+    support = accent_support(spec, norm, voice)
+    if voice and substituted and support == "native":
+        return f"reading with voice {voice}, which has a native {label} accent"
+    if support != "unavailable":
+        library = voice_library.narrators(spec.voice_library, norm)
+        if not (voice and library) or support == "native" or direction.language_code(norm, spec.model):
+            return ""
+        other = closest_voice(spec, library, voice)
+        return f"voice {voice} may not hold a {label} accent; voice {other} has it natively"
+    native = native_voices(spec, norm)
+    if native:
+        return (
+            f"voice {voice} has no {label} accent and {spec.route} cannot add one; "
+            f"voice {native[0]} has it"
+        )
+    loaded = catalog.load_catalog() if routes is None else dict(routes)
+    for candidate in catalog.rank_routes(loaded):
+        if accent_support(candidate, norm) in {"native", "directed"}:
+            return (
+                f"{spec.route} has no {label} accent, continuing without it; "
+                f"{candidate.route} can speak with one"
+            )
+    return f"{spec.route} has no {label} accent, continuing without it"
+
+
+def variety_mode(speech: Mapping[str, Any], *, prepared_interactively: bool = False) -> str:
+    """Return the effective voice variety mode.
+
+    An unset preference varies readings that someone listens to and preparation
+    has understood, and keeps every other reading on its default voice.
+    """
+    mode = str(speech.get("voice_variety") or "").strip().lower()
+    return mode or ("random" if prepared_interactively else "off")
 
 
 def family_label(family: str) -> str:
@@ -298,6 +477,12 @@ def kokoro_lang_for_voice(voice_id: str, fallback: str = "a") -> str:
     if len(primary) >= 2 and primary[0] in KOKORO_LANGUAGES and primary[1] in KOKORO_GENDERS:
         return primary[0]
     return fallback
+
+
+def kokoro_speaks(voice_id: str) -> bool:
+    """Report whether the local synthesizer can pronounce the language of ``voice_id``."""
+    lang = kokoro_lang_for_voice(voice_id)
+    return lang in engine.ENGLISH or lang in engine.ESPEAK_LANGUAGES
 
 
 def describe_voice(family: str, voice_id: str) -> VoiceInfo:
@@ -321,11 +506,25 @@ def describe_voice(family: str, voice_id: str) -> VoiceInfo:
             gender=gender,
             lang=lang_code,
             accent=lang_name.lower() if lang_code in {"a", "b"} else "",
+            language=KOKORO_LANGUAGE_TAGS.get(lang_code, ""),
         )
 
     if family == "gemini":
-        desc, gender = GEMINI_VOICE_META.get(vid, ("Gemini voice", ""))
-        return VoiceInfo(id=vid, label=vid, description=desc, gender=gender)
+        if vid in GEMINI_VOICE_META:
+            desc, gender = GEMINI_VOICE_META[vid]
+            return VoiceInfo(id=vid, label=vid, description=desc, gender=gender, accent="american")
+        listed = voice_library.find("gemini", vid)
+        if listed is not None:
+            return VoiceInfo(
+                id=listed.id,
+                label=f"{listed.display_name} ({listed.accent})",
+                description=listed.description,
+                gender=listed.gender,
+                lang=listed.language_code,
+                accent=listed.accent_id,
+                language=listed.language,
+            )
+        return VoiceInfo(id=vid, label=vid, description="Gemini voice")
 
     if family == "openai":
         desc, gender = OPENAI_VOICE_META.get(vid.lower(), ("OpenAI voice", ""))
@@ -342,27 +541,17 @@ def describe_voice(family: str, voice_id: str) -> VoiceInfo:
 
     if family == "openrouter-qwen3":
         desc, gender = QWEN3_VOICE_META.get(vid.lower(), ("Qwen3 voice", ""))
-        accent = QWEN3_VOICE_ACCENTS.get(vid.lower(), "")
+        language = QWEN3_VOICE_LANGUAGES.get(vid.lower(), "")
         label = vid.replace("_", " ").title()
-        return VoiceInfo(id=vid, label=label, description=desc, gender=gender, accent=accent)
+        return VoiceInfo(id=vid, label=label, description=desc, gender=gender, language=language)
 
     return VoiceInfo(id=vid, label=vid, description="")
 
 
 def voice_matches_accent(info: VoiceInfo, accent: str) -> bool:
-    """Report whether ``info`` matches normalized ``accent`` via metadata or description."""
+    """Report whether ``info`` natively has the English ``accent``."""
     norm = normalize_accent(accent)
-    if not norm:
-        return False
-    if info.accent and normalize_accent(info.accent) == norm:
-        return True
-    if info.lang and not info.accent:
-        return False
-    if info.description:
-        words = set(_HINT_WORD_RE.findall(info.description.lower()))
-        if norm in words:
-            return True
-    return False
+    return bool(norm) and info.accent == norm
 
 
 def voices_matching_accent(
@@ -400,10 +589,9 @@ def list_voices_for_route(
     else:
         roster = []
     norm_accent = normalize_accent(accent)
-    infos = [describe_voice(family, v) for v in roster]
     if norm_accent:
-        return [info for info in infos if voice_matches_accent(info, norm_accent)]
-    return infos
+        roster = native_voices(spec, norm_accent, roster)
+    return [describe_voice(family, v) for v in roster]
 
 
 def cast_entry_for(
@@ -578,13 +766,28 @@ def pick_variety_voice(
     return chooser.choice(candidates), notices
 
 
+def narrator_is_chosen(
+    spec: catalog.RouteSpec,
+    speech: Mapping[str, Any],
+    cast_cfg: Mapping[str, Any] | None = None,
+) -> bool:
+    """Report whether a saved voice, one-reading voice, or narrator pin decides the narrator."""
+    pin = cast_pin_for(cast_cfg, "narrator", route_family(spec))
+    return bool(
+        catalog.saved_voice(spec, speech)[0]
+        or (pin and catalog._canonical_voice_name(spec, pin) is not None)
+    )
+
+
 def select_narrator_voice(
     spec: catalog.RouteSpec,
     *,
     variety_mode: str = "off",
     accent: str = "",
     explicit_voice: str = "",
+    family_voice: str = "",
     configured_voice: str = "",
+    voice_hint: str = "",
     cast_cfg: Mapping[str, Any] | None = None,
     kokoro_model_root: Path | None = None,
     daemon_python: str = "",
@@ -592,15 +795,17 @@ def select_narrator_voice(
     environ: Mapping[str, str] | None = None,
     rng: random.Random | None = None,
 ) -> tuple[str, list[str]]:
-    """Resolve narrator voice honoring explicit pins, variety mode, and accent."""
+    """Resolve the narrator voice, or an empty string to keep the configured one.
+
+    An explicit voice wins, then the narrator's cast pin, then the family's
+    saved voice. Only without any of them do the accent and variety choose.
+    """
     if explicit_voice.strip():
         return "", []
     family = route_family(spec)
     norm_mode = str(variety_mode or "off").strip().lower()
     narr_accent = cast_accent_for(cast_cfg, "narrator") or normalize_accent(accent)
     narr_pin = cast_pin_for(cast_cfg, "narrator", family)
-    if family == "gemini":
-        narr_accent = ""
     roster = available_roster(
         spec,
         kokoro_model_root=kokoro_model_root,
@@ -608,44 +813,61 @@ def select_narrator_voice(
     )
     if not roster:
         return (narr_pin, []) if narr_pin else ("", [])
+    notices: list[str] = []
     if narr_pin:
-        matched_pin = catalog._canonical_voice_name(spec, narr_pin)
-        if matched_pin and matched_pin in roster:
-            return matched_pin, []
-    if family == "kokoro" and kokoro_lang_for_voice(configured_voice, "a") not in engine.ENGLISH:
-        narr_accent = ""
-    if norm_mode == "off":
-        if not narr_accent:
-            return "", []
-        current = catalog._canonical_voice_name(spec, configured_voice) if configured_voice else None
-        if current and current in roster and voice_matches_accent(describe_voice(family, current), narr_accent):
-            return current, []
-        default_cand = catalog._canonical_voice_name(spec, spec.default_voice) if spec.default_voice else None
-        if default_cand and default_cand in roster and voice_matches_accent(describe_voice(family, default_cand), narr_accent):
-            return default_cand, []
-        matched = voices_matching_accent(roster, family, narr_accent)
-        if matched:
-            return matched[0], []
-        return "", [f"no {narr_accent} voice found in {family} roster; using full roster"]
-
+        if usable_voice(spec, narr_pin, roster):
+            return usable_voice(spec, narr_pin, roster), []
+        notices.append(f"narrator voice {narr_pin} is not available on {spec.route}")
+    if family_voice.strip():
+        return "", notices
     if family == "kokoro":
         lang = kokoro_lang_for_voice(configured_voice, "a")
         languages = engine.ENGLISH if lang in engine.ENGLISH else {lang}
+        if lang not in engine.ENGLISH:
+            narr_accent = ""
         roster = [v for v in roster if kokoro_lang_for_voice(v, "") in languages]
         if not roster:
-            return "", ["no matching Kokoro voices available for automatic variety"]
+            if norm_mode != "off":
+                notices.append("no matching Kokoro voices available for automatic variety")
+            return "", notices
+    listed = voices_matching_accent(roster, family, narr_accent)
+    matched = [*listed, *voice_library.narrators(spec.voice_library, narr_accent)]
+    if norm_mode == "off":
+        if not matched or direction.language_code(narr_accent, spec.model):
+            return "", notices
+        current = usable_voice(spec, configured_voice, roster)
+        if current and voice_matches_accent(describe_voice(family, current), narr_accent):
+            return current, notices
+        return closest_voice(spec, matched, configured_voice or spec.default_voice), notices
+
+    pool = matched or roster
+    gender = hinted_gender(voice_hint)
+    pool = [v for v in pool if describe_voice(family, v).gender == gender] or pool
+    pinned = pinned_voices(spec, cast_cfg)
+    pool = [v for v in pool if v not in pinned] or pool
     last_voice = load_last_voice(spec.route, environ=environ, path=state_path)
-    picked, notices = pick_variety_voice(
-        roster,
-        family=family,
-        mode=norm_mode,
-        last_voice=last_voice,
-        accent=narr_accent,
-        rng=rng,
+    picked, pick_notices = pick_variety_voice(
+        pool, family=family, mode=norm_mode, last_voice=last_voice, rng=rng
     )
     if picked:
         save_last_voice(spec.route, picked, environ=environ, path=state_path)
-    return picked, notices
+    return picked, [*notices, *pick_notices]
+
+
+def pinned_voices(spec: catalog.RouteSpec, cast_cfg: Mapping[str, Any] | None) -> set[str]:
+    """Return the voices of ``spec`` that cast pins give to characters."""
+    family = route_family(spec)
+    names = [n for n in (cast_cfg or {}) if str(n).strip().lower() != "narrator"]
+    pins = (cast_pin_for(cast_cfg, str(name), family) for name in names)
+    return {v for v in (catalog._canonical_voice_name(spec, p) for p in pins if p) if v}
+
+
+def varied_narrator(brief: script.DocumentBrief | None, family: str) -> str:
+    """Return the voice variety gave the narrator when ``brief`` was read, or empty string."""
+    for member in brief.cast if brief is not None else ():
+        if member.varied:
+            return member.voices.get(family, "")
+    return ""
 
 
 _FEMALE_HINT_WORDS = frozenset(
@@ -703,6 +925,15 @@ _HINT_SYNONYMS: dict[str, frozenset[str]] = {
 }
 
 _HINT_WORD_RE = re.compile(r"[a-z]+(?:-[a-z]+)?")
+
+
+def hinted_gender(voice_hint: str) -> str:
+    """Return the gender a free-text ``voice_hint`` plainly names, or empty string."""
+    tokens = set(_HINT_WORD_RE.findall(voice_hint.lower()))
+    female, male = bool(tokens & _FEMALE_HINT_WORDS), bool(tokens & _MALE_HINT_WORDS)
+    if female == male:
+        return ""
+    return "female" if female else "male"
 
 
 def voice_hint_score(info: VoiceInfo, voice_hint: str) -> int:
@@ -772,7 +1003,11 @@ def installed_kokoro_voices(
     for root in kokoro_model_roots(model_root=model_root, daemon_python=daemon_python):
         voices_dir = root / "voices"
         if voices_dir.is_dir():
-            return [v for v in catalog_voices if (voices_dir / f"{v}.bin").is_file()]
+            return [
+                v
+                for v in catalog_voices
+                if (voices_dir / f"{v}.bin").is_file() and kokoro_speaks(v)
+            ]
     return []
 
 
@@ -809,8 +1044,10 @@ class RunCaster:
         pins: Mapping[str, Any] | None = None,
         spec: catalog.RouteSpec | None = None,
         accent: str = "",
+        routes: Mapping[str, catalog.RouteSpec] | None = None,
     ) -> None:
         self.family = family
+        self._routes = routes
         self._spec = spec
         self._pins = pins or {}
         self.accent = normalize_accent(accent)
@@ -836,6 +1073,8 @@ class RunCaster:
             v: describe_voice(family, v) for v in self.roster
         }
         self._assigned: dict[str, str] = {}
+        # Pinned voices stay free for the characters they were pinned to.
+        self._reserved = pinned_voices(spec, self._pins) if spec is not None else set()
         self._used: set[str] = {self.narrator_voice} if self.narrator_voice else set()
 
     def _canonical(self, voice: str) -> str:
@@ -853,6 +1092,8 @@ class RunCaster:
         if not cleaned:
             return None
         if cleaned in self.roster:
+            return cleaned
+        if self._spec is not None and usable_voice(self._spec, cleaned, self.roster):
             return cleaned
         lowered = cleaned.lower()
         for cand in self.roster:
@@ -873,11 +1114,17 @@ class RunCaster:
         return None
 
     def _pick_from_tier(self, speaker_key: str, tier: Sequence[str], voice_hint: str) -> str | None:
+        tier = [v for v in tier if v not in self._reserved] or tier
         unused = [v for v in tier if v not in self._used]
         if not unused:
             return None
         if voice_hint.strip():
-            scores = {v: voice_hint_score(self._info[v], voice_hint) for v in tier}
+            scores = {
+                v: voice_hint_score(
+                    self._info.get(v) or describe_voice(self.family, v), voice_hint
+                )
+                for v in tier
+            }
             best = max(scores[v] for v in unused)
             subpool = [v for v in tier if scores[v] == best]
             picked = self._probe(speaker_key, subpool)
@@ -925,6 +1172,11 @@ class RunCaster:
             if pinned is not None:
                 chosen = pinned
             else:
+                if raw_pin and self._spec is not None:
+                    self.notices.append(
+                        f"voice {raw_pin} pinned to {cleaned_name} is not available on "
+                        f"{self._spec.route}; choosing another"
+                    )
                 chosen = self._auto_pick(key, voice_hint, accent=self.accent_for(cleaned_name))
 
         self._assigned[key] = chosen
@@ -944,18 +1196,22 @@ class RunCaster:
         tiers: list[list[str]] = []
         norm_accent = normalize_accent(accent)
         if norm_accent:
-            matched_accent = [
-                v for v in self.roster if voice_matches_accent(self._info[v], norm_accent)
-            ]
+            matched_accent = (
+                native_voices(self._spec, norm_accent, self.roster)
+                if self._spec is not None
+                else voices_matching_accent(self.roster, self.family, norm_accent)
+            )
             if matched_accent:
                 return self._pick_from_tier(speaker_key, matched_accent, voice_hint) or self._reuse(
                     speaker_key, matched_accent
                 )
-            if self.family != "gemini" and norm_accent not in self._warned_accents:
+            if self._spec is not None and norm_accent not in self._warned_accents:
                 self._warned_accents.add(norm_accent)
-                self.notices.append(
-                    f"no {norm_accent} voice found in {self.family} roster; using full roster"
+                notice = accent_notice(
+                    self._spec, norm_accent, voice=self.narrator_voice, routes=self._routes
                 )
+                if notice:
+                    self.notices.append(notice)
         if self.family == "kokoro":
             same_lang = [v for v in self.roster if self._info[v].lang == self.narrator_lang]
             if same_lang:

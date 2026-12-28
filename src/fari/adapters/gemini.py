@@ -210,6 +210,8 @@ class GeminiTTSAdapter:
                 or self.voice
             )
             speech_config = {"voiceConfig": {"voice": single_voice}}
+        if request.language_code:
+            speech_config["languageCode"] = request.language_code
 
         return {
             "contents": [{"role": "user", "parts": parts}],

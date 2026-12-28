@@ -108,10 +108,19 @@ Use `fari settings set speech.accents.gemini irish` to override it for Gemini
 or `fari settings unset speech.accents.gemini` to restore inheritance.
 For one reading, `fari speak --accent american -i chapter.txt` takes priority
 over both settings. Use `--accent natural` to clear the scene preference for
-that reading. A project can still pin individual characters. Gemini follows
-accent instructions with varying accuracy. Kokoro matches American or British
-English voices in the installed roster. Select a family default voice with
-`fari settings set speech.voices.gemini Kore`. Exact route pins take precedence.
+that reading. A project can still pin individual characters.
+
+`fari voices --route ROUTE` shows how the route delivers each accent, and adding
+`--accent irish` lists the voices that natively have it. Direct Gemini routes
+apply American, British, Australian and Indian accents to any voice and offer a
+library of regional voices for the rest. Kokoro has American and British voices.
+When a route cannot speak with an accent, the reading says so and continues.
+
+Select a family default voice with `fari settings set speech.voices.gemini Kore`,
+and return to the general default with `fari settings unset speech.voices.gemini`.
+Exact route pins take precedence. Interactive readings with expressive
+preparation otherwise vary the narrator. `fari settings set speech.voice_variety off`
+keeps the default voice.
 
 ## Steering one reading
 

@@ -58,6 +58,7 @@ class JobSegment:
     audio_seconds: float = 0.0
     actual_usd: float = 0.0
     error: str = ""
+    language_code: str = ""
     voice: str = ""
     line_id: str = ""
     alias: str = ""
@@ -68,7 +69,7 @@ class JobSegment:
     def to_dict(self) -> dict[str, Any]:
         line = {
             name: getattr(self, name)
-            for name in ("voice", "line_id", "alias", "group", "group_title", "seed")
+            for name in ("voice", "line_id", "alias", "group", "group_title", "seed", "language_code")
             if getattr(self, name) not in ("", None)
         }
         return {
@@ -119,6 +120,7 @@ class JobSegment:
             audio_seconds=float(data.get("audio_seconds", 0.0)),
             actual_usd=float(data.get("actual_usd", 0.0)),
             error=str(data.get("error", "")),
+            language_code=str(data.get("language_code", "")),
             voice=str(data.get("voice", "")),
             line_id=str(data.get("line_id", "")),
             alias=str(data.get("alias", "")),

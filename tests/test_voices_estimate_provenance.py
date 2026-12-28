@@ -251,7 +251,7 @@ def test_accent_metadata_across_rosters_and_runcaster_fallback():
     assert casting.describe_voice("elevenlabs", lady_voice).accent == "british"
     assert caster.accent_for("Lady") == "british"
 
-    # Gemini receives the accent as direction and keeps its full roster.
+    # Direct Gemini casts from the library voices that have the accent.
     gem_spec = catalog.load_catalog()["gemini:gemini-3.8-flash-lite-tts"]
     gem_caster = casting.RunCaster(
         family="gemini",
@@ -261,7 +261,7 @@ def test_accent_metadata_across_rosters_and_runcaster_fallback():
         accent="scottish",
     )
     picked = gem_caster.assign("Callum")
-    assert picked in gem_spec.voices
+    assert casting.describe_voice("gemini", picked).accent == "scottish"
     assert gem_caster.notices == []
 
 
@@ -514,7 +514,8 @@ def test_batch_submit_honors_project_cast_toml(tmp_path, monkeypatch):
     )
     assert job.voice == "Sulafat"
     assert "measured narration" in job.style
-    assert "british accent" in job.style.lower()
+    assert job.style == "measured narration"
+    assert {seg.language_code for seg in job.segments} == {"en-GB"}
     take_doc = json.loads((Path(job.run_path) / "take.json").read_text(encoding="utf-8"))
     assert take_doc["cast"]["narrator"] == {
         "family": "gemini",

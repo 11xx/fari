@@ -98,9 +98,10 @@
 # gen_voice = "af_heart"
 # gen_lang = "a"
 
-# Automatic voice variety for quick readings: "off" (default), "rotate", or
-# "random". Avoids repeating the previous voice on the same route when active.
-# voice_variety = "off"
+# Narrator variety: "off", "rotate", or "random". Empty varies interactive
+# readings with expressive preparation and keeps the default voice elsewhere.
+# A voice saved under [speech.voices] is always kept.
+# voice_variety = ""
 
 # Optional global/scene accent preference (for example "american", "british",
 # "australian", "irish", "scottish", "indian", or "neutral").
@@ -142,7 +143,7 @@
 # window = true
 # cover = ""
 
-# A family accent applies to its direct and routed models. An omitted family
+# A family accent applies to its direct and routed models. An omitted or empty family
 # inherits speech.accent. Use "natural" to request no accent direction.
 # For example, set gemini = "irish" and kokoro = "british" in this table.
 # [speech.accents]

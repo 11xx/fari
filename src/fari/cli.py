@@ -37,6 +37,7 @@ from . import (
     contract,
     credentials,
     deletion,
+    direction,
     dubbing as dubbing_mod,
     duration as duration_mod,
     errors,
@@ -192,9 +193,7 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
         configured["speech"]["accents"] = {}
     if args.gen_voice is not None:
         active_route = str(configured["speech"].get("route") or "local:kokoro") or "local:kokoro"
-        voices_map = dict(configured["speech"].get("voices") or {})
-        voices_map[active_route] = args.gen_voice
-        configured["speech"]["voices"] = voices_map
+        catalog.set_reading_voice(configured["speech"], active_route, args.gen_voice)
 
 
 _JSON_PARSE_ERRORS: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -340,6 +339,7 @@ def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> in
             source_text,
             configured,
             source=source_label,
+            interactive=True,
             status=emitter,
             surface=getattr(args, "surface", None),
             pcm_fd=getattr(args, "pcm_fd", None),
@@ -2313,6 +2313,9 @@ def voices_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
     if not args.route:
         raise ValueError("pass --route ROUTE or 'preview <family> <voice>'")
     spec = catalog.get_route(args.route)
+    speech_cfg = configured.get("speech", {})
+    active_voice, voice_origin = catalog.voice_preference(spec, speech_cfg)
+    accents = casting.accents_for_route(spec)
     voices = list(spec.voices)
     if args.live and spec.provider == "openrouter":
         try:
@@ -2346,7 +2349,19 @@ def voices_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         "voices_url": spec.voices_url,
         "model_url": spec.model_url,
         "sample_audio_url": spec.sample_audio_url,
+        "accents": accents,
+        "preference": {
+            "voice": active_voice,
+            "source": voice_origin,
+            "accent": casting.scene_accent(speech_cfg, spec),
+        },
     }
+    if args.voice_accent:
+        family = casting.route_family(spec)
+        payload["accent_voices"] = [
+            casting.describe_voice(family, v).to_catalog_dict(family)
+            for v in casting.native_voices(spec, args.voice_accent)
+        ]
     if spec.voice_ids:
         payload["voice_ids"] = spec.voice_id_map()
     if args.json:
@@ -2362,7 +2377,23 @@ def voices_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
         print("voices: " + ", ".join(voices))
     else:
         print("voices: (see voices page)")
+    print(f"voice in use: {active_voice or 'unset'} (from {voice_origin})")
+    print("accents:")
+    for level in direction.SUPPORT_LEVELS:
+        labels = [a["label"] for a in accents if a["support"] == level]
+        if labels:
+            print(f"  {_ACCENT_SUPPORT_TEXT[level]}: {', '.join(labels)}")
+    for entry in payload.get("accent_voices", ()):
+        print(f"  {entry['id']:<24} {entry['gender']:<8} {entry['description']}")
     return 0
+
+
+_ACCENT_SUPPORT_TEXT = {
+    "native": "native voices",
+    "directed": "follows a direction",
+    "unverified": "may not follow",
+    "unavailable": "not available",
+}
 
 
 def _print_job_summary(job: jobs.JobRecord, *, as_json: bool) -> None:
@@ -3739,7 +3770,7 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
         help=about(
             "speech",
             "voice_variety",
-            "automatic voice variety for quick readings (off, rotate, random)",
+            "narrator variety: off, rotate or random; unset varies prepared readings",
         ),
     )
     generation.add_argument(
@@ -5396,6 +5427,12 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         help="optional 'preview <family> <voice>' to audition one voice",
     )
     voices_parser.add_argument("--route", metavar="ROUTE", help="catalog route id")
+    voices_parser.add_argument(
+        "--accent",
+        dest="voice_accent",
+        metavar="ACCENT",
+        help="also list the voices that natively have this accent",
+    )
     voices_parser.add_argument("--live", action="store_true", help="query live provider model metadata")
     voices_parser.add_argument("--no-play", action="store_true", help="synthesize preview without playing")
     voices_parser.add_argument("--zdr", action=argparse.BooleanOptionalAction, default=None, help="require zero data retention")

@@ -16,6 +16,7 @@ from typing import Any
 from . import (
     audio,
     cache,
+    casting,
     catalog,
     errors,
     ids,
@@ -258,7 +259,9 @@ def vary_line(
                 sample_rate=sample_rate,
                 lang=base_seg.lang,
                 voice_spec=planned_request.request.voice,
-                render_params=state.render_params,
+                render_params=casting.request_params(
+                    state.render_params, planned_request.request.language_code
+                ),
                 style=base_seg.style,
                 cues=base_seg.cues,
                 text=target_seg.text,

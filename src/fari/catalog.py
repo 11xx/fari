@@ -11,6 +11,8 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
+from . import direction, voice_library
+
 MAX_PRICE_AGE_DAYS = 90
 MAX_PRIVACY_AGE_DAYS = 90
 
@@ -109,6 +111,10 @@ class RouteSpec:
     voices: tuple[str, ...] = ()
     voice_ids: tuple[tuple[str, str], ...] = ()
     voices_observed_on: date | None = None
+    # Accent id to support level where listening settled it; others are inferred.
+    accents: tuple[tuple[str, str], ...] = ()
+    # Name of a bundled voice library the route accepts beyond ``voices``.
+    voice_library: str = ""
 
     def voice_id_map(self) -> dict[str, str]:
         """Return ``{voice_name: provider_voice_id}`` for routes that separate names and ids."""
@@ -252,6 +258,18 @@ def _parse_privacy(raw: dict[str, Any] | None) -> PrivacyClaims:
     )
 
 
+def _parse_accents(route_id: str, raw: object) -> tuple[tuple[str, str], ...]:
+    if not isinstance(raw, Mapping):
+        return ()
+    for accent, support in raw.items():
+        if support not in direction.SUPPORT_LEVELS:
+            allowed = ", ".join(direction.SUPPORT_LEVELS)
+            raise ValueError(
+                f"{route_id}: accent {accent!r} support must be one of {allowed}, not {support!r}"
+            )
+    return tuple((str(k), str(v)) for k, v in raw.items())
+
+
 def _parse_route(route_id: str, raw: dict[str, Any]) -> RouteSpec:
     promo_raw = raw.get("promotion")
     promotion = None
@@ -307,6 +325,8 @@ def _parse_route(route_id: str, raw: dict[str, Any]) -> RouteSpec:
         voices=tuple(str(v) for v in raw.get("voices", ())),
         voice_ids=voice_ids,
         voices_observed_on=_parse_date(raw.get("voices_observed_on")),
+        accents=_parse_accents(route_id, raw.get("accents")),
+        voice_library=str(raw.get("voice_library", "")),
     )
 
 
@@ -326,7 +346,8 @@ def _canonical_voice_name(spec: RouteSpec, voice: str) -> str | None:
         for name, vid in spec.voice_ids:
             if vid == voice:
                 return name
-    return None
+    listed = voice_library.find(spec.voice_library, voice)
+    return listed.id if listed is not None else None
 
 
 def _voice_supported(spec: RouteSpec, voice: str) -> bool:
@@ -367,40 +388,68 @@ def route_family(spec_or_route: RouteSpec | str) -> str:
     return provider or "plain"
 
 
-def resolve_route_voice(spec: RouteSpec, speech_cfg: Mapping[str, Any]) -> str:
-    """Resolve and validate the voice for ``spec``.
+def saved_voice(spec: RouteSpec, speech_cfg: Mapping[str, Any]) -> tuple[str, str]:
+    """Return ``(voice, "route" | "family")`` for a deliberate choice, or two empty strings.
 
-    A route or family voice in ``speech.voices`` (from
-    ``[speech.voices]``, a named setup, or CLI ``--voice``) must be listed in
-    ``spec.voices`` when the route declares a voice list, or preflight fails
-    with the valid names. Otherwise the general ``speech.gen_voice`` applies
-    only if ``spec.voices`` contains it; failing that, ``spec.default_voice``
-    is used.
+    An exact route entry in ``speech.voices`` must name a voice the route has.
+    A family entry is shared by routes whose rosters can differ, so a route
+    without that voice inherits the next preference instead of failing.
     """
-    voices_map = speech_cfg.get("voices")
-    explicit = ""
-    if isinstance(voices_map, Mapping):
-        explicit = str(voices_map.get(spec.route) or voices_map.get(route_family(spec)) or "").strip()
-    if explicit:
-        canonical = _canonical_voice_name(spec, explicit)
+    voices = speech_cfg.get("voices")
+    if not isinstance(voices, Mapping):
+        return "", ""
+    exact = str(voices.get(spec.route) or "").strip()
+    if exact:
+        canonical = _canonical_voice_name(spec, exact)
         if canonical is None:
             valid = ", ".join(spec.voices)
             raise ValueError(
-                f"voice {explicit!r} is not supported by route {spec.route!r}; "
+                f"voice {exact!r} is not supported by route {spec.route!r}; "
                 f"valid voices: {valid}"
             )
-        return canonical
+        return canonical, "route"
+    shared = str(voices.get(route_family(spec)) or "").strip()
+    canonical = _canonical_voice_name(spec, shared) if shared else None
+    return (canonical, "family") if canonical else ("", "")
 
+
+def voice_preference(spec: RouteSpec, speech_cfg: Mapping[str, Any]) -> tuple[str, str]:
+    """Resolve the default voice for ``spec`` and name the layer it came from.
+
+    The order is exact route, voice family, ``speech.gen_voice`` where the
+    route has that voice, then the catalog default. An empty entry counts as
+    unset, so clearing one layer restores the next.
+    """
+    voice, origin = saved_voice(spec, speech_cfg)
+    if voice:
+        return voice, origin
     configured = str(speech_cfg.get("gen_voice") or "").strip()
     if configured:
         canonical = _canonical_voice_name(spec, configured)
         if canonical is not None:
-            return canonical
-    if spec.default_voice:
-        return spec.default_voice
-    if spec.voices:
-        return spec.voices[0]
-    return configured
+            return canonical, "general"
+    return spec.default_voice or (spec.voices[0] if spec.voices else configured), "catalog"
+
+
+def resolve_route_voice(spec: RouteSpec, speech_cfg: Mapping[str, Any]) -> str:
+    """Resolve and validate the default voice for ``spec``."""
+    return voice_preference(spec, speech_cfg)[0]
+
+
+def set_reading_voice(speech_cfg: dict[str, Any], route: str, voice: str) -> None:
+    """Make ``voice`` the choice for one reading, over saved voices of its family.
+
+    The reading keeps it on a sibling route too, so entries for the family and
+    its other routes give way.
+    """
+    family = route_family(route)
+    kept = {
+        key: value
+        for key, value in dict(speech_cfg.get("voices") or {}).items()
+        if key != family and not (":" in str(key) and route_family(str(key)) == family)
+    }
+    speech_cfg["gen_voice"] = voice
+    speech_cfg["voices"] = {**kept, route: voice}
 
 
 def user_catalog_path() -> Path:

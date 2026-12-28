@@ -29,6 +29,9 @@ class Unit:
     question: bool = False
     # A segment that must be rendered alone, such as one take of a line variation.
     alone: bool = False
+    # A request carries one language code, which a voice native to its accent can do without.
+    language_code: str = ""
+    native_accent: bool = False
 
 
 @dataclass(frozen=True)
@@ -118,6 +121,10 @@ def _compatible(policy: PackingPolicy, current: Sequence[Unit], following: Unit)
         and following.group == first.group
         and len({unit.speaker for unit in current} | {following.speaker}) <= policy.max_speakers
         and not (policy.break_on_delivery and following.delivery != first.delivery)
+        and (
+            len({unit.language_code for unit in current} | {following.language_code}) == 1
+            or all(unit.native_accent for unit in (*current, following))
+        )
     )
 
 
