@@ -2,6 +2,7 @@
 #define FARI_GUI_UI_LAYOUT_H
 
 #include "pcm_stream.h"
+#include "reading.h"
 #include "skin.h"
 
 #include <stdbool.h>
@@ -24,6 +25,7 @@ enum {
     FARI_MAX_CAST_FAMILIES = 6,
     FARI_MAX_CAST_VOICES = 36,
     FARI_MAX_CAST_PINS = 24,
+    FARI_MAX_VOICE_PREFS = 16,
     FARI_MAX_CAST_SPEAKERS = 24,
     FARI_PICKER_FILTER_BYTES = 64,
     FARI_SHADOW_GUTTER = 12,
@@ -178,6 +180,8 @@ typedef struct fari_status_event {
     double start_seconds;
     char reading_id[64]; /* the library reading this run belongs to, empty when there is none */
     bool unkept;         /* the run leaves nothing in the library */
+    fari_reading_facts facts;
+    double speed; /* pace asked for by this reading alone, 0 when omitted */
 } fari_status_event;
 
 typedef struct fari_run_notice {
@@ -195,11 +199,15 @@ typedef enum fari_hit_kind {
     FARI_HIT_RESIZE_CORNER,
     /* Compose controls */
     FARI_HIT_TEXT_AREA,
+    FARI_HIT_BTN_TEXT_STEER,
     FARI_HIT_BTN_TEXT_GHOST,
     FARI_HIT_BTN_TEXT_PASTE,
     FARI_HIT_BTN_TEXT_SELECT_ALL,
     FARI_HIT_BTN_TEXT_CLEAR,
     FARI_HIT_BTN_UNDO,
+    FARI_HIT_STEER_TEXT,
+    FARI_HIT_STEER_ACCENT,
+    FARI_HIT_STEER_CLEAR,
     FARI_HIT_BTN_SPEAK,
     FARI_HIT_BTN_REGION,
     FARI_HIT_BTN_SCROLL,
@@ -267,6 +275,11 @@ typedef enum fari_hit_kind {
     FARI_HIT_SETTINGS_FALLBACK_PANEL,
     FARI_HIT_SETTINGS_LOCAL_FALLBACK,
     FARI_HIT_SETTINGS_EXPRESSION,
+    FARI_HIT_SETTINGS_ACCENT,        /* accent for every voice; item 0 steps back, 1 forward */
+    FARI_HIT_SETTINGS_FAMILY_ACCENT, /* the shown family's own accent, stepped the same way */
+    FARI_HIT_SETTINGS_VOICES_FAMILY,
+    FARI_HIT_SETTINGS_DEFAULT_VOICE,
+    FARI_HIT_SETTINGS_VARIETY,
     FARI_HIT_SETTINGS_CAST_OPEN,
     FARI_HIT_SETTINGS_CAST_FAMILY,
     FARI_HIT_SETTINGS_CAST_SPEAKER,
@@ -385,6 +398,12 @@ typedef struct fari_compose_layout {
     fari_rect text_action_hint;
     fari_rect text_action_pill;
     fari_rect btn_undo;       /* right end of the hint lane, shown while a deletion can be undone */
+    /* One-reading instruction. The box is empty while the line is closed. */
+    fari_rect btn_text_steer;
+    fari_rect steer_box;
+    fari_rect steer_inner;
+    fari_rect btn_steer_accent;
+    fari_rect btn_steer_clear;
     fari_rect btn_text_ghost; /* keep nothing of what is spoken next */
     fari_rect btn_text_paste;
     fari_rect btn_text_select_all;
@@ -404,6 +423,12 @@ typedef struct fari_compose_layout {
     fari_rect recent_toggle;
     fari_rect recent_rows[FARI_MAX_RECENT_READINGS];
 } fari_compose_layout;
+
+/* Room asked for by the open instruction line; zero TEXT_H means closed. */
+typedef struct fari_steer_slot {
+    float text_h; /* height of its text, in logical pixels */
+    bool accent;  /* keep room for the one-reading accent at its end */
+} fari_steer_slot;
 
 typedef struct fari_recent_reading {
     char id[64];
@@ -481,6 +506,9 @@ typedef struct fari_nowplaying_layout {
     fari_rect btn_new;
     fari_rect btn_play_pause;
     fari_rect btn_close;
+    fari_rect altered; /* changed-text mark and its summary, empty without one */
+    fari_rect cast;    /* read-only voices, empty unless there are several */
+    int cast_lines;
     fari_rect body;
     fari_rect progress;
     fari_rect time_label;
@@ -586,7 +614,26 @@ typedef struct fari_settings_add_layout {
     fari_rect btn_save;
 } fari_settings_add_layout;
 
+/* Accent, default voice and variety. Each part is empty when the snapshot does not report its setting. */
+typedef struct fari_settings_voices_layout {
+    fari_rect group;
+    fari_rect accent_row;
+    fari_rect accent_dec;
+    fari_rect accent_val;
+    fari_rect accent_inc;
+    int32_t family; /* index into the cast families, -1 when none is known */
+    size_t fam_count;
+    fari_rect fam_segs[FARI_MAX_CAST_FAMILIES];
+    fari_rect voice_row;
+    fari_rect fam_accent_row;
+    fari_rect fam_accent_dec;
+    fari_rect fam_accent_val;
+    fari_rect fam_accent_inc;
+    fari_rect variety_row;
+} fari_settings_voices_layout;
+
 typedef struct fari_settings_speech_layout {
+    fari_settings_voices_layout voices;
     fari_rect group_hdr;
     fari_rect then_try_lbl;
     fari_rect route_chip;
@@ -798,6 +845,7 @@ typedef struct fari_hit_ctx {
     size_t recent_count;
     bool recent_expanded;
     bool undo_visible;
+    fari_steer_slot steer;
     bool footer_badge; /* the expanded player's footer ends in Forget or the ghost */
     bool forget_visible;
     /* Settings view state */
@@ -1045,6 +1093,20 @@ typedef struct fari_cast_snapshot {
     char hint_directed[256];
 } fari_cast_snapshot;
 
+/* Saved voice preferences. A family entry is unset when it is missing. */
+typedef struct fari_voice_prefs {
+    fari_setting_str accent;
+    fari_setting_str variety;
+    bool has_accents;
+    bool accents_readonly;
+    fari_cast_family_voice accents[FARI_MAX_VOICE_PREFS];
+    size_t accent_count;
+    bool has_voices;
+    bool voices_readonly;
+    fari_cast_family_voice voices[FARI_MAX_VOICE_PREFS];
+    size_t voice_count;
+} fari_voice_prefs;
+
 typedef struct fari_route_catalog {
     fari_route_item items[FARI_MAX_CATALOG_ITEMS];
     size_t count;
@@ -1065,6 +1127,7 @@ typedef struct fari_route_catalog {
     size_t key_count;
     fari_settings_snapshot settings;
     fari_cast_snapshot cast;
+    fari_voice_prefs voice_prefs;
     double retry_headroom;
 } fari_route_catalog;
 
@@ -1146,6 +1209,15 @@ fari_compose_layout fari_layout_compose_recent_morph(const fari_skin *skin, floa
                                                      bool from_expanded, float to_h, bool to_expanded,
                                                      float expanded_h, float progress, fari_rect *out_recent_clip,
                                                      bool *out_draw_expanded);
+/* The same layouts with room for the open instruction line. */
+fari_compose_layout fari_layout_compose_steer(const fari_skin *skin, float s, float width, float height,
+                                              bool has_audio, size_t recent_count, bool recent_expanded,
+                                              fari_steer_slot steer);
+fari_compose_layout fari_layout_compose_steer_morph(const fari_skin *skin, float s, float width, float height,
+                                                    bool has_audio, size_t recent_count, float from_h,
+                                                    bool from_expanded, float to_h, bool to_expanded,
+                                                    float expanded_h, float progress, fari_rect *out_recent_clip,
+                                                    bool *out_draw_expanded, fari_steer_slot steer);
 void fari_picker_build(const fari_route_catalog *cat, const char *filter, const fari_skin *skin, float s,
                        fari_picker_model *out);
 /* Places the picker beside a compose card of CARD_W x CARD_H, preferring the side with room for its content. */
@@ -1160,6 +1232,9 @@ int32_t fari_picker_entry_at(const fari_picker_model *model, float list_y);
 fari_playback_layout fari_layout_playback(const fari_skin *skin, float s, float width, float height);
 /* BADGE reserves the footer's far end for Forget or the ghost. */
 fari_nowplaying_layout fari_layout_nowplaying(const fari_skin *skin, float s, float width, float height, bool badge);
+/* The same with strips above the text for a changed reading and for the voices of FACTS. */
+fari_nowplaying_layout fari_layout_nowplaying_facts(const fari_skin *skin, float s, float width, float height,
+                                                    bool badge, const fari_reading_facts *facts);
 /* Logical size of the widget for SKIN: wide for light bands, square for the others. */
 void fari_widget_size(const fari_skin *skin, float s, float *w, float *h);
 bool fari_job_error_shows_privacy(fari_job_state state, const char *error_class);
@@ -1210,6 +1285,9 @@ fari_settings_add_layout fari_layout_settings_add(const fari_skin *skin, float s
                                                   const fari_route_catalog *cat, int32_t selected_backend);
 fari_settings_speech_layout fari_layout_settings_speech(const fari_skin *skin, float s, fari_rect body,
                                                         const fari_route_catalog *cat);
+/* The same with ACTIVE_FAM_IDX choosing whose own voice and accent are shown. */
+fari_settings_speech_layout fari_layout_settings_speech_family(const fari_skin *skin, float s, fari_rect body,
+                                                               const fari_route_catalog *cat, int32_t active_fam_idx);
 fari_settings_cast_layout fari_layout_settings_cast(const fari_skin *skin, float s, fari_rect body,
                                                     const fari_route_catalog *cat, int32_t active_fam_idx);
 fari_settings_voice_layout fari_layout_settings_voice(const fari_skin *skin, float s, fari_rect body,
@@ -1233,6 +1311,9 @@ uint32_t fari_compose_auto_height(const fari_skin *skin, float s, float content_
 uint32_t fari_compose_auto_height_recent(const fari_skin *skin, float s, float content_h_logical,
                                          float line_h_logical, uint32_t manual_floor_h, uint32_t output_h,
                                          size_t recent_count, bool recent_expanded);
+uint32_t fari_compose_auto_height_steer(const fari_skin *skin, float s, float content_h_logical, float line_h_logical,
+                                        uint32_t manual_floor_h, uint32_t output_h, size_t recent_count,
+                                        bool recent_expanded, fari_steer_slot steer);
 /* Steps inline compose text-action hint opacity (130 ms fade-in, 150 ms fade-out). Returns true while animating. */
 bool fari_text_hint_step(float *alpha, uint64_t *last_ms, char *text_buf, size_t text_cap,
                          const char *target_text, uint64_t now_ms, bool snap);
@@ -1402,6 +1483,14 @@ bool fari_key_can_unbind(const fari_key_record *key);
 bool fari_key_browse_parse_json(const char *json, char *status_out, size_t status_cap,
                                 fari_key_browse_entry *entries, size_t cap, size_t *out_count,
                                 char *err_out, size_t err_cap);
+
+/* The speaker name under which the voice picker edits a family's default voice (`speech.voices.<family>`)
+ * instead of a character's pin. */
+#define FARI_DEFAULT_VOICE_SPEAKER "Default voice"
+/* Saved entry for FAMILY, or NULL when unset. */
+const char *fari_voice_pref_find(const fari_cast_family_voice *entries, size_t count, const char *family);
+/* Stores VALUE for FAMILY, or removes the entry when VALUE is NULL. */
+void fari_voice_pref_put(fari_cast_family_voice *entries, size_t *count, const char *family, const char *value);
 
 /* Cast settings helpers */
 bool fari_cast_pin_key(const char *speaker, const char *family, char *out, size_t cap);

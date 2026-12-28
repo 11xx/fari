@@ -1,0 +1,259 @@
+#define _GNU_SOURCE
+#include "reading.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+enum { CAPTURE_MAX_BYTES = 256 * 1024 };
+
+const fari_accent *fari_accent_find(const fari_accent_list *list, const char *id) {
+    if (list == NULL || id == NULL || id[0] == '\0') {
+        return NULL;
+    }
+    for (size_t i = 0U; i < list->count; ++i) {
+        if (strcasecmp(list->items[i].id, id) == 0) {
+            return &list->items[i];
+        }
+    }
+    return NULL;
+}
+
+void fari_accent_step(const fari_accent_list *list, const char *current, int dir, bool with_natural, char *out,
+                      size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return;
+    }
+    size_t lead = with_natural ? 2U : 1U;
+    size_t total = lead + ((list != NULL) ? list->count : 0U);
+    size_t at = 0U;
+    const fari_accent *cur = fari_accent_find(list, current);
+    if (cur != NULL) {
+        at = lead + (size_t)(cur - list->items);
+    } else if (with_natural && current != NULL && strcmp(current, FARI_ACCENT_NATURAL) == 0) {
+        at = 1U;
+    }
+    at = (dir > 0) ? (at + 1U) % total : (at + total - 1U) % total;
+    char next[40] = "";
+    if (at >= lead) {
+        snprintf(next, sizeof next, "%s", list->items[at - lead].id);
+    } else if (at == 1U) {
+        snprintf(next, sizeof next, "%s", FARI_ACCENT_NATURAL);
+    }
+    snprintf(out, cap, "%s", next);
+}
+
+void fari_accent_label(const fari_accent_list *list, const char *id, const char *unset, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return;
+    }
+    if (id == NULL || id[0] == '\0') {
+        snprintf(out, cap, "%s", (unset != NULL) ? unset : "");
+        return;
+    }
+    const fari_accent *a = fari_accent_find(list, id);
+    if (a != NULL && a->label[0] != '\0') {
+        snprintf(out, cap, "%s", a->label);
+        return;
+    }
+    snprintf(out, cap, "%s", id);
+    out[0] = (char)toupper((unsigned char)out[0]);
+}
+
+bool fari_accent_warning(const fari_accent_list *list, const char *id, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return false;
+    }
+    out[0] = '\0';
+    if (list == NULL || list->count == 0U || id == NULL || id[0] == '\0' || strcmp(id, FARI_ACCENT_NATURAL) == 0) {
+        return false;
+    }
+    const fari_accent *a = fari_accent_find(list, id);
+    const char *support = (a != NULL) ? a->support : "unverified";
+    char label[40];
+    fari_accent_label(list, id, "", label, sizeof label);
+    if (strcmp(support, "unverified") == 0) {
+        snprintf(out, cap, "%s may not hold", label);
+        return true;
+    }
+    if (strcmp(support, "unavailable") == 0) {
+        snprintf(out, cap, "No %s on this voice", label);
+        return true;
+    }
+    return false;
+}
+
+bool fari_route_in_family(const char *route, const char *family) {
+    if (route == NULL || family == NULL || route[0] == '\0' || family[0] == '\0') {
+        return false;
+    }
+    if (strcasestr(route, "kokoro") != NULL) {
+        return strcmp(family, "kokoro") == 0;
+    }
+    if (strcasestr(route, "gemini") != NULL) {
+        return strcmp(family, "gemini") == 0;
+    }
+    if (strcasestr(route, "eleven") != NULL) {
+        return strcmp(family, "elevenlabs") == 0;
+    }
+    if (strncasecmp(route, "openai:", 7U) == 0) {
+        return strcmp(family, "openai") == 0;
+    }
+    if (strncasecmp(route, "openrouter:", 11U) != 0 || strncmp(family, "openrouter", 10U) != 0) {
+        return false;
+    }
+    if (strcasestr(route, "qwen3") != NULL) {
+        return strcmp(family, "openrouter-qwen3") == 0;
+    }
+    const char *slug = route + 11;
+    const char *slash = strchr(slug, '/');
+    slug = (slash != NULL) ? slash + 1 : slug;
+    const char *tail = (family[10] == '-') ? family + 11 : family + 10;
+    for (; *slug != '\0' && *tail != '\0'; ++slug, ++tail) {
+        char c = (*slug == '_') ? '-' : (char)tolower((unsigned char)*slug);
+        if (c != *tail) {
+            return false;
+        }
+    }
+    return *slug == *tail;
+}
+
+void fari_reading_facts_merge(fari_reading_facts *facts, const fari_reading_facts *ev) {
+    if (facts == NULL || ev == NULL) {
+        return;
+    }
+    if (ev->has_altered) {
+        facts->has_altered = true;
+        facts->altered = ev->altered;
+        if (!ev->altered) {
+            facts->change_summary[0] = '\0';
+        }
+    }
+    if (ev->change_summary[0] != '\0') {
+        memcpy(facts->change_summary, ev->change_summary, sizeof facts->change_summary);
+    }
+    if (ev->has_cast) {
+        facts->has_cast = true;
+        memcpy(facts->cast, ev->cast, sizeof facts->cast);
+        facts->cast_count = ev->cast_count;
+    }
+}
+
+size_t fari_steer_clean(const char *text, size_t len, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return 0U;
+    }
+    size_t n = 0U;
+    size_t i = 0U;
+    for (; text != NULL && i < len && n + 1U < cap; ++i) {
+        unsigned char c = (unsigned char)text[i];
+        if (c < 0x20U || c == 0x7FU) {
+            c = ' ';
+        }
+        if (c == ' ' && (n == 0U || out[n - 1U] == ' ')) {
+            continue;
+        }
+        out[n++] = (char)c;
+    }
+    /* A cut never leaves part of a character behind. */
+    if (text != NULL && i < len && ((unsigned char)text[i] & 0xC0U) == 0x80U) {
+        while (n > 0U && ((unsigned char)out[n - 1U] & 0xC0U) == 0x80U) {
+            --n;
+        }
+        n -= (n > 0U) ? 1U : 0U;
+    }
+    while (n > 0U && out[n - 1U] == ' ') {
+        --n;
+    }
+    out[n] = '\0';
+    return n;
+}
+
+static void capture_close(fari_capture *c) {
+    if (c->pid > 0 && c->fd >= 0) {
+        close(c->fd);
+    }
+    c->fd = -1;
+}
+
+void fari_capture_stop(fari_capture *c) {
+    if (c->pid > 0) {
+        capture_close(c);
+        (void)kill(c->pid, SIGKILL);
+        while (waitpid(c->pid, NULL, 0) < 0 && errno == EINTR) {
+        }
+    }
+    free(c->buf);
+    *c = (fari_capture){.fd = -1};
+}
+
+bool fari_capture_start(fari_capture *c, char *const argv[]) {
+    fari_capture_stop(c);
+    int out[2];
+    if (pipe2(out, O_CLOEXEC) != 0) {
+        return false;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out[0]);
+        close(out[1]);
+        return false;
+    }
+    if (pid == 0) {
+        int null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (null_fd >= 0) {
+            (void)dup2(null_fd, STDIN_FILENO);
+            (void)dup2(null_fd, STDERR_FILENO);
+        }
+        (void)dup2(out[1], STDOUT_FILENO);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(out[1]);
+    (void)fcntl(out[0], F_SETFL, O_NONBLOCK);
+    c->pid = pid;
+    c->fd = out[0];
+    return true;
+}
+
+fari_capture_state fari_capture_poll(fari_capture *c) {
+    if (c->pid <= 0) {
+        return FARI_CAPTURE_IDLE;
+    }
+    while (c->fd >= 0) {
+        if (c->len + 4096U > c->cap) {
+            size_t cap = (c->cap == 0U) ? 8192U : 2U * c->cap;
+            char *grown = (cap <= (size_t)CAPTURE_MAX_BYTES) ? realloc(c->buf, cap) : NULL;
+            if (grown == NULL) {
+                fari_capture_stop(c);
+                return FARI_CAPTURE_FAILED;
+            }
+            c->buf = grown;
+            c->cap = cap;
+        }
+        ssize_t r = read(c->fd, c->buf + c->len, c->cap - c->len - 1U);
+        if (r > 0) {
+            c->len += (size_t)r;
+            c->buf[c->len] = '\0';
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else if (r < 0 && errno == EAGAIN) {
+            return FARI_CAPTURE_RUNNING;
+        } else {
+            capture_close(c);
+        }
+    }
+    int st = 0;
+    pid_t r = waitpid(c->pid, &st, WNOHANG);
+    if (r == 0 || (r < 0 && errno == EINTR)) {
+        return FARI_CAPTURE_RUNNING;
+    }
+    c->pid = 0;
+    return (r > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0 && c->len > 0U) ? FARI_CAPTURE_DONE : FARI_CAPTURE_FAILED;
+}
