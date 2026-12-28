@@ -535,6 +535,9 @@ bool fari_rect_contains(fari_rect r, float x, float y) {
     return r.w > 0.0f && r.h > 0.0f && x >= r.x && x < (r.x + r.w) && y >= r.y && y < (r.y + r.h);
 }
 
+/* Speak is the main action: its part of the row it shares with Region. */
+static const float FARI_SPEAK_SHARE = 0.62f;
+
 static float text_w(fari_font f, float s, size_t chars) {
     return f.size * s * 0.58f * (float)chars;
 }
@@ -1191,12 +1194,9 @@ fari_compose_layout fari_layout_compose_steer(const fari_skin *skin, float s, fl
         L.prep_label = (fari_rect){L.prep_toggle.x + sw_w, chips_y, fmaxf(12.0f, prep_w - sw_w), m.chip_h};
     }
 
-    float unit = (inner_w - 2.0f * gap) / 3.6f;
-    float speak_w = unit * 1.6f;
+    float speak_w = (inner_w - gap) * FARI_SPEAK_SHARE;
     L.btn_speak = (fari_rect){m.pad_x, btn_y, speak_w, m.btn_h};
-    L.btn_region = (fari_rect){m.pad_x + speak_w + gap, btn_y, unit, m.btn_h};
-    L.btn_scroll = (fari_rect){m.pad_x + speak_w + unit + 2.0f * gap, btn_y,
-                               fmaxf(24.0f, inner_w - speak_w - unit - 2.0f * gap), m.btn_h};
+    L.btn_region = (fari_rect){m.pad_x + speak_w + gap, btn_y, fmaxf(24.0f, inner_w - speak_w - gap), m.btn_h};
 
     if (L.recent_visible) {
         recent_metrics rm = recent_metrics_for(skin, s);
@@ -1293,7 +1293,6 @@ fari_compose_layout fari_layout_compose_steer_morph(const fari_skin *skin, float
     L.prep_label = rect_lerp(L_from.prep_label, L_to.prep_label, t);
     L.btn_speak = rect_lerp(L_from.btn_speak, L_to.btn_speak, t);
     L.btn_region = rect_lerp(L_from.btn_region, L_to.btn_region, t);
-    L.btn_scroll = rect_lerp(L_from.btn_scroll, L_to.btn_scroll, t);
 
     size_t want = (recent_count > (size_t)FARI_MAX_RECENT_READINGS) ? (size_t)FARI_MAX_RECENT_READINGS : recent_count;
     if (want == 0U) {
@@ -1694,6 +1693,11 @@ fari_nowplaying_layout fari_layout_nowplaying_facts(const fari_skin *skin, float
     return L;
 }
 
+/* A control labelled "Scroll" on a card. */
+static float scroll_button_width(const fari_skin *skin, float s) {
+    return fmaxf(60.0f * s, text_w(skin->type.pill_small, s, 6U) + 22.0f * s);
+}
+
 bool fari_job_error_shows_privacy(fari_job_state state, const char *error_class) {
     if (state == FARI_JOB_REFUSED) {
         return true;
@@ -1888,6 +1892,33 @@ fari_job_layout fari_layout_job_status(const fari_skin *skin, float s, float wid
     return fari_layout_job_status_ex(skin, s, width, height, show_retry ? FARI_JOB_FAILED : FARI_JOB_LOADING, NULL);
 }
 
+fari_job_layout fari_layout_job_offer(const fari_skin *skin, float s, float width, float height,
+                                      fari_job_state state, bool scroll) {
+    skin = skin_or_default(skin);
+    fari_job_layout L = fari_layout_job_status_for(skin, s, width, height, state);
+    if (scroll && state == FARI_JOB_LOADING) {
+        float w = scroll_button_width(skin, s);
+        L.btn_scroll = (fari_rect){L.btn_back.x - 6.0f * s - w, L.btn_back.y, w, L.btn_back.h};
+        float text_right = L.btn_scroll.x - 10.0f * s;
+        L.message_area.w = fmaxf(40.0f * s, text_right - L.message_area.x);
+        L.elapsed_label.w = L.message_area.w;
+    }
+    return L;
+}
+
+fari_nowplaying_layout fari_layout_nowplaying_offer(const fari_skin *skin, float s, float width, float height,
+                                                    bool badge, const fari_reading_facts *facts, bool scroll) {
+    skin = skin_or_default(skin);
+    fari_nowplaying_layout L = fari_layout_nowplaying_facts(skin, s, width, height, badge, facts);
+    if (scroll) {
+        float w = scroll_button_width(skin, s);
+        L.btn_scroll = (fari_rect){L.btn_new.x - 6.0f * s - w, L.btn_new.y, w, L.btn_new.h};
+        L.title.w = fmaxf(40.0f * s, L.btn_scroll.x - 12.0f * s - L.title.x);
+        L.subtitle.w = L.title.w;
+    }
+    return L;
+}
+
 static int64_t clamp_i64(int64_t v, int64_t lo, int64_t hi) {
     if (v < lo) {
         return lo;
@@ -1980,6 +2011,73 @@ fari_capture_dodge_result fari_dodge_capture_region(fari_geom cur, int32_t out_x
     res.geom.margin_left = (int32_t)best_x;
     res.geom.margin_top = (int32_t)best_y;
     return res;
+}
+
+static bool areas_meet(fari_area a, fari_area b) {
+    return (int64_t)a.x < (int64_t)b.x + b.w && (int64_t)b.x < (int64_t)a.x + a.w &&
+           (int64_t)a.y < (int64_t)b.y + b.h && (int64_t)b.y < (int64_t)a.y + a.h;
+}
+
+static bool place_beside_on(fari_area out, fari_area region, fari_area card, int32_t w, int32_t h, int32_t gap,
+                            fari_area *place) {
+    int64_t min_x = (int64_t)out.x + gap;
+    int64_t min_y = (int64_t)out.y + gap;
+    int64_t max_x = (int64_t)out.x + out.w - gap - w;
+    int64_t max_y = (int64_t)out.y + out.h - gap - h;
+    if (max_x < min_x || max_y < min_y) {
+        return false;
+    }
+    int64_t right = (int64_t)region.x + region.w;
+    int64_t bottom = (int64_t)region.y + region.h;
+    int64_t along_x = clamp_i64(right - w, min_x, max_x);
+    int64_t along_y = clamp_i64(bottom - h, min_y, max_y);
+    int64_t start_x = clamp_i64(region.x, min_x, max_x);
+    const int64_t at[][2] = {
+        {along_x, bottom + gap},
+        {along_x, (int64_t)region.y - gap - h},
+        {right + gap, along_y},
+        {(int64_t)region.x - gap - w, along_y},
+        /* The card may hold the places above. */
+        {start_x, bottom + gap},
+        {start_x, (int64_t)region.y - gap - h},
+    };
+    for (size_t i = 0U; i < sizeof at / sizeof at[0]; ++i) {
+        if (at[i][0] < min_x || at[i][0] > max_x || at[i][1] < min_y || at[i][1] > max_y) {
+            continue;
+        }
+        fari_area a = {(int32_t)at[i][0], (int32_t)at[i][1], w, h};
+        if (!areas_meet(a, region) && !areas_meet(a, card)) {
+            *place = a;
+            return true;
+        }
+    }
+    return false;
+}
+
+int32_t fari_place_beside_region(const fari_area *outputs, size_t count, fari_area region, fari_area card, int32_t w,
+                                 int32_t h, int32_t gap, fari_area *place) {
+    if (outputs == NULL || place == NULL || region.w <= 0 || region.h <= 0 || w <= 0 || h <= 0) {
+        return -1;
+    }
+    /* The output under the corner where a drag usually ends comes first. */
+    int64_t cx = (int64_t)region.x + region.w - 1;
+    int64_t cy = (int64_t)region.y + region.h - 1;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (size_t i = 0U; i < count; ++i) {
+            fari_area o = outputs[i];
+            bool corner = cx >= o.x && cx < (int64_t)o.x + o.w && cy >= o.y && cy < (int64_t)o.y + o.h;
+            if (corner == (pass == 0) && areas_meet(o, region) && place_beside_on(o, region, card, w, h, gap, place)) {
+                return (int32_t)i;
+            }
+        }
+    }
+    return -1;
+}
+
+void fari_scroll_float_size(const fari_skin *skin, float s, float *w, float *h) {
+    skin = skin_or_default(skin);
+    *h = 36.0f * s;
+    *w = ceilf(fmaxf(88.0f * s, text_w(skin->type.button, s, 6U) + 48.0f * s));
 }
 
 fari_customize_layout fari_layout_customize(const fari_skin *skin, float s, float width, float height, bool has_back) {
@@ -3325,6 +3423,11 @@ static fari_hit_result hit_job(const fari_hit_ctx *c, float px, float py) {
     if (retry && L.show_privacy && fari_rect_contains(L.btn_privacy, px, py)) {
         return hit(FARI_HIT_BTN_ERROR_PRIVACY, -1);
     }
+    if (c->scroll_offered &&
+        fari_rect_contains(fari_layout_job_offer(c->skin, c->scale, c->width, c->height, c->job_state, true).btn_scroll,
+                           px, py)) {
+        return hit(FARI_HIT_BTN_SCROLL, -1);
+    }
     if (fari_rect_contains(L.btn_back, px, py)) {
         return hit(c->job_state == FARI_JOB_CAPTURING ? FARI_HIT_BTN_FINISH_CAPTURE : FARI_HIT_BTN_BACK_COMPOSE, -1);
     }
@@ -3472,7 +3575,8 @@ int fari_player_wheel_accum_steps(double *accum, fari_ui_mode mode, bool over_sp
 
 static fari_hit_result hit_nowplaying(const fari_hit_ctx *c, float px, float py) {
     fari_nowplaying_layout L =
-        fari_layout_nowplaying_facts(c->skin, c->scale, c->width, c->height, c->footer_badge, c->facts);
+        fari_layout_nowplaying_offer(c->skin, c->scale, c->width, c->height, c->footer_badge, c->facts,
+                                     c->scroll_offered);
     if (fari_rect_contains(L.btn_close, px, py)) {
         return hit(FARI_HIT_BTN_CLOSE, -1);
     }
@@ -3481,6 +3585,9 @@ static fari_hit_result hit_nowplaying(const fari_hit_ctx *c, float px, float py)
     }
     if (fari_rect_contains(L.btn_new, px, py)) {
         return hit(FARI_HIT_BTN_NEW, -1);
+    }
+    if (fari_rect_contains(L.btn_scroll, px, py)) {
+        return hit(FARI_HIT_BTN_SCROLL, -1);
     }
     if (fari_rect_contains(L.title, px, py)) {
         return hit(FARI_HIT_TITLE, -1);
@@ -3596,9 +3703,6 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
         }
         if (fari_rect_contains(L.btn_region, px, py)) {
             return hit(FARI_HIT_BTN_REGION, -1);
-        }
-        if (fari_rect_contains(L.btn_scroll, px, py)) {
-            return hit(FARI_HIT_BTN_SCROLL, -1);
         }
         if (c->picker_open && c->chip_widened) {
             fari_rect chip_row = {
@@ -5020,6 +5124,8 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
         parsed.chunk_index = (int32_t)chunk_idx;
     }
     (void)extract_obj_bool(start, end, "stopped", &parsed.stopped);
+    (void)extract_obj_bool(start, end, "clear", &parsed.clear);
+    (void)extract_obj_bool(start, end, "scroll", &parsed.scroll);
     char keep[16] = "";
     (void)extract_obj_string(start, end, "reading_id", parsed.reading_id, sizeof parsed.reading_id);
     (void)extract_obj_string(start, end, "keep", keep, sizeof keep);

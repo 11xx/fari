@@ -376,6 +376,7 @@ typedef enum job_launch_kind {
     JOB_LAUNCH_SPEAK = 0,
     JOB_LAUNCH_REPLAY,
     JOB_LAUNCH_SCRIPT_RENDER,
+    JOB_LAUNCH_REGION_READ,
     JOB_LAUNCH_REGION_SINGLE,
     JOB_LAUNCH_REGION_SCROLL,
 } job_launch_kind;
@@ -544,6 +545,38 @@ typedef struct accent_cache {
     uint64_t failed_ms;
 } accent_cache;
 
+/* What `fari region` is asked to do. A scroll of a known region selects nothing. */
+typedef struct region_request {
+    job_launch_kind kind;
+    char geometry[64]; /* empty to select */
+    char replaces[64]; /* the short reading of the same region, empty without one */
+} region_request;
+
+/* The lens of a control this small, as a part of the card's. */
+static const float SCROLL_FLOAT_LENS = 0.55f;
+
+enum { SCROLL_FLOAT_MS = 5000, SCROLL_FLOAT_LEAST_MS = 1000, SCROLL_FLOAT_TICK_MS = 100, SCROLL_FLOAT_GAP = 10 };
+
+/* Scrolling on from the region of the reading being shown. The card offers it for as long as that reading is shown,
+ * a button beside the region for a few seconds. */
+typedef struct scroll_offer {
+    bool offered;
+    char geometry[64];
+    bool floating;
+    bool hovered; /* stops the clock */
+    bool pressed;
+    int64_t left_ms;
+    uint64_t ticked_ms;
+    fari_area button; /* in the coordinates all outputs share */
+    float ox;         /* button inside its surface */
+    float oy;
+    ush_layer_surface *surface;
+    ush_layer_cpu_target *target;
+    draw_ctx *ctx;
+    uint32_t drawn_scale;
+    bool dirty;
+} scroll_offer;
+
 typedef struct player_app {
     /* Audio / playback state (lazy: only active when PCM stream is loaded) */
     pcm_stream stream;
@@ -565,6 +598,14 @@ typedef struct player_app {
     bool capture_has_saved_geom;
     fari_geom capture_saved_geom;
     bool capture_hidden_for_shot;
+    bool capture_was_shown; /* the card stood on the screen before it was hidden for the capture */
+    char capture_output[64];
+    region_request region;     /* what the last region run was asked to do */
+    region_request region_due; /* asked for inside an input callback, started by the main loop */
+    double region_due_cost;
+    bool region_is_due;
+    char replaced_id[64]; /* the reading a running scroll takes the place of, empty without one */
+    scroll_offer scroll;
     pid_t external_capture_pid;
     uint64_t last_external_poll_ms;
     bool prev_playback_eof;
@@ -3196,9 +3237,26 @@ static void stop_recent_fetch(player_app *app) {
     app->recent_fetch.cap = 0U;
 }
 
+/* A scroll may set the short reading of its region aside at any moment, so its row is not offered meanwhile. */
+static void hide_replaced_reading(player_app *app) {
+    fari_recent_list *list = &app->recent;
+    for (size_t i = 0U; app->replaced_id[0] != '\0' && i < list->count; ++i) {
+        if (strcmp(list->items[i].id, app->replaced_id) == 0) {
+            list->count -= 1U;
+            memmove(&list->items[i], &list->items[i + 1U], (list->count - i) * sizeof list->items[0]);
+            app->recent_focus = -1;
+            app->needs_redraw = true;
+            return;
+        }
+    }
+}
+
 static void start_recent_fetch(player_app *app) {
     if (app->recent_fetch.pid > 0) {
         return; /* Never spawn while a readings lookup is already in flight. */
+    }
+    if (app->job.pid <= 0) {
+        app->replaced_id[0] = '\0'; /* the library has settled, so this lookup tells what is there */
     }
     if (app->recent_fetch.stdout_fd >= 0) {
         close(app->recent_fetch.stdout_fd);
@@ -3392,6 +3450,7 @@ static void poll_recent_fetch(player_app *app) {
                 fari_recent_parse_json(app->recent_fetch.buf, &parsed, parse_err, sizeof parse_err)) {
                 drop_forgotten(&app->forget, &parsed);
                 app->recent = parsed;
+                hide_replaced_reading(app);
                 app->recent_fetch.state = RECENT_READY;
                 if (app->recent_focus >= (int32_t)app->recent.count) {
                     app->recent_focus = -1;
@@ -4702,6 +4761,8 @@ static void persist_ui_state(player_app *app) {
     app->state_store.recent_expanded = app->recent_expanded;
     app->state_store.keep_nothing = app->keep_nothing;
     if (app->state_restored) {
+        /* A place taken beside a region is not where the user put the card. */
+        const fari_geom *home = app->capture_has_saved_geom ? &app->capture_saved_geom : &app->geom;
         if (app->mode == FARI_MODE_COMPOSE) {
             app->saved_compose_w = app->geom.width;
             app->saved_compose_h = app->geom.height;
@@ -4713,8 +4774,8 @@ static void persist_ui_state(player_app *app) {
             app->saved_playback_h = app->geom.height;
         }
         fari_output_state entry = {
-            .margin_left = app->geom.margin_left,
-            .margin_top = app->geom.margin_top,
+            .margin_left = home->margin_left,
+            .margin_top = home->margin_top,
             .compose_w = app->saved_compose_w,
             .compose_h = app->saved_compose_h,
             .customize_w = app->saved_customize_w,
@@ -4833,6 +4894,7 @@ static float effective_card_radius(const player_app *app, float h, bool is_pill)
 
 static float surface_scale_f(const player_app *app);
 static ush_text_area_ops build_editor_ops(player_app *app, ush_text_measure_umber_ctx *mctx);
+static void scroll_float_close(player_app *app, bool clean);
 static void apply_surface_geometry(player_app *app, bool commit_now);
 static void picker_rebuild(player_app *app, bool snap_to_selected);
 static bool ensure_offscreen_renderer_ready(player_app *app, char *err, size_t err_cap);
@@ -5043,7 +5105,8 @@ static bool footer_has_badge(const player_app *app) {
 }
 
 static fari_nowplaying_layout nowplaying_layout(const player_app *app, float w, float h) {
-    return fari_layout_nowplaying_facts(app->skin, app->ui_scale, w, h, footer_has_badge(app), &app->spoken.facts);
+    return fari_layout_nowplaying_offer(app->skin, app->ui_scale, w, h, footer_has_badge(app), &app->spoken.facts,
+                                        app->scroll.offered);
 }
 
 /* The speaker described above the text: the one last pointed at, or the first whose voice was drawn. */
@@ -5839,6 +5902,7 @@ static void apply_skin_change(player_app *app, fari_skin_id new_skin, bool persi
         app->explicit_skin = false;
         (void)player_appearance_save(&app->theme);
     }
+    scroll_float_close(app, false);
     /* Close the CPU target so the next draw opens lazily with the new skin's vendored faces only. */
     picker_force_close(app);
     if (app->cpu_target != NULL) {
@@ -6073,6 +6137,12 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
     if (tw == 0U || th == 0U) {
         preferred_mode_size(app, next_mode, &tw, &th);
     }
+    fari_geom from_home = app->geom;
+    if (next_mode == FARI_MODE_COMPOSE && app->capture_has_saved_geom) {
+        from_home.margin_left = app->capture_saved_geom.margin_left;
+        from_home.margin_top = app->capture_saved_geom.margin_top;
+        app->capture_has_saved_geom = false;
+    }
     fari_geom target = {0};
     if ((old_mode == FARI_MODE_PLAYBACK && next_mode == FARI_MODE_NOWPLAYING) ||
         (old_mode == FARI_MODE_NOWPLAYING && next_mode == FARI_MODE_PLAYBACK)) {
@@ -6090,14 +6160,14 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
         app->compose_drawer_shifted = false;
         app->pill_drawer_shifted = false;
         app->mode_drawer_shifted = false;
-        target = fari_top_anchored_geometry(app->geom, next_mode, tw, th, app->output_w, app->output_h,
+        target = fari_top_anchored_geometry(from_home, next_mode, tw, th, app->output_w, app->output_h,
                                             &app->settings_drawer_shifted, &app->settings_drawer_saved_top);
     } else {
         app->drawer_shifted = false;
         app->compose_drawer_shifted = false;
         app->settings_drawer_shifted = false;
         app->pill_drawer_shifted = false;
-        target = fari_top_anchored_geometry(app->geom, next_mode, tw, th, app->output_w, app->output_h,
+        target = fari_top_anchored_geometry(from_home, next_mode, tw, th, app->output_w, app->output_h,
                                             &app->mode_drawer_shifted, &app->mode_drawer_saved_top);
     }
     fari_morph_start(&app->morph, app->geom, target, mono_ms(), app->theme.reduced_motion);
@@ -6531,10 +6601,14 @@ static bool show_overlay_surface(player_app *app, bool reload_state);
 static void hide_overlay_surface(player_app *app);
 static void unmap_surface_for_capture(player_app *app);
 static void dismiss_overlay(player_app *app);
+static bool compositor_draws_glass(const player_app *app);
+static void scroll_float_pointer(player_app *app, const ush_layer_pointer_event *ev);
 static bool init_playback_from_fd(player_app *app, int fd, bool close_fd);
 static void teardown_playback_pipeline(player_app *app);
 static bool write_all_fd(int fd, const char *buf, size_t len);
-static void submit_region_capture(player_app *app, bool scroll_mode);
+static void submit_region(player_app *app, region_request rq, double max_cost_override_usd);
+static void scroll_offer_end(player_app *app);
+static bool scroll_float_open(player_app *app, fari_area region);
 static void take_one_reading(player_app *app);
 static void return_unheard_reading(player_app *app);
 static void steer_set_open(player_app *app, bool open);
@@ -6791,35 +6865,87 @@ static void current_output_global_rect(const player_app *app, int32_t *ox, int32
     }
 }
 
-static void restore_capture_state(player_app *app, bool smooth) {
-    if (app->capture_hidden_for_shot) {
-        app->capture_hidden_for_shot = false;
-        if (app->layer != NULL && app->surface == NULL) {
-            (void)show_overlay_surface(app, false);
-        }
+/* Puts a card that was hidden for a capture back where it stood. */
+static void capture_come_back(player_app *app) {
+    if (!app->capture_hidden_for_shot) {
+        return;
     }
-    if (app->capture_has_saved_geom) {
-        fari_geom saved = app->capture_saved_geom;
-        app->capture_has_saved_geom = false;
-        refresh_output_metrics(app);
-        fari_geom target = app->geom;
-        target.margin_left = saved.margin_left;
-        target.margin_top = saved.margin_top;
-        target = fari_clamp_geometry(app->mode, target, app->output_w, app->output_h);
-        if (smooth && !app->offscreen.enabled && app->surface != NULL) {
-            fari_morph_start(&app->morph, app->geom, target, mono_ms(), app->theme.reduced_motion);
-            app->morph_kind = FARI_MORPH_NONE;
-            app->morph_ease = app->morph.active ? 0.0f : 1.0f;
-            if (!app->morph.active) {
-                app->geom = target;
-                apply_surface_geometry(app, true);
-            }
-        } else {
-            clear_morph(app);
+    app->capture_hidden_for_shot = false;
+    app->needs_redraw = true;
+    if (app->layer == NULL || app->surface != NULL) {
+        return;
+    }
+    fari_geom was = app->geom;
+    if (show_overlay_surface(app, false) && app->capture_was_shown &&
+        strcmp(app->capture_output, app->output_name) == 0) {
+        app->geom = fari_clamp_geometry(app->mode, was, app->output_w, app->output_h);
+        apply_surface_geometry(app, true);
+    }
+}
+
+/* Moves a card that made way for a region back to where the user had it. */
+static void capture_go_home(player_app *app, bool smooth) {
+    if (!app->capture_has_saved_geom) {
+        return;
+    }
+    fari_geom saved = app->capture_saved_geom;
+    app->capture_has_saved_geom = false;
+    refresh_output_metrics(app);
+    fari_geom target = app->geom;
+    target.margin_left = saved.margin_left;
+    target.margin_top = saved.margin_top;
+    target = fari_clamp_geometry(app->mode, target, app->output_w, app->output_h);
+    if (smooth && !app->offscreen.enabled && app->surface != NULL) {
+        fari_morph_start(&app->morph, app->geom, target, mono_ms(), app->theme.reduced_motion);
+        app->morph_kind = FARI_MORPH_NONE;
+        app->morph_ease = app->morph.active ? 0.0f : 1.0f;
+        if (!app->morph.active) {
             app->geom = target;
             apply_surface_geometry(app, true);
         }
-        app->needs_redraw = true;
+    } else {
+        clear_morph(app);
+        app->geom = target;
+        apply_surface_geometry(app, true);
+    }
+    app->needs_redraw = true;
+}
+
+/* The capture is over. The card stays beside a region that can still be scrolled, clear of what it reads. */
+static void restore_capture_state(player_app *app, bool smooth) {
+    capture_come_back(app);
+    if (!app->scroll.offered) {
+        capture_go_home(app, smooth);
+    }
+}
+
+/* Takes the card off the screen, so that all of it can be selected. */
+static void capture_leave_screen(player_app *app) {
+    if (app->capture_hidden_for_shot) {
+        return;
+    }
+    finish_morph(app);
+    refresh_output_metrics(app);
+    app->capture_was_shown = app->mapped || app->layer == NULL;
+    snprintf(app->capture_output, sizeof app->capture_output, "%s", app->output_name);
+    app->capture_hidden_for_shot = true;
+    unmap_surface_for_capture(app);
+}
+
+/* Ends a capture without a reading: compose stands where it stood, and a card that was not on the screen before
+ * stays away. */
+static void capture_back_to_compose(player_app *app) {
+    if (!app->capture_hidden_for_shot) {
+        morph_to_mode(app, FARI_MODE_COMPOSE);
+        return;
+    }
+    morph_to_mode(app, FARI_MODE_COMPOSE);
+    finish_morph(app);
+    if (app->capture_was_shown) {
+        capture_come_back(app);
+    } else {
+        app->capture_hidden_for_shot = false;
+        dismiss_overlay(app);
     }
 }
 
@@ -6945,6 +7071,11 @@ static void set_job_error(player_app *app, fari_job_state state, const char *err
     set_job_error_ex(app, state, err_cls, msg, NULL);
 }
 
+static bool job_is_region(const player_app *app) {
+    return app->last_job_kind == JOB_LAUNCH_REGION_READ || app->last_job_kind == JOB_LAUNCH_REGION_SINGLE ||
+           app->last_job_kind == JOB_LAUNCH_REGION_SCROLL;
+}
+
 static void handle_job_status_event(player_app *app, const fari_status_event *ev) {
     if (ev->route[0] != '\0') {
         snprintf(app->job.route_label, sizeof app->job.route_label, "%s", ev->route);
@@ -6977,6 +7108,11 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
         }
         return;
     }
+    if (ev->kind != FARI_STATUS_ACCEPTED && ev->kind != FARI_STATUS_SELECTING && ev->kind != FARI_STATUS_CAPTURING &&
+        ev->kind != FARI_STATUS_CANCELLED) {
+        /* A run that ends a live scroll selects nothing and reports its next step instead. */
+        capture_come_back(app);
+    }
     switch (ev->kind) {
     case FARI_STATUS_ACCEPTED:
         if (ev->speed > 0.0) {
@@ -6988,8 +7124,15 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
         app->job.state = FARI_JOB_LOADING;
         snprintf(app->job.stage, sizeof app->job.stage, "%s",
                  strcmp(ev->capture_mode, "scroll") == 0 ? "Select scroll region..." : "Select region...");
+        if (ev->clear) {
+            capture_leave_screen(app);
+            ack_capture_region(app);
+        } else {
+            capture_come_back(app);
+        }
         break;
     case FARI_STATUS_CAPTURE_REGION: {
+
         int32_t rx = 0;
         int32_t ry = 0;
         uint32_t rw = 0U;
@@ -7005,19 +7148,23 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
             fari_capture_dodge_result res =
                 fari_dodge_capture_region(app->geom, out_x, out_y, out_w, out_h, rx, ry, rw, rh, 16);
             if (res.moved) {
-                app->capture_saved_geom = app->geom;
-                app->capture_has_saved_geom = true;
+                if (!app->capture_has_saved_geom) {
+                    app->capture_saved_geom = app->geom;
+                    app->capture_has_saved_geom = true;
+                }
                 clear_morph(app);
                 app->geom = res.geom;
                 apply_surface_geometry(app, true);
                 if (app->layer != NULL && app->surface != NULL) {
                     (void)ush_layer_roundtrip(app->layer);
                 }
-            } else if (res.hide_needed) {
-                app->capture_hidden_for_shot = true;
-                if (app->layer != NULL && app->surface != NULL) {
-                    unmap_surface_for_capture(app);
-                }
+            } else if (res.hide_needed && !ev->scroll) {
+                capture_leave_screen(app);
+            }
+            if (ev->scroll) {
+                app->scroll.offered = true;
+                snprintf(app->scroll.geometry, sizeof app->scroll.geometry, "%s", ev->geometry);
+                (void)scroll_float_open(app, (fari_area){rx, ry, (int32_t)rw, (int32_t)rh});
             }
         }
         ack_capture_region(app);
@@ -7027,17 +7174,16 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
         break;
     }
     case FARI_STATUS_CAPTURING:
-        if (app->capture_hidden_for_shot && strcmp(ev->capture_mode, "scroll") != 0) {
-            app->capture_hidden_for_shot = false;
-            if (app->layer != NULL && app->surface == NULL) {
-                (void)show_overlay_surface(app, false);
-            }
+        if (strcmp(ev->capture_mode, "scroll") != 0) {
+            capture_come_back(app);
         }
         app->job.state = FARI_JOB_CAPTURING;
         snprintf(app->job.stage, sizeof app->job.stage, "Capturing scroll");
         snprintf(app->job.route_label, sizeof app->job.route_label, "Scroll capture");
         break;
     case FARI_STATUS_OCR:
+        snprintf(app->replaced_id, sizeof app->replaced_id, "%s", job_is_region(app) ? app->region.replaces : "");
+        hide_replaced_reading(app);
         restore_capture_state(app, true);
         app->job.state = FARI_JOB_LOADING;
         snprintf(app->job.stage, sizeof app->job.stage, "Reading text...");
@@ -7071,7 +7217,7 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
         break;
     case FARI_STATUS_CANCELLED:
         app->job.got_terminal_event = true;
-        restore_capture_state(app, false);
+        scroll_offer_end(app);
         stop_supervised_job(app);
         return_unheard_reading(app);
         app->job.state = FARI_JOB_IDLE;
@@ -7079,7 +7225,7 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
         app->job.error_class[0] = '\0';
         app->job.error_msg[0] = '\0';
         app->job.cost_refusal = (fari_cost_refusal_info){0};
-        morph_to_mode(app, FARI_MODE_COMPOSE);
+        capture_back_to_compose(app);
         return;
     case FARI_STATUS_REFUSED:
         app->job.got_terminal_event = true;
@@ -7289,12 +7435,12 @@ static void poll_supervised_job(player_app *app) {
     if ((WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 130) ||
         (WIFSIGNALED(wstatus) && (WTERMSIG(wstatus) == SIGTERM || WTERMSIG(wstatus) == SIGINT))) {
         return_unheard_reading(app);
-        restore_capture_state(app, false);
+        scroll_offer_end(app);
         app->job.state = FARI_JOB_IDLE;
         app->job.stage[0] = '\0';
         app->job.error_class[0] = '\0';
         app->job.error_msg[0] = '\0';
-        morph_to_mode(app, FARI_MODE_COMPOSE);
+        capture_back_to_compose(app);
         return;
     }
 
@@ -7417,14 +7563,11 @@ static void return_unheard_reading(player_app *app) {
     }
 }
 
-/* A captured region follows the settings for its voice: `fari region` takes no gender or way of drawing. */
-static void args_one_reading(fari_args *args, const one_reading *once, bool captured) {
+static void args_one_reading(fari_args *args, const one_reading *once) {
     fari_args_option(args, "--steer", once->steer);
     fari_args_option(args, "--accent", once->accent);
-    if (!captured) {
-        fari_args_option(args, "--voice-gender", once->gender);
-        fari_args_option(args, "--voice-variety", once->variety);
-    }
+    fari_args_option(args, "--voice-gender", once->gender);
+    fari_args_option(args, "--voice-variety", once->variety);
 }
 
 static void args_option_fd(fari_args *args, const char *name, int fd) {
@@ -7461,7 +7604,7 @@ static pid_t spawn_supervised_speak_child(int tfd, int status_pipe[2], int pcm_p
     }
     args_option_cost(&args, max_cost_override_usd);
     fari_args_option(&args, "--keep", keep_nothing ? "nothing" : NULL);
-    args_one_reading(&args, once, false);
+    args_one_reading(&args, once);
 
     char *const *argv = fari_args_argv(&args);
     if (argv == NULL) {
@@ -7497,6 +7640,13 @@ static pid_t spawn_supervised_speak_child(int tfd, int status_pipe[2], int pcm_p
     _exit(127);
 }
 
+/* A reading that is not of this region starts: the card goes home and nothing offers the scroll any more. */
+static void leave_region(player_app *app) {
+    scroll_offer_end(app);
+    capture_come_back(app);
+    capture_go_home(app, false);
+}
+
 static void submit_compose_speak_ex(player_app *app, double max_cost_override_usd) {
     if (app->editor == NULL) {
         return;
@@ -7516,6 +7666,7 @@ static void submit_compose_speak_ex(player_app *app, double max_cost_override_us
         return;
     }
 
+    leave_region(app);
     persist_ui_state(app);
     stop_supervised_job(app);
     teardown_playback_pipeline(app);
@@ -7664,6 +7815,7 @@ static void submit_recent_by_id_ex(player_app *app, const char *reading_id, bool
     if (reading_id == NULL || reading_id[0] == '\0') {
         return;
     }
+    leave_region(app);
     persist_ui_state(app);
     stop_supervised_job(app);
     teardown_playback_pipeline(app);
@@ -7754,12 +7906,32 @@ static void submit_recent_reading(player_app *app, size_t idx) {
     submit_recent_by_id(app, id_copy, has_audio, voice_copy);
 }
 
-static void submit_region_capture_ex(player_app *app, bool scroll_mode, double max_cost_override_usd);
+/* Hiding the card waits for the compositor, which an input callback must not do, so the main loop starts it. */
+static void request_region(player_app *app, region_request rq, double max_cost_override_usd) {
+    app->region_due = rq;
+    app->region_due_cost = max_cost_override_usd;
+    app->region_is_due = true;
+}
+
+/* Reads the region of the reading being shown again, the whole page this time. */
+static void request_scroll_on(player_app *app) {
+    if (!app->scroll.offered) {
+        return;
+    }
+    if (app->mpv != NULL && app->mpv_lib.set_property != NULL) {
+        int quiet = 1; /* at once, while the short reading is still being stopped */
+        app->mpv_lib.set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &quiet);
+    }
+    region_request rq = {.kind = JOB_LAUNCH_REGION_SCROLL};
+    snprintf(rq.geometry, sizeof rq.geometry, "%s", app->scroll.geometry);
+    snprintf(rq.replaces, sizeof rq.replaces, "%s", app->spoken.reading_id);
+    request_region(app, rq, 0.0);
+}
 
 static void retry_last_job_ex(player_app *app, double max_cost_override_usd) {
-    if (app->last_job_kind == JOB_LAUNCH_REGION_SINGLE || app->last_job_kind == JOB_LAUNCH_REGION_SCROLL) {
+    if (job_is_region(app)) {
         restore_one_reading(app);
-        submit_region_capture_ex(app, app->last_job_kind == JOB_LAUNCH_REGION_SCROLL, max_cost_override_usd);
+        request_region(app, app->region, max_cost_override_usd);
         return;
     }
     if ((app->last_job_kind == JOB_LAUNCH_REPLAY || app->last_job_kind == JOB_LAUNCH_SCRIPT_RENDER) &&
@@ -7787,14 +7959,18 @@ static void bypass_cost_and_retry(player_app *app) {
     }
 }
 
-static pid_t spawn_supervised_region_child(bool scroll_mode, int status_pipe[2], int pcm_pipe[2], int stderr_pipe[2],
+static pid_t spawn_supervised_region_child(const region_request *rq, int status_pipe[2], int pcm_pipe[2], int stderr_pipe[2],
                                            int ack_pipe[2], const fari_route_item *item, const char *prep_val,
                                            const char *prep_model, double max_cost_override_usd, bool keep_nothing,
                                            const one_reading *once) {
     fari_args args = {0};
     fari_args_add(&args, fari_cli_bin());
     fari_args_add(&args, "region");
-    fari_args_add(&args, scroll_mode ? "scroll" : "single");
+    fari_args_add(&args, (rq->kind == JOB_LAUNCH_REGION_SCROLL)   ? "scroll"
+                         : (rq->kind == JOB_LAUNCH_REGION_SINGLE) ? "single"
+                                                                  : "read");
+    fari_args_option(&args, "--geometry", rq->geometry);
+    fari_args_option(&args, "--replaces", rq->replaces);
     fari_args_option(&args, "--surface", "overlay");
     args_option_fd(&args, "--status-fd", status_pipe[1]);
     args_option_fd(&args, "--pcm-fd", pcm_pipe[1]);
@@ -7808,7 +7984,7 @@ static pid_t spawn_supervised_region_child(bool scroll_mode, int status_pipe[2],
     }
     args_option_cost(&args, max_cost_override_usd);
     fari_args_option(&args, "--keep", keep_nothing ? "nothing" : NULL);
-    args_one_reading(&args, once, true);
+    args_one_reading(&args, once);
 
     char *const *argv = fari_args_argv(&args);
     if (argv == NULL) {
@@ -7851,7 +8027,19 @@ static pid_t spawn_supervised_region_child(bool scroll_mode, int status_pipe[2],
     _exit(127);
 }
 
-static void submit_region_capture_ex(player_app *app, bool scroll_mode, double max_cost_override_usd) {
+static void submit_region(player_app *app, region_request rq, double max_cost_override_usd) {
+    bool scroll_mode = rq.kind == JOB_LAUNCH_REGION_SCROLL;
+    bool known = rq.geometry[0] != '\0';
+    bool was_shown = app->mapped || app->layer == NULL || app->capture_hidden_for_shot;
+    if (!was_shown) {
+        load_app_catalog(app);
+    }
+    if (known) {
+        /* The card already stands clear of this region. */
+        scroll_offer_end(app);
+    } else if (rq.kind != JOB_LAUNCH_REGION_READ || !app->capture_hidden_for_shot) {
+        leave_region(app);
+    }
     persist_ui_state(app);
     stop_supervised_job(app);
     teardown_playback_pipeline(app);
@@ -7859,8 +8047,8 @@ static void submit_region_capture_ex(player_app *app, bool scroll_mode, double m
     leave_reading_pace(app);
     fari_notice_clear(&app->notice);
     app->external_capture_pid = 0;
-    app->capture_hidden_for_shot = false;
-    app->capture_has_saved_geom = false;
+    app->region = rq;
+    app->last_job_kind = rq.kind;
 
     int status_pipe[2] = {-1, -1};
     int pcm_pipe[2] = {-1, -1};
@@ -7884,8 +8072,11 @@ static void submit_region_capture_ex(player_app *app, bool scroll_mode, double m
     const fari_route_item *item = current_route_item(app);
     const char *backend = active_prep_backend(app);
     const char *prep_val = (app->prep_enabled && backend != NULL) ? backend : "none";
-    prepare_one_reading(app);
-    pid_t child = spawn_supervised_region_child(scroll_mode, status_pipe, pcm_pipe, stderr_pipe, ack_pipe, item,
+    /* Going on with a region keeps the wishes that compose already gave up for it. */
+    if (!known || !app->once.taken) {
+        prepare_one_reading(app);
+    }
+    pid_t child = spawn_supervised_region_child(&rq, status_pipe, pcm_pipe, stderr_pipe, ack_pipe, item,
                                                 prep_val, active_prep_model(app), max_cost_override_usd,
                                                 app->keep_nothing, &app->once);
     close(status_pipe[1]);
@@ -7915,10 +8106,9 @@ static void submit_region_capture_ex(player_app *app, bool scroll_mode, double m
         .started_ms = mono_ms(),
     };
     snprintf(app->job.stage, sizeof app->job.stage, "%s",
-             scroll_mode ? "Select scroll region..." : "Select region...");
+             known ? "Starting scroll..." : (scroll_mode ? "Select scroll region..." : "Select region..."));
     snprintf(app->job.route_label, sizeof app->job.route_label, "%s",
              scroll_mode ? "Scroll capture" : "Region capture");
-    app->last_job_kind = scroll_mode ? JOB_LAUNCH_REGION_SCROLL : JOB_LAUNCH_REGION_SINGLE;
     app->last_job_reading_id[0] = '\0';
 
     if (app->mode == FARI_MODE_PLAYBACK) {
@@ -7927,11 +8117,15 @@ static void submit_region_capture_ex(player_app *app, bool scroll_mode, double m
     } else {
         morph_to_mode(app, FARI_MODE_PLAYBACK);
     }
+    if (rq.kind == JOB_LAUNCH_REGION_READ && detect_external_scroll_session(app) <= 0) {
+        /* Out of the way before the selector asks for it. A run that ends a live scroll selects nothing. */
+        capture_leave_screen(app);
+    }
     app->needs_redraw = true;
 }
 
-static void submit_region_capture(player_app *app, bool scroll_mode) {
-    submit_region_capture_ex(app, scroll_mode, 0.0);
+static void submit_region_kind(player_app *app, job_launch_kind kind) {
+    submit_region(app, (region_request){.kind = kind}, 0.0);
 }
 
 /* --- IPC server (8 playback verbs + open/customize mode morph) --- */
@@ -8079,7 +8273,9 @@ static void escape_json_str(const char *src, char *dst, size_t cap) {
 }
 
 static void handle_job_back_to_compose(player_app *app) {
-    restore_capture_state(app, false);
+    if (!app->has_audio) {
+        scroll_offer_end(app);
+    }
     stop_supervised_job(app);
     return_unheard_reading(app);
     app->external_capture_pid = 0;
@@ -8090,7 +8286,7 @@ static void handle_job_back_to_compose(player_app *app) {
     app->job.error_class[0] = '\0';
     app->job.error_msg[0] = '\0';
     app->job.cost_refusal = (fari_cost_refusal_info){0};
-    morph_to_mode(app, FARI_MODE_COMPOSE);
+    capture_back_to_compose(app);
 }
 
 static void recent_list_changed(player_app *app) {
@@ -8209,6 +8405,10 @@ static void begin_wake_trace(player_app *app) {
 }
 
 static void handle_open_or_customize_ipc(player_app *app, const char *req, fari_ui_mode target_mode) {
+    if (app->capture_hidden_for_shot && app->region.kind == JOB_LAUNCH_REGION_READ && app->job.pid > 0) {
+        /* The card must stay out of the picture, and it comes back by itself. */
+        return;
+    }
     char opt_route[96] = "";
     char opt_setup[96] = "";
     char opt_prep[32] = "";
@@ -8299,6 +8499,7 @@ static bool offscreen_render_and_save(player_app *app, const char *path, bool se
 
 static void offscreen_send_key(player_app *app, const char *spec);
 static void offscreen_point(player_app *app, const char *spec, bool press);
+static void offscreen_scroll_float(player_app *app, const char *what);
 
 static void handle_ipc_client(player_app *app, int fd) {
     char req[4096] = "";
@@ -8406,10 +8607,16 @@ static void handle_ipc_client(player_app *app, int fd) {
         handle_job_back_to_compose(app);
     } else if (strcmp(verb, "finish_capture") == 0) {
         finish_active_capture(app);
+    } else if (strcmp(verb, "capture") == 0) {
+        if (app->job.pid > 0 && app->job.state == FARI_JOB_CAPTURING) {
+            finish_active_capture(app);
+        } else {
+            submit_region_kind(app, JOB_LAUNCH_REGION_READ);
+        }
     } else if (strcmp(verb, "capture_single") == 0) {
-        submit_region_capture(app, false);
+        submit_region_kind(app, JOB_LAUNCH_REGION_SINGLE);
     } else if (strcmp(verb, "capture_scroll") == 0) {
-        submit_region_capture(app, true);
+        submit_region_kind(app, JOB_LAUNCH_REGION_SCROLL);
     } else if (strcmp(verb, "open") == 0) {
         handle_open_or_customize_ipc(app, req, FARI_MODE_COMPOSE);
     } else if (strcmp(verb, "customize") == 0) {
@@ -8606,6 +8813,8 @@ static void handle_ipc_client(player_app *app, int fd) {
         offscreen_send_key(app, arg);
     } else if (strcmp(verb, "click") == 0 && has_arg && app->offscreen.enabled) {
         offscreen_point(app, arg, true);
+    } else if (strcmp(verb, "scroll_float") == 0 && has_arg && app->offscreen.enabled) {
+        offscreen_scroll_float(app, arg);
     } else if (strcmp(verb, "scroll_text") == 0 && has_arg) {
         if (app->editor != NULL) {
             fari_geom g = app->morph.active ? app->morph.to : app->geom;
@@ -8808,7 +9017,7 @@ static void handle_ipc_client(player_app *app, int fd) {
     static const char *const heard_names[] = {"open", "kept", "avoided", "failed"};
     char esc_accent[96] = "";
     escape_json_str(app->reading_accent, esc_accent, sizeof esc_accent);
-    char resp[4864];
+    char resp[5120];
     int m = snprintf(resp, sizeof resp,
                      "{\"ok\": true, \"mode\": \"%s\", \"skin\": \"%s\", \"picker_open\": %s, "
                      "\"settings_tab\": \"%s\", \"settings_sub\": \"%s\", "
@@ -8825,7 +9034,9 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"settings_error\": \"%s\", "
                      "\"last_skin_switch_ms\": %.3f, \"mapped\": %s, \"resident\": %s, \"has_audio\": %s, "
                      "\"job_state\": \"%s\", \"job_running\": %s, \"job_stage\": \"%s\", "
-                     "\"external_capture_pid\": %d, "
+                     "\"external_capture_pid\": %d, \"capture_hidden\": %s, \"scroll_offered\": %s, "
+                     "\"scroll_float\": %s, \"scroll_float_left_ms\": %d, \"scroll_float_x\": %d, "
+                     "\"scroll_float_y\": %d, "
                      "\"job_error_class\": \"%s\", \"job_error\": \"%s\", \"cost_bypassable\": %s, "
                      "\"notice\": \"%s\", \"notice_short\": \"%s\", "
                      "\"route\": \"%s\", \"prep_enabled\": %s, \"prep_backend\": \"%s\", \"prep_model\": \"%s\", "
@@ -8861,7 +9072,10 @@ static void handle_ipc_client(player_app *app, int fd) {
                      esc_settings_err,
                      app->last_skin_switch_ms, app->mapped ? "true" : "false", app->resident_mode ? "true" : "false",
                      app->has_audio ? "true" : "false", fari_job_state_name(app->job.state),
-                     app->job.pid > 0 ? "true" : "false", esc_stage, (int)app->external_capture_pid, esc_err_cls,
+                     app->job.pid > 0 ? "true" : "false", esc_stage, (int)app->external_capture_pid,
+                     app->capture_hidden_for_shot ? "true" : "false", app->scroll.offered ? "true" : "false",
+                     app->scroll.floating ? "true" : "false", (int)app->scroll.left_ms, (int)app->scroll.button.x,
+                     (int)app->scroll.button.y, esc_err_cls,
                      esc_err_msg, job_error_cost_bypassable(app) ? "true" : "false", esc_notice,
                      esc_notice_short, esc_route,
                      app->prep_enabled ? "true" : "false", esc_prep, esc_prep_model,
@@ -9310,6 +9524,7 @@ static fari_hit_result hit_test_app(const player_app *app, float w, float h, flo
         .undo_visible = app->forget.offered,
         .footer_badge = footer_has_badge(app),
         .forget_visible = forget_available(app),
+        .scroll_offered = app->scroll.offered,
         .settings_tab = app->settings_tab,
         .settings_sub = app->settings_sub,
         .settings_show_hidden = app->settings_show_hidden,
@@ -9680,6 +9895,10 @@ static void refresh_hover_at_pointer(player_app *app) {
 
 static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *ev) {
     player_app *app = user_data;
+    if (app->scroll.floating && app->scroll.surface != NULL && ev->surface == app->scroll.surface) {
+        scroll_float_pointer(app, ev);
+        return;
+    }
     if (ev->kind != USH_LAYER_POINTER_LEAVE) {
         double ox = 0.0;
         double oy = 0.0;
@@ -9896,6 +10115,7 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             if (fari_drag_exceeds_threshold(app->press_x, app->press_y, ev->x + ox, ev->y + oy)) {
                 finish_morph(app);
                 app->active_action = ACTION_DRAG_SURFACE;
+                app->capture_has_saved_geom = false; /* the user chooses its place from here on */
                 app->grab_local_x = app->press_x - ox;
                 app->grab_local_y = app->press_y - oy;
                 app->drag_dirty = true;
@@ -10220,10 +10440,10 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
             submit_compose_speak(app);
             break;
         case FARI_HIT_BTN_REGION:
-            submit_region_capture(app, false);
+            request_region(app, (region_request){.kind = JOB_LAUNCH_REGION_READ}, 0.0);
             break;
         case FARI_HIT_BTN_SCROLL:
-            submit_region_capture(app, true);
+            request_scroll_on(app);
             break;
         case FARI_HIT_BTN_CUSTOMIZE:
             settings_switch_tab(app, FARI_SETTINGS_TAB_APPEARANCE);
@@ -10812,16 +11032,15 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
         case FARI_HIT_BTN_CLOSE:
             if (app->job.pid > 0 &&
                 (app->job.state == FARI_JOB_CAPTURING ||
-                 ((app->last_job_kind == JOB_LAUNCH_REGION_SINGLE || app->last_job_kind == JOB_LAUNCH_REGION_SCROLL) &&
-                  app->job.state == FARI_JOB_LOADING))) {
-                restore_capture_state(app, false);
+                 (job_is_region(app) && app->job.state == FARI_JOB_LOADING))) {
+                scroll_offer_end(app);
                 stop_supervised_job(app);
                 return_unheard_reading(app);
                 app->job.state = FARI_JOB_IDLE;
                 app->job.stage[0] = '\0';
                 app->job.error_class[0] = '\0';
                 app->job.error_msg[0] = '\0';
-                morph_to_mode(app, FARI_MODE_COMPOSE);
+                capture_back_to_compose(app);
             } else if (app->external_capture_pid > 0 && app->job.state == FARI_JOB_CAPTURING) {
                 (void)kill(app->external_capture_pid, SIGTERM);
                 app->external_capture_pid = 0;
@@ -11055,6 +11274,8 @@ static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
                 heard_decide(app, HEARD_AVOIDED);
             } else if (ev->utf8[0] == 'u') {
                 heard_undo(app);
+            } else if (ev->utf8[0] == 's') {
+                request_scroll_on(app);
             }
         }
         return;
@@ -11896,14 +12117,6 @@ static void draw_icon_region(draw_ctx *d, float cx, float cy, float s, uint32_t 
     push_fill(d, (fari_rect){cx - half, cy + half - arm, th, arm}, 0.6f * s, col, clip);
     push_fill(d, (fari_rect){cx + half - arm, cy + half - th, arm, th}, 0.6f * s, col, clip);
     push_fill(d, (fari_rect){cx + half - th, cy + half - arm, th, arm}, 0.6f * s, col, clip);
-}
-
-static void draw_icon_scroll(draw_ctx *d, float cx, float cy, float s, uint32_t col, uint16_t clip) {
-    float w = 10.0f * s;
-    float h = 13.0f * s;
-    push_border(d, (fari_rect){cx - w * 0.5f, cy - h * 0.5f, w, h}, 2.2f * s, 1.5f * s, col, clip);
-    push_fill(d, (fari_rect){cx - 0.75f * s, cy - 3.2f * s, 1.5f * s, 5.5f * s}, 0.7f * s, col, clip);
-    draw_icon_chevron(d, cx, cy + 1.8f * s, s * 0.7f, false, col, clip);
 }
 
 static uint32_t scale_alpha(uint32_t colour, float k) {
@@ -13371,22 +13584,11 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
         draw_icon_region(d, rbx + 7.0f * s, L.btn_region.y + L.btn_region.h * 0.5f, s, p->btn_text, 0U);
         push_text_font(app, d, (fari_rect){rbx + 20.0f * s, L.btn_region.y, rlw + 4.0f, L.btn_region.h}, "Region",
                        app->skin->type.button, p->btn_text, 0U, 0, true);
-
-        draw_skin_button(app, d, L.btn_scroll, m.btn_radius, NULL, NULL, app->skin->type.button, false,
-                         app->hover_hit.kind == FARI_HIT_BTN_SCROLL, false, 0U);
-        float slw = measure_text_logical_w(app, d, "Scroll", app->skin->type.button);
-        float stot = 14.0f * s + 6.0f * s + slw;
-        float sbx = L.btn_scroll.x + (L.btn_scroll.w - stot) * 0.5f;
-        draw_icon_scroll(d, sbx + 6.0f * s, L.btn_scroll.y + L.btn_scroll.h * 0.5f, s, p->btn_text, 0U);
-        push_text_font(app, d, (fari_rect){sbx + 18.0f * s, L.btn_scroll.y, slw + 4.0f, L.btn_scroll.h}, "Scroll",
-                       app->skin->type.button, p->btn_text, 0U, 0, true);
     } else {
         draw_skin_button(app, d, L.btn_speak, m.btn_radius, app->skin->speak_label, kbd_speak,
                          app->skin->type.button_pri, true, app->hover_hit.kind == FARI_HIT_BTN_SPEAK, false, 0U);
         draw_skin_button(app, d, L.btn_region, m.btn_radius, m.lowercase ? "region" : "Region", NULL,
                          app->skin->type.button, false, app->hover_hit.kind == FARI_HIT_BTN_REGION, false, 0U);
-        draw_skin_button(app, d, L.btn_scroll, m.btn_radius, m.lowercase ? "scroll" : "Scroll", NULL,
-                         app->skin->type.button, false, app->hover_hit.kind == FARI_HIT_BTN_SCROLL, false, 0U);
     }
 
     draw_compose_recent(app, d, &L, recent_clip_active ? &recent_clip : NULL);
@@ -13412,7 +13614,7 @@ static void draw_playback_loading(player_app *app, draw_ctx *d, float w, float h
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
     float s = app->ui_scale;
     bool capturing = (app->job.state == FARI_JOB_CAPTURING);
-    fari_job_layout L = fari_layout_job_status_for(app->skin, s, w, h, app->job.state);
+    fari_job_layout L = fari_layout_job_offer(app->skin, s, w, h, app->job.state, app->scroll.offered);
     double elapsed_s = (double)(mono_ms() - app->job.started_ms) / 1000.0;
 
     draw_player_widget(app, d, L.status_bar, 0.0);
@@ -13442,6 +13644,11 @@ static void draw_playback_loading(player_app *app, draw_ctx *d, float w, float h
         draw_skin_button(app, d, L.btn_back, (m.pill_radius < 0.0f) ? -1.0f : m.btn_radius,
                          m.lowercase ? "back" : "Back", NULL, app->skin->type.pill_small, false,
                          app->hover_hit.kind == FARI_HIT_BTN_BACK_COMPOSE, false, 0U);
+    }
+    if (L.btn_scroll.w > 0.0f) {
+        draw_skin_button(app, d, L.btn_scroll, (m.pill_radius < 0.0f) ? -1.0f : m.btn_radius,
+                         m.lowercase ? "scroll" : "Scroll", NULL, app->skin->type.pill_small, false,
+                         app->hover_hit.kind == FARI_HIT_BTN_SCROLL, false, 0U);
     }
     draw_close_glyph(app, d, L.btn_close);
 }
@@ -14383,6 +14590,10 @@ static void draw_nowplaying_ui(player_app *app, draw_ctx *d, float w, float h, d
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, s);
     draw_header_btn(app, d, L.btn_new, m.lowercase ? "new" : "New", false, false,
                     app->hover_hit.kind == FARI_HIT_BTN_NEW, 0U);
+    if (L.btn_scroll.w > 0.0f) {
+        draw_header_btn(app, d, L.btn_scroll, m.lowercase ? "scroll" : "Scroll", false, false,
+                        app->hover_hit.kind == FARI_HIT_BTN_SCROLL, 0U);
+    }
     draw_play_button(app, d, L.btn_play_pause);
     draw_close_glyph(app, d, L.btn_close);
 
@@ -18132,14 +18343,334 @@ static bool show_overlay_surface(player_app *app, bool reload_state) {
     return true;
 }
 
+/* Presents SURFACE fully transparent, so that a compositor which fades a closing surface out has nothing left to
+ * show in a picture taken right after. */
+static void show_nothing(player_app *app, ush_layer_surface *surface, ush_layer_cpu_target *target) {
+    enum { WAIT_MS = 100 };
+    if (surface == NULL || target == NULL || app->layer == NULL || !ush_layer_surface_is_configured(surface) ||
+        ush_layer_cpu_target_is_shed(target)) {
+        return;
+    }
+    (void)ush_layer_surface_set_blur(surface, NULL, 0U);
+    (void)ush_layer_surface_set_glass(surface, NULL);
+    ush_layer_surface_cancel_frame(surface);
+    (void)ush_layer_surface_request_frame(surface);
+    umber_frame blank = {.clear = 0x00000000U};
+    if (ush_layer_cpu_target_draw(target, &blank) != USH_OK) {
+        return;
+    }
+    uint64_t until = mono_ms() + (uint64_t)WAIT_MS;
+    while (ush_layer_roundtrip(app->layer) == USH_OK && ush_layer_surface_frame_pending(surface) && mono_ms() < until) {
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 2000000L};
+        nanosleep(&ts, NULL);
+    }
+}
+
+/* --- Scroll beside the region --- */
+
+/* CLEAN takes the button off at once for a picture. Otherwise the compositor may fade it. */
+static void scroll_float_close(player_app *app, bool clean) {
+    scroll_offer *so = &app->scroll;
+    so->floating = false;
+    so->hovered = false;
+    so->pressed = false;
+    so->left_ms = 0;
+    if (so->surface == NULL) {
+        return;
+    }
+    if (clean) {
+        show_nothing(app, so->surface, so->target);
+    }
+    ush_layer_cpu_target_close(so->target);
+    so->target = NULL;
+    ush_layer_surface_close(so->surface);
+    so->surface = NULL;
+    free(so->ctx);
+    so->ctx = NULL;
+    so->drawn_scale = 0U;
+    if (app->layer != NULL) {
+        (void)(clean ? ush_layer_roundtrip(app->layer) : ush_layer_flush(app->layer));
+    }
+}
+
+static void scroll_offer_end(player_app *app) {
+    scroll_float_close(app, true);
+    app->scroll.offered = false;
+    app->scroll.geometry[0] = '\0';
+}
+
+static void scroll_float_draw(player_app *app, draw_ctx *d, float w, float h) {
+    const fari_palette *p = &app->pal;
+    const scroll_offer *so = &app->scroll;
+    fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
+    float s = app->ui_scale;
+    float rad = app->theme.radius_follows_skin ? ((m.pill_radius < 0.0f) ? -1.0f : m.btn_radius)
+                                               : app->theme.corner_radius;
+    fari_rect r = {0.0f, 0.0f, w, h};
+    rad = fminf(resolve_rad(r, rad), h * 0.5f);
+    d->card = r;
+    d->card_radius = rad;
+    if (compositor_draws_glass(app)) {
+        draw_card_over_glass(app, d, r, rad);
+        draw_liquid_glass_edge(app, d, r, rad, p->card_border, 0U);
+    } else {
+        draw_surface_card(app, d, r, rad, p->card_top, p->card_bottom, 0U, 0U);
+    }
+    if (so->hovered) {
+        push_fill(d, r, rad, blend_alpha(p->text, (uint8_t)((app->theme.dark_theme ? 22U : 12U) * (so->pressed ? 2U : 1U))), 0U);
+    }
+
+    const char *label = m.lowercase ? "scroll" : "Scroll";
+    float lw = measure_text_logical_w(app, d, label, app->skin->type.button);
+    float page_w = 11.0f * s;
+    float page_h = 14.0f * s;
+    float gap = 8.0f * s;
+    float x = (w - page_w - gap - lw) * 0.5f;
+    float y = (h - page_h) * 0.5f;
+    /* The page runs empty with the time that is left. */
+    float line = 1.5f * s;
+    float inset = 3.0f * s;
+    push_border(d, (fari_rect){x, y, page_w, page_h}, 2.4f * s, line, p->text, 0U);
+    float full = page_h - 2.0f * inset;
+    float level = full * fminf(1.0f, fmaxf(0.0f, (float)so->left_ms / (float)SCROLL_FLOAT_MS));
+    if (level > 0.2f) {
+        push_fill(d, (fari_rect){x + inset, y + inset + full - level, page_w - 2.0f * inset, level}, 0.8f * s,
+                  scale_alpha(p->text, 0.8f), 0U);
+    }
+    push_text_font(app, d, (fari_rect){x + page_w + gap, 0.0f, lw + 4.0f, h}, label, app->skin->type.button, p->text,
+                   0U, 0, true);
+}
+
+/* Opens the button beside REGION. Without a place for it only the card offers the scroll. */
+static bool scroll_float_open(player_app *app, fari_area region) {
+    enum { MAX_OUTPUTS = 16 };
+    scroll_offer *so = &app->scroll;
+    scroll_float_close(app, false);
+    fari_area outputs[MAX_OUTPUTS];
+    char names[MAX_OUTPUTS][64];
+    size_t count = 0U;
+    size_t offered = (app->layer != NULL) ? ush_layer_output_count(app->layer) : 0U;
+    for (size_t i = 0U; i < offered && count < (size_t)MAX_OUTPUTS; ++i) {
+        ush_layer_output_info oi = {0};
+        if (ush_layer_output_info_at(app->layer, i, &oi) && oi.logical_w > 0U && oi.logical_h > 0U) {
+            outputs[count] = (fari_area){oi.logical_x, oi.logical_y, (int32_t)oi.logical_w, (int32_t)oi.logical_h};
+            snprintf(names[count], sizeof names[count], "%s", oi.name);
+            count += 1U;
+        }
+    }
+    int32_t ox = 0;
+    int32_t oy = 0;
+    uint32_t ow = 0U;
+    uint32_t oh = 0U;
+    current_output_global_rect(app, &ox, &oy, &ow, &oh);
+    if (app->layer == NULL) {
+        outputs[0] = (fari_area){ox, oy, (int32_t)ow, (int32_t)oh};
+        count = 1U;
+    }
+    fari_area card = {ox + app->geom.margin_left, oy + app->geom.margin_top, (int32_t)app->geom.width,
+                      (int32_t)app->geom.height};
+    float bw = 0.0f;
+    float bh = 0.0f;
+    fari_scroll_float_size(app->skin, app->ui_scale, &bw, &bh);
+    int32_t at = fari_place_beside_region(outputs, count, region, card, (int32_t)ceilf(bw), (int32_t)ceilf(bh),
+                                          SCROLL_FLOAT_GAP, &so->button);
+    if (at < 0) {
+        return false;
+    }
+    if (app->layer != NULL) {
+        fari_area o = outputs[at];
+        fari_area b = so->button;
+        int32_t left = (int32_t)fmaxf((float)(b.x - o.x - FARI_SHADOW_GUTTER), 0.0f);
+        int32_t top = (int32_t)fmaxf((float)(b.y - o.y - FARI_SHADOW_GUTTER), 0.0f);
+        int32_t right = (int32_t)fminf((float)(b.x - o.x + b.w + FARI_SHADOW_GUTTER), (float)o.w);
+        int32_t bottom = (int32_t)fminf((float)(b.y - o.y + b.h + FARI_SHADOW_GUTTER), (float)o.h);
+        ush_layer_rect input = {b.x - o.x - left, b.y - o.y - top, b.w, b.h};
+        so->ox = (float)input.x;
+        so->oy = (float)input.y;
+        ush_layer_surface_config scfg = ush_layer_surface_config_default();
+        scfg.namespace_name = "fari-ui";
+        scfg.output_name = (names[at][0] != '\0') ? names[at] : NULL;
+        scfg.plane = USH_LAYER_OVERLAY;
+        scfg.anchor = USH_LAYER_ANCHOR_TOP | USH_LAYER_ANCHOR_LEFT;
+        scfg.exclusive_zone = -1;
+        scfg.margins.left = left;
+        scfg.margins.top = top;
+        scfg.width = (uint32_t)(right - left);
+        scfg.height = (uint32_t)(bottom - top);
+        scfg.keyboard = USH_LAYER_KEYBOARD_NONE;
+        scfg.input_mode = USH_LAYER_INPUT_RECTS;
+        scfg.input_rects = &input;
+        scfg.input_rect_count = 1U;
+        so->ctx = calloc(1U, sizeof *so->ctx);
+        if (so->ctx == NULL || ush_layer_surface_open(app->layer, &scfg, &so->surface) != USH_OK) {
+            free(so->ctx);
+            so->ctx = NULL;
+            so->surface = NULL;
+            return false;
+        }
+        (void)ush_layer_flush(app->layer);
+    }
+    so->floating = true;
+    so->dirty = true;
+    so->left_ms = SCROLL_FLOAT_MS;
+    so->ticked_ms = mono_ms();
+    return true;
+}
+
+static void scroll_float_render(player_app *app) {
+    scroll_offer *so = &app->scroll;
+    if (so->surface == NULL || !ush_layer_surface_is_configured(so->surface) || app_measure_core(app) == NULL) {
+        return;
+    }
+    sync_skin_state(app);
+    if (so->target == NULL) {
+        ush_layer_cpu_config ccfg = ush_layer_cpu_config_default();
+        ccfg.faces = (app->skin_faces.count > 0U) ? app->skin_faces.faces : NULL;
+        ccfg.face_count = (int)app->skin_faces.count;
+        ccfg.transparent = true;
+        ccfg.text_quarter = true;
+        if (ush_layer_surface_open_cpu_target(so->surface, &ccfg, &so->target) != USH_OK) {
+            so->target = NULL;
+            scroll_float_close(app, false);
+            return;
+        }
+    }
+    uint32_t lw = 0U;
+    uint32_t lh = 0U;
+    ush_layer_surface_logical_size(so->surface, &lw, &lh);
+    uint32_t scale = ush_layer_surface_scale_num(so->surface);
+    uint32_t pw = ush_layer_scale_pixels(lw, scale);
+    uint32_t ph = ush_layer_scale_pixels(lh, scale);
+    if (pw == 0U || ph == 0U) {
+        return;
+    }
+    if (scale != so->drawn_scale) {
+        (void)ush_layer_cpu_target_resize(so->target, scale);
+        so->drawn_scale = scale;
+    }
+    draw_ctx *d = so->ctx;
+    memset(d, 0, sizeof *d);
+    d->scale_x = (float)pw / (float)lw;
+    d->scale_y = (float)ph / (float)lh;
+    d->text_scale = umber_snap_text_scale(d->scale_x, (float)lw, 0.0f);
+    d->ox = so->ox;
+    d->oy = so->oy;
+    d->g = app_measure_core(app);
+    float w = (float)so->button.w;
+    float h = (float)so->button.h;
+    scroll_float_draw(app, d, w, h);
+
+    bool translucent = (app->pal.card_top >> 24U) < 255U || (app->pal.card_bottom >> 24U) < 255U;
+    ush_layer_blur_shape blur = {.rect = {(int32_t)so->ox, (int32_t)so->oy, so->button.w, so->button.h},
+                                 .radius = (int32_t)lroundf(d->card_radius)};
+    (void)ush_layer_surface_set_blur(so->surface, &blur, translucent ? 1U : 0U);
+    float r = d->card_radius;
+    ush_glass_material material = fari_liquid_glass(app->ui_scale * SCROLL_FLOAT_LENS, &app->pal);
+    ush_glass_shape shape = {.x = so->ox, .y = so->oy, .width = w, .height = h, .radii = {r, r, r, r}};
+    ush_glass glass = {.materials = &material, .material_count = 1U, .shapes = &shape, .shape_count = 1U};
+    (void)ush_layer_surface_set_glass(so->surface, compositor_draws_glass(app) ? &glass : NULL);
+
+    umber_frame frame = {
+        .commands = d->cmds,
+        .count = d->count,
+        .clips = (d->clip_count > 0U) ? d->clips : NULL,
+        .clip_count = d->clip_count,
+        .lenses = (d->lens_count > 0U) ? d->lenses : NULL,
+        .lens_count = d->lens_count,
+        .clear = 0x00000000U,
+        .materials = (d->material_count > 0U) ? d->materials : NULL,
+        .material_count = d->material_count,
+        .placements = (d->placement_count > 0U) ? d->placements : NULL,
+        .placement_count = d->placement_count,
+        .studio = d->has_studio ? &d->studio : NULL,
+    };
+    if (ush_layer_cpu_target_draw(so->target, &frame) == USH_OK) {
+        so->dirty = false;
+    }
+}
+
+/* Counts the time down while the pointer is elsewhere, and draws what changed. */
+static void scroll_float_step(player_app *app) {
+    scroll_offer *so = &app->scroll;
+    if (!so->floating) {
+        return;
+    }
+    if (so->surface != NULL && ush_layer_surface_is_closed(so->surface)) {
+        scroll_float_close(app, false);
+        return;
+    }
+    uint64_t now = mono_ms();
+    if (!so->hovered && now >= so->ticked_ms + (uint64_t)SCROLL_FLOAT_TICK_MS) {
+        so->left_ms -= (int64_t)(now - so->ticked_ms);
+        so->ticked_ms = now;
+        so->dirty = true;
+    }
+    if (so->left_ms <= 0) {
+        scroll_float_close(app, false);
+    } else if (so->dirty) {
+        scroll_float_render(app);
+    }
+}
+
+static void scroll_float_hover(player_app *app, bool over) {
+    scroll_offer *so = &app->scroll;
+    if (so->hovered == over) {
+        return;
+    }
+    so->hovered = over;
+    so->pressed = false;
+    so->dirty = true;
+    so->ticked_ms = mono_ms();
+    if (!over && so->left_ms < SCROLL_FLOAT_LEAST_MS) {
+        so->left_ms = SCROLL_FLOAT_LEAST_MS;
+    }
+}
+
+static void scroll_float_pointer(player_app *app, const ush_layer_pointer_event *ev) {
+    scroll_offer *so = &app->scroll;
+    if (ev->kind == USH_LAYER_POINTER_ENTER) {
+        (void)ush_layer_set_cursor_shape(app->layer, ev->serial, USH_LAYER_CURSOR_POINTER);
+        app->has_last_cursor = false;
+    }
+    float x = (float)ev->x - so->ox;
+    float y = (float)ev->y - so->oy;
+    bool over = ev->kind != USH_LAYER_POINTER_LEAVE && x >= 0.0f && y >= 0.0f && x < (float)so->button.w &&
+                y < (float)so->button.h;
+    if (ev->kind != USH_LAYER_POINTER_BUTTON) {
+        scroll_float_hover(app, over);
+    } else if (ev->button == BTN_LEFT) {
+        if (ev->pressed) {
+            so->pressed = over;
+        } else if (so->pressed) {
+            so->pressed = false;
+            if (over) {
+                request_scroll_on(app);
+            }
+        }
+        so->dirty = true;
+    }
+}
+
+/* Offscreen input for the button beside the region: "over", "away" or "click". */
+static void offscreen_scroll_float(player_app *app, const char *what) {
+    if (!app->scroll.floating) {
+        return;
+    }
+    if (strcmp(what, "click") == 0) {
+        request_scroll_on(app);
+    } else {
+        scroll_float_hover(app, strcmp(what, "over") == 0);
+    }
+}
+
 static void unmap_surface_for_capture(player_app *app) {
     if (app->surface == NULL) {
         app->mapped = false;
         return;
     }
-    ush_layer_surface_cancel_frame(app->surface);
     app->frame_req_ms = 0U;
     menu_close(app);
+    show_nothing(app, app->surface, app->cpu_target);
     ush_layer_surface_close(app->surface);
     app->surface = NULL;
     if (app->layer != NULL) {
@@ -18175,6 +18706,8 @@ static void hide_overlay_surface(player_app *app) {
         return_unheard_reading(app);
     }
     fari_capture_stop(&app->accents.fetch);
+    scroll_offer_end(app);
+    app->region_is_due = false;
     app->external_capture_pid = 0;
     app->capture_hidden_for_shot = false;
     app->capture_has_saved_geom = false;
@@ -18791,6 +19324,7 @@ static void draw_overlay_frame(player_app *app) {
 }
 
 static void close_overlay_ui(player_app *app) {
+    scroll_offer_end(app);
     ush_portal_close(app->portal);
     app->portal = NULL;
     if (app->menu_target != NULL) {
@@ -19137,7 +19671,14 @@ static bool offscreen_render_and_save(player_app *app, const char *path, bool se
     d->oy = (float)app->geom.margin_top;
     app->offscreen.settle_animations = settle;
     double frame_playhead = effective_playhead(app);
-    build_view_commands(app, d, (float)app->geom.width, (float)app->geom.height, frame_playhead);
+    if (!app->capture_hidden_for_shot) {
+        build_view_commands(app, d, (float)app->geom.width, (float)app->geom.height, frame_playhead);
+    }
+    if (app->scroll.floating) {
+        d->ox = (float)app->scroll.button.x;
+        d->oy = (float)app->scroll.button.y;
+        scroll_float_draw(app, d, (float)app->scroll.button.w, (float)app->scroll.button.h);
+    }
     app->offscreen.settle_animations = false;
 
     umber_frame frame = {
@@ -20112,6 +20653,11 @@ int main(int argc, char **argv) {
                 timeout_ms = 1000;
             }
         }
+        if (app.region_is_due) {
+            timeout_ms = 0;
+        } else if (app.scroll.floating && (timeout_ms < 0 || timeout_ms > SCROLL_FLOAT_TICK_MS)) {
+            timeout_ms = SCROLL_FLOAT_TICK_MS;
+        }
         if (app.external_capture_pid > 0 && (timeout_ms < 0 || timeout_ms > 250)) {
             timeout_ms = 250;
         }
@@ -20193,7 +20739,12 @@ int main(int argc, char **argv) {
             }
         }
 
+        if (app.region_is_due) {
+            app.region_is_due = false;
+            submit_region(&app, app.region_due, app.region_due_cost);
+        }
         poll_supervised_job(&app);
+        scroll_float_step(&app);
         if (app.external_capture_pid > 0) {
             uint64_t now_ext = mono_ms();
             if (now_ext >= app.last_external_poll_ms + 250U) {

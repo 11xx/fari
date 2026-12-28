@@ -175,6 +175,8 @@ typedef struct fari_status_event {
     char capture_mode[16];
     int32_t chunk_index; /* -1 when omitted */
     bool stopped;
+    bool clear;  /* selecting: the card must leave the screen before the acknowledgement */
+    bool scroll; /* capture_region: scrolling on from this geometry may be offered */
     fari_cost_refusal_info cost;
     /* FARI_STATUS_TEXT: one spoken chunk (post-prep) and where its audio starts. */
     char title[128];
@@ -215,7 +217,6 @@ typedef enum fari_hit_kind {
     FARI_HIT_STEER_CLEAR,
     FARI_HIT_BTN_SPEAK,
     FARI_HIT_BTN_REGION,
-    FARI_HIT_BTN_SCROLL,
     FARI_HIT_BTN_CUSTOMIZE,
     FARI_HIT_BTN_BACK_PLAYBACK,
     FARI_HIT_ROUTE_PICKER,
@@ -244,6 +245,7 @@ typedef enum fari_hit_kind {
     FARI_HIT_BTN_ERROR_PRIVACY,
     FARI_HIT_BTN_BACK_COMPOSE,
     FARI_HIT_BTN_FINISH_CAPTURE,
+    FARI_HIT_BTN_SCROLL,    /* reads the region again, the whole page this time */
     FARI_HIT_TITLE,         /* pill or expanded player title: toggles expanded view */
     FARI_HIT_BTN_NEW,       /* expanded player to compose */
     FARI_HIT_VOICE_KEEP,    /* the voice being heard becomes the family's own */
@@ -432,7 +434,6 @@ typedef struct fari_compose_layout {
     fari_rect prep_label;  /* model label hit region inside the prep chip: opens Settings at Prep */
     fari_rect btn_speak;
     fari_rect btn_region;
-    fari_rect btn_scroll;
     /* Recent readings section below the action row */
     bool recent_visible;
     bool recent_expanded;
@@ -525,6 +526,7 @@ typedef struct fari_nowplaying_layout {
     fari_rect title;
     fari_rect subtitle;
     fari_rect btn_new;
+    fari_rect btn_scroll; /* empty unless scrolling on is offered */
     fari_rect btn_play_pause;
     fari_rect btn_close;
     fari_rect altered; /* changed-text mark and its summary, empty without one */
@@ -550,6 +552,7 @@ typedef struct fari_job_layout {
     fari_rect message_area;
     fari_rect btn_retry;
     fari_rect btn_privacy;
+    fari_rect btn_scroll; /* empty unless scrolling on is offered */
     fari_rect btn_back;
     fari_rect btn_close;
     bool show_privacy;
@@ -910,6 +913,7 @@ typedef struct fari_hit_ctx {
     bool voice_acted; /* the voice being heard was kept or refused, so only undo is offered */
     bool footer_badge; /* the expanded player's footer ends in Forget or the ghost */
     bool forget_visible;
+    bool scroll_offered;
     /* Settings view state */
     fari_settings_tab settings_tab;
     fari_settings_sub settings_sub;
@@ -1313,6 +1317,9 @@ fari_nowplaying_layout fari_layout_nowplaying(const fari_skin *skin, float s, fl
 /* The same with strips above the text for a changed reading and for the voices of FACTS. */
 fari_nowplaying_layout fari_layout_nowplaying_facts(const fari_skin *skin, float s, float width, float height,
                                                     bool badge, const fari_reading_facts *facts);
+/* The same, with a Scroll control beside New when SCROLL is offered. */
+fari_nowplaying_layout fari_layout_nowplaying_offer(const fari_skin *skin, float s, float width, float height,
+                                                    bool badge, const fari_reading_facts *facts, bool scroll);
 /* Logical size of the widget for SKIN: wide for light bands, square for the others. */
 void fari_widget_size(const fari_skin *skin, float s, float *w, float *h);
 bool fari_job_error_shows_privacy(fari_job_state state, const char *error_class);
@@ -1332,6 +1339,9 @@ fari_job_layout fari_layout_job_status_ex(const fari_skin *skin, float s, float 
                                           fari_job_state state, const char *error_class);
 fari_job_layout fari_layout_job_status_full(const fari_skin *skin, float s, float width, float height,
                                             fari_job_state state, const char *error_class, bool cost_bypassable);
+/* The loading card, with a Scroll control beside Back when SCROLL is offered. */
+fari_job_layout fari_layout_job_offer(const fari_skin *skin, float s, float width, float height,
+                                      fari_job_state state, bool scroll);
 
 typedef struct fari_capture_dodge_result {
     bool overlaps;
@@ -1343,6 +1353,21 @@ typedef struct fari_capture_dodge_result {
 fari_capture_dodge_result fari_dodge_capture_region(fari_geom cur, int32_t out_x, int32_t out_y, uint32_t out_w,
                                                     uint32_t out_h, int32_t rx, int32_t ry, uint32_t rw, uint32_t rh,
                                                     int32_t pad);
+
+/* A box in the coordinates that all outputs share. */
+typedef struct fari_area {
+    int32_t x;
+    int32_t y;
+    int32_t w;
+    int32_t h;
+} fari_area;
+
+/* Finds room for a W x H button GAP outside REGION: below its right corner, above, right, then left. PLACE never
+ * meets REGION or CARD and lies whole on one output, whose index is returned, or -1 without such a place. */
+int32_t fari_place_beside_region(const fari_area *outputs, size_t count, fari_area region, fari_area card, int32_t w,
+                                 int32_t h, int32_t gap, fari_area *place);
+/* Logical size of the floating Scroll button. */
+void fari_scroll_float_size(const fari_skin *skin, float s, float *w, float *h);
 fari_customize_layout fari_layout_customize(const fari_skin *skin, float s, float width, float height, bool has_back);
 typedef struct fari_sink_layout {
     fari_rect list;
