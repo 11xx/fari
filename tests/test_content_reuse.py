@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import os
 import struct
@@ -30,6 +29,7 @@ from fari import (
     pipeline,
     policy,
     prep,
+    prompts,
     protocol,
     script,
     synth,
@@ -690,10 +690,9 @@ def test_audio_and_prep_cache_lru_eviction_to_ninety_percent():
             effort="lowest",
             entry_id="openrouter:m",
             expression="directed",
-            dialect_name="plain",
-            dialect_version=1,
+            capability="plain",
             is_first=True,
-            prompt_version=prep.PREP_PROMPT_VERSION,
+            prompt_identity=prompts.prompt_identity(),
         )
         for i in range(5)
     ]
@@ -719,44 +718,27 @@ def test_audio_and_prep_cache_lru_eviction_to_ninety_percent():
 # ---------------------------------------------------------------------------
 
 
-def test_prep_prompt_template_digest_guard():
-    """Fail if any prep prompt template string changes without bumping PREP_PROMPT_VERSION."""
-    expected_digests = {
-        1: "aa2f36c4b19b4589284b2059dd85b24de645d35f14be44d09ec98fea99b1d0ff",
-        2: "d430e57dd2f5a0af3efe5dced25ed0277da60b008201407350c11da47375c085",
-    }
-    plain = dialects.load_dialect("plain")
-    snapshot = {
-        "INSTRUCTION": prep.INSTRUCTION,
-        "TITLE_INSTRUCTION": prep.TITLE_INSTRUCTION,
-        "JSON_SHAPE": prep.JSON_SHAPE,
-        "HARNESS_SYSTEM_PROMPT": prep.HARNESS_SYSTEM_PROMPT,
-        "EXPRESSIVE_BASE_INSTRUCTION": prep.EXPRESSIVE_BASE_INSTRUCTION,
-        "TEXT_SCHEMA": prep.TEXT_SCHEMA,
-        "EXPRESSIVE_GEMINI_SCHEMA": prep.EXPRESSIVE_GEMINI_SCHEMA,
-        "EXPRESSIVE_CODEX_SCHEMA": prep.EXPRESSIVE_CODEX_SCHEMA,
-        "expressive_instructions": {
-            f"{expr}:{first}": prep.build_expressive_instruction(expr, plain, is_first=first)
-            for expr in ("speakers", "directed")
-            for first in (True, False)
-        },
-        "expressive_user_texts": {
-            "excerpt": prep.build_expressive_user_text("SAMPLE", opening_excerpt="EXCERPT"),
-            "brief": prep.build_expressive_user_text(
-                "SAMPLE", brief_context=script.DocumentBrief(kind="prose")
-            ),
-            "plain": prep.build_expressive_user_text("SAMPLE"),
-        },
-    }
-    encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-    assert prep.PREP_PROMPT_VERSION in expected_digests, (
-        f"Record the new prompt digest for PREP_PROMPT_VERSION={prep.PREP_PROMPT_VERSION}: {digest}"
-    )
-    assert digest == expected_digests[prep.PREP_PROMPT_VERSION], (
-        "Prep prompt template changed without bumping PREP_PROMPT_VERSION! "
-        f"Bump PREP_PROMPT_VERSION and update expected_digests with {digest}"
-    )
+@pytest.mark.parametrize(
+    ("piece", "expression", "is_first"),
+    [
+        ("INSTRUCTION", "clean", True),
+        ("TITLE_INSTRUCTION", "clean", True),
+        ("HARNESS_SYSTEM_PROMPT", "clean", True),
+        ("EXPRESSIVE_BASE_INSTRUCTION", "directed", True),
+        ("SEGMENT_RULES", "speakers", True),
+        ("SEGMENT_RULES", "directed", False),
+        ("FIRST_CHUNK_SHAPE", "directed", True),
+        ("LATER_CHUNK_SHAPE", "directed", False),
+        ("EXCERPT_HEADER", "directed", True),
+        ("BRIEF_HEADER", "directed", False),
+    ],
+)
+def test_editing_any_prompt_piece_changes_its_identity(monkeypatch, piece, expression, is_first):
+    dialect = None if expression == "clean" else dialects.load_dialect("plain")
+    before = prompts.prompt_identity(expression, dialect, is_first=is_first)
+    assert before == prompts.prompt_identity(expression, dialect, is_first=is_first)
+    monkeypatch.setattr(prompts, piece, getattr(prompts, piece) + " Edited.")
+    assert prompts.prompt_identity(expression, dialect, is_first=is_first) != before
 
 
 def test_prep_cache_expressive_hit_telemetry_and_invalidation(monkeypatch):
@@ -871,7 +853,7 @@ def test_prep_cache_expressive_hit_telemetry_and_invalidation(monkeypatch):
     assert len(calls) == 2
 
     # Key invalidation tests via prep.prepare directly:
-    plain_v1 = dialects.load_dialect("plain")
+    plain_v1 = dialects.capability_profile("fixture:silence")
     plain_v2 = replace(plain_v1, version=2)
     chunk = "First chapter opens at Oakhaven. Stay close."
     calls_before = len(calls)
@@ -932,8 +914,8 @@ def test_prep_cache_expressive_hit_telemetry_and_invalidation(monkeypatch):
     assert r_entry.cached is False
     assert len(calls) == calls_before + 3
 
-    # 5. PREP_PROMPT_VERSION change misses.
-    monkeypatch.setattr(prep, "PREP_PROMPT_VERSION", prep.PREP_PROMPT_VERSION + 1)
+    # 5. An edited instruction misses.
+    monkeypatch.setattr(prompts, "SEGMENT_RULES", prompts.SEGMENT_RULES + " Edited.")
     r_pv = prep.prepare(
         chunk,
         "openrouter",
@@ -1303,10 +1285,9 @@ def test_cli_cache_info_clear_and_doctor(tmp_path, monkeypatch, capsys):
         effort="lowest",
         entry_id="openrouter:m",
         expression="clean",
-        dialect_name="",
-        dialect_version=0,
+        capability="",
         is_first=True,
-        prompt_version=prep.PREP_PROMPT_VERSION,
+        prompt_identity=prompts.prompt_identity(),
     )
     cache.put_prep(
         pkey,

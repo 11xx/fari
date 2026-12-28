@@ -211,7 +211,7 @@ def _prepared(
     pin: prep.PrepPin | prep.PinGuard | None = None,
     fallback_pin: prep.PrepPin | prep.PinGuard | None = None,
     expression: str = "clean",
-    dialect: dialects.DialectProfile | None = None,
+    dialect: Callable[[], dialects.DialectProfile] | dialects.DialectProfile | None = None,
     opening_excerpt: str | None = None,
     cancel: CancelToken | None = None,
     cache_read: bool = False,
@@ -2146,7 +2146,6 @@ def _speak(
         if (expressive_mode and not is_streaming and isinstance(stream_source, str))
         else None
     )
-    active_dialect = dialects.dialect_for_route(active.route, active.spec)
 
     run_cancel = CancelToken()
     caller_cancel = cancel
@@ -2640,7 +2639,11 @@ def _speak(
                     pin=primary_pin_guard,
                     fallback_pin=fallback_pin_guard,
                     expression=expression if expressive_mode else "clean",
-                    dialect=active_dialect if expressive_mode else None,
+                    dialect=(
+                        (lambda: dialects.capability_profile(active.route, active.spec))
+                        if expressive_mode
+                        else None
+                    ),
                     opening_excerpt=opening_excerpt,
                     cancel=run_cancel,
                     cache_read=prep_cache_can_read,

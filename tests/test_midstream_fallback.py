@@ -20,6 +20,7 @@ from fari import (
     api,
     catalog,
     pipeline,
+    prep,
     status as status_mod,
     telemetry,
     usage,
@@ -865,3 +866,45 @@ def test_cascading_midstream_failures_record_each_partial_and_finish_on_kokoro(
     synth_receipts = {r["route"]: r for r in usage.read_all() if r["stage"] == "synth"}
     assert synth_receipts[primary_spec.route]["actual_usd"] == pytest.approx(0.001)
     assert synth_receipts[cloud_fb_spec.route]["actual_usd"] == pytest.approx(0.002)
+
+
+def test_chunks_prepared_after_a_fallback_are_written_for_the_new_route(monkeypatch):
+    primary_spec = _make_cloud_spec("gemini:gemini-3.8-flash-tts", provider="gemini")
+    fallback_spec = _make_cloud_spec("openai:gpt-4o-mini-tts", provider="openai", default_voice="Puck")
+    routes = {
+        primary_spec.route: primary_spec,
+        fallback_spec.route: fallback_spec,
+        "local:kokoro": _local_spec(),
+    }
+    adapters_by_route = {
+        primary_spec.route: _StreamingFakeAdapter(
+            primary_spec, midstream_failures={1: ([], TimeoutError("timed out"), 0.0)}
+        ),
+        fallback_spec.route: _StreamingFakeAdapter(fallback_spec),
+    }
+    monkeypatch.setattr(
+        adapters, "resolve", lambda cfg, **_: adapters_by_route[cfg["speech"]["route"]]
+    )
+    instructions: list[str] = []
+
+    def backend(user_text, model, timeout, instruction=None):
+        instructions.append(instruction)
+        chunk = user_text.rsplit("CHUNK:\n", 1)[1].strip()
+        return prep.PrepOutput(
+            text=json.dumps({"segments": [{"speaker": "narrator", "text": chunk}]})
+        )
+
+    monkeypatch.setitem(prep.CORRECTORS, "groq", backend)
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    cfg = api.default_config()
+    cfg["speech"].update(
+        route=primary_spec.route, fallback_route=fallback_spec.route, play=False, expression="directed"
+    )
+    cfg["prep"].update(
+        enabled=True, backend="groq", first_chunk_chars=45, chunk_chars=45, max_in_flight=1
+    )
+    stream_input = iter([part + "\n\n" for part in _three_chunks().split("\n\n")])
+    res = pipeline.speak(stream_input, cfg, today=TEST_DATE, route_catalog=routes)
+    assert len(res.segments) == 3
+    assert "(Gemini)" in instructions[0]
+    assert "(OpenAI)" in instructions[-1]

@@ -91,10 +91,9 @@ def prep_cache_key(
     effort: str,
     entry_id: str,
     expression: str,
-    dialect_name: str,
-    dialect_version: int,
+    capability: str,
     is_first: bool,
-    prompt_version: int,
+    prompt_identity: str,
     opening_excerpt: str | None = None,
     brief_context: Mapping[str, Any] | None = None,
 ) -> str:
@@ -108,10 +107,9 @@ def prep_cache_key(
         "effort": str(effort),
         "entry_id": str(entry_id),
         "expression": str(expression),
-        "dialect": str(dialect_name),
-        "dialect_version": int(dialect_version),
+        "capability": str(capability),
         "is_first": bool(is_first),
-        "prompt_version": int(prompt_version),
+        "prompt": str(prompt_identity),
     }
     if opening_excerpt:
         payload["opening_excerpt_sha256"] = (
