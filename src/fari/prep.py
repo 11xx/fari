@@ -31,7 +31,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from . import cache, credentials, dialects, script, telemetry, validate
 from .text import clean, unwrap
@@ -333,6 +333,8 @@ ANTIGRAVITY_SETTINGS = json.dumps(
     },
     separators=(",", ":"),
 )
+
+Parsed = TypeVar("Parsed")
 
 RETRIABLE = (
     OSError,
@@ -1968,16 +1970,31 @@ def _run_process(
         env=env,
         start_new_session=True,
     ) as process:
-        try:
-            output, _ = process.communicate(text, timeout=timeout)
-        except subprocess.TimeoutExpired as error:
+        def kill() -> None:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+        # The command leads its own session, so an interrupt reaches it only from here.
+        cancel = _ACTIVE_CANCEL.get()
+        if cancel is not None:
+            cancel.register_closer(kill)
+        try:
+            output, _ = process.communicate(text, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            kill()
             partial, _ = process.communicate()
             error.output = partial
             raise
+        except BaseException:
+            kill()
+            raise
+        finally:
+            if cancel is not None:
+                cancel.unregister_closer(kill)
+        if cancel is not None and cancel.is_cancelled:
+            raise InterruptedError("cancelled")
         return process.returncode, output
 
 
@@ -2573,6 +2590,7 @@ def codex(
     *,
     effort: str = "lowest",
     instruction: str | None = None,
+    response_schema: Mapping[str, object] | None = None,
 ) -> PrepOutput:
     executable = shutil.which("codex")
     if not executable:
@@ -2582,6 +2600,8 @@ def codex(
         schema_path = root / "schema.json"
         output_path = root / "output.json"
         schema_obj = TEXT_SCHEMA if instruction is None else EXPRESSIVE_CODEX_SCHEMA
+        if response_schema is not None:
+            schema_obj = dict(response_schema)
         schema_path.write_text(json.dumps(schema_obj), encoding="utf-8")
         command = build_codex_argv(
             executable, model, schema_path, output_path, effort=effort, instruction=instruction
@@ -2766,9 +2786,12 @@ def build_groq_body(
     effort: str = "lowest",
     *,
     instruction: str | None = None,
+    max_output_tokens: int | None = None,
 ) -> dict[str, object]:
     """Build JSON request body for Groq chat completions."""
     max_toks = max(1024, len(text)) if instruction is None else max(2048, len(text) * 3)
+    if max_output_tokens is not None:
+        max_toks = max_output_tokens
     body: dict[str, object] = {
         "model": model,
         "temperature": 0,
@@ -2801,11 +2824,12 @@ def groq(
     api_key: str | None = None,
     effort: str = "lowest",
     instruction: str | None = None,
+    max_output_tokens: int | None = None,
 ) -> str | PrepOutput:
     key = _resolve_http_key("groq", api_key)
     payload = _post(
         GROQ_ENDPOINT,
-        build_groq_body(text, model, effort=effort, instruction=instruction),
+        build_groq_body(text, model, effort=effort, instruction=instruction, max_output_tokens=max_output_tokens),
         {"Authorization": f"Bearer {key}"},
         timeout,
     )
@@ -2824,9 +2848,11 @@ def build_gemini_body(
     effort: str = "lowest",
     *,
     instruction: str | None = None,
+    response_schema: Mapping[str, object] | None = None,
+    max_output_tokens: int | None = None,
 ) -> dict[str, object]:
     """Build JSON request body for Gemini generateContent."""
-    response_schema: dict[str, object] = (
+    schema: dict[str, object] = (
         {
             "type": "object",
             "properties": {"text": {"type": "string"}, "title": {"type": "string"}},
@@ -2835,13 +2861,17 @@ def build_gemini_body(
         if instruction is None
         else EXPRESSIVE_GEMINI_SCHEMA
     )
+    if response_schema is not None:
+        schema = {k: v for k, v in response_schema.items() if k != "additionalProperties"}
     gen_cfg: dict[str, object] = {
         "temperature": 0,
         "responseMimeType": "application/json",
         # Gemini accepts the OpenAPI subset, which has no
         # additionalProperties, so it cannot reuse TEXT_SCHEMA verbatim.
-        "responseSchema": response_schema,
+        "responseSchema": schema,
     }
+    if max_output_tokens is not None:
+        gen_cfg["maxOutputTokens"] = max_output_tokens
     if effort_supported("gemini", model):
         gen_cfg["thinkingConfig"] = {"thinkingLevel": _HTTP_EFFORT_MAP[validate_effort(effort)]}
     return {
@@ -2861,12 +2891,21 @@ def gemini(
     api_key: str | None = None,
     effort: str = "lowest",
     instruction: str | None = None,
+    response_schema: Mapping[str, object] | None = None,
+    max_output_tokens: int | None = None,
 ) -> str | PrepOutput:
     key = _resolve_http_key("gemini", api_key)
     base = GEMINI_HOST.rstrip("/") if "://" in GEMINI_HOST else f"https://{GEMINI_HOST}"
     payload = _post(
         f"{base}/v1beta/models/{model}:generateContent?key={key}",
-        build_gemini_body(text, model, effort=effort, instruction=instruction),
+        build_gemini_body(
+            text,
+            model,
+            effort=effort,
+            instruction=instruction,
+            response_schema=response_schema,
+            max_output_tokens=max_output_tokens,
+        ),
         {},
         timeout,
     )
@@ -2886,6 +2925,7 @@ def build_openrouter_body(
     *,
     pin: PrepPin | str | None = None,
     instruction: str | None = None,
+    max_output_tokens: int | None = None,
     zdr: bool = True,
     allow_training: bool = False,
 ) -> dict[str, object]:
@@ -2910,6 +2950,8 @@ def build_openrouter_body(
         provider["allow_fallbacks"] = True
 
     max_toks = max(1024, len(text)) if instruction is None else max(2048, len(text) * 3)
+    if max_output_tokens is not None:
+        max_toks = max_output_tokens
     body: dict[str, object] = {
         "model": model,
         "temperature": 0,
@@ -2943,6 +2985,7 @@ def openrouter(
     pin: PrepPin | str | None = None,
     on_response: Callable[[Mapping[str, Any]], Any] | None = None,
     instruction: str | None = None,
+    max_output_tokens: int | None = None,
     zdr: bool = True,
     allow_training: bool = False,
 ) -> str | PrepOutput:
@@ -2953,6 +2996,7 @@ def openrouter(
         effort=effort,
         pin=pin,
         instruction=instruction,
+        max_output_tokens=max_output_tokens,
         zdr=zdr,
         allow_training=allow_training,
     )
@@ -3002,9 +3046,12 @@ def build_openai_body(
     effort: str = "lowest",
     *,
     instruction: str | None = None,
+    max_output_tokens: int | None = None,
 ) -> dict[str, object]:
     """Build JSON request body for OpenAI chat completions."""
     max_toks = max(1024, len(text)) if instruction is None else max(2048, len(text) * 3)
+    if max_output_tokens is not None:
+        max_toks = max_output_tokens
     body: dict[str, object] = {
         "model": model,
         "temperature": 0,
@@ -3033,11 +3080,12 @@ def openai(
     api_key: str | None = None,
     effort: str = "lowest",
     instruction: str | None = None,
+    max_output_tokens: int | None = None,
 ) -> str | PrepOutput:
     key = _resolve_http_key("openai", api_key)
     payload = _post(
         OPENAI_ENDPOINT,
-        build_openai_body(text, model, effort=effort, instruction=instruction),
+        build_openai_body(text, model, effort=effort, instruction=instruction, max_output_tokens=max_output_tokens),
         {"Authorization": f"Bearer {key}"},
         timeout,
     )
@@ -3092,6 +3140,8 @@ def _call_corrector(
     instruction: str | None = None,
     zdr: bool = True,
     allow_training: bool = False,
+    response_schema: Mapping[str, object] | None = None,
+    max_output_tokens: int | None = None,
 ) -> PrepOutput:
     fn = CORRECTORS[backend]
     params = inspect.signature(fn).parameters
@@ -3110,6 +3160,10 @@ def _call_corrector(
         kwargs["zdr"] = zdr
     if "allow_training" in params:
         kwargs["allow_training"] = allow_training
+    if response_schema is not None and "response_schema" in params:
+        kwargs["response_schema"] = response_schema
+    if max_output_tokens is not None and "max_output_tokens" in params:
+        kwargs["max_output_tokens"] = max_output_tokens
     raw = fn(text_input, resolved_model, timeout, **kwargs)
     if isinstance(raw, PrepOutput):
         return raw
@@ -3281,6 +3335,84 @@ def _correct(
         brief=parsed_brief,
         validation_notice=validation_notice,
     )
+
+
+# Largest text sent whole in one call, by backend. A rewrite can be as long as its
+# source, so the ceiling leaves room for both sides of the exchange.
+WHOLE_TEXT_MAX_CHARS = 60_000
+WHOLE_TEXT_BACKEND_MAX_CHARS: dict[str, int] = {"groq": 24_000}
+
+
+def whole_text_limit(backend: str) -> int:
+    """Return how many characters ``backend`` may be given to rewrite in one call."""
+    return WHOLE_TEXT_BACKEND_MAX_CHARS.get(resolve_backend(backend), WHOLE_TEXT_MAX_CHARS)
+
+
+def transform(
+    message: str,
+    instruction: str,
+    response_schema: Mapping[str, object],
+    target: PrepTarget,
+    parse: Callable[[str], Parsed],
+    *,
+    timeout: float,
+    api_key: str | None = None,
+    declared_tier: str = "unknown",
+    budget_hook: Callable[..., Callable[[float], None]] | None = None,
+    cancel: CancelToken | None = None,
+    zdr: bool = True,
+    allow_training: bool = False,
+    billed: list[Preparation] | None = None,
+) -> Parsed:
+    """Send one whole text to one entry and return its parsed reply.
+
+    The output budget and the timeout grow with the text. A reply is charged and
+    added to ``billed`` before it is parsed, because an unusable reply still costs.
+    """
+    backend = resolve_backend(target.backend)
+    model = target.model or DEFAULT_MODELS.get(backend, "")
+    settle = budget_hook(backend, len(message), model) if budget_hook is not None else None
+    spent = 0.0
+    token = _ACTIVE_CANCEL.set(cancel)
+    try:
+        guard = _as_pin_guard(target.pin, target.entry_id, model) if backend == "openrouter" else None
+        pin = guard.active_pin(api_key=api_key) if guard is not None else None
+        output = _call_corrector(
+            backend,
+            message,
+            model,
+            max(timeout, min(600.0, 60.0 + len(message) / 100)),
+            api_key=api_key,
+            effort=target.effort,
+            pin=pin,
+            on_response=guard.check_response if guard is not None and pin is not None else None,
+            instruction=instruction,
+            zdr=zdr,
+            allow_training=allow_training,
+            response_schema=response_schema,
+            max_output_tokens=max(4096, len(message) // 2 + 2048),
+        )
+        spent = estimate_prep_usd(backend, len(message), declared_tier=declared_tier, model=model)
+    finally:
+        _ACTIVE_CANCEL.reset(token)
+        if settle is not None:
+            settle(spent)
+    if billed is not None:
+        billed.append(
+            Preparation(
+                text="",
+                requested_backend=backend,
+                applied_backend=backend,
+                accepted=True,
+                model=model,
+                usage_units={"input_chars": len(message), "output_chars": len(output.text), **output.usage_units},
+                session_ref=output.session_ref,
+                prep_entry=target.entry_id,
+            )
+        )
+    if cancel is not None and cancel.is_cancelled:
+        raise InterruptedError("cancelled")
+    return parse(output.text)
 
 
 def _as_pin_guard(
