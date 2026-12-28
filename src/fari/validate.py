@@ -5,10 +5,10 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from . import dialects, script
-from .text import SPEAKER_LABEL_LINE
+from . import dialects, fidelity, script
 
 if TYPE_CHECKING:
     from .prep import PreparedSegment
@@ -71,6 +71,13 @@ _ELEVENLABS_SFX_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Ordinary narration stays at an ordinary volume however quiet or loud the scene is.
+_VOLUME_EXTREMES = re.compile(
+    r"\b(?:quiet\w*|hush\w*|whisper\w*|murmur\w*|mutter\w*|muffled|breathy|sotto|inaudibl[ey]|"
+    r"barely\s+audible|under\s+\w+\s+breath|shout\w*|scream\w*|yell\w*)\b",
+    re.IGNORECASE,
+)
+
 
 def word_multiset(text: str) -> Counter[str]:
     """Return a normalized lowercase word multiset with quotation marks removed."""
@@ -83,23 +90,11 @@ def extract_speaker_label_tokens(
     speaker_names: Iterable[str] = (),
 ) -> Counter[str]:
     """Count word tokens belonging to leading ``Speaker:`` labels in ``baseline``."""
-    known = {" ".join(name.strip().lower().split()) for name in speaker_names if name and name.strip()}
+    names = tuple(speaker_names)
     removable: Counter[str] = Counter()
-    for line in baseline.splitlines():
-        match = SPEAKER_LABEL_LINE.match(line)
-        if not match:
-            continue
-        label = " ".join(match.group(1).strip().split())
-        if not label:
-            continue
-        label_words = word_multiset(label)
-        if not label_words:
-            continue
-        norm_label = label.lower()
-        if norm_label == "narrator":
-            continue
-        if norm_label in known or (" " not in norm_label and script.speaker_alias(norm_label, known)):
-            removable.update(label_words)
+    for label, _, _ in fidelity.labels(baseline):
+        if fidelity.is_removable_label(label, names):
+            removable.update(word_multiset(label))
     return removable
 
 
@@ -138,12 +133,20 @@ def lint_delivery(
     *,
     expression: str = "directed",
     dialect: dialects.DialectProfile | str | None = None,
+    narration: bool = False,
 ) -> str:
-    """Enforce short plain delivery directions; blank anything invalid, meta, or ordinary."""
+    """Enforce short plain delivery directions; blank anything invalid, meta, or ordinary.
+
+    With ``narration``, the parts of a direction that whisper or shout are dropped too.
+    """
     if expression != "directed" or not delivery:
         return ""
     if any(ch in _FORBIDDEN_DELIVERY_CHARS for ch in delivery):
         return ""
+    if narration:
+        delivery = ", ".join(
+            part.strip() for part in delivery.split(",") if not _VOLUME_EXTREMES.search(part)
+        )
     words = delivery.split()
     if not words or len(words) > 6:
         return ""
@@ -166,12 +169,8 @@ def lint_delivery(
 
 def register_delivery(register: str, *, expression: str, dialect: dialects.DialectProfile) -> str:
     """Use a short document direction only where ordinary delivery is unspecified."""
-    direction = lint_delivery(register, expression=expression, dialect=dialect)
-    if not 2 <= len(direction.split()) <= 5:
-        return ""
-    if re.search(r"\b(?:quiet|hushed|whisper\w*|muffled|shout\w*|scream\w*)\b", direction, re.I):
-        return ""
-    return direction
+    direction = lint_delivery(register, expression=expression, dialect=dialect, narration=True)
+    return direction if 2 <= len(direction.split()) <= 5 else ""
 
 
 def filter_cues(
@@ -193,6 +192,50 @@ def filter_cues(
     return script.normalize_cues(kept)
 
 
+def _known_names(
+    segments: Sequence[PreparedSegment],
+    *briefs: script.DocumentBrief | None,
+) -> list[str]:
+    names = [seg.speaker for seg in segments if seg.speaker]
+    for brief in briefs:
+        if brief is not None:
+            names.extend(member.name for member in brief.cast if member.name)
+    return names
+
+
+def unify_short_names(
+    segments: Sequence[PreparedSegment],
+    brief: script.DocumentBrief | None = None,
+    *,
+    context: script.DocumentBrief | None = None,
+) -> list[PreparedSegment]:
+    """Fold a first name into the one full name it abbreviates, in segments and ``brief``.
+
+    A name already established by ``context`` keeps its own identity, and with it
+    the voice earlier chunks gave it.
+    """
+    names = _known_names(segments, brief, context)
+    established = {m.name.lower() for m in context.cast} if context is not None else set()
+
+    def full(name: str) -> str:
+        if " " in name.strip() or name.lower() in established:
+            return name
+        others = [other for other in names if other.lower() != name.lower()]
+        return script.speaker_alias(name, others) or name
+
+    if brief is not None:
+        cast = brief.cast
+        brief.cast = []
+        for member in sorted(cast, key=lambda m: full(m.name) != m.name):
+            target = brief.ensure_speaker(
+                full(member.name), voice_hint=member.voice_hint, is_narrator=member.is_narrator
+            )
+            target.voices.update({k: v for k, v in member.voices.items() if k not in target.voices})
+        if brief.narrator:
+            brief.narrator = full(brief.narrator)
+    return [replace(seg, speaker=full(seg.speaker)) for seg in segments]
+
+
 def validate_segments(
     baseline: str,
     segments: Sequence[PreparedSegment],
@@ -200,17 +243,20 @@ def validate_segments(
     expression: str,
     dialect: dialects.DialectProfile,
     brief: script.DocumentBrief | None = None,
+    context: script.DocumentBrief | None = None,
 ) -> tuple[tuple[PreparedSegment, ...], str | None]:
-    """Validate content accounting, lint deliveries, and whitelist cues.
+    """Restore lost narration, validate content accounting, lint deliveries, and whitelist cues.
 
-    On content-accounting failure, returns one plain narrator segment with the
+    ``context`` is the document brief accumulated by earlier chunks. On content-accounting failure, returns one plain narrator segment with the
     baseline text and ``VALIDATION_FALLBACK_NOTICE``.
     """
     from .prep import PreparedSegment
 
-    speaker_names: list[str] = [seg.speaker for seg in segments if seg.speaker]
-    if brief is not None:
-        speaker_names.extend(member.name for member in brief.cast if member.name)
+    speaker_names = _known_names(segments, brief, context)
+    narrator = next((b.narrator for b in (context, brief) if b is not None and b.narrator), "narrator")
+    segments = fidelity.restore_narration(
+        baseline, segments, names=speaker_names, narrator=narrator
+    )
 
     joined = "\n\n".join(seg.text for seg in segments if seg.text.strip())
     ok, _, _ = check_content_accounting(baseline, joined, speaker_names=speaker_names)
@@ -231,10 +277,13 @@ def validate_segments(
         cleaned_text = seg.text.strip()
         if not cleaned_text:
             continue
+        narration = seg.kind != "dialogue" or seg.speaker.lower() == "narrator"
         validated.append(
             PreparedSegment(
                 speaker=seg.speaker,
-                delivery=lint_delivery(seg.delivery, expression=expression, dialect=dialect),
+                delivery=lint_delivery(
+                    seg.delivery, expression=expression, dialect=dialect, narration=narration
+                ),
                 kind=script.effective_kind(seg.kind),
                 text=cleaned_text,
                 cues=filter_cues(seg.cues, len(cleaned_text), allowed_cues=allowed),

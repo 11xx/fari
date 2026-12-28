@@ -119,10 +119,10 @@ def test_gemini_direct_two_speaker_run_three_speaker_split_per_turn_style_angle_
         #   Req 3: [Vael, Vael]            (1 speaker, voiceConfig, 2 parts with per-turn style)
         source_text = (
             'The note [sic] named Pneuma and Vec<T>. '
-            '"Pneuma!" Xyris called |mm-hmm|. '
+            '"Pneuma! Xyris calls |mm-hmm|." '
             'I held my breath. '
-            '"Stand back," Orin warned. '
-            '"Wait for me," Xyris answered. '
+            '"Stand back, both of you." '
+            '"Wait for me, Xyris answers."\n\n'
             'Vael stepped into the archway. '
             'The lantern flickered out.'
         )
@@ -160,15 +160,15 @@ def test_gemini_direct_two_speaker_run_three_speaker_split_per_turn_style_angle_
                                 "speaker": "Xyris",
                                 "delivery": "urgent, breathless",
                                 "kind": "dialogue",
-                                "text": '"Pneuma!" Xyris called |mm-hmm|.',
+                                "text": '"Pneuma! Xyris calls |mm-hmm|."',
                                 "cues": [
-                                    {"at": 9, "cue": "gasp"},
+                                    {"at": 8, "cue": "gasp"},
                                     {"at": 32, "cue": "pause"},
                                 ],
                             },
                             {
                                 "speaker": "Pneuma",
-                                "delivery": "whispered, shaken",
+                                "delivery": "shaken, breathless",
                                 "kind": "prose",
                                 "text": "I held my breath.",
                                 "cues": [{"at": 0, "cue": "sigh"}],
@@ -177,14 +177,14 @@ def test_gemini_direct_two_speaker_run_three_speaker_split_per_turn_style_angle_
                                 "speaker": "Orin",
                                 "delivery": "sharp, stern",
                                 "kind": "dialogue",
-                                "text": '"Stand back," Orin warned.',
+                                "text": '"Stand back, both of you."',
                                 "cues": [],
                             },
                             {
                                 "speaker": "Xyris",
                                 "delivery": "pleading, quiet",
                                 "kind": "dialogue",
-                                "text": '"Wait for me," Xyris answered.',
+                                "text": '"Wait for me, Xyris answers."',
                                 "cues": [{"at": 14, "cue": "pause"}],
                             },
                             {
@@ -196,7 +196,7 @@ def test_gemini_direct_two_speaker_run_three_speaker_split_per_turn_style_angle_
                             },
                             {
                                 "speaker": "Vael",
-                                "delivery": "hushed, uneasy",
+                                "delivery": "tired, uneasy",
                                 "kind": "prose",
                                 "text": "The lantern flickered out.",
                                 "cues": [{"at": 26, "cue": "sigh"}],
@@ -251,7 +251,7 @@ def test_gemini_direct_two_speaker_run_three_speaker_split_per_turn_style_angle_
                 "speechMetadata": {"speaker": "Pneuma", "style": "intimate audiobook; Pronounce Pneuma as NOO-muh"},
             },
             {
-                "text": '"Pneuma!" <gasp> Xyris called (mm-hmm). <short pause>',
+                "text": '"Pneuma! <gasp> Xyris calls (mm-hmm)." <short pause>',
                 "speechMetadata": {
                     "speaker": "Xyris",
                     "style": "urgent, breathless; Pronounce Pneuma as NOO-muh; Pronounce Xyris as ZYE-riss",
@@ -259,7 +259,7 @@ def test_gemini_direct_two_speaker_run_three_speaker_split_per_turn_style_angle_
             },
             {
                 "text": "<sigh> I held my breath.",
-                "speechMetadata": {"speaker": "Pneuma", "style": "whispered, shaken"},
+                "speechMetadata": {"speaker": "Pneuma", "style": "shaken, breathless"},
             },
         ]
         # Psyche is in brief.lexicon but absent from the text, so never appended anywhere.
@@ -277,11 +277,11 @@ def test_gemini_direct_two_speaker_run_three_speaker_split_per_turn_style_angle_
         }
         assert req2["contents"][0]["parts"] == [
             {
-                "text": '"Stand back," Orin warned.',
+                "text": '"Stand back, both of you."',
                 "speechMetadata": {"speaker": "Orin", "style": "sharp, stern"},
             },
             {
-                "text": '"Wait for me," <short pause> Xyris answered.',
+                "text": '"Wait for me, <short pause> Xyris answers."',
                 "speechMetadata": {
                     "speaker": "Xyris",
                     "style": "pleading, quiet; Pronounce Xyris as ZYE-riss",
@@ -301,7 +301,7 @@ def test_gemini_direct_two_speaker_run_three_speaker_split_per_turn_style_angle_
             },
             {
                 "text": "The lantern flickered out. <sigh>",
-                "speechMetadata": {"style": "hushed, uneasy"},
+                "speechMetadata": {"style": "tired, uneasy"},
             },
         ]
 
@@ -311,7 +311,7 @@ def test_gemini_direct_two_speaker_run_three_speaker_split_per_turn_style_angle_
         saved_script = script.read_script(take.script_path)
         assert len(saved_script) == 7
         assert saved_script[0].text == "The note [sic] named Pneuma and Vec<T>."
-        assert saved_script[1].text == '"Pneuma!" Xyris called |mm-hmm|.'
+        assert saved_script[1].text == '"Pneuma! Xyris calls |mm-hmm|."'
         assert "<gasp>" not in saved_script[1].text
 
         # Timeline has 7 per-segment entries, all marked estimated because each came from a packed request.
@@ -533,7 +533,7 @@ def test_openai_instructions_per_segment_and_openrouter_fronts(tmp_path, monkeyp
 
     server, base_url = _start_mock_server(Handler)
     try:
-        source_text = 'The harbour was still. "Check the lock [sic]," Mara said.'
+        source_text = 'The harbour was still. "Check the lock [sic], Mara."'
 
         def fake_openrouter(text, model, timeout, **kwargs):
             return prep.PrepOutput(
@@ -562,7 +562,7 @@ def test_openai_instructions_per_segment_and_openrouter_fronts(tmp_path, monkeyp
                                 "speaker": "Mara",
                                 "delivery": "quiet, tense",
                                 "kind": "dialogue",
-                                "text": '"Check the lock [sic]," Mara said.',
+                                "text": '"Check the lock [sic], Mara."',
                                 "cues": [{"at": 0, "cue": "sigh"}],
                             },
                         ],
@@ -601,7 +601,7 @@ def test_openai_instructions_per_segment_and_openrouter_fronts(tmp_path, monkeyp
         assert received[0]["body"]["input"] == "The harbour was still."
         assert "instructions" not in received[0]["body"]
         assert received[1]["body"]["voice"] == "nova"
-        assert received[1]["body"]["input"] == '"Check the lock [sic]," Mara said.'
+        assert received[1]["body"]["input"] == '"Check the lock [sic], Mara."'
         assert received[1]["body"]["instructions"] == "quiet, tense"
         assert "MAH-ruh" not in received[1]["body"]["instructions"]
         # Single-segment requests have exact (non-estimated) timeline extents.
@@ -618,7 +618,7 @@ def test_openai_instructions_per_segment_and_openrouter_fronts(tmp_path, monkeyp
         pipeline.speak(source_text, cfg_or_el, today=date(2026, 12, 19), route_catalog=routes)
         assert len(received) == 2
         assert all("instructions" not in r["body"] for r in received)
-        assert received[1]["body"]["input"] == '[quiet, tense] [sighs] "Check the lock (sic)," Mara said.'
+        assert received[1]["body"]["input"] == '[quiet, tense] [sighs] "Check the lock (sic), Mara."'
 
         # 3. OpenRouter Gemini: single-speaker per segment, instructions + angle tags + escaping + lexicon.
         received.clear()
@@ -631,7 +631,7 @@ def test_openai_instructions_per_segment_and_openrouter_fronts(tmp_path, monkeyp
         pipeline.speak(source_text, cfg_or_gm, today=date(2026, 12, 19), route_catalog=routes)
         assert len(received) == 2
         assert received[1]["body"]["voice"] == "Leda"
-        assert received[1]["body"]["input"] == '<sigh> "Check the lock (sic)," Mara said.'
+        assert received[1]["body"]["input"] == '<sigh> "Check the lock (sic), Mara."'
         assert received[1]["body"]["instructions"] == "quiet, tense; Pronounce Mara as MAH-ruh"
     finally:
         server.shutdown()

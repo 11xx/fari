@@ -34,182 +34,23 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from . import cache, credentials, dialects, script, telemetry, validate
+from .prompts import (
+    EXPRESSIVE_CODEX_SCHEMA,
+    EXPRESSIVE_GEMINI_SCHEMA,
+    HARNESS_SYSTEM_PROMPT,
+    INSTRUCTION,
+    JSON_SHAPE,
+    OPENING_EXCERPT_CHARS as OPENING_EXCERPT_CHARS,
+    TEXT_SCHEMA,
+    TITLE_INSTRUCTION,
+    build_expressive_instruction,
+    build_expressive_user_text,
+    prompt_identity,
+)
 from .text import clean, unwrap
 
 if TYPE_CHECKING:
     from .adapters.http_transport import CancelToken, PersistentHttpPool, PersistentHttpsClient
-
-PREP_PROMPT_VERSION = 2
-
-INSTRUCTION = (
-    "Prepare the text supplied for text-to-speech. Repair unambiguous "
-    "transcription damage (such as a standalone | where grammar requires the "
-    "pronoun I) and leave clean, natural spoken prose free of leftover markup. "
-    "Preserve every name, unusual word, archaic or nonstandard spelling, "
-    "number, capitalization choice, and punctuation mark. Never paraphrase, "
-    "summarize, add, remove, censor, or modernize content. Reproduce the "
-    "entire text; never omit or deduplicate repeated passages. Preserve "
-    "paragraph boundaries. Return only the result."
-)
-
-# JSON-mode backends also name the passage, so a player can show a title instead of the
-# opening words. Harness backends and Codex's strict schema return the text alone.
-TITLE_INSTRUCTION = (
-    " Also give the passage a short title of two to six words, in the passage's own "
-    "language, as \"title\"."
-)
-JSON_SHAPE = f'{INSTRUCTION}{TITLE_INSTRUCTION} Return JSON of the form {{"text": ..., "title": ...}}.'
-
-TEXT_SCHEMA = {
-    "type": "object",
-    "properties": {"text": {"type": "string"}},
-    "required": ["text"],
-    "additionalProperties": False,
-}
-
-OPENING_EXCERPT_CHARS = 2000
-
-EXPRESSIVE_BASE_INSTRUCTION = (
-    "Prepare the text supplied for text-to-speech. Repair unambiguous "
-    "transcription damage (such as a standalone | where grammar requires the "
-    "pronoun I) and leave clean, natural spoken prose free of leftover markup. "
-    "Preserve every name, unusual word, archaic or nonstandard spelling, "
-    "number, capitalization choice, and punctuation mark. Never paraphrase, "
-    "summarize, add, remove, censor, or modernize content. Reproduce the "
-    "entire text; never omit or deduplicate repeated passages. Preserve "
-    "paragraph boundaries."
-)
-
-EXPRESSIVE_GEMINI_SCHEMA: dict[str, object] = {
-    "type": "object",
-    "properties": {
-        "title": {"type": "string"},
-        "brief": {
-            "type": "object",
-            "properties": {
-                "kind": {"type": "string"},
-                "register": {"type": "string"},
-                "narrator": {"type": "string"},
-                "cast": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": {"type": "string"},
-                            "voice_hint": {"type": "string"},
-                        },
-                        "required": ["name"],
-                    },
-                },
-                "lexicon": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "word": {"type": "string"},
-                            "respelling": {"type": "string"},
-                        },
-                        "required": ["word", "respelling"],
-                    },
-                },
-            },
-        },
-        "segments": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "speaker": {"type": "string"},
-                    "delivery": {"type": "string"},
-                    "kind": {"type": "string"},
-                    "text": {"type": "string"},
-                    "cues": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "at": {"type": "integer"},
-                                "cue": {"type": "string"},
-                            },
-                            "required": ["at", "cue"],
-                        },
-                    },
-                },
-                "required": ["speaker", "delivery", "kind", "text", "cues"],
-            },
-        },
-    },
-    "required": ["segments"],
-}
-
-EXPRESSIVE_CODEX_SCHEMA: dict[str, object] = {
-    "type": "object",
-    "properties": {
-        "title": {"type": "string"},
-        "brief": {
-            "type": "object",
-            "properties": {
-                "kind": {"type": "string"},
-                "register": {"type": "string"},
-                "narrator": {"type": "string"},
-                "cast": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": {"type": "string"},
-                            "voice_hint": {"type": "string"},
-                        },
-                        "required": ["name", "voice_hint"],
-                        "additionalProperties": False,
-                    },
-                },
-                "lexicon": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "word": {"type": "string"},
-                            "respelling": {"type": "string"},
-                        },
-                        "required": ["word", "respelling"],
-                        "additionalProperties": False,
-                    },
-                },
-            },
-            "required": ["kind", "register", "narrator", "cast", "lexicon"],
-            "additionalProperties": False,
-        },
-        "segments": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "speaker": {"type": "string"},
-                    "delivery": {"type": "string"},
-                    "kind": {"type": "string"},
-                    "text": {"type": "string"},
-                    "cues": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "at": {"type": "integer"},
-                                "cue": {"type": "string"},
-                            },
-                            "required": ["at", "cue"],
-                            "additionalProperties": False,
-                        },
-                    },
-                },
-                "required": ["speaker", "delivery", "kind", "text", "cues"],
-                "additionalProperties": False,
-            },
-        },
-    },
-    "required": ["title", "brief", "segments"],
-    "additionalProperties": False,
-}
 
 GEMINI_HOST = "generativelanguage.googleapis.com"
 GROQ_HOST = "api.groq.com"
@@ -314,8 +155,6 @@ HARNESS_COMMANDS: dict[str, str] = {
 OPENCODE_ZDR_FREE_MODELS: frozenset[str] = frozenset(
     {"opencode/deepseek-v4.1-flash-free"}
 )
-
-HARNESS_SYSTEM_PROMPT = "You are a text transformation script. Output only the requested result."
 
 # Loopback SSH value injected by ACP wrappers; clearing it keeps standalone
 # `agy` from misdetecting a remote SSH session.
@@ -2044,83 +1883,6 @@ _HTTP_EFFORT_MAP: dict[str, str] = {
 }
 
 
-def build_expressive_instruction(
-    expression: str,
-    dialect: dialects.DialectProfile,
-    *,
-    is_first: bool = True,
-) -> str:
-    """Build the compact expressive prep prompt with verbatim rules, listening-bar rules, and dialect profile."""
-    parts = [
-        EXPRESSIVE_BASE_INSTRUCTION,
-        (
-            "Split CHUNK into ordered JSON segments. A first-person narrator who also speaks is "
-            'one speaker (use their canonical name, not narrator plus character); otherwise use '
-            '"narrator" for narration. Attribute every quoted speech to the right speaker. Put '
-            'songs or poetry in their own segment with kind "verse" and preserve line breaks. '
-            "Keep attribution words in the narration. For example, in 'Go, said Elena', "
-            "Elena speaks 'Go' and the narrator reads 'said Elena'. Reuse the cast's exact names. "
-            "When narration and quoted speech share one segment, keep their quotation marks. "
-            "Put only pure spoken text in text, never markup or stage directions."
-        ),
-    ]
-    if expression == "speakers":
-        parts.append('Leave delivery as "" and cues as [].')
-    else:
-        parts.append(
-            "Split a speaker's turn into consecutive segments when the mood or pace shifts. "
-            "Set delivery to 2 to 5 plain words of tone or pace, or empty string for ordinary "
-            'narration. Put allowed point cues only in cues as {"at": <char offset into text>, "cue": "<name>"}.'
-        )
-    parts.append(dialect.prompt_block(expression))
-    if is_first:
-        parts.append(
-            'Return JSON only: {"title": "<2-6 words>", '
-            '"brief": {"kind": "...", "register": "...", "narrator": "<narrator name>", '
-            '"cast": [{"name": "...", "voice_hint": "short phrase like female, warm"}], '
-            '"lexicon": {"word": "respelling"}}, '
-            '"segments": [{"speaker": "...", "delivery": "...", '
-            '"kind": "prose|dialogue|heading|verse|footnote|code", "text": "...", '
-            '"cues": [{"at": 0, "cue": "pause"}]}]}.'
-        )
-    else:
-        parts.append(
-            'Return JSON only: {"brief": {"cast": [{"name": "...", "voice_hint": "..."}], '
-            '"lexicon": {}}, "segments": [{"speaker": "...", "delivery": "...", '
-            '"kind": "prose|dialogue|heading|verse|footnote|code", "text": "...", '
-            '"cues": []}]}. Keep canonical speaker names from the document brief, use the '
-            "brief's narrator name for narration, and include in brief only newly introduced "
-            "speakers or lexicon terms."
-        )
-    return "\n\n".join(parts)
-
-
-def build_expressive_user_text(
-    chunk: str,
-    *,
-    opening_excerpt: str | None = None,
-    brief_context: script.DocumentBrief | None = None,
-) -> str:
-    """Format the user message for an expressive prep chunk with optional excerpt or brief context."""
-    if opening_excerpt:
-        excerpt = opening_excerpt[:OPENING_EXCERPT_CHARS].strip()
-        return (
-            "OPENING EXCERPT (read-only context for the document brief; segment only CHUNK below):\n"
-            f"{excerpt}\n\n"
-            "CHUNK:\n"
-            f"{chunk}"
-        )
-    if brief_context is not None:
-        ctx_json = json.dumps(brief_context.prompt_context(), ensure_ascii=False)
-        return (
-            "DOCUMENT BRIEF (read-only context; keep canonical speaker names):\n"
-            f"{ctx_json}\n\n"
-            "CHUNK:\n"
-            f"{chunk}"
-        )
-    return f"CHUNK:\n{chunk}"
-
-
 def extract_first_json_object(raw: str) -> dict[str, Any]:
     """Extract and parse the first JSON object from ``raw`` (handling prose or fences)."""
     decoder = json.JSONDecoder()
@@ -3188,9 +2950,12 @@ def _ensure_brief_speakers(
         if has_generic:
             brief.narrator = "narrator"
         else:
-            prose_seg = next((seg for seg in segments if seg.kind == "prose"), None)
-            if prose_seg is not None:
-                brief.narrator = brief.canonical_speaker(prose_seg.speaker)
+            # Several people sharing the prose are a conversation, not one narrator.
+            tellers = {
+                brief.canonical_speaker(seg.speaker) for seg in segments if seg.kind == "prose"
+            }
+            if len(tellers) == 1:
+                brief.narrator = tellers.pop()
     for seg in segments:
         speaker = brief.canonical_speaker(seg.speaker)
         is_narr = bool(brief.narrator) and speaker.lower() == brief.narrator.lower()
@@ -3298,12 +3063,14 @@ def _correct(
         candidate, expression=expression
     )
     assert dialect_profile is not None
+    parsed_segments = validate.unify_short_names(parsed_segments, parsed_brief, context=brief_context)
     validated_segments, validation_notice = validate.validate_segments(
         baseline,
         parsed_segments,
         expression=expression,
         dialect=dialect_profile,
         brief=parsed_brief,
+        context=brief_context,
     )
     if validation_notice and parsed_brief is not None:
         # Discard rejected cast assignments and pronunciation changes. A plain
@@ -3552,10 +3319,9 @@ def _prep_cache_key_for(
         effort=effort,
         entry_id=entry_id,
         expression=expression,
-        dialect_name=dialect_profile.id if dialect_profile is not None else "",
-        dialect_version=dialect_profile.version if dialect_profile is not None else 0,
+        capability=dialect_profile.identity() if dialect_profile is not None else "",
         is_first=bool(is_first),
-        prompt_version=PREP_PROMPT_VERSION,
+        prompt_identity=prompt_identity(expression, dialect_profile, is_first=is_first),
         opening_excerpt=(
             opening_excerpt if (is_expressive and is_first and opening_excerpt) else None
         ),
@@ -3847,6 +3613,10 @@ def prepare_stream(
 
     Expressive chunks inherit the complete cast and lexicon of all preceding
     chunks. Preparation can overlap synthesis of the preceding chunk.
+
+    ``dialect`` may be a callable returning the current capability profile. It is
+    read as each chunk is submitted, so chunks prepared after a route change are
+    written for the route that will speak them.
     """
     source = iter(chunks)
     canonical = resolve_backend(backend)
@@ -3877,6 +3647,7 @@ def prepare_stream(
     caller_cancel = stream_options.pop("cancel", None)
     stream_options.pop("brief_context", None)
     stream_options.pop("is_first", None)
+    current_dialect = stream_options.pop("dialect", None)
 
     from .adapters.contract import CancelToken as _CancelToken
 
@@ -3920,6 +3691,7 @@ def prepare_stream(
                         call_opts["opening_excerpt"] = None
                         brief_ready.clear()
                         call_opts["brief_context"] = deepcopy(shared_brief)
+                    call_opts["dialect"] = current_dialect() if callable(current_dialect) else current_dialect
                 future = pool.submit(prepare, chunk, canonical, model, **call_opts)  # type: ignore[arg-type]
                 ready.put(("future", future))
                 chunk_idx += 1

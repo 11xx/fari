@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import tomllib
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -36,6 +39,11 @@ class DialectProfile:
     reads_inline_tags: bool = False
     guidance: str = ""
     version: int = 1
+    # Whether respellings recorded in the document lexicon reach the engine.
+    honors_lexicon: bool = False
+    # Filled in by ``capability_profile`` for one effective route.
+    max_chars: int = 0
+    voice_pool: str = ""
 
     def cue_syntax_map(self) -> dict[str, str]:
         """Return ``{neutral_cue: engine_tag}`` for this dialect."""
@@ -55,34 +63,58 @@ class DialectProfile:
         return frozenset(self.cues)
 
     def prompt_block(self, expression: str) -> str:
-        """Render a compact (~150-250 token) capability block for the prep prompt."""
-        if expression == "speakers":
-            cue_list = "none"
-            delivery_note = "empty (speakers mode)"
-            examples = [
-                '{"speaker": "narrator", "delivery": "", "kind": "prose", "text": "The harbour was still.", "cues": []}',
-                '{"speaker": "Mara", "delivery": "", "kind": "dialogue", "text": "Listen. Did you hear that?", "cues": []}',
-            ]
+        """Render the compact capability block for the prep prompt."""
+        directed = expression == "directed"
+        if not directed:
+            delivery = "empty (speakers mode)"
+        elif self.honors_delivery:
+            delivery = _DELIVERY_NOTES.get(self.delivery_channel, "honored in audio")
         else:
-            cue_list = ", ".join(self.cues) if self.cues else "none"
-            delivery_note = (
-                "honored in audio (2 to 5 plain words of tone or pace, empty for ordinary narration; "
-                "no persona, voice, or accent instructions)"
-                if self.honors_delivery
-                else "not rendered on this route, still record 2 to 5 plain words on mood shifts (empty for ordinary narration)"
-            )
-            examples = list(self.examples)
+            delivery = "not rendered on this route, still record it on mood shifts"
+        plural = "voice" if self.max_speakers == 1 else "voices"
+        size = f" and {self.max_chars} characters" if self.max_chars else ""
+        cues = self.allowed_cues(expression)
         lines = [
             f"Route capability profile ({self.label}):",
-            f"- speakers per request: up to {self.max_speakers}",
-            f"- allowed cues: {cue_list}",
-            f"- delivery: {delivery_note}",
+            "- cast: no limit, name every speaker; the text is split afterwards into requests "
+            f"of up to {self.max_speakers} {plural}{size}",
+            f"- allowed cues: {', '.join(c for c in self.cues if c in cues) or 'none'}",
+            f"- delivery: {delivery}",
+            "- pronunciation: "
+            + (
+                "lexicon respellings are spoken"
+                if self.honors_lexicon
+                else "lexicon respellings are recorded, not spoken on this route"
+            ),
         ]
-        if expression == "directed" and self.guidance:
+        if self.voice_pool:
+            lines.append(f"- voices to cast from: {self.voice_pool}")
+        if directed and self.guidance:
             lines.append(f"- notes: {self.guidance}")
         lines.append("- examples:")
-        lines.extend(f"  {ex}" for ex in examples[:2])
+        for raw in self.examples[:2]:
+            example = json.loads(raw)
+            if not directed:
+                example["delivery"] = ""
+            example["cues"] = [c for c in example.get("cues", ()) if c["cue"] in cues]
+            lines.append(f"  {json.dumps(example, ensure_ascii=False)}")
         return "\n".join(lines)
+
+    def identity(self) -> str:
+        """Digest what this profile means to preparation, independent of the route's name.
+
+        Routes with equal capabilities share an identity and so share prepared text.
+        """
+        encoded = json.dumps([self.id, self.version, self.prompt_block("directed")])
+        return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+# How a direction reaches the engine, by ``delivery_channel``.
+_DELIVERY_NOTES = {
+    "speech_metadata": "honored in audio, separately for each turn",
+    "instructions": "honored in audio, one direction for a whole request",
+    "inline_bracket": "honored in audio, as a short audio tag before the segment",
+}
 
 
 @lru_cache(maxsize=16)
@@ -112,6 +144,7 @@ def load_dialect(name: str) -> DialectProfile:
         reads_inline_tags=bool(raw.get("reads_inline_tags", False)),
         guidance=str(raw.get("guidance", "") or "").strip(),
         version=int(raw.get("version", 1)),
+        honors_lexicon=bool(raw.get("honors_lexicon", False)),
     )
 
 
@@ -152,6 +185,7 @@ def dialect_for_route(
                 base,
                 max_speakers=1,
                 honors_delivery=False,
+                honors_lexicon=False,
                 delivery_channel="none",
                 reads_inline_tags=False,
                 cues=(),
@@ -213,6 +247,12 @@ def dialect_for_route(
             reads_inline_tags=False,
         )
 
+    if "qwen3" in low_route or "qwen3" in low_model:
+        base = load_dialect("qwen3")
+        if caps is None or "style" in caps:
+            return base
+        return replace(base, honors_delivery=False, delivery_channel="none")
+
     base = load_dialect("plain")
     if caps is not None and "style" in caps:
         return replace(
@@ -222,6 +262,32 @@ def dialect_for_route(
             delivery_channel="instructions",
         )
     return base
+
+
+def capability_profile(route: str, spec: catalog.RouteSpec | None = None) -> DialectProfile:
+    """Return the full capability profile preparation needs for one effective route."""
+    resolved = spec if spec is not None else _default_catalog().get(route.strip())
+    profile = dialect_for_route(route, resolved)
+    if resolved is None:
+        return profile
+    return replace(profile, max_chars=resolved.max_chars, voice_pool=_voice_pool(resolved))
+
+
+def _voice_pool(spec: catalog.RouteSpec) -> str:
+    """Summarize a route's voices as counts by gender and accent."""
+    from .. import casting
+
+    voices = casting.list_voices_for_route(spec)
+    if not voices:
+        return ""
+    parts = [str(len(voices))]
+    for counts in (
+        Counter(v.gender for v in voices if v.gender),
+        Counter(v.accent for v in voices if v.accent),
+    ):
+        if counts:
+            parts.append(", ".join(f"{n} {name}" for name, n in sorted(counts.items())))
+    return "; ".join(parts)
 
 
 def escape_inline_tags(text: str) -> str:
