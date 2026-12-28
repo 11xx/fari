@@ -192,10 +192,12 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
     if getattr(args, "accent", None) is not None:
         # A reading override follows the reading even if availability changes its route.
         configured["speech"]["accents"] = {}
-    if getattr(args, "voice_variety", None) is None and (
-        getattr(args, "accent", None) or getattr(args, "voice_gender", None)
-    ):
-        casting.narrow_variety(configured["speech"])
+    casting.choose_for_one_reading(
+        configured["speech"],
+        accent=getattr(args, "accent", None) or "",
+        gender=getattr(args, "voice_gender", None) or "",
+        variety=getattr(args, "voice_variety", None) or "",
+    )
     if args.gen_voice is not None:
         active_route = str(configured["speech"].get("route") or "local:kokoro") or "local:kokoro"
         catalog.set_reading_voice(configured["speech"], active_route, args.gen_voice)
@@ -2563,8 +2565,7 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         speech_cfg = configured.setdefault("speech", dict(config.DEFAULTS["speech"]))
         speech_cfg["accent"] = args.region_accent
         speech_cfg["accents"] = {}
-        if args.region_accent:
-            casting.narrow_variety(speech_cfg)
+        casting.choose_for_one_reading(speech_cfg, accent=args.region_accent)
     if getattr(args, "window", None) is not None:
         region_cfg["window"] = args.window
     if getattr(args, "overlay", None) is not None:

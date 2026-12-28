@@ -133,8 +133,10 @@ preparation. `speech.voice_variety` says how:
 - `rotate`: the matching voices in turn.
 - `off`: always the same voice. Programs that call fari get this by default.
 
+For one reading, `--voice-gender` and `--voice-variety` do the same, and put a
+voice you chose for the family or route aside for that reading.
+
 The same text gets the same voice again, and a project keeps its cast.
-`--voice-variety` and `--voice-gender` set both for one reading.
 
 ```sh
 fari voices keep en-gb-tutor-13 --route gemini:gemini-3.8-flash-tts   # always this one

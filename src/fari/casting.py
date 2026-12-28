@@ -587,10 +587,23 @@ def variety_mode(speech: Mapping[str, Any], *, interactive: bool = False) -> str
     return mode or ("random" if interactive else "off")
 
 
-def narrow_variety(speech: dict[str, Any]) -> None:
-    """Let a trait asked of one reading count where the saved mode would ignore it."""
-    if variety_mode(speech) == "any":
+def choose_for_one_reading(
+    speech: dict[str, Any], *, accent: str = "", gender: str = "", variety: str = ""
+) -> None:
+    """Let what one reading asks of its voice count over what is saved.
+
+    A gender or a way of drawing puts the saved voices aside, and a trait turns
+    a saved mode that ignores traits into one that follows them. An accent alone
+    is asked of the saved voice.
+    """
+    if gender:
+        speech["voice_gender"] = gender
+    if variety:
+        speech["voice_variety"] = variety
+    elif (accent or gender) and variety_mode(speech) == "any":
         speech["voice_variety"] = "random"
+    if gender or variety not in {"", "off"}:
+        speech["voices"] = {}
 
 
 def family_label(family: str) -> str:

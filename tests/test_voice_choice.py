@@ -214,6 +214,33 @@ def test_an_accent_asked_for_one_reading_narrows_any():
     assert steered["speech"]["voice_variety"] == "random"
 
 
+@pytest.mark.parametrize("flags, saved, mode", [
+    ([], True, "off"),
+    (["--accent", "irish"], True, "off"),
+    (["--voice-variety", "off"], True, "off"),
+    (["--voice-gender", "male"], False, "off"),
+    (["--voice-variety", "any"], False, "any"),
+])
+def test_one_reading_puts_a_saved_voice_aside_only_when_it_asks_for_another(flags, saved, mode):
+    config.set_setting("speech.voices.gemini", "Kore")
+    config.set_setting("speech.voice_variety", "off")
+    cfg, path = config.load()
+    once = deepcopy(cfg)
+    cli.apply_overrides(once, cli.build_parser(path, cfg).parse_args(["speak", *flags, "Hi"]))
+    speech = once["speech"]
+    assert (speech["voices"] == {"gemini": "Kore"}, speech["voice_variety"]) == (saved, mode)
+    assert config.load()[0]["speech"]["voices"] == {"gemini": "Kore"}
+
+
+def test_a_voice_named_for_one_reading_wins_over_its_other_wishes():
+    cfg, path = config.load()
+    args = cli.build_parser(path, cfg).parse_args(
+        ["speak", "--route", GEMINI.route, "--voice", "Puck", "--voice-gender", "female", "Hi"]
+    )
+    cli.apply_overrides(cfg, args)
+    assert catalog.saved_voice(GEMINI, cfg["speech"])[0] == "Puck"
+
+
 def test_characters_in_any_keep_their_hinted_gender_without_collisions():
     caster = casting.RunCaster(
         family="gemini", narrator_voice="Kore", roster=GEMINI.voices, spec=GEMINI, everything=True, seed="s"
