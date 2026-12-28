@@ -55,6 +55,9 @@ def resolve(
     no_pack: bool = False,
 ) -> PackingPolicy:
     """Return the request limits of ``spec`` under the ``[speech]`` settings."""
+    # Imported here because dialects resolves routes through the catalog.
+    from . import dialects
+
     override = int((speech or {}).get("max_turns_per_request", -1))
     turns = spec.max_turns_per_request if override < 0 else override
     caps = spec.capabilities
@@ -63,6 +66,15 @@ def resolve(
             return PackingPolicy(True, 2, spec.max_chars, turns)
         if spec.adapter in {"elevenlabs", "fixture"} and "multi_speaker_10" in caps:
             return PackingPolicy(True, 10, min(spec.max_chars, DIALOGUE_MAX_CHARS), turns)
+        if spec.adapter == "openai_speech":
+            channel = dialects.dialect_for_route(spec.route, spec).delivery_channel
+            return PackingPolicy(
+                True,
+                1,
+                spec.max_chars,
+                break_on_delivery=channel == "instructions",
+                opening_grows=False,
+            )
     # Local Kokoro stays alone: it speaks paragraphs separately either way, and
     # one segment per request keeps exact line timings and reusable audio.
     return PackingPolicy(False, 1, spec.max_chars)

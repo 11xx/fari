@@ -26,6 +26,8 @@ def test_policies_come_from_the_route_and_one_override():
     assert _policy(LITE, max_turns_per_request=3).max_turns == 3
     assert _policy(LITE, max_turns_per_request=0).max_turns == 0
     assert _policy("elevenlabs:eleven-v4").max_chars == 2000
+    assert _policy("openai:gpt-4o-mini-tts").break_on_delivery
+    assert not _policy("openrouter:eleven-v4").break_on_delivery
     assert not _policy("local:kokoro").grouping
     assert not packing.resolve(catalog.load_catalog()[LITE], no_pack=True).grouping
 
