@@ -327,11 +327,10 @@ voice_library = "gemini"
 default_voice = "Kore"
 voices = ["Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia", "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi", "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat"]
 
+# A studio voice asked for another accent can lose it for a whole request, so
+# only the accent they are made with is marked as holding.
 [routes."gemini:gemini-3.8-flash-lite-tts".accents]
 american = "directed"
-british = "directed"
-australian = "directed"
-indian = "directed"
 
 [routes."gemini:gemini-3.8-flash-lite-tts".promotion]
 input_price = 0.0000005
@@ -387,11 +386,7 @@ default_voice = "Kore"
 voices = ["Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia", "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi", "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat"]
 
 [routes."gemini:gemini-3.8-flash-tts".accents]
-british = "directed"
-irish = "directed"
-scottish = "directed"
-australian = "directed"
-indian = "directed"
+american = "directed"
 
 [routes."gemini:gemini-3.8-flash-tts".promotion]
 input_price = 0.0000005

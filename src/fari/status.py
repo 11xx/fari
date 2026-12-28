@@ -7,7 +7,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -100,6 +100,7 @@ class StatusEmitter:
         self._started = time.monotonic()
         self.terminal_emitted = False
         self._identity: dict[str, Any] = {}
+        self._cast: list[dict[str, str]] = []
 
     def identify(
         self,
@@ -118,6 +119,17 @@ class StatusEmitter:
         }
         self._identity = {key: value for key, value in named.items() if value is not None}
 
+    def name_cast(self, cast: Mapping[str, Mapping[str, str]]) -> None:
+        """Name who speaks with which voice on every later event."""
+        self._cast = [
+            {
+                "speaker": speaker,
+                "voice": entry.get("voice", ""),
+                **({"accent": entry["accent"]} if entry.get("accent") else {}),
+            }
+            for speaker, entry in cast.items()
+        ]
+
     @classmethod
     def from_fd(cls, fd: int, *, close_fd: bool = False) -> StatusEmitter:
         if fd < 0:
@@ -134,6 +146,8 @@ class StatusEmitter:
             "elapsed_ms": int(round((time.monotonic() - self._started) * 1000.0)),
             **self._identity,
         }
+        if self._cast:
+            payload["cast"] = self._cast
         for key, value in fields.items():
             if value is None:
                 continue
@@ -206,6 +220,10 @@ class MultiStatusEmitter:
             emitter.identify(
                 reading_id=reading_id, keep=keep, altered=altered, change_summary=change_summary
             )
+
+    def name_cast(self, cast: Mapping[str, Mapping[str, str]]) -> None:
+        for emitter in self._emitters:
+            emitter.name_cast(cast)
 
     def emit(self, event: str, **fields: Any) -> None:
         for emitter in self._emitters:

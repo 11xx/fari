@@ -111,9 +111,11 @@ over both settings. Use `--accent natural` to clear the scene preference for
 that reading. A project can still pin individual characters.
 
 `fari voices --route ROUTE` shows how the route delivers each accent, and adding
-`--accent irish` lists the voices that natively have it. Direct Gemini routes
-apply American, British, Australian and Indian accents to any voice and offer a
-library of regional voices for the rest. Kokoro has American and British voices.
+`--accent irish` lists the voices that natively have it. On direct Gemini routes
+an accent reads with a native voice from the provider's regional library, unless
+you chose a voice for that route or family. A chosen voice is kept, is asked for
+the accent, and the reading says that it may not hold. Kokoro has American and
+British voices.
 When a route cannot speak with an accent, the reading says so and continues.
 
 Select a family default voice with `fari settings set speech.voices.gemini Kore`,
@@ -131,6 +133,7 @@ fari speak --steer "slower, warm, British accent" -i chapter.txt
 fari speak --prep --steer "summarize, skip the part on Venice" -i article.md
 ```
 
+`fari region single` and `fari region scroll` take `--steer` and `--accent` too.
 Tone, pace and accent are understood locally and cost nothing. Pace changes the
 playback speed, not the recording. A change to the text needs a preparation
 model and runs before the reading starts. If it fails, nothing is read, and the

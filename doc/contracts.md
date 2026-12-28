@@ -188,6 +188,10 @@ status event after the reading is identified, `fari.provenance/1` and the replay
 of the reading carry the same `altered` and `change_summary`, omitted when the
 text was not changed. A script edited from a changed one stays marked.
 
+Once a speaker's voice is decided, status events carry `cast`: a list of
+`{"speaker", "voice"[, "accent"]}` that grows as further speakers are heard.
+A replay carries the cast of the take.
+
 ## Request Digests
 
 A request digest is `"sha256:"` followed by the lowercase hex SHA-256 of the

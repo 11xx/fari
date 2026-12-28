@@ -3417,6 +3417,8 @@ def _speak(
                     if _audible_accent(narr_accent, st.voice_name, st):
                         narr_entry["accent"] = narr_accent
                     frozen_cast["narrator"] = narr_entry
+                    if status is not None:
+                        status.name_cast(frozen_cast)
                     return seg, st.voice_name, st.lang_code
 
                 family, caster = _caster_for_state(st)
@@ -3445,6 +3447,8 @@ def _speak(
                 if _audible_accent(seg_accent, seg_voice, st):
                     speaker_entry["accent"] = seg_accent
                 frozen_cast[canonical_speaker] = speaker_entry
+                if status is not None:
+                    status.name_cast(frozen_cast)
                 if brief_path is not None:
                     script.write_brief(brief_path, run_brief)
                 seg_lang = (

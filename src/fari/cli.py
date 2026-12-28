@@ -897,6 +897,7 @@ def replay(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
                 emitter.identify(
                     reading_id=take.reading.id, keep="everything", **script.altered_fields(change_summary)
                 )
+                emitter.name_cast(take.manifest.get("cast") or {})
                 emitter.emit("accepted", route=route_label)
                 _emit_replay_text(take, emitter)
             player_fd = audio.FdPlayer(pcm_fd, sample_rate=audio.SAMPLE_RATE)
@@ -2491,6 +2492,12 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         region_cfg["prep"] = args.region_prep
     if getattr(args, "region_prep_model", None) is not None:
         region_cfg["prep_model"] = args.region_prep_model
+    if getattr(args, "region_steer", None):
+        region_cfg["steer"] = steer.plan(args.region_steer).instruction
+    if getattr(args, "region_accent", None) is not None:
+        speech_cfg = configured.setdefault("speech", dict(config.DEFAULTS["speech"]))
+        speech_cfg["accent"] = args.region_accent
+        speech_cfg["accents"] = {}
     if getattr(args, "window", None) is not None:
         region_cfg["window"] = args.window
     if getattr(args, "overlay", None) is not None:
@@ -5563,6 +5570,15 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
             action=argparse.BooleanOptionalAction,
             default=None,
             help="fall back to local Kokoro on availability failures or mid-reading cost ceilings",
+        )
+        rp.add_argument(
+            "--steer",
+            dest="region_steer",
+            metavar="TEXT",
+            help="one instruction for this reading, as in fari speak --steer",
+        )
+        rp.add_argument(
+            "--accent", dest="region_accent", metavar="ACCENT", help="accent for this reading (natural to clear)"
         )
         rp.add_argument("--setup", dest="region_setup", help="explicit named setup override for region")
         rp.add_argument(

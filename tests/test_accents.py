@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from fari import adapters, casting, catalog, cli, config, contract, credentials, direction, packing, pipeline, playback, prep, script
+from fari import adapters, casting, catalog, cli, config, contract, credentials, direction, packing, pipeline, playback, prep, script, status, voice_library
 from fari.adapters.gemini import GeminiTTSAdapter
 from fari.adapters.http_transport import HttpRequestError
 
@@ -105,7 +105,7 @@ def narrator_voices(sent):
 
 
 def test_every_request_carries_the_same_language_code_and_no_accent_words(reading):
-    result = reading(TEXT, accent="british")
+    result = reading(TEXT, accent="british", voices={"gemini": "Kore"})
     assert len(reading.sent) > 2
     assert any("multiSpeakerVoiceConfig" in p["generationConfig"]["speechConfig"] for _, p in reading.sent)
     assert set(codes(reading.sent)) == {"en-GB"}
@@ -115,6 +115,18 @@ def test_every_request_carries_the_same_language_code_and_no_accent_words(readin
     plain = reading(TEXT)
     assert set(codes(reading.sent)) == {None}
     assert not {s.render_key for s in plain.segments} & {s.render_key for s in result.segments}
+
+
+def test_an_accent_replaces_only_a_voice_nobody_chose(reading):
+    steady = set(voice_library.NARRATORS["gemini"]["british"])
+    result = reading(TEXT, accent="british")
+    assert narrator_voices(reading.sent) <= steady
+    cast = json.loads((result.run_path / "take.json").read_text())["cast"]
+    assert {entry["voice"] for entry in cast.values()} <= steady
+    assert set(codes(reading.sent)) == {"en-GB"}
+    kept = reading(TEXT, accent="british", voices={"gemini": "Fenrir"})
+    assert narrator_voices(reading.sent) == {"Fenrir"}
+    assert any("may not hold a British accent" in notice for notice in kept.notices)
 
 
 def test_every_segment_carries_identical_words_where_a_model_needs_them(reading):
@@ -153,7 +165,8 @@ def test_route_accent_support(route, accent, support):
 
 def test_voice_support_and_codes_follow_the_voice():
     spec = ROUTES[LITE]
-    assert casting.accent_support(spec, "british", "Kore") == "directed"
+    assert casting.accent_support(spec, "british", "Kore") == "unverified"
+    assert casting.accent_support(spec, "american", "Kore") == "native"
     assert casting.accent_support(spec, "irish", "Kore") == "unverified"
     assert casting.language_code(spec, "", "en-gb-tutor-13") == "en-GB"
     assert casting.language_code(spec, "irish", "en-ie-podcaster-1") == ""
@@ -336,3 +349,16 @@ def test_voices_command_reports_accents(capsys):
     result = json.loads(capsys.readouterr().out)["result"]
     assert {"id": "british", "label": "British", "support": "native"} in result["accents"]
     assert {v["accent"] for v in result["accent_voices"]} == {"irish"}
+
+
+def test_status_names_the_cast_once_a_segment_is_cast():
+    events = []
+    emitter = status.MultiStatusEmitter(status.StatusEmitter(sink=events.append))
+    emitter.emit("accepted", route=LITE)
+    emitter.name_cast({"Mara": {"family": "gemini", "voice": "en-gb-tutor-13", "accent": "british"}, "narrator": {"voice": "Kore"}})
+    emitter.emit("playing", route=LITE)
+    assert "cast" not in events[0]
+    assert events[1]["cast"] == [
+        {"speaker": "Mara", "voice": "en-gb-tutor-13", "accent": "british"},
+        {"speaker": "narrator", "voice": "Kore"},
+    ]

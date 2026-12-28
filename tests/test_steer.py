@@ -12,7 +12,7 @@ from copy import deepcopy
 import pytest
 
 from fari import (
-    adapters, cli, config, contract, dialects, errors, estimate, library, pipeline, policy, prep, provenance, script,
+    adapters, cli, config, contract, dialects, errors, estimate, library, pipeline, policy, prep, provenance, region, script,
     status, steer,
 )  # fmt: skip
 
@@ -462,3 +462,41 @@ def test_a_summary_that_only_cuts_is_refused(monkeypatch):
         change()
     assert change().text.strip() == "The harbour has gates."
     assert "- skip Venice" in sent[0]
+
+
+def test_a_region_reading_takes_an_instruction_and_an_accent(monkeypatch):
+    seen = {}
+
+    def single(configured, **kwargs):
+        seen.update(steer=configured["region"]["steer"], speech=configured["speech"])
+
+    monkeypatch.setattr(region, "cmd_single", single)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["fari", "region", "single", "--geometry", "0,0 10x10", "--steer", "summarize, warm", "--accent", "irish"],
+    )
+    with pytest.raises(SystemExit) as done:
+        cli.main()
+    assert not done.value.code
+    assert seen["steer"] == "summarize, warm"
+    assert (seen["speech"]["accent"], seen["speech"]["accents"]) == ("irish", {})
+
+
+def test_a_captured_text_is_read_as_the_pending_instruction_asks(monkeypatch, tmp_path):
+    planned = {}
+
+    def speak(text, configuration, **kwargs):
+        planned["steer"] = kwargs["steer"]
+        raise InterruptedError("enough")
+
+    strip = tmp_path / "strip.png"
+    strip.write_bytes(b"x")
+    monkeypatch.setattr(region, "notify", lambda *a, **k: None)
+    monkeypatch.setattr(region, "recognize_strips", lambda *a, **k: "Some text.")
+    monkeypatch.setattr(region.pipeline, "speak", speak)
+    cfg = deepcopy(config.DEFAULTS)
+    cfg["region"]["steer"] = "slower, warm"
+    record = {"strips": [{"index": 1, "path": str(strip), "cut_kind": "end"}], "gaps": []}
+    with pytest.raises(InterruptedError):
+        region.speak_captured_record(record, cfg, run_dir=None, mode="single", keep="nothing")
+    assert planned["steer"].direction == "warm"

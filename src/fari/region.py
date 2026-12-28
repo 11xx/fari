@@ -780,6 +780,9 @@ def speak_captured_record(
     called_pipeline = False
     try:
         region_cfg = configured.get("region", configlib.DEFAULTS["region"])
+        if steer is None:
+            # A one-reading instruction crosses to a detached scroll worker with its settings.
+            steer = steer_mod.as_plan(region_cfg.get("steer"))
         gaps = list(record.get("gaps", []))
         if gaps:
             if bool(region_cfg.get("refuse_gaps", False)):

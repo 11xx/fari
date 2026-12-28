@@ -431,7 +431,7 @@ def accent_notice(
         return f"reading with voice {voice}, which has a native {label} accent"
     if support != "unavailable":
         library = voice_library.narrators(spec.voice_library, norm)
-        if not (voice and library) or support == "native" or direction.language_code(norm, spec.model):
+        if not (voice and library) or support in {"native", "directed"}:
             return ""
         other = closest_voice(spec, library, voice)
         return f"voice {voice} may not hold a {label} accent; voice {other} has it natively"
@@ -836,7 +836,7 @@ def select_narrator_voice(
     listed = voices_matching_accent(roster, family, narr_accent)
     matched = [*listed, *voice_library.narrators(spec.voice_library, narr_accent)]
     if norm_mode == "off":
-        if not matched or direction.language_code(narr_accent, spec.model):
+        if not matched:
             return "", notices
         current = usable_voice(spec, configured_voice, roster)
         if current and voice_matches_accent(describe_voice(family, current), narr_accent):
@@ -1209,7 +1209,12 @@ class RunCaster:
                 else voices_matching_accent(self.roster, self.family, norm_accent)
             )
             if matched_accent:
-                return self._pick_from_tier(speaker_key, matched_accent, voice_hint) or self._reuse(
+                # Voices known to hold the accent come before the rest of the library.
+                library = self._spec.voice_library if self._spec is not None else ""
+                steady = [v for v in voice_library.narrators(library, norm_accent) if v in matched_accent]
+                return self._pick_from_tier(speaker_key, steady, voice_hint) or self._pick_from_tier(
+                    speaker_key, matched_accent, voice_hint
+                ) or self._reuse(
                     speaker_key, matched_accent
                 )
             if self._spec is not None and norm_accent not in self._warned_accents:

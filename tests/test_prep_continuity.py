@@ -82,6 +82,9 @@ def test_request_gaps_match_cache_timeline_playback_and_export(separator, second
         def identify(self, **fields):
             pass
 
+        def name_cast(self, cast):
+            pass
+
         def emit(self, event, **fields):
             if event == "text":
                 events.append(fields["start_sample"])

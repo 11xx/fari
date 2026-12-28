@@ -46,8 +46,8 @@ ACCENT_IDS: dict[str, str] = {
 NARRATORS: dict[str, dict[str, tuple[str, ...]]] = {
     "gemini": {
         "british": (
-            "en-gb-tutor-13", "en-gb-podcaster-4", "en-gb-storyteller-2", "en-gb-podcaster-2",
-            "en-gb-training-1",
+            "en-gb-tutor-13", "en-gb-tutor-9", "en-gb-podcaster-2", "en-gb-training-1",
+            "en-gb-training-3", "en-gb-tutor-14", "en-gb-training-10",
         ),
         "irish": (
             "en-ie-podcaster-1", "en-ie-storyteller-3", "en-ie-storyteller-5", "en-ie-storyteller-1",
