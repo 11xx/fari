@@ -189,8 +189,11 @@ of the reading carry the same `altered` and `change_summary`, omitted when the
 text was not changed. A script edited from a changed one stays marked.
 
 Once a speaker's voice is decided, status events carry `cast`: a list of
-`{"speaker", "voice"[, "accent"]}` that grows as further speakers are heard.
-A replay carries the cast of the take.
+`{"speaker", "voice"[, "accent"][, "label"][, "about"][, "drawn"]}` that grows as
+further speakers are heard. `label` is the voice's display name, `about` says in
+a few words who the provider's listing describes ("33-year-old therapist from
+Winchester") and is omitted where it does not say, and `drawn` is `true` when
+chance picked the voice. A replay carries the cast of the take.
 
 ## Request Digests
 
@@ -780,7 +783,9 @@ suffix is accepted too, except in `fari replay`.
   prepared with the cast and pronunciations of earlier ones. Lines whose text did not change keep
   their identity, pick, variations, target duration and manual edits. When any
   chapter cannot be prepared, nothing is saved. The first preparation sets
-  `no_pack = true` unless the project already has that setting.
+  `no_pack = true` unless the project already has that setting. It also draws the
+  narrator by the voice preferences, unless one is chosen. Every preparation adds
+  the voices it finds to `cast.toml` and leaves those already there alone.
 - `fari project render [CHAPTER...] [--dry-run] [speech options] [--json]`
   returns `chapters` with `up_to_date`, `lines`, `render` (lines without
   reusable audio), `changed`, `changed_joins`, `picks`, `chars` and
@@ -793,7 +798,11 @@ suffix is accepted too, except in `fari replay`.
   `measured: false`.
 - `fari cast list --evidence` and
   `fari cast audition SPEAKER [--voice V]... [--count N] [--accent A] [--line REF] [--out-dir DIR] [--play]`
-  leave scripts and `cast.toml` unchanged.
+  leave scripts and `cast.toml` unchanged. Without `--voice` the candidates have
+  the character's accent and gender, and none is an avoided voice.
+- `fari voices keep|avoid|allow VOICE [--route ROUTE] [--json]` returns `action`,
+  `route`, `family`, `voice`, `saved_voice` (empty when none is saved) and
+  `avoided` (the family's list after the change).
 - `fari lexicon list|set WORD RESPELLING|unset WORD [--json]` edits `lexicon.toml` and returns
   `words` and `from_preparation`.
 - `fari batch submit --ref REF [--script SCRIPT_ID]` submits prepared lines

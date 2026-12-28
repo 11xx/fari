@@ -113,16 +113,34 @@ that reading. A project can still pin individual characters.
 `fari voices --route ROUTE` shows how the route delivers each accent, and adding
 `--accent irish` lists the voices that natively have it. On direct Gemini routes
 an accent reads with a native voice from the provider's regional library, unless
-you chose a voice for that route or family. A chosen voice is kept, is asked for
-the accent, and the reading says that it may not hold. Kokoro has American and
-British voices.
+you chose a voice for that route or family. A chosen voice is kept and asked for
+the accent. The studio voices, such as Kore, hold British, Australian and Indian
+English. For any other accent the reading says that the voice may not hold it.
+Kokoro has American and British voices.
 When a route cannot speak with an accent, the reading says so and continues.
 
 Select a family default voice with `fari settings set speech.voices.gemini Kore`,
 and return to the general default with `fari settings unset speech.voices.gemini`.
-Exact route pins take precedence. Interactive readings with expressive
-preparation otherwise vary the narrator. `fari settings set speech.voice_variety off`
-keeps the default voice.
+Exact route pins take precedence.
+
+Without a chosen voice, each text you read gets its own, with or without
+preparation. `speech.voice_variety` says how:
+
+- `random` (what you get by default): any voice with your accent and
+  `speech.voice_gender`. "British" and "female" leave dozens on Gemini.
+  Without an accent, the choice is among the route's own short list.
+- `any`: any voice of the model, whatever its accent, gender or language.
+- `rotate`: the matching voices in turn.
+- `off`: always the same voice. Programs that call fari get this by default.
+
+The same text gets the same voice again, and a project keeps its cast.
+`--voice-variety` and `--voice-gender` set both for one reading.
+
+```sh
+fari voices keep en-gb-tutor-13 --route gemini:gemini-3.8-flash-tts   # always this one
+fari voices avoid Puck --route gemini:gemini-3.8-flash-tts            # never draw it
+fari voices allow Puck --route gemini:gemini-3.8-flash-tts            # draw it again
+```
 
 ## Steering one reading
 
