@@ -156,7 +156,7 @@ class GeminiTTSAdapter:
                 or self.voice
             )
 
-        base_style = (request.style or self.style).strip()
+        base_style = request.baseline_style(self.style)
         if len(speakers) > 2:
             raise ValueError("Gemini supports at most two speakers per synthesis request")
         if len(speakers) == 2 and "multi_speaker_2" in self.spec.capabilities:

@@ -220,7 +220,7 @@ class OpenAISpeechAdapter:
             "response_format": "pcm",
         }
         if "style" in self.spec.capabilities and dialect.delivery_channel == "instructions":
-            pieces = [request.style or self.style, *(seg.style for seg in non_empty)]
+            pieces = [request.baseline_style(self.style), *(seg.style for seg in non_empty)]
             if dialect.id == "gemini" and request.lexicon:
                 lex_guide = dialects.lexicon_guide_for_text(request.text, request.lexicon)
                 if lex_guide:

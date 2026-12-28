@@ -83,6 +83,12 @@ class SynthesisRequest:
     lead: bool = False
     # BCP-47 code for engines that take one beside the direction, or empty.
     language_code: str = ""
+    # Send no baseline style, not even the one the adapter was built with.
+    no_style: bool = False
+
+    def baseline_style(self, own: str) -> str:
+        """Return the style under every segment, given the adapter's ``own``."""
+        return "" if self.no_style else (self.style or own).strip()
 
     @property
     def text(self) -> str:

@@ -59,6 +59,8 @@ class JobSegment:
     actual_usd: float = 0.0
     error: str = ""
     language_code: str = ""
+    # Baseline style of this line's request, or None where it is the job's own.
+    request_style: str | None = None
     voice: str = ""
     line_id: str = ""
     alias: str = ""
@@ -72,6 +74,8 @@ class JobSegment:
             for name in ("voice", "line_id", "alias", "group", "group_title", "seed", "language_code")
             if getattr(self, name) not in ("", None)
         }
+        if self.request_style is not None:
+            line["request_style"] = self.request_style
         return {
             **line,
             "id": self.id,
@@ -121,6 +125,7 @@ class JobSegment:
             actual_usd=float(data.get("actual_usd", 0.0)),
             error=str(data.get("error", "")),
             language_code=str(data.get("language_code", "")),
+            request_style=None if data.get("request_style") is None else str(data["request_style"]),
             voice=str(data.get("voice", "")),
             line_id=str(data.get("line_id", "")),
             alias=str(data.get("alias", "")),

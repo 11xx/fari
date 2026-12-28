@@ -64,7 +64,18 @@ MODEL_WORDINGS: dict[str, dict[str, Wording]] = {
     "gemini-3.8-flash-lite-tts": _GEMINI_CODES,
 }
 
+# Words in a delivery that were heard to turn a requested accent back into the
+# model's own, by the route's model name. Extend it by measurement only.
+_GEMINI_BREAKING = frozenset({"sober", "deliberate"})
+ACCENT_BREAKING_WORDS: dict[str, frozenset[str]] = {
+    "gemini-3.8-flash-tts": _GEMINI_BREAKING,
+    "gemini-3.8-flash-lite-tts": _GEMINI_BREAKING,
+}
+# Accents a model falls back to, which no delivery word can lose.
+_DEFAULT_ACCENTS = frozenset({"", "neutral", "american"})
+
 _SEPARATOR = "; "
+_PHRASE_BREAK = re.compile(r"(\s*[,;]\s*(?:(?:and|but)\s+)?|\s+(?:and|but)\s+)", re.IGNORECASE)
 _UNLISTED_PHRASE = re.compile(r"Speak with an? [^;,]+ accent")
 
 
@@ -91,14 +102,38 @@ def is_sent(accent: str, support: str) -> bool:
     return bool(accent) and accent != "neutral" and support in {"directed", "unverified"}
 
 
+def hold_accent(delivery: str, accent: str, model: str = "") -> str:
+    """Drop the phrases of ``delivery`` that would make ``model`` lose ``accent``.
+
+    ``accent`` is the one the listener should hear, native voices included. The
+    whole phrase around a breaking word goes, so what is left still reads as a
+    direction. Every direction sent beside an accent passes through here.
+    """
+    words = ACCENT_BREAKING_WORDS.get(model)
+    if not words or accent in _DEFAULT_ACCENTS:
+        return delivery
+    breaking = re.compile(rf"\b(?:{'|'.join(map(re.escape, sorted(words)))})\b", re.IGNORECASE)
+    if not breaking.search(delivery):
+        return delivery
+    # Phrases sit at even places and the separators between them at odd ones.
+    pieces = _PHRASE_BREAK.split(delivery.strip())
+    kept = ""
+    for i in range(0, len(pieces), 2):
+        if pieces[i] and not breaking.search(pieces[i]):
+            kept += (pieces[i - 1] if kept else "") + pieces[i]
+    return kept
+
+
 def compose(delivery: str, accent: str, *, support: str, model: str = "") -> str:
     """Join ``delivery`` with the direction for a normalized accent id.
 
     A native voice needs no direction and an unavailable accent gains nothing
-    from one, so both leave the delivery alone. Composing twice is the same as
-    composing once.
+    from one, so neither adds words. Composing twice is the same as composing
+    once.
     """
     base = strip(delivery)
+    if support != "unavailable":
+        base = hold_accent(base, accent, model)
     if not is_sent(accent, support):
         return base
     chosen = wording(accent, model)
