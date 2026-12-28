@@ -27,7 +27,8 @@ from . import prep
 
 DEFAULT_IDLE_TIMEOUT = 120.0
 EXPRESSION_LEVELS: tuple[str, ...] = ("clean", "speakers", "directed")
-VOICE_VARIETY_MODES: tuple[str, ...] = ("off", "rotate", "random")
+VOICE_VARIETY_MODES: tuple[str, ...] = ("off", "rotate", "random", "any")
+VOICE_GENDERS: tuple[str, ...] = ("female", "male")
 KEEP_LEVELS: tuple[str, ...] = ("everything", "text", "nothing")
 
 DEFAULTS: dict[str, dict[str, Any]] = {
@@ -72,9 +73,14 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "gen_voice": "af_heart",
         # Voice defaults by family or exact route, with exact routes taking priority.
         "voices": {},
-        # Automatic narrator variety: off, rotate, or random. Empty varies interactive
-        # readings with expressive preparation and leaves every other reading alone.
+        # How a voice nobody chose is found: off keeps one, rotate and random take one
+        # with the preferred accent and gender, any takes any voice of the model.
+        # Empty is random for interactive readings and off for every other one.
         "voice_variety": "",
+        # Preferred gender of the narrator: female, male, or empty for either.
+        "voice_gender": "",
+        # Voices never drawn, as lists by voice family.
+        "voices_avoided": {},
         # A family preference overrides the scene default for that backend.
         "accents": {},
         "accent": "",
@@ -263,6 +269,8 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
     if isinstance(default, dict):
         if not isinstance(value, dict):
             raise ValueError(f"{name} must be a table, not {value!r}")
+        if key == "voices_avoided":
+            return {str(k): coerce(section, f"{key}.{k}", v, []) for k, v in value.items()}
         coerced: dict[str, str] = {}
         for subkey, subval in value.items():
             if isinstance(subval, (dict, list)):
@@ -337,6 +345,11 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
         if norm and norm not in VOICE_VARIETY_MODES:
             allowed = ", ".join(VOICE_VARIETY_MODES)
             raise ValueError(f"{name} must be one of {allowed}, not {value!r}")
+        return norm
+    if section == "speech" and key == "voice_gender":
+        norm = text_val.strip().lower()
+        if norm and norm not in VOICE_GENDERS:
+            raise ValueError(f"{name} must be one of {', '.join(VOICE_GENDERS)}, or empty, not {value!r}")
         return norm
     if section == "speech" and key == "accent":
         return text_val.strip().lower()

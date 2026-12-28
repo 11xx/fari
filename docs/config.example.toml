@@ -98,10 +98,17 @@
 # gen_voice = "af_heart"
 # gen_lang = "a"
 
-# Narrator variety: "off", "rotate", or "random". Empty varies interactive
-# readings with expressive preparation and keeps the default voice elsewhere.
+# The voice of a reading you chose none for: "off" keeps one voice, "random" and
+# "rotate" take one with the preferred accent and gender, and "any" takes any
+# voice of the model, whatever its accent, gender or language. The same text
+# gets the same voice again, except with "rotate". Empty is "random" for
+# readings you ask for and "off" for programs that call fari.
 # A voice saved under [speech.voices] is always kept.
 # voice_variety = ""
+
+# Preferred gender of the narrator: "female", "male", or empty for either.
+# Characters follow what the text says about them.
+# voice_gender = ""
 
 # Optional global/scene accent preference (for example "american", "british",
 # "australian", "irish", "scottish", "indian", or "neutral").
@@ -147,6 +154,10 @@
 # inherits speech.accent. Use "natural" to request no accent direction.
 # For example, set gemini = "irish" and kokoro = "british" in this table.
 # [speech.accents]
+
+# Voices never drawn, as a list for each voice family. For example, set
+# `gemini = ["Puck"]` in this table. `fari voices avoid` and `allow` edit it.
+# [speech.voices_avoided]
 
 # Voice defaults accept family names or exact routes. A route takes precedence.
 # [speech.voices]

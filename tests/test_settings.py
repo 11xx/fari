@@ -635,6 +635,8 @@ def test_snapshot_settings_object_reports_values_origins_and_config_values(tmp_p
         "speech.accents",
         "speech.voices",
         "speech.voice_variety",
+        "speech.voice_gender",
+        "speech.voices_avoided",
         "speech.sound_effects",
         "speech.horizon_seconds",
         "speech.max_in_flight",

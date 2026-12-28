@@ -43,6 +43,8 @@ UI_SETTINGS_KEYS: tuple[str, ...] = (
     "speech.accents",
     "speech.voices",
     "speech.voice_variety",
+    "speech.voice_gender",
+    "speech.voices_avoided",
     "speech.sound_effects",
     "speech.horizon_seconds",
     "speech.max_in_flight",
