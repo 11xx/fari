@@ -9528,10 +9528,13 @@ static void test_offscreen_region_keeps_instruction_until_captured(void) {
     unlink(go);
     rig_file(&r, "mode", "wait");
     rig_send(&r, "{\"verb\":\"open\"}");
+    rig_send(&r, "{\"verb\":\"reading_voice\",\"arg\":\"female\"}");
     rig_send(&r, "{\"verb\":\"capture_single\"}");
     assert(rig_status(&r, "\"job_running\": true") && strstr(r.resp, "\"steer_len\": 12") != NULL);
     rig_file(&r, "go", "");
     assert(rig_status(&r, "\"steer_len\": 0"));
+    /* `fari region` knows no gender or way of drawing, and an unknown option would end the run. */
+    assert(rig_count(&r, "ARGV:<region>") == 2U && rig_count(&r, "<--voice-") == 0U);
     rig_stop(&r);
 }
 
@@ -9657,8 +9660,6 @@ static void test_offscreen_voice_of_one_reading(void) {
     assert(rig_status(&r, "\"reading_accent\": \"natural\""));
     rig_key(&r, "escape");
     assert(rig_status(&r, "\"voice_choice_open\": false") && strstr(r.resp, "\"steer_open\": true") != NULL);
-    /* A saved voice reads whatever this reading asks for, and the choice says so. */
-    assert(strstr(r.resp, "\"reading_voice_overruled\": true") != NULL);
 
     /* A gender needs a draw to act on, because the usual voice here is a fixed one. */
     rig_speak(&r);

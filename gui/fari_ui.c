@@ -4901,23 +4901,8 @@ static bool reading_voice_set(const player_app *app) {
     return app->reading_accent[0] != '\0' || app->reading_gender[0] != '\0' || app->reading_surprise;
 }
 
-/* The saved voice that reads whatever gender or surprise this reading asks for, or NULL. */
-static const char *reading_voice_overruled(const player_app *app) {
-    if (app->reading_gender[0] == '\0' && !app->reading_surprise) {
-        return NULL;
-    }
-    const fari_cast_family *home = fari_cast_active_family(&app->catalog, home_family(app));
-    const char *own = fari_saved_voice(&app->catalog.voice_prefs, compose_route(app), (home != NULL) ? home->id : NULL);
-    return (own != NULL && home != NULL) ? fari_cast_voice_label(home, own) : own;
-}
-
 static bool reading_voice_warning(const player_app *app, char *out, size_t cap) {
     out[0] = '\0';
-    const char *own = reading_voice_overruled(app);
-    if (own != NULL) {
-        snprintf(out, cap, "Your saved voice, %s, still reads", own);
-        return true;
-    }
     return !app->reading_surprise &&
            fari_accent_warning(route_accents(app, compose_route(app)), app->reading_accent, out, cap);
 }
@@ -4928,9 +4913,6 @@ static const char *reading_voice_doubt(const player_app *app) {
     char note[96];
     if (!reading_voice_warning(app, note, sizeof note)) {
         return NULL;
-    }
-    if (reading_voice_overruled(app) != NULL) {
-        return "saved voice reads";
     }
     const fari_accent *a = fari_accent_find(list, app->reading_accent);
     return (a != NULL && strcmp(a->support, "unavailable") == 0) ? "not here" : "may not hold";
@@ -7435,11 +7417,14 @@ static void return_unheard_reading(player_app *app) {
     }
 }
 
-static void args_one_reading(fari_args *args, const one_reading *once) {
+/* A captured region follows the settings for its voice: `fari region` takes no gender or way of drawing. */
+static void args_one_reading(fari_args *args, const one_reading *once, bool captured) {
     fari_args_option(args, "--steer", once->steer);
     fari_args_option(args, "--accent", once->accent);
-    fari_args_option(args, "--voice-gender", once->gender);
-    fari_args_option(args, "--voice-variety", once->variety);
+    if (!captured) {
+        fari_args_option(args, "--voice-gender", once->gender);
+        fari_args_option(args, "--voice-variety", once->variety);
+    }
 }
 
 static void args_option_fd(fari_args *args, const char *name, int fd) {
@@ -7476,7 +7461,7 @@ static pid_t spawn_supervised_speak_child(int tfd, int status_pipe[2], int pcm_p
     }
     args_option_cost(&args, max_cost_override_usd);
     fari_args_option(&args, "--keep", keep_nothing ? "nothing" : NULL);
-    args_one_reading(&args, once);
+    args_one_reading(&args, once, false);
 
     char *const *argv = fari_args_argv(&args);
     if (argv == NULL) {
@@ -7823,7 +7808,7 @@ static pid_t spawn_supervised_region_child(bool scroll_mode, int status_pipe[2],
     }
     args_option_cost(&args, max_cost_override_usd);
     fari_args_option(&args, "--keep", keep_nothing ? "nothing" : NULL);
-    args_one_reading(&args, once);
+    args_one_reading(&args, once, true);
 
     char *const *argv = fari_args_argv(&args);
     if (argv == NULL) {
@@ -8835,7 +8820,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"keep_nothing\": %s, \"reading_id\": \"%s\", \"unkept\": %s, \"undo_offered\": %s, "
                      "\"steer_open\": %s, \"steer_focused\": %s, \"steer_len\": %zu, \"reading_accent\": \"%s\", "
                      "\"reading_gender\": \"%s\", \"reading_surprise\": %s, \"voice_choice_open\": %s, "
-                     "\"reading_voice_overruled\": %s, \"voice_heard\": \"%s\", \"voice_saved\": %s, \"cast_focus\": %d, "
+                     "\"voice_heard\": \"%s\", \"voice_saved\": %s, \"cast_focus\": %d, "
                      "\"accents_known\": %zu, \"altered\": %s, \"cast_count\": %zu, "
                      "\"settings_error\": \"%s\", "
                      "\"last_skin_switch_ms\": %.3f, \"mapped\": %s, \"resident\": %s, \"has_audio\": %s, "
@@ -8866,7 +8851,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      app->steer_open ? "true" : "false", steer_has_focus(app) ? "true" : "false",
                      (app->steer_editor != NULL) ? ush_text_area_text(app->steer_editor).len : (size_t)0U, esc_accent,
                      app->reading_gender, app->reading_surprise ? "true" : "false", app->voice_tray ? "true" : "false",
-                     reading_voice_overruled(app) != NULL ? "true" : "false", heard_names[heard_state_now(app)],
+                     heard_names[heard_state_now(app)],
                      (heard_speaker(app) >= 0 && voice_is_saved(app, app->spoken.facts.cast[heard_speaker(app)].voice))
                          ? "true" : "false",
                      (int)heard_speaker(app),
