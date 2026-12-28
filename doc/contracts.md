@@ -641,6 +641,33 @@ plus the LRU audio cache). Project roots can override settings with
 `fari init --no-lossless` or `fari project set <key> <value>` (for example
 `lossless false` or `no_pack true`).
 
+## Region Readings
+
+`fari region [read]` selects a region, takes its picture and reads it at once.
+Without `--geometry`, and with a live scroll capture, it finishes that capture
+instead. `fari region single|scroll|cancel|status` are the separate steps.
+
+Over a status descriptor, a `read` emits in order:
+
+1. `selecting` with `mode: "single"` and `clear: true`. The supervising process
+   takes its windows off the screen and writes one line to the acknowledgement
+   descriptor. The selection opens then, or after a short bounded wait.
+2. `capture_region` with `mode: "single"`, `geometry` and `scroll`. The picture
+   is already taken and no acknowledgement is awaited. `scroll: true` means a
+   scroll capture of this geometry may be offered.
+3. `ocr` with `mode`, `geometry` and `reading_id`, which is omitted when nothing
+   is kept, followed by the events of any reading.
+
+A selection that is given up ends with `cancelled` and exit status 130. A `read`
+that finished a live scroll capture ends with `cancelled` and exit status 0,
+without `selecting`.
+
+`fari region scroll --geometry G --replaces READING_ID` sets the named reading
+aside once the page's text is recognized, as `fari library delete --set-aside`
+does. It must be a kept single-region reading of the same geometry with at least
+80 % of its lines on the page. Otherwise, or when the scroll is cancelled, fails
+or is not kept, both stay.
+
 ## Cost and Time Estimate (`fari.estimate/1`)
 
 `fari estimate [TEXT | -i FILE | --ref REF] [--route ROUTE] [--prep BACKEND] [--max-cost USD] [--zdr|--no-zdr] [--batch] [--root DIR] [--json]`

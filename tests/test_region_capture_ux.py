@@ -77,8 +77,15 @@ def opt(k):
 out = Path(opt("-o"))
 sdir = Path(opt("--strips-dir"))
 rjson = Path(opt("--result-json"))
-geom = opt("--geometry")
 log = Path({str(log_file)!r})
+with log.open("a", encoding="utf-8") as fp:
+    fp.write("argv:" + json.dumps(args) + "\\n")
+if "--geometry" in args:
+    geom = opt("--geometry")
+elif os.environ.get("FAKE_SELECT_CANCEL") == "1":
+    sys.exit(130)
+else:
+    geom = "100,200 500x300"
 if sub == "shot":
     with log.open("a", encoding="utf-8") as fp:
         fp.write(f"shot:{{time.monotonic():.6f}}\\n")

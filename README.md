@@ -33,7 +33,7 @@ make install      # stage the pinned Kokoro runtime and install the fari CLI via
 make install-gui  # optional: build and install the native Wayland overlay (fari-ui)
 ```
 
-Screen-region reading (`fari region`) uses `slurp`, [`rotulus`](https://github.com/11xx/rotulus), and `tesseract`. Building `fari-ui` requires a C11 compiler, `pkg-config`, `libmpv` (>= 2.0 headers; loaded at runtime via `dlopen`), [`umber`](https://github.com/11xx/umber), [`gishur`](https://github.com/11xx/gishur), and [`umber-shell`](https://github.com/11xx/umber-shell).
+Screen-region reading (`fari region`) uses [`rotulus`](https://github.com/11xx/rotulus) and `tesseract`. `slurp` is only needed to select a region for `fari region scroll` without `--geometry`, or with another capture tool. Building `fari-ui` requires a C11 compiler, `pkg-config`, `libmpv` (>= 2.0 headers; loaded at runtime via `dlopen`), [`umber`](https://github.com/11xx/umber), [`gishur`](https://github.com/11xx/gishur), and [`umber-shell`](https://github.com/11xx/umber-shell).
 
 ### Resident overlay
 
@@ -61,7 +61,8 @@ The overlay uses shared PipeWire or PulseAudio playback. It leaves card profiles
 fari                                     # open the Wayland overlay in compose mode
 fari speak -i chapter.txt                # speak a file locally with Kokoro
 pandoc -t plain paper.md | fari speak    # speak piped text
-fari region single                       # capture a Wayland screen region and read it aloud
+fari region                              # select a screen region and read it aloud
+fari region scroll                       # read a whole page as you scroll, `fari region` finishes
 fari replay --speed 1.5                  # replay the latest take faster with pitch correction
 ```
 
@@ -153,7 +154,7 @@ fari speak --steer "slower, warm, British accent" -i chapter.txt
 fari speak --prep --steer "summarize, skip the part on Venice" -i article.md
 ```
 
-`fari region single` and `fari region scroll` take `--steer` and `--accent` too.
+`fari region` takes `--steer` and `--accent` too.
 Tone, pace and accent are understood locally and cost nothing. Pace changes the
 playback speed, not the recording. A change to the text needs a preparation
 model and runs before the reading starts. If it fails, nothing is read, and the

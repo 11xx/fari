@@ -2588,7 +2588,7 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
     pcm_fd = getattr(args, "pcm_fd", None)
     capture_ack_fd = getattr(args, "capture_ack_fd", None)
     surface = getattr(args, "surface", None)
-    if action in {"single", "scroll"}:
+    if action in {"read", "single", "scroll"}:
         if emitter is not None:
             region_extra["status"] = emitter
         if pcm_fd is not None:
@@ -2598,6 +2598,8 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         if surface is not None:
             region_extra["surface"] = surface
     try:
+        if action == "read":
+            return region.cmd_read(configured, geometry=args.geometry, **region_extra)
         if action == "single":
             try:
                 run_dir = region.cmd_single(configured, geometry=args.geometry, **region_extra)
@@ -2616,6 +2618,8 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
                 print(Path(payload["root"]) / "readings" / payload["reading_id"])
             return 0
         if action == "scroll":
+            if args.replaces is not None:
+                region_extra["replaces"] = args.replaces
             return region.cmd_scroll_toggle(configured, geometry=args.geometry, **region_extra)
     finally:
         if owned_emitter and emitter is not None:
@@ -2631,9 +2635,13 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         print(f"region route: {region_cfg.get('route', 'local:kokoro')}")
         print(f"ocr: {region_cfg.get('ocr', 'tesseract')}")
         print(f"{'ok' if cap_ok else 'missing':8} capture backend ({Path(cap_bin).name})")
-        print(f"{'ok' if shutil.which('slurp') else 'missing':8} slurp")
+        # rotulus selects a region itself, except where the overlay must hear of the place before the picture.
+        slurp_ok = shutil.which("slurp") is not None
+        slurp_needed = not region.is_rotulus(cap_bin)
+        slurp_use = "" if slurp_needed else " (optional: scroll without --geometry)"
+        print(f"{'ok' if slurp_ok else 'missing':8} slurp{slurp_use}")
         print(f"{'ok' if shutil.which('tesseract') else 'missing':8} tesseract")
-        return 0 if (cap_ok and shutil.which("slurp") and shutil.which("tesseract")) else 1
+        return 0 if (cap_ok and (slurp_ok or not slurp_needed) and shutil.which("tesseract")) else 1
     raise ValueError(f"unknown region action: {action}")
 
 
@@ -3608,6 +3616,9 @@ def _normalize_prep_argv(args: list[str]) -> list[str]:
 class Parser(argparse.ArgumentParser):
     """An ``ArgumentParser`` whose listing is set for the terminal it prints to."""
 
+    # The subcommand meant when none is named.
+    implied_command = ""
+
     def format_help(self) -> str:
         return paint(super().format_help())
 
@@ -3618,6 +3629,8 @@ class Parser(argparse.ArgumentParser):
 
     def parse_known_args(self, args=None, namespace=None):  # type: ignore[override]
         raw = list(sys.argv[1:]) if args is None else list(args)
+        if self.implied_command and (not raw or (raw[0].startswith("-") and raw[0] not in {"-h", "--help"})):
+            raw.insert(0, self.implied_command)
         return super().parse_known_args(_normalize_prep_argv(raw), namespace)
 
 
@@ -5611,10 +5624,13 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     region_parser = subcommands.add_parser(
         "region",
         help="capture screen text via rotulus/scrollshot, OCR strips, and read aloud",
+        description="Read text from the screen aloud. Without an action, `read` is meant.",
         formatter_class=Help,
     )
+    region_parser.implied_command = "read"
     region_sub = region_parser.add_subparsers(dest="region_action", required=True)
     for rname, rhelp in (
+        ("read", "select a region and read it at once, or finish the active scroll capture"),
         ("single", "capture one selected region and speak its text"),
         ("scroll", "start a scrolling region capture, or finish the active one"),
         ("ingest", "ingest a rotulus/capture-1 JSON file or stdin (-) and speak its text"),
@@ -5632,6 +5648,12 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
             rp.add_argument("--json", action="store_true", help="emit one fari.result/1 JSON envelope")
         else:
             rp.add_argument("--geometry", help='logical Wayland region "X,Y WxH"')
+        if rname == "scroll":
+            rp.add_argument(
+                "--replaces",
+                metavar="READING_ID",
+                help="earlier reading of the same region to set aside if the page still holds its text",
+            )
         rp.add_argument("--ocr", choices=("tesseract", "luna"), help="OCR backend")
         rp.add_argument("--language", help="Tesseract language")
         rp.add_argument("--psm", type=int, help="Tesseract page segmentation mode")
@@ -5695,7 +5717,7 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
             action="store_true",
             help="allow subscription CLI OCR/prep (such as luna)",
         )
-        if rname in {"single", "scroll"}:
+        if rname in {"read", "single", "scroll"}:
             rp.add_argument("--status-fd", type=int, default=None, help=argparse.SUPPRESS)
             rp.add_argument("--pcm-fd", type=int, default=None, help=argparse.SUPPRESS)
             rp.add_argument("--capture-ack-fd", type=int, default=None, help=argparse.SUPPRESS)

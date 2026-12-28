@@ -7,6 +7,7 @@ import fcntl
 import io
 import json
 import os
+import re
 import secrets
 import select
 import shutil
@@ -14,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -23,9 +25,16 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import catalog, config as configlib, errors, ids, library, pipeline, policy, status as status_mod, steer as steer_mod, telemetry, usage
+from . import catalog, config as configlib, deletion, errors, ids, library, pipeline, policy, status as status_mod, steer as steer_mod, telemetry, usage
 
 CONTRACT_SCHEMA = "rotulus/capture-1"
+
+# An overlay asked to clear the screen plays its closing animation before it answers.
+CLEAR_ACK_SECONDS = 1.5
+# A stopped reading may take a moment to settle before it can be removed.
+REPLACE_PATIENCE_SECONDS = 3.0
+# Share of the earlier reading's lines that must be on the scrolled page for it to be the same page.
+REPLACE_SHARED_LINES = 0.8
 
 
 class CaptureCancelled(RuntimeError):
@@ -42,6 +51,11 @@ def capture_binary() -> str:
         if found:
             return found
     return "rotulus"
+
+
+def is_rotulus(binary: str) -> bool:
+    """Tell rotulus, which selects a region by itself, from another capture tool."""
+    return Path(binary).name == "rotulus"
 
 
 def runtime_root() -> Path:
@@ -414,7 +428,7 @@ def build_region_speech_config(configured: dict[str, dict[str, Any]]) -> dict[st
 
 
 def run_capture_shot(
-    geometry: str,
+    geometry: str | None,
     output_path: Path,
     image_format: str,
     strips_dir: Path,
@@ -422,10 +436,11 @@ def run_capture_shot(
     *,
     binary: str | None = None,
 ) -> dict[str, Any]:
+    """Take one picture. Without ``geometry`` rotulus selects the region and the record names it."""
     exe = binary or capture_binary()
     cmd = [
         exe, "shot",
-        "--geometry", geometry,
+        *(("--geometry", geometry) if geometry else ()),
         "-o", str(output_path),
         "--format", image_format,
         "--strips-dir", str(strips_dir),
@@ -434,6 +449,8 @@ def run_capture_shot(
         "--no-notify",
     ]
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    if proc.returncode == 130 and not geometry:
+        raise CaptureCancelled(proc.stderr.strip() or "region selection cancelled")
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or f"{exe} shot failed (exit {proc.returncode})")
     data = json.loads(result_json.read_text(encoding="utf-8"))
@@ -776,6 +793,7 @@ def speak_captured_record(
     status: status_mod.StatusEmitter | None = None,
     surface: str | None = None,
     pcm_fd: int | None = None,
+    on_text: Callable[[str], None] | None = None,
 ) -> pipeline.Result:
     called_pipeline = False
     try:
@@ -833,6 +851,9 @@ def speak_captured_record(
             raise RuntimeError(
                 "No text found in captured region" if status is not None else "OCR found no text"
             )
+
+        if on_text is not None:
+            on_text(text)
 
         effective_speech_cfg = (
             build_region_speech_config(configured) if speech_cfg is None else deepcopy(speech_cfg)
@@ -1040,7 +1061,7 @@ def _build_rotulus_scroll_cmd(
     ready_file: Path,
     region_cfg: dict[str, Any],
 ) -> list[str]:
-    return [
+    cmd = [
         exe, "scroll", "--foreground",
         "--geometry", geometry,
         "-o", str(attachments / f"scroll.{image_format}"),
@@ -1050,16 +1071,259 @@ def _build_rotulus_scroll_cmd(
         "--ready-file", str(ready_file),
         "--copy", "none",
         "--no-notify",
-        "--fps", str(region_cfg.get("fps", 15.0)),
-        "--mask-cursor" if region_cfg.get("mask_cursor", True) else "--no-mask-cursor",
         "--overlay" if region_cfg.get("overlay", True) else "--no-overlay",
     ]
+    cmd += ["--fps", str(region_cfg.get("fps", 15.0))]
+    cmd.append("--mask-cursor" if region_cfg.get("mask_cursor", True) else "--no-mask-cursor")
+    return cmd
+
+
+def _parse_geometry(geometry: object) -> tuple[int, ...] | None:
+    found = re.fullmatch(r"\s*(-?\d+)\s*,\s*(-?\d+)\s+(\d+)\s*x\s*(\d+)\s*", str(geometry or ""))
+    return tuple(int(part) for part in found.groups()) if found else None
+
+
+def _words(text: str) -> str:
+    return " ".join(re.findall(r"\w+", text.casefold()))
+
+
+def holds_text_of(earlier: str, page: str) -> bool:
+    """Report whether nearly every line of ``earlier`` occurs in ``page``, comparing words alone."""
+    lines = [words for line in earlier.splitlines() if (words := _words(line))]
+    whole = f" {_words(page)} "
+    found = sum(f" {line} " in whole for line in lines)
+    return bool(lines) and found >= REPLACE_SHARED_LINES * len(lines)
+
+
+def _earlier_text(reading: library.Reading, record: dict[str, Any], region_cfg: dict[str, Any]) -> str:
+    """The recognized text of ``reading``, read again from its picture if it was stopped before that."""
+    try:
+        return (reading.attachments_dir / "ocr.txt").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return recognize_strips(
+            list(record.get("strips") or []),
+            "tesseract",
+            language=str(region_cfg.get("language", "eng")),
+            psm=int(region_cfg.get("psm", 6)),
+            keep_logs=False,
+        )
+
+
+def replace_reading(root: Path, reading_id: str, *, geometry: str, text: str, region_cfg: dict[str, Any]) -> bool:
+    """Set aside the short reading of the region that ``text`` was scrolled from.
+
+    Only a kept single-region reading of the same geometry whose words the page
+    holds is replaced; any other stays beside the new one. It can be restored
+    like a reading the user deleted. Returns whether it was set aside.
+    """
+    try:
+        ids.parse_id(reading_id, "reading")
+        reading = library.Reading.open(root, reading_id)
+        if (reading.manifest.get("kind"), reading.manifest.get("source")) != ("region", "region-single"):
+            return False
+        record = json.loads((reading.attachments_dir / "capture.json").read_text(encoding="utf-8"))
+        place = _parse_geometry(record.get("geometry"))
+        if place is None or place != _parse_geometry(geometry):
+            return False
+        if not holds_text_of(_earlier_text(reading, record, region_cfg), text):
+            return False
+        deadline = time.monotonic() + REPLACE_PATIENCE_SECONDS
+        while True:
+            try:
+                deletion.delete_reading(root, reading_id, set_aside=True)
+                return True
+            except ValueError:  # its stopped process has not settled yet
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.1)
+    except Exception as err:  # the page is read whatever becomes of the earlier reading
+        print(f"fari: kept {reading_id}: {err}", file=sys.stderr)
+        return False
+
+
+class _Replacement:
+    """Replaces the earlier reading beside the new one, so that speech never waits for it."""
+
+    def __init__(
+        self, reading_id: str | None, by: library.Reading | None, geometry: str, region_cfg: dict[str, Any]
+    ) -> None:
+        self._wanted = reading_id if by is not None else None  # a page that is not kept replaces nothing
+        self._root = by.root if by is not None else None
+        self._geometry = geometry
+        self._region_cfg = region_cfg
+        self._thread: threading.Thread | None = None
+
+    def begin(self, text: str) -> None:
+        if not self._wanted:
+            return
+        self._thread = threading.Thread(
+            target=replace_reading,
+            args=(self._root, self._wanted),
+            kwargs={"geometry": self._geometry, "text": text, "region_cfg": self._region_cfg},
+            daemon=True,
+        )
+        self._thread.start()
+
+    def settle(self) -> None:
+        if self._thread is not None:
+            self._thread.join(REPLACE_PATIENCE_SECONDS + 0.5)
 
 
 def _clear_own_scroll_session() -> None:
     sess = read_scroll_session()
     if sess and int(sess.get("pid", 0)) == os.getpid():
         _session_path().unlink(missing_ok=True)
+
+
+def _finish_scroll_session(active: dict[str, Any]) -> None:
+    """End the capture of a live scroll session, which then reads what it got."""
+    try:
+        os.kill(int(active["pid"]), signal.SIGUSR1)
+    except ProcessLookupError:
+        if active.get("source") != "rotulus":
+            _session_path().unlink(missing_ok=True)
+        return
+    notify("Finishing text capture", "Assembling, preparing, and speaking")
+
+
+def _capture_and_read(
+    configured: dict[str, dict[str, Any]],
+    *,
+    geometry: str | None = None,
+    binary: str | None = None,
+    root: Path | str | None = None,
+    keep: str | None = None,
+    status: status_mod.StatusEmitter | None = None,
+    pcm_fd: int | None = None,
+    capture_ack_fd: int | None = None,
+    surface: str | None = None,
+) -> Path | None:
+    """Clear the screen, take a picture of one region, then report its place and read it.
+
+    The library holds nothing of the capture until there is a picture.
+    """
+    ack_fd = capture_ack_fd
+    pcm_handed_off = False
+    work_dir: Path | None = None
+    try:
+        if status is not None:
+            status.emit("selecting", mode="single", surface=surface or "overlay", clear=True)
+        _wait_capture_ack(ack_fd, CLEAR_ACK_SECONDS)
+        _close_fd_quietly(ack_fd)
+        ack_fd = None
+
+        exe = binary or capture_binary()
+        img_fmt = str(configured.get("region", {}).get("image_format", configlib.DEFAULTS["region"]["image_format"]))
+        lib_root = library.resolve_root(root).path
+        resolved_keep = library.effective_keep(
+            lib_root,
+            str(configured.get("library", {}).get("keep", "everything")),
+            explicit_keep=keep,
+        )
+        work_dir = library.create_work_dir(ids.new_id("take"))
+        try:
+            selected = geometry
+            if not selected and not is_rotulus(exe):
+                selected = resolve_geometry(None)
+            record = run_capture_shot(
+                selected,
+                work_dir / f"capture.{img_fmt}",
+                img_fmt,
+                work_dir / "strips",
+                work_dir / "capture.json",
+                binary=exe,
+            )
+        except (CaptureCancelled, KeyboardInterrupt) as err:
+            if status is not None:
+                status.emit("cancelled", mode="single", reason=str(err) or "region capture cancelled")
+            raise
+        except BaseException as err:
+            if status is not None:
+                status.emit("failed", error_class="CaptureError", reason=str(err))
+            raise
+        place = selected or str(record.get("geometry") or "")
+        if status is not None:
+            status.emit("capture_region", geometry=place, mode="single", scroll=_parse_geometry(place) is not None)
+
+        reading: library.Reading | None = None
+        if resolved_keep != "nothing":
+            reading = library.create_reading(
+                lib_root, kind="region", source="region-single", title_text="Region capture"
+            )
+            record = _copy_capture_to_attachments(record, reading.attachments_dir)
+            shutil.rmtree(work_dir, ignore_errors=True)
+        if status is not None:
+            status.emit(
+                "ocr", mode="single", geometry=place, reading_id=reading.id if reading is not None else None
+            )
+        pcm_handed_off = True
+        speak_captured_record(
+            record,
+            configured,
+            run_dir=None,
+            mode="single",
+            reading=reading,
+            root=lib_root,
+            keep=resolved_keep,
+            status=status,
+            surface=surface,
+            pcm_fd=pcm_fd,
+        )
+        return reading.path if reading is not None else None
+    finally:
+        if work_dir is not None:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        _close_fd_quietly(ack_fd)
+        if not pcm_handed_off:
+            _close_fd_quietly(pcm_fd)
+
+
+def cmd_read(
+    configured: dict[str, dict[str, Any]],
+    *,
+    geometry: str | None = None,
+    binary: str | None = None,
+    root: Path | str | None = None,
+    keep: str | None = None,
+    status: status_mod.StatusEmitter | None = None,
+    pcm_fd: int | None = None,
+    capture_ack_fd: int | None = None,
+    surface: str | None = None,
+) -> int:
+    """Select a region and read it at once, or finish a live scroll capture.
+
+    An explicit ``geometry`` always takes a picture of its own.
+    """
+    geometry = (geometry or "").strip() or None
+    active = active_scroll_session() if geometry is None else None
+    if active is not None:
+        _close_fd_quietly(capture_ack_fd)
+        _close_fd_quietly(pcm_fd)
+        _finish_scroll_session(active)
+        if status is not None:
+            status.emit("cancelled", mode="single", reason="Finishing the active scroll capture")
+        else:
+            print(active.get("run_path", ""))
+        return 0
+    try:
+        path = _capture_and_read(
+            configured,
+            geometry=geometry,
+            binary=binary,
+            root=root,
+            keep=keep,
+            status=status,
+            pcm_fd=pcm_fd,
+            capture_ack_fd=capture_ack_fd,
+            surface=surface,
+        )
+    except CaptureCancelled:
+        if status is not None:
+            return 130
+        raise
+    if path is not None:
+        print(path)
+    return 0
 
 
 def cmd_single(
@@ -1075,6 +1339,11 @@ def cmd_single(
     surface: str | None = None,
 ) -> Path | None:
     supervised = status is not None or pcm_fd is not None
+    if not supervised and not geometry and is_rotulus(binary or capture_binary()):
+        # With nobody waiting to hear the place before the picture, rotulus selects by itself.
+        return _capture_and_read(
+            configured, binary=binary, root=root, keep=keep, capture_ack_fd=capture_ack_fd, surface=surface
+        )
     ack_fd = capture_ack_fd
     pcm_handed_off = False
     try:
@@ -1094,7 +1363,7 @@ def cmd_single(
         ack_fd = None
 
         region_cfg = configured.get("region", configlib.DEFAULTS["region"])
-        img_fmt = str(region_cfg.get("image_format", "png"))
+        img_fmt = str(region_cfg.get("image_format", configlib.DEFAULTS["region"]["image_format"]))
         lib_root = library.resolve_root(root).path
         resolved_keep = library.effective_keep(
             lib_root,
@@ -1184,6 +1453,7 @@ def _run_supervised_scroll(
     binary: str | None = None,
     root: Path | str | None = None,
     keep: str | None = None,
+    replaces: str | None = None,
     status: status_mod.StatusEmitter | None = None,
     pcm_fd: int | None = None,
     capture_ack_fd: int | None = None,
@@ -1224,7 +1494,7 @@ def _run_supervised_scroll(
         ack_fd = None
 
         region_cfg = configured.get("region", configlib.DEFAULTS["region"])
-        img_fmt = str(region_cfg.get("image_format", "png"))
+        img_fmt = str(region_cfg.get("image_format", configlib.DEFAULTS["region"]["image_format"]))
         exe = binary or capture_binary()
         lib_root = library.resolve_root(root).path
         resolved_keep = library.effective_keep(
@@ -1314,12 +1584,13 @@ def _run_supervised_scroll(
             if status is not None:
                 status.emit("capturing", geometry=selected, mode="scroll")
         _, stderr = child.communicate()
+        # Nobody may be told to finish this capture once the signal for it is let go.
+        _clear_own_scroll_session()
         signal.signal(signal.SIGUSR1, prev_usr1)
         signal.signal(signal.SIGTERM, prev_term)
         handlers_installed = False
 
         ready_file.unlink(missing_ok=True)
-        _clear_own_scroll_session()
 
         if sigterm_received or child.returncode in (130, 143, -signal.SIGTERM, -signal.SIGINT):
             if status is not None:
@@ -1338,6 +1609,7 @@ def _run_supervised_scroll(
         if status is not None:
             status.emit("ocr", mode="scroll", geometry=selected)
         pcm_handed_off = True
+        replacement = _Replacement(replaces, reading, selected, region_cfg)
         try:
             speak_captured_record(
                 record,
@@ -1350,11 +1622,14 @@ def _run_supervised_scroll(
                 status=status,
                 surface=surface or "overlay",
                 pcm_fd=pcm_fd,
+                on_text=replacement.begin,
             )
         except BaseException as err:
             if status is not None and not status.terminal_emitted:
                 status.emit("failed", error_class=type(err).__name__, reason=str(err))
             return 1
+        finally:
+            replacement.settle()
         return 0
     except BaseException as err:
         if status is not None and not status.terminal_emitted:
@@ -1381,6 +1656,7 @@ def cmd_scroll_toggle(
     binary: str | None = None,
     root: Path | str | None = None,
     keep: str | None = None,
+    replaces: str | None = None,
     status: status_mod.StatusEmitter | None = None,
     pcm_fd: int | None = None,
     capture_ack_fd: int | None = None,
@@ -1393,6 +1669,7 @@ def cmd_scroll_toggle(
             binary=binary,
             root=root,
             keep=keep,
+            replaces=replaces,
             status=status,
             pcm_fd=pcm_fd,
             capture_ack_fd=capture_ack_fd,
@@ -1402,20 +1679,13 @@ def cmd_scroll_toggle(
 
     active = active_scroll_session()
     if active is not None:
-        pid = int(active["pid"])
-        try:
-            os.kill(pid, signal.SIGUSR1)
-        except ProcessLookupError:
-            if active.get("source") != "rotulus":
-                _session_path().unlink(missing_ok=True)
-            return 0
-        notify("Finishing text capture", "Assembling, preparing, and speaking")
+        _finish_scroll_session(active)
         print(active.get("run_path", ""))
         return 0
 
     selected = resolve_geometry(geometry)
     region_cfg = configured.get("region", configlib.DEFAULTS["region"])
-    img_fmt = str(region_cfg.get("image_format", "png"))
+    img_fmt = str(region_cfg.get("image_format", configlib.DEFAULTS["region"]["image_format"]))
     lib_root = library.resolve_root(root).path
     resolved_keep = library.effective_keep(
         lib_root,
@@ -1451,6 +1721,7 @@ def cmd_scroll_toggle(
                 "root": str(lib_root),
                 "keep": resolved_keep,
                 "ephemeral": is_ephemeral,
+                "replaces": replaces,
             }
         ),
         encoding="utf-8",
@@ -1517,15 +1788,20 @@ def _run_scroll_worker(worker_dir: Path) -> int:
             return 1
         record = json.loads(result_json.read_text(encoding="utf-8"))
         reading = library.Reading.open_path(worker_dir) if is_reading else None
-        speak_captured_record(
-            record,
-            configured,
-            run_dir=None,
-            mode="scroll",
-            reading=reading,
-            root=meta.get("root"),
-            keep=keep,
-        )
+        replacement = _Replacement(meta.get("replaces"), reading, meta["geometry"], region_cfg)
+        try:
+            speak_captured_record(
+                record,
+                configured,
+                run_dir=None,
+                mode="scroll",
+                reading=reading,
+                root=meta.get("root"),
+                keep=keep,
+                on_text=replacement.begin,
+            )
+        finally:
+            replacement.settle()
         return 0
     finally:
         ready_file.unlink(missing_ok=True)
