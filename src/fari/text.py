@@ -397,6 +397,25 @@ def unwrap(text: str) -> str:
     return "\n\n".join(paragraphs) + ("\n" if paragraphs else "")
 
 
+class Heading(str):
+    """A chunking unit that the source marked as a heading."""
+
+
+def _is_heading_unit(unit: str) -> bool:
+    """Whether a unit introduces what follows: a marked heading, or a short unpunctuated line."""
+    return isinstance(unit, Heading) or (
+        0 < len(unit) <= 80 and "\n" not in unit and unit.rstrip()[-1:] not in tuple(".!?…,;\"'”’»)")
+    )
+
+
+def _heading_texts(source: str) -> frozenset[str]:
+    """Return the spoken form of every Markdown heading in ``source``."""
+    lines = source.replace("\r\n", "\n").splitlines()
+    found = [m.group(1) for m in map(_ATX_HEADING.match, lines) if m]
+    found += [line for line, below in zip(lines, lines[1:]) if _SETEXT_UNDERLINE.match(below)]
+    return frozenset(" ".join(_clean_inline(raw.strip()).split()) for raw in found if raw.strip())
+
+
 def sentences(paragraph: str) -> list[str]:
     return [match.group().strip() for match in SENTENCE.finditer(paragraph.strip()) if match.group().strip()]
 
@@ -429,8 +448,12 @@ def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
     if limit <= 0:
         raise ValueError("chunk limit must be positive")
     if isinstance(source, str):
+        headings = _heading_texts(source)
         for paragraph in unwrap(source).strip().split("\n\n"):
-            yield from _split_paragraph(paragraph, limit)
+            if paragraph in headings:
+                yield Heading(paragraph)
+            else:
+                yield from _split_paragraph(paragraph, limit)
         return
     current_chunk = ""
     tail = ""
@@ -454,9 +477,16 @@ def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
         nonlocal current_chunk
         cleaned = unwrap(raw).strip()
         if cleaned:
+            headings = _heading_texts(raw)
             for sub in cleaned.split("\n\n"):
                 sub = sub.strip()
                 if not sub:
+                    continue
+                if sub in headings:
+                    if current_chunk:
+                        yield current_chunk
+                        current_chunk = ""
+                    yield Heading(sub)
                     continue
                 for sentence in sentences(sub):
                     yield from push_sentence(sentence)
@@ -575,6 +605,20 @@ def chunks(text: str, limit: int) -> list[str]:
     return list(iter_chunks(text, limit))
 
 
+# More short lines than this in a row are a list, not stacked headings.
+_MAX_HEADING_RUN = 3
+
+
+def _opening_sentences(unit: str, room: int) -> str:
+    """Return the leading sentences of ``unit`` that fit ``room``, and at least one."""
+    end = 0
+    for match in SENTENCE.finditer(unit):
+        if end and match.end() > room:
+            break
+        end = match.end()
+    return unit[:end]
+
+
 def iter_ramp(units: Iterable[str], first: int, limit: int) -> Iterator[str]:
     """Regroup ordered units lazily so the first chunk is small and later ones are full.
 
@@ -582,22 +626,49 @@ def iter_ramp(units: Iterable[str], first: int, limit: int) -> Iterator[str]:
     opening chunk buys a fast start. Once playback is running the pipeline is
     ahead of the listener, and larger chunks give the preparation model more
     context per request and cost fewer round trips.
+
+    A heading is never left at the end of a chunk while text follows it: it opens the
+    next chunk instead, with at least the first sentence of that text when the two fit
+    ``limit``.
     """
     budget = first
-    current = ""
+    current: list[str] = []
+
+    def size(parts: list[str]) -> int:
+        return len("\n\n".join(parts))
+
+    def trailing_headings() -> list[str]:
+        count = 0
+        while count < min(_MAX_HEADING_RUN, len(current)) and _is_heading_unit(current[-1 - count]):
+            count += 1
+        return current[len(current) - count :]
+
     for unit in units:
-        if current and len(current) + 2 + len(unit) > budget:
-            yield current
-            current = unit
-            budget = limit
-        else:
-            current = f"{current}\n\n{unit}" if current else unit
-        if len(current) >= budget:
-            yield current
-            current = ""
+        rest: str = unit
+        if current and size([*current, unit]) > budget:
+            headings = trailing_headings()
+            body = current[: len(current) - len(headings)]
+            if body:
+                yield "\n\n".join(body)
+                budget = limit
+            current = headings
+            if headings and size([*headings, unit]) > budget and not _is_heading_unit(unit):
+                opening = _opening_sentences(unit, budget - size(headings) - 2)
+                if size([*headings, opening]) <= limit:
+                    current = [*headings, opening]
+                    rest = unit[len(opening) :].lstrip() if unit.startswith(opening) else ""
+                yield "\n\n".join(current)
+                current = []
+                budget = limit
+        if rest:
+            current.append(rest)
+        if size(current) >= budget and len(trailing_headings()) < len(current):
+            headings = trailing_headings()
+            yield "\n\n".join(current[: len(current) - len(headings)])
+            current = headings
             budget = limit
     if current:
-        yield current
+        yield "\n\n".join(current)
 
 
 def ramp(units: list[str], first: int, limit: int) -> list[str]:
