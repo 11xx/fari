@@ -3209,10 +3209,14 @@ def _speak(
                 route_dialect: dialects.DialectProfile,
                 st: _RouteState,
             ) -> packing.Unit:
+                speaker = run_brief.canonical_speaker(item.speaker)
                 return packing.Unit(
-                    speaker=run_brief.canonical_speaker(item.speaker).lower(),
+                    speaker=speaker.lower(),
                     chars=_rendered_item_len(item, route_dialect, st),
                     group=item.chunk_index,
+                    delivery=_delivery_for(item, speaker, route_dialect),
+                    heading=item.kind == "heading",
+                    question=packing.asks(item.text),
                     alone=item.prep_seg is None or item.variant > 0,
                 )
 
@@ -4005,10 +4009,11 @@ def _speak(
                 if not _ensure_pending_segments():
                     return None
                 st = active if state is None else state
-                policy_for_route = packing.resolve(st.spec, no_pack=no_pack)
+                policy_for_route = packing.resolve(st.spec, speech_config, no_pack=no_pack)
                 route_dialect = dialects.dialect_for_route(st.route, st.spec)
                 units = (_packing_unit(item, route_dialect, st) for item in pending_segments)
-                count = packing.take(policy_for_route, units)
+                opening = pending_segments[0].seq_index == 1
+                count = packing.take(policy_for_route, units, opening=opening)
                 return [pending_segments.popleft() for _ in range(count)]
 
             def _estimate_chunk_audio_s(text: str, spec: catalog.RouteSpec) -> float:
