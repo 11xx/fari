@@ -136,6 +136,7 @@ Accepted fields:
 - `expression` (optional): `"clean"`, `"speakers"`, or `"directed"`.
 - `speed` (optional): positive finite playback speed multiplier.
 - `prep` (optional): object with optional boolean `enabled` and string `entry`.
+- `steer` (optional): one free-form instruction for this reading, at most 1000 characters. Blank is the same as omitted. Delivery (tone, pace, accent) is read locally, without a model call: tone becomes the baseline style under each segment's own delivery, accent overrides the configured accent for this reading, and pace sets the playback speed. A request for different content ("summarize", "skip the part on Venice", "translate to Spanish") runs once over the whole text through the configured preparation entry before anything is spoken, and the changed text is what is prepared, validated and read. `speed` wins over a pace in `steer`. Wording that could mean either is read as delivery and reported in `notices`. With `script` or `script_file` only delivery is accepted.
 - `clip` (optional): duration or character bound (for example `"60s"`, `"800c"`).
 - `play` (optional): boolean, default `false`.
 
@@ -169,6 +170,23 @@ Both `fari speak --json` (with or without `--request`) and
 - `tags`: string-to-string tag map.
 - `request_digest`: canonical request digest (`"sha256:<hex>"`) for request-driven runs, or `null` for plain CLI runs.
 - `replayed`: boolean, `true` when returned from an existing operation-key receipt.
+- `altered` (present only when the spoken text differs from the source because `steer` asked for it): `true`.
+- `change_summary` (present only with `altered`): one short sentence saying what changed.
+
+### Changed content
+
+A change to the text needs preparation to be enabled. It is refused with
+`invalid_request` before anything is spent when no preparation model is usable
+or the text is longer than one call can take. An empty, incomplete or failed
+answer from every configured entry fails with `provider_failed`
+(`retryable: true`) and nothing is read: the original is never substituted.
+The call counts toward `usage.prep_usd` and the spend ceiling.
+
+`source.txt` keeps the original. The changed text is kept as `changed.txt`
+beside `script.json`, under the same retention level. `script.json`, every
+status event after the reading is identified, `fari.provenance/1` and the replay
+of the reading carry the same `altered` and `change_summary`, omitted when the
+text was not changed. A script edited from a changed one stays marked.
 
 ## Request Digests
 
@@ -178,7 +196,8 @@ validated normalized request with:
 
 - `text_file` replaced by `"text"` containing the file's UTF-8 contents (or `capture_file` replaced by `"capture"` containing the validated capture record with resolved image paths; or `script` / `script_file` replaced by `"script"` containing the normalized canonical `fari/script-2` object without minting random `line_` IDs);
 - schema defaults filled in;
-- `play` and `tags` excluded (they do not change synthesized output).
+- `play` and `tags` excluded (they do not change synthesized output);
+- `steer` present only when the request has a non-blank one.
 
 ## Caller Tags and Operation-Key Replay
 
@@ -626,9 +645,11 @@ funds, returning inside the `fari.result/1` envelope:
 - `prep_backend`: canonical preparation backend name or `"none"`.
 - `prep_enabled`: boolean indicating whether preparation is active in the estimate.
 - `chars`, `words`, `segments`, `chunks`: input size counts.
+- `requests`: optional predicted number of synthesis requests under the route's grouping limits. With preparation enabled it assumes one segment per paragraph or labelled turn.
 - `estimated_audio_seconds`: estimated spoken duration derived from `chars` and the route's `chars_per_second`.
 - `estimated_wall_seconds`: rough wall-clock estimate accounting for local vs cloud throughput, chunk concurrency, and preparation when enabled.
 - `estimated_synth_usd`, `estimated_prep_usd`, `estimated_total_usd`: estimated USD spend components and sum.
+- `estimated_change_usd` (present only when `--steer` asks for different content): the part of `estimated_prep_usd` spent changing the text. The other figures are based on the original text.
 - `cost_basis`: `"local"`, `"free"`, `"metered"`, or `"subscription"`.
 - `max_cost_usd`: effective spend ceiling.
 - `within_budget`: boolean (`false` when retry-inclusive preflight spend exceeds `max_cost_usd` or known prepay balance).
@@ -686,10 +707,11 @@ take directory) a full provenance record modeled after immutable run records:
 - `fari_version`: package version string.
 - `ai_generated`: `true` (explicit AI-generated speech disclosure flag).
 - `disclosure`: human-readable AI-generated speech disclosure string.
+- `altered`, `change_summary` (present only when the text was changed on request): `true` and one short sentence saying what changed.
 - `synthesizer`: `route`, `provider`, `engine`, `model`, `revision`, `voice`, `sample_rate`, `routes_used` (all primary, timeline, and fallback routes), and `fallbacks`.
 - `preparation`: `enabled`, `backend`, `model`, `entry`, `expression`, and `fallback_used`.
 - `cast`: resolved per-speaker map (`speaker -> {family, voice[, accent]}`).
-- `source`: `source_kind`, `source_sha256`, `source_chars`, `segment_count`, and `audio_seconds` (private source text is omitted unless `--include-text` is requested).
+- `source`: `source_kind`, `source_sha256`, `source_chars`, `segment_count`, and `audio_seconds`, plus `changed_sha256` and `changed_chars` when the text was changed (private source text is omitted unless `--include-text` is requested).
 - `privacy`: `zdr`, `training_policy`, `retention_claim`, and `training_claim`.
 - `usage`: `synth_usd`, `prep_usd`, `total_usd`, `cost_basis`, `chars_rendered`, and `chars_cached`.
 - `usage_rights`: provider license/terms URL, attribution flag, and usage-rights note.
@@ -740,6 +762,44 @@ privacy policy checks, persisting lightweight job metadata under
 When the resolved ElevenLabs credential declares `zdr_enterprise` and `zdr` is
 enabled, `POST /v1/dubbing` sends `enable_logging=false`. Audio and transcript
 downloads are written atomically and refuse to overwrite without `--force`.
+
+## Project Chapters, Lexicon, and Export Defaults
+
+A chapter is an ordinary reading listed, in order, under `chapters` in
+`fari.json` (`source`, `reading_id`, `prepared_script`). Wherever a command
+accepts `REF` for a reading or take, a chapter's file name with or without its
+suffix is accepted too, except in `fari replay`.
+
+- `fari project prepare [FILE...] [--force] [speech options] [--json]` returns
+  `chapters` (`source`, `reading_id`, `changed`, `lines`, and for changed
+  chapters `picks_kept` and `picks_dropped`) and `notices`. Later chapters are
+  prepared with the cast and pronunciations of earlier ones. Lines whose text did not change keep
+  their identity, pick, variations, target duration and manual edits. When any
+  chapter cannot be prepared, nothing is saved. The first preparation sets
+  `no_pack = true` unless the project already has that setting.
+- `fari project render [CHAPTER...] [--dry-run] [speech options] [--json]`
+  returns `chapters` with `up_to_date`, `lines`, `render` (lines without
+  reusable audio), `changed`, `changed_joins`, `picks`, `chars` and
+  `estimated_usd`. A render adds `take_id` and `joins`. The cost ceiling applies
+  to the estimate of the whole command as well as to each chapter.
+- `fari project check [CHAPTER...] [--json]` returns `joins` per chapter:
+  `before`, `after`, `at_seconds`, `measured`, `silence_ms`, `level_jump_db`,
+  and `issues` from `too_little_silence`, `too_much_silence`, `clipped_start`,
+  `clipped_end` and `level_jump`. Lines sharing one request have
+  `measured: false`.
+- `fari cast list --evidence` and
+  `fari cast audition SPEAKER [--voice V]... [--count N] [--accent A] [--line REF] [--out-dir DIR] [--play]`
+  leave scripts and `cast.toml` unchanged.
+- `fari lexicon list|set WORD RESPELLING|unset WORD [--json]` edits `lexicon.toml` and returns
+  `words` and `from_preparation`.
+- `fari batch submit --ref REF [--script SCRIPT_ID]` submits prepared lines
+  that have no reusable audio. The job record gains `script_id` and `lexicon`,
+  and its segments gain `voice`, `line_id`, `alias`, `group`, `group_title` and
+  `seed`.
+- `fari export` takes `format`, `loudness`, `sample_rate`, `stems` and
+  `subtitles` from the project settings when the matching flag is absent.
+  `--loudness off`, `--no-stems` and `--subtitles none` override them. Written
+  subtitles add `subtitles` (`path`, `format`) to the result.
 
 ## Per-Line Variations (`fari.variations/1`) and Picks
 

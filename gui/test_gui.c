@@ -2062,7 +2062,8 @@ static void test_truncation_sweep_all_skins(void) {
                 check_slot_fits(g, sk, s, "voice.kbd_hint", "enter pin   space preview   u unpin   esc back",
                                 sk->type.kbd, vox_lay.kbd_hint.w, &failures);
             }
-            free(cast_cat);
+            fari_catalog_deinit(cast_cat);
+    free(cast_cat);
 
             fari_job_layout jl_load = fari_layout_job_status(sk, s, (float)pw, (float)ph, false);
             check_slot_fits(g, sk, s, "job.load.back", sk->metrics.lowercase ? "back" : "Back", sk->type.pill_small,
@@ -6084,6 +6085,8 @@ static void test_settings_expression_cast_and_voice_picker(void) {
         fari_hit_result htop = fari_hit_test(&h1, Hn.body.x + 20.0f, Hn.body.y + 10.0f);
         assert(htop.kind != FARI_HIT_SETTINGS_CAST_FAMILY);
     }
+    fari_catalog_deinit(cat_null);
+    fari_catalog_deinit(cat);
     free(cat_null);
     free(cat);
 }
@@ -6309,6 +6312,444 @@ static void test_offscreen_cast_ipc_and_cli_argv(void) {
     unlink(sock_path);
     rmdir(cache_fari);
     rmdir(cache_home);
+    rmdir(dir);
+}
+
+/* A snapshot whose "gemini" family holds `count` voices named V000.., after `extra` voices named N000... */
+static char *big_cast_snapshot(size_t extra, size_t count, size_t routes) {
+    size_t cap = 4096U + (extra + count) * 160U + routes * 160U;
+    char *json = malloc(cap);
+    assert(json != NULL);
+    size_t n = (size_t)snprintf(json, cap,
+                                "{\"schema\":\"fari/ui-catalog-1\",\"default_route\":\"local:kokoro\",\"cast\":{"
+                                "\"families\":[{\"id\":\"gemini\",\"label\":\"Gemini\",\"active\":true,"
+                                "\"accents\":[{\"id\":\"british\",\"label\":\"British\",\"support\":\"directed\"}],"
+                                "\"voices\":[");
+    for (size_t i = 0U; i < extra + count; ++i) {
+        bool is_extra = i < extra;
+        size_t k = is_extra ? i : i - extra;
+        n += (size_t)snprintf(json + n, cap - n,
+                              "%s{\"id\":\"%c%03zu\",\"label\":\"%c%03zu\",\"description\":\"calm\","
+                              "\"gender\":\"%s\",\"accent\":\"%s\",\"unknown\":[{\"id\":\"x\"}]}",
+                              (i > 0U) ? "," : "", is_extra ? 'N' : 'V', k, is_extra ? 'N' : 'V', k,
+                              (k % 2U == 0U) ? "female" : "male", (k % 10U == 0U) ? "british" : "");
+    }
+    n += (size_t)snprintf(json + n, cap - n,
+                          "]}],\"pins\":{\"Host\":{\"gemini\":\"V050\"}},\"last_reading\":{\"run_id\":\"r\",\"speakers\":["
+                          "{\"name\":\"Narrator\",\"is_narrator\":true,\"voices\":{\"gemini\":\"V003\"}}]}},"
+                          "\"items\":[");
+    for (size_t i = 0U; i < routes; ++i) {
+        n += (size_t)snprintf(json + n, cap - n,
+                              "%s{\"kind\":\"route\",\"id\":\"r:%zu\",\"route\":\"r:%zu\",\"name\":\"Route %zu\","
+                              "\"group\":\"G\"}",
+                              (i > 0U) ? "," : "", i, i, i);
+    }
+    n += (size_t)snprintf(json + n, cap - n, "]}\n");
+    assert(n < cap);
+    return json;
+}
+
+static void test_voice_list_reaches_filters_and_keeps_geometry(void) {
+    enum { VOICES = 2150, NARRATOR = 3 };
+    char *json = big_cast_snapshot(0U, VOICES, 1U);
+    fari_route_catalog *cat = calloc(1U, sizeof *cat);
+    assert(cat != NULL && fari_catalog_parse_json(json, cat));
+    free(json);
+    fari_cast_family *fam = &cat->cast.families[0];
+    assert(fam->voice_count == (size_t)VOICES);
+    assert(strcmp(fam->voices[VOICES - 1].id, "V2149") == 0);
+
+    assert(fari_cast_voice_matches(&fam->voices[0], "fem"));
+    assert(!fari_cast_voice_matches(&fam->voices[0], "male")); /* V000 is female */
+    assert(fari_cast_voice_matches(&fam->voices[10], " BRIT  v010"));
+    assert(!fari_cast_voice_matches(&fam->voices[11], "british"));
+    char detail[80];
+    fari_cast_voice_detail(&fam->voices[10], detail, sizeof detail);
+    assert(strcmp(detail, "british, female, calm") == 0);
+    fari_cast_voice told = {.description = "British male", .gender = "male", .accent = "british"};
+    fari_cast_voice_detail(&told, detail, sizeof detail);
+    assert(strcmp(detail, "british, male") == 0);
+
+    static const float sizes[2][2] = {{460.0f, 420.0f}, {340.0f, 210.0f}};
+    static const char *const filters[4] = {NULL, "male", "british", "zzz"};
+    for (int si = 0; si < (int)FARI_SKIN_COUNT * 2; ++si) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)(si / 2));
+        float w = sizes[si % 2][0];
+        float h = sizes[si % 2][1];
+        fari_settings_header_layout H =
+            fari_layout_settings_header(sk, 1.0f, w, h, FARI_SETTINGS_TAB_SPEECH, false, true);
+        for (size_t fi = 0U; fi < 4U; ++fi) {
+            fari_cast_family_set_filter(fam, filters[fi]);
+            fari_settings_voice_layout L = fari_layout_settings_voice(sk, 1.0f, H.body, cat, 0, "Guest");
+            fari_hit_ctx hc = {
+                .mode = FARI_MODE_SETTINGS,
+                .skin = sk,
+                .scale = 1.0f,
+                .width = w,
+                .height = h,
+                .settings_tab = FARI_SETTINGS_TAB_SPEECH,
+                .settings_sub = FARI_SETTINGS_SUB_VOICE,
+                .settings_cast_speaker = "Guest",
+                .catalog = cat,
+            };
+            assert(L.narrator_voice_idx == NARRATOR);
+            assert(L.list.y >= H.body.y && L.list.y + L.list.h <= H.body.y + H.body.h + 0.5f);
+            size_t shown = 0U;
+            for (int32_t v = 0; v < VOICES; ++v) {
+                bool want = fari_cast_voice_matches(&fam->voices[v], filters[fi]);
+                int32_t row = fari_settings_voice_row(&L, v);
+                assert((row >= 0) == want);
+                if (!want) {
+                    continue;
+                }
+                ++shown;
+                assert(fari_settings_voice_at_row(&L, (size_t)row) == v);
+                if (v > 12 && v % 97 != 0 && v < VOICES - 12) {
+                    continue; /* the ends and a sample between them */
+                }
+                /* From either end of the list, revealing the row puts all of it under the pointer. */
+                for (int from = 0; from < 2; ++from) {
+                    float scroll = fari_settings_voice_reveal(&L, v, (from == 0) ? 0.0f : L.content_h);
+                    float top = L.list.y + (float)row * L.row_h - scroll;
+                    assert(top >= L.list.y - 0.1f && top + L.row_h <= L.list.y + L.list.h + 0.1f);
+                    hc.settings_scroll = scroll;
+                    fari_hit_result hr = fari_hit_test(&hc, L.list.x + 20.0f, top + L.row_h * 0.5f);
+                    if (v == NARRATOR) {
+                        assert(hr.kind == FARI_HIT_DRAG);
+                        continue;
+                    }
+                    assert(hr.kind == FARI_HIT_SETTINGS_VOICE_PICK && hr.item_index == v);
+                    fari_rect pr = fari_settings_voice_preview_rect(&L, sk, 1.0f, (size_t)v, scroll);
+                    hr = fari_hit_test(&hc, pr.x + pr.w * 0.5f, pr.y + pr.h * 0.5f);
+                    assert(hr.kind == FARI_HIT_SETTINGS_VOICE_PREVIEW && hr.item_index == v);
+                }
+            }
+            assert(L.row_count == shown + ((filters[fi] == NULL) ? 1U : 0U));
+
+            /* An offset left over from a longer list is brought back before anything is hit. */
+            hc.settings_scroll = 1.0e6f;
+            int32_t last = fari_settings_voice_at_row(&L, L.row_count - 1U);
+            fari_hit_result he = fari_hit_test(&hc, L.list.x + 20.0f,
+                                               L.list.y + fminf(L.content_h, L.list.h) - L.row_h * 0.5f);
+            if (shown == 0U) {
+                assert(he.kind == FARI_HIT_DRAG);
+                assert(fari_settings_voice_resolve(&L, 5) == FARI_VOICE_NONE);
+                assert(fari_settings_voice_step(&L, 5, 1) == FARI_VOICE_NONE);
+                continue;
+            }
+            assert(he.kind == FARI_HIT_SETTINGS_VOICE_PICK && he.item_index == last);
+
+            /* The arrow keys visit every pickable row once and come round; long steps stop at the ends. */
+            int32_t first = fari_settings_voice_resolve(&L, FARI_VOICE_NONE);
+            int32_t at = first;
+            size_t visited = 0U;
+            do {
+                assert(fari_settings_voice_pickable(&L, at));
+                at = fari_settings_voice_step(&L, at, 1);
+                ++visited;
+            } while (at != first && visited <= L.row_count);
+            size_t barred = fari_settings_voice_row(&L, NARRATOR) >= 0 ? 1U : 0U;
+            assert(visited == L.row_count - barred);
+            assert(fari_settings_voice_step(&L, first, -1) == last);
+            assert(fari_settings_voice_step(&L, first, 5000) == last);
+            assert(fari_settings_voice_step(&L, last, 5) == last);
+            assert(fari_settings_voice_step(&L, last, -5000) == first);
+        }
+    }
+    fari_catalog_deinit(cat);
+    assert(cat->cast.families[0].voices == NULL);
+    free(cat);
+}
+
+static void test_cli_args_grow_and_never_truncate(void) {
+    fari_args a = {0};
+    assert(fari_args_argv(&a) == NULL);
+    char *longv = malloc(20001U);
+    assert(longv != NULL);
+    memset(longv, 'x', 20000U);
+    longv[20000] = '\0';
+    fari_args_add(&a, "fari");
+    for (int i = 0; i < 300; ++i) {
+        fari_args_option(&a, "--steer", longv);
+    }
+    fari_args_option(&a, "--absent", NULL);
+    fari_args_option(&a, "--absent", "");
+    fari_args_option(&a, "--steer", "-slowly");
+    char *const *argv = fari_args_argv(&a);
+    assert(argv != NULL && a.count == 602U && argv[602] == NULL);
+    assert(strcmp(argv[599], "--steer") == 0 && strcmp(argv[600], longv) == 0);
+    assert(strcmp(argv[601], "--steer=-slowly") == 0);
+    /* A vector that lost a value launches nothing. */
+    fari_args_add(&a, NULL);
+    fari_args_add(&a, "later");
+    assert(a.failed && fari_args_argv(&a) == NULL);
+    fari_args_free(&a);
+    assert(a.items == NULL && a.count == 0U);
+    free(longv);
+}
+
+static void write_text_file(const char *path, const char *text) {
+    char tmp[256];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    assert(f != NULL && fputs(text, f) >= 0);
+    assert(fclose(f) == 0 && rename(tmp, path) == 0);
+}
+
+static bool wait_status_contains(const char *sock, const char *needle, char *resp, size_t cap) {
+    for (int i = 0; i < 150; ++i) {
+        if (send_ipc(sock, "{\"verb\":\"status\"}\n", resp, cap) && strstr(resp, needle) != NULL) {
+            return true;
+        }
+        sleep_ms(20);
+    }
+    return false;
+}
+
+static double status_number(const char *resp, const char *key) {
+    char k[64];
+    snprintf(k, sizeof k, "\"%s\": ", key);
+    const char *p = strstr(resp, k);
+    assert(p != NULL);
+    return strtod(p + strlen(k), NULL);
+}
+
+/* Waits for the preview shim to name its player process. */
+static pid_t wait_preview_player(const char *dir, const char *voice) {
+    char path[256];
+    snprintf(path, sizeof path, "%s/player-%s", dir, voice);
+    for (int i = 0; i < 150; ++i) {
+        FILE *f = fopen(path, "r");
+        int pid = 0;
+        if (f != NULL) {
+            int got = fscanf(f, "%d", &pid);
+            fclose(f);
+            if (got == 1 && pid > 0) {
+                unlink(path);
+                return (pid_t)pid;
+            }
+        }
+        sleep_ms(20);
+    }
+    return -1;
+}
+
+/* A process nobody has reaped yet still answers a signal, so its state is read instead. */
+static bool process_runs(pid_t pid) {
+    char path[64];
+    char buf[256] = "";
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    FILE *f = fopen(path, "r");
+    if (f == NULL) {
+        return false;
+    }
+    (void)fread(buf, 1U, sizeof buf - 1U, f);
+    fclose(f);
+    const char *p = strrchr(buf, ')');
+    return p != NULL && strlen(p) > 2U && p[2] != 'Z' && p[2] != 'X';
+}
+
+static bool wait_process_gone(pid_t pid) {
+    for (int i = 0; i < 100 && process_runs(pid); ++i) {
+        sleep_ms(10);
+    }
+    return !process_runs(pid);
+}
+
+static void test_offscreen_voice_list_preview_and_reload(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char dir[] = "/tmp/fari-voices-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char cache[64], cache_fari[80], cat_path[128], shim[128], log_path[128], sock[128], req[256];
+    snprintf(cache, sizeof cache, "%s/cache", dir);
+    snprintf(cache_fari, sizeof cache_fari, "%s/fari", cache);
+    snprintf(cat_path, sizeof cat_path, "%s/ui-catalog.json", cache_fari);
+    snprintf(shim, sizeof shim, "%s/shim.sh", dir);
+    snprintf(log_path, sizeof log_path, "%s/argv.log", dir);
+    snprintf(sock, sizeof sock, "%s/ui.sock", dir);
+    assert(mkdir(cache, 0755) == 0 && mkdir(cache_fari, 0755) == 0);
+    /* The voices are not known yet when the overlay opens. */
+    write_text_file(cat_path, "{\"items\":[{\"kind\":\"route\",\"id\":\"r:0\",\"route\":\"r:0\",\"name\":\"R\"}]}\n");
+    char *json = big_cast_snapshot(0U, 60U, 12U);
+    FILE *sh = fopen(shim, "w");
+    assert(sh != NULL);
+    /* The preview starts a player of its own, as the CLI does, and is slow to notice a signal. */
+    fprintf(sh,
+            "#!/bin/sh\n"
+            "echo \"$*\" >> '%s'\n"
+            "case \"$1 $2\" in\n"
+            "'settings snapshot') cat '%s' ;;\n"
+            "'voices preview') trap 'sleep 0.1; exit 130' TERM; sleep 60 & echo $! > '%s/p'; "
+            "mv '%s/p' \"%s/player-$4\"; wait ;;\n"
+            "esac\n",
+            log_path, cat_path, dir, dir, dir);
+    fclose(sh);
+    assert(chmod(shim, 0755) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        unsetenv("WAYLAND_DISPLAY");
+        setenv("XDG_CACHE_HOME", cache, 1);
+        setenv("XDG_RUNTIME_DIR", dir, 1);
+        setenv("FARI_BIN", shim, 1);
+        execl(bin, bin, "--offscreen", "800x640", "--mode", "open", "--control-socket", sock, (char *)NULL);
+        _exit(127);
+    }
+    g_test_child_pid = (sig_atomic_t)pid;
+    char resp[8192] = "";
+    assert(wait_status_contains(sock, "\"ok\": true", resp, sizeof resp));
+
+    /* Voices that arrive while the list is open show in it, at the pinned one; the last is reachable. */
+    assert(send_ipc(sock, "{\"verb\":\"settings_cast_speaker\",\"arg\":\"Host\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"settings_voice\": \"auto\"") != NULL);
+    write_text_file(cat_path, json);
+    free(json);
+    assert(send_ipc(sock, "{\"verb\":\"settings_set\",\"arg\":\"speech.expression\",\"value\":\"clean\"}\n", resp,
+                    sizeof resp));
+    assert(wait_status_contains(sock, "\"settings_voice\": \"V050\"", resp, sizeof resp));
+    assert(strstr(resp, "\"settings_sub\": \"voice\"") != NULL);
+    assert(status_number(resp, "settings_scroll") > 0.0);
+    assert(send_ipc(sock, "{\"verb\":\"settings_cast_move\",\"arg\":\"1000\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"settings_voice\": \"V059\"") != NULL);
+    double end = status_number(resp, "settings_scroll");
+    assert(send_ipc(sock, "{\"verb\":\"settings_scroll\",\"arg\":\"bottom\"}\n", resp, sizeof resp));
+    assert(fabs(status_number(resp, "settings_scroll") - end) < 0.2);
+
+    /* A filter moves the cursor onto a match and pulls the scroll back; clearing keeps the voice in view. */
+    assert(send_ipc(sock, "{\"verb\":\"settings_cast_filter\",\"arg\":\"british\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"settings_voice\": \"V000\"") != NULL);
+    assert(status_number(resp, "settings_scroll") < 1.0);
+    assert(send_ipc(sock, "{\"verb\":\"settings_cast_move\",\"arg\":\"-1\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"settings_voice\": \"V050\"") != NULL);
+    assert(send_ipc(sock, "{\"verb\":\"settings_cast_filter\"}\n", resp, sizeof resp));
+    assert(strstr(resp, "\"settings_voice\": \"V050\"") != NULL);
+    double before = status_number(resp, "settings_scroll");
+    assert(before > 0.0);
+
+    /* Voices that arrive above the cursor move the list with it: same voice, still in view. */
+    json = big_cast_snapshot(40U, 60U, 12U);
+    write_text_file(cat_path, json);
+    free(json);
+    assert(send_ipc(sock, "{\"verb\":\"settings_set\",\"arg\":\"speech.expression\",\"value\":\"clean\"}\n", resp,
+                    sizeof resp));
+    bool moved = false;
+    for (int i = 0; i < 150 && !moved; ++i) {
+        sleep_ms(20);
+        assert(send_ipc(sock, "{\"verb\":\"status\"}\n", resp, sizeof resp));
+        moved = status_number(resp, "settings_scroll") > before + 100.0;
+    }
+    assert(moved && strstr(resp, "\"settings_voice\": \"V050\"") != NULL);
+
+    /* A preview ends with its player when another starts, when the list closes, when the settings
+     * close, when a reading starts, and when the overlay quits. */
+    static const char *const enders[5] = {
+        "{\"verb\":\"settings_cast_preview\",\"arg\":\"V002\"}\n",
+        "{\"verb\":\"settings_back\"}\n",
+        "{\"verb\":\"open\"}\n",
+        "{\"verb\":\"speak\",\"text\":\"Hello\"}\n",
+        "{\"verb\":\"stop\"}\n",
+    };
+    for (size_t i = 0U; i < 5U; ++i) {
+        assert(send_ipc(sock, "{\"verb\":\"settings_cast_speaker\",\"arg\":\"Host\"}\n", resp, sizeof resp));
+        if (i == 3U) {
+            /* From Compose, so that only the reading itself can end the preview. */
+            assert(send_ipc(sock, "{\"verb\":\"open\"}\n", resp, sizeof resp));
+            assert(send_ipc(sock, "{\"verb\":\"set_text\",\"text\":\"Hello\"}\n", resp, sizeof resp));
+        }
+        assert(send_ipc(sock, "{\"verb\":\"settings_cast_preview\",\"arg\":\"V001\"}\n", resp, sizeof resp));
+        assert(strstr(resp, "\"voice_preview\": \"V001\"") != NULL);
+        pid_t player = wait_preview_player(dir, "V001");
+        assert(player > 0 && process_runs(player));
+        assert(send_ipc(sock, enders[i], resp, sizeof resp));
+        assert(wait_process_gone(player));
+        if (i == 0U) {
+            pid_t second = wait_preview_player(dir, "V002");
+            assert(second > 0);
+        }
+    }
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    g_test_child_pid = 0;
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    /* Listening writes no setting. */
+    assert(!log_contains(log_path, "cast."));
+    assert(!log_contains(log_path, "speech.voice"));
+
+    unlink(cat_path);
+    unlink(shim);
+    unlink(log_path);
+    unlink(sock);
+    snprintf(req, sizeof req, "%s/player-V002", dir);
+    unlink(req);
+    snprintf(req, sizeof req, "%s/fonts.cache", cache_fari);
+    unlink(req);
+    rmdir(cache_fari);
+    rmdir(cache);
+    snprintf(req, sizeof req, "%s/fari", dir);
+    rmdir(req);
+    rmdir(dir);
+}
+
+static void test_offscreen_route_list_surface_follows_reload(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    char dir[] = "/tmp/fari-routes-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char cat_path[128], sock[128];
+    snprintf(cat_path, sizeof cat_path, "%s/catalog.json", dir);
+    snprintf(sock, sizeof sock, "%s/ui.sock", dir);
+    char *big = big_cast_snapshot(0U, 1U, 14U);
+    char *small = big_cast_snapshot(0U, 1U, 2U);
+    write_text_file(cat_path, big);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        unsetenv("WAYLAND_DISPLAY");
+        setenv("XDG_RUNTIME_DIR", dir, 1);
+        setenv("FARI_BIN", "/bin/true", 1);
+        execl(bin, bin, "--offscreen", "800x640", "--mode", "open", "--control-socket", sock, "--catalog-json",
+              cat_path, (char *)NULL);
+        _exit(127);
+    }
+    g_test_child_pid = (sig_atomic_t)pid;
+    char resp[8192] = "";
+    assert(wait_status_contains(sock, "\"ok\": true", resp, sizeof resp));
+    assert(send_ipc(sock, "{\"verb\":\"picker\",\"arg\":\"open\"}\n", resp, sizeof resp));
+    double tall = status_number(resp, "surface_h");
+    write_text_file(cat_path, small);
+    char req[256];
+    assert(send_ipc(sock, "{\"verb\":\"settings_set\",\"arg\":\"speech.expression\",\"value\":\"clean\"}\n", resp,
+                    sizeof resp));
+    double reloaded = tall;
+    for (int i = 0; i < 150 && reloaded >= tall; ++i) {
+        sleep_ms(20);
+        assert(send_ipc(sock, "{\"verb\":\"status\"}\n", resp, sizeof resp));
+        reloaded = status_number(resp, "surface_h");
+    }
+    double top = status_number(resp, "surface_top");
+    assert(strstr(resp, "\"picker_open\": true") != NULL);
+    assert(reloaded < tall);
+    /* The surface has the very box a list opened on the new catalog gets. */
+    assert(send_ipc(sock, "{\"verb\":\"picker\",\"arg\":\"close\"}\n", resp, sizeof resp));
+    assert(send_ipc(sock, "{\"verb\":\"picker\",\"arg\":\"open\"}\n", resp, sizeof resp));
+    assert(fabs(status_number(resp, "surface_h") - reloaded) < 0.5);
+    assert(fabs(status_number(resp, "surface_top") - top) < 0.5);
+    assert(send_ipc(sock, "{\"verb\":\"stop\"}\n", resp, sizeof resp));
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    g_test_child_pid = 0;
+    free(big);
+    free(small);
+    unlink(cat_path);
+    unlink(sock);
+    snprintf(req, sizeof req, "%s/fari", dir);
+    rmdir(req);
     rmdir(dir);
 }
 
@@ -8631,7 +9072,7 @@ static void test_voice_preferences_layout_and_hits(void) {
     assert(fari_cast_pin_key(FARI_DEFAULT_VOICE_SPEAKER, "kokoro", key, sizeof key));
     assert(strcmp(key, "speech.voices.kokoro") == 0);
 
-    bare = cat;
+    assert(fari_catalog_parse_json(VOICE_PREFS_SNAPSHOT, &bare));
     memset(&bare.voice_prefs, 0, sizeof bare.voice_prefs);
     for (int k = 0; k < FARI_SKIN_COUNT; ++k) {
         const fari_skin *sk = fari_skin_get((fari_skin_id)k);
@@ -8650,6 +9091,8 @@ static void test_voice_preferences_layout_and_hits(void) {
         assert(V->accent_dec.x + V->accent_dec.w <= V->accent_val.x && V->accent_val.x > body.x + 90.0f);
         assert(V->accent_val.x + V->accent_val.w <= V->accent_inc.x);
     }
+    fari_catalog_deinit(&cat);
+    fari_catalog_deinit(&bare);
 }
 
 typedef struct one_reading_rig {
@@ -8726,7 +9169,7 @@ static void rig_start(one_reading_rig *r, const char *bin) {
              "{\"id\":\"irish\",\"label\":\"Irish\",\"support\":\"unavailable\"}]}}\n");
     rig_file(r, "mode", "play");
     char shim[128];
-    rig_path(r, "fari", shim, sizeof shim);
+    rig_path(r, "fari-stub", shim, sizeof shim);
     FILE *sh = fopen(shim, "w");
     assert(sh != NULL);
     fprintf(sh, "#!/bin/bash\nD='%s'\n", r->dir);
@@ -8741,7 +9184,8 @@ static void rig_start(one_reading_rig *r, const char *bin) {
           "  --status-fd) S=$2;; --pcm-fd) P=$2;; --capture-ack-fd) A=$2;; esac; shift; done\n"
           "say() { printf '%s\\n' \"$1\" >&\"$S\"; }\n"
           "mode=$(cat \"$D/mode\")\n"
-          "say '{\"event\":\"accepted\",\"speed\":0.8}'\n"
+          "if [ \"$mode\" = plain ]; then say '{\"event\":\"accepted\"}'; else\n"
+          "  say '{\"event\":\"accepted\",\"speed\":0.8}'; fi\n"
           "if [ $verb = region ]; then\n"
           "  say '{\"event\":\"selecting\",\"mode\":\"single\"}'\n"
           "  while [ ! -e \"$D/go\" ]; do sleep 0.02; done\n"
@@ -8754,6 +9198,7 @@ static void rig_start(one_reading_rig *r, const char *bin) {
           "if [ \"$mode\" = wait ]; then exec sleep 20; fi\n"
           "F='\"altered\":true,\"change_summary\":\"Shorter\",\"cast\":[{\"speaker\":\"Ana\",\"voice\":\"bf_emma\"},"
           "{\"speaker\":\"Tom\",\"voice\":\"af_heart\"}]'\n"
+          "[ \"$mode\" = plain ] && F='\"altered\":false'\n"
           "say \"{\\\"event\\\":\\\"text\\\",\\\"text\\\":\\\"Hello there.\\\",\\\"start_seconds\\\":0.0,$F}\"\n"
           "say '{\"event\":\"first_audio\"}'\n"
           "{ printf 'FARIPCM1\\300\\135\\0\\0\\1\\0\\2\\0\\0\\0\\0\\0\\0\\167\\1\\0'; head -c 96000 /dev/zero;"
@@ -8808,7 +9253,7 @@ static void rig_stop(one_reading_rig *r) {
     assert(system(cmd) == 0);
 }
 
-#define ONE_READING_ARGS "<--steer=Three points><--accent=irish>"
+#define ONE_READING_ARGS "<--steer><Three points><--accent><irish>"
 
 static void rig_fill(one_reading_rig *r) {
     rig_send(r, "{\"verb\":\"open\"}");
@@ -8850,7 +9295,7 @@ static void test_offscreen_instruction_belongs_to_one_reading(void) {
     rig_file(&r, "mode", "fail");
     rig_fill(&r);
     rig_send(&r, "{\"verb\":\"speak\"}");
-    assert(rig_status(&r, "\"job_state\": \"error\""));
+    assert(rig_status(&r, "\"job_state\": \"failed\""));
     assert(strstr(r.resp, "\"steer_len\": 12") != NULL && strstr(r.resp, "\"reading_accent\": \"irish\"") != NULL);
     assert(strstr(r.resp, "\"compose_len\": 12") != NULL);
     assert(rig_count(&r, ONE_READING_ARGS) == 1U);
@@ -8862,17 +9307,20 @@ static void test_offscreen_instruction_belongs_to_one_reading(void) {
     assert(strstr(r.resp, "\"steer_len\": 0") != NULL && strstr(r.resp, "\"reading_accent\": \"\"") != NULL);
     assert(rig_status(&r, "\"speed\": 0.8"));
 
-    /* The next reading carries neither the instruction nor the pace. */
+    /* The next reading carries neither the instruction, nor the pace, nor what the last one reported. */
+    rig_file(&r, "mode", "plain");
     rig_send(&r, "{\"verb\":\"open\"}");
-    assert(rig_status(&r, "\"speed\": 1.0"));
     rig_send(&r, "{\"verb\":\"set_text\",\"text\":\"Plain.\"}");
     size_t speaks = rig_count(&r, "ARGV:<speak>");
     rig_send(&r, "{\"verb\":\"speak\"}");
     for (int i = 0; i < 250 && rig_count(&r, "ARGV:<speak>") == speaks; ++i) {
         sleep_ms(20);
     }
-    assert(rig_count(&r, "ARGV:<speak>") == speaks + 1U && rig_count(&r, "<--steer=") == 2U);
-    assert(rig_count(&r, "<--accent=") == 2U);
+    assert(rig_count(&r, "ARGV:<speak>") == speaks + 1U && rig_count(&r, "<--steer>") == 2U);
+    assert(rig_count(&r, "<--accent>") == 2U);
+    assert(rig_status(&r, "\"has_audio\": true") && rig_status(&r, "\"spoken_chars\": 12"));
+    assert(strstr(r.resp, "\"speed\": 1.0") != NULL && strstr(r.resp, "\"altered\": false") != NULL);
+    assert(strstr(r.resp, "\"cast_count\": 0") != NULL);
     /* An accent for one reading is never saved. */
     assert(rig_count(&r, "<settings><set>") == 0U);
 
@@ -9002,6 +9450,10 @@ int main(void) {
     test_zdr_blocked_and_ui_anim_step();
     test_top_anchored_geometry_and_recent_morph_layout();
     test_offscreen_cast_ipc_and_cli_argv();
+    test_voice_list_reaches_filters_and_keeps_geometry();
+    test_cli_args_grow_and_never_truncate();
+    test_offscreen_voice_list_preview_and_reload();
+    test_offscreen_route_list_surface_follows_reload();
     test_offscreen_settings_ipc_writes_resets_and_provider_pins();
     puts("test_gui: OK");
     return 0;

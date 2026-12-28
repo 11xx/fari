@@ -230,8 +230,8 @@ fari_size_bounds fari_mode_bounds(fari_ui_mode mode, uint32_t output_w, uint32_t
         b.min_w = 360U;
         b.min_h = 180U;
         b.max_w = u32_min(720U, u32_max(1U, cap_w));
-        /* A short output still gives the card room for its text, the instruction line and every control. */
-        b.max_h = u32_min(540U, u32_max(340U, cap_h));
+        /* From 400 up, a short output still fits the text, the instruction line and every control. */
+        b.max_h = u32_min(540U, u32_max((output_h >= 400U) ? 340U : 1U, cap_h));
         b.default_w = 460U;
         b.default_h = 240U;
         break;
@@ -2672,19 +2672,16 @@ fari_settings_voice_layout fari_layout_settings_voice(const fari_skin *skin, flo
     const fari_cast_family *fam = fari_cast_active_family(cat, active_fam_idx);
     if (fam != NULL && cat != NULL) {
         L.catalog_family = (int32_t)(fam - cat->cast.families);
+        L.family = fam;
         L.voice_count = fam->voice_count;
         L.is_narrator_speaker = fari_cast_speaker_is_narrator(cat, speaker_name);
-        const char *pinned = fari_cast_pin_find(cat, speaker_name, fam->id);
-        for (size_t i = 0U; i < fam->voice_count; ++i) {
-            if (pinned != NULL && pinned[0] != '\0' &&
-                (strcmp(fam->voices[i].id, pinned) == 0 || strcmp(fam->voices[i].label, pinned) == 0)) {
-                L.pinned_voice_idx = (int32_t)i;
-            }
-            if (!L.is_narrator_speaker &&
-                fari_cast_is_narrator_voice_for_speaker(cat, fam->id, speaker_name, fam->voices[i].id)) {
-                L.narrator_voice_idx = (int32_t)i;
-            }
+        L.row_count = (fam->filter[0] != '\0') ? fam->match_count : fam->voice_count + 1U;
+        L.pinned_voice_idx = fari_cast_voice_find(fam, fari_cast_pin_find(cat, speaker_name, fam->id));
+        if (!L.is_narrator_speaker) {
+            L.narrator_voice_idx = fari_cast_voice_find(fam, fari_cast_narrator_voice_id(cat, fam->id));
         }
+    } else {
+        L.row_count = 1U;
     }
 
     float y = body.y + 2.0f * s;
@@ -2708,9 +2705,90 @@ fari_settings_voice_layout fari_layout_settings_voice(const fari_skin *skin, flo
 
     L.list = (fari_rect){body.x, y, body.w, fmaxf(44.0f * s, list_bottom - y)};
     L.row_h = prompt ? 30.0f * s : (sheet ? 42.0f * s : 38.0f * s);
-    L.content_h = (float)(L.voice_count + 1U) * L.row_h;
+    L.content_h = (float)L.row_count * L.row_h;
     L.preview_w = 76.0f * s;
     return L;
+}
+
+int32_t fari_settings_voice_at_row(const fari_settings_voice_layout *L, size_t row) {
+    if (L == NULL || row >= L->row_count) {
+        return FARI_VOICE_NONE;
+    }
+    bool filtered = L->family != NULL && L->family->filter[0] != '\0';
+    return filtered ? (int32_t)L->family->matches[row] : (int32_t)row - 1;
+}
+
+int32_t fari_settings_voice_row(const fari_settings_voice_layout *L, int32_t voice) {
+    if (L == NULL || voice < FARI_VOICE_AUTO || voice >= (int32_t)L->voice_count) {
+        return -1;
+    }
+    if (L->family == NULL || L->family->filter[0] == '\0') {
+        return voice + 1;
+    }
+    size_t lo = 0U;
+    size_t hi = L->row_count;
+    while (voice >= 0 && lo < hi) {
+        size_t mid = lo + (hi - lo) / 2U;
+        if (L->family->matches[mid] < (uint32_t)voice) {
+            lo = mid + 1U;
+        } else {
+            hi = mid;
+        }
+    }
+    return (voice >= 0 && lo < L->row_count && L->family->matches[lo] == (uint32_t)voice) ? (int32_t)lo : -1;
+}
+
+bool fari_settings_voice_pickable(const fari_settings_voice_layout *L, int32_t voice) {
+    return fari_settings_voice_row(L, voice) >= 0 && (voice < 0 || voice != L->narrator_voice_idx);
+}
+
+int32_t fari_settings_voice_resolve(const fari_settings_voice_layout *L, int32_t voice) {
+    if (fari_settings_voice_pickable(L, voice)) {
+        return voice;
+    }
+    /* Only one row at most is barred, so the first pickable one is among the first two. */
+    int32_t first = fari_settings_voice_at_row(L, 0U);
+    int32_t second = fari_settings_voice_at_row(L, 1U);
+    return fari_settings_voice_pickable(L, first) ? first : second;
+}
+
+int32_t fari_settings_voice_step(const fari_settings_voice_layout *L, int32_t voice, int delta) {
+    int32_t cur = fari_settings_voice_resolve(L, voice);
+    if (cur == FARI_VOICE_NONE || cur != voice || delta == 0) {
+        return cur;
+    }
+    int64_t rows = (int64_t)L->row_count;
+    int64_t dir = (delta < 0) ? -1 : 1;
+    int64_t from = fari_settings_voice_row(L, cur);
+    int64_t barred = (L->narrator_voice_idx >= 0) ? fari_settings_voice_row(L, L->narrator_voice_idx) : -1;
+    int64_t to = from + (int64_t)delta;
+    if (barred >= 0 && (barred - from) * dir > 0 && (to - barred) * dir >= 0) {
+        to += dir;
+    }
+    if (delta == dir) {
+        to = (to < 0) ? rows - 1 : ((to >= rows) ? 0 : to);
+    } else {
+        to = (to < 0) ? 0 : ((to >= rows) ? rows - 1 : to);
+    }
+    if (to == barred) {
+        /* The barred row stands at an end: a single step goes round it, a long one stops before it. */
+        to += (delta == dir) ? dir : -dir;
+        to = (to < 0) ? rows - 1 : ((to >= rows) ? 0 : to);
+    }
+    return fari_settings_voice_at_row(L, (size_t)to);
+}
+
+float fari_settings_voice_clamp_scroll(const fari_settings_voice_layout *L, float scroll) {
+    return fmaxf(0.0f, fminf(L->content_h - L->list.h, scroll));
+}
+
+float fari_settings_voice_reveal(const fari_settings_voice_layout *L, int32_t voice, float scroll) {
+    int32_t row = fari_settings_voice_row(L, voice);
+    if (row >= 0) {
+        float top = (float)row * L->row_h;
+        scroll = fmaxf(fminf(scroll, top), top + L->row_h - L->list.h);
+    }
+    return fari_settings_voice_clamp_scroll(L, scroll);
 }
 
 fari_rect fari_settings_voice_preview_rect(const fari_settings_voice_layout *L, const fari_skin *skin, float s,
@@ -2722,7 +2800,11 @@ fari_rect fari_settings_voice_preview_rect(const fari_settings_voice_layout *L, 
     fari_skin_metrics m = metrics_for(skin, s);
     bool needs_scroll = L->content_h > L->list.h + 1.0f;
     float right_inset = needs_scroll ? 8.0f * s : 0.0f;
-    float ry = L->list.y + (float)(voice_idx + 1U) * L->row_h - scroll;
+    int32_t row = fari_settings_voice_row(L, (int32_t)voice_idx);
+    if (row < 0) {
+        return (fari_rect){0};
+    }
+    float ry = L->list.y + (float)row * L->row_h - scroll;
     float right = L->list.x + L->list.w - right_inset - m.row_pad_x;
     if ((int32_t)voice_idx == L->pinned_voice_idx) {
         float tag_reserve = (m.tag == FARI_TAG_BRACKET) ? 74.0f * s : 64.0f * s;
@@ -3586,21 +3668,13 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
                 fari_settings_voice_layout VL = fari_layout_settings_voice(
                     c->skin, c->scale, H.body, c->catalog, c->settings_cast_family, c->settings_cast_speaker);
                 if (fari_rect_contains(VL.list, px, py) && VL.row_h > 0.0f) {
-                    float max_s = fmaxf(0.0f, VL.content_h - VL.list.h);
-                    float scroll = fmaxf(0.0f, fminf(max_s, c->settings_scroll));
+                    float scroll = fari_settings_voice_clamp_scroll(&VL, c->settings_scroll);
                     float ly = py - VL.list.y + scroll;
-                    int32_t row = (int32_t)floorf(ly / VL.row_h);
-                    if (row == 0) {
-                        return hit(FARI_HIT_SETTINGS_VOICE_PICK, -1);
-                    }
-                    if (row > 0 && (size_t)(row - 1) < VL.voice_count) {
-                        int32_t vi = row - 1;
-                        if (vi == VL.narrator_voice_idx) {
-                            return hit(FARI_HIT_DRAG, -1);
-                        }
-                        fari_rect prev_r =
-                            fari_settings_voice_preview_rect(&VL, c->skin, c->scale, (size_t)vi, scroll);
-                        if (prev_r.w > 0.0f && fari_rect_contains(prev_r, px, py)) {
+                    int32_t vi = fari_settings_voice_at_row(&VL, (size_t)fmaxf(0.0f, floorf(ly / VL.row_h)));
+                    if (fari_settings_voice_pickable(&VL, vi)) {
+                        if (vi >= 0 && fari_rect_contains(fari_settings_voice_preview_rect(&VL, c->skin, c->scale,
+                                                                                          (size_t)vi, scroll),
+                                                          px, py)) {
                             return hit(FARI_HIT_SETTINGS_VOICE_PREVIEW, vi);
                         }
                         return hit(FARI_HIT_SETTINGS_VOICE_PICK, vi);
@@ -6980,7 +7054,7 @@ static void parse_cast_family_voice_map(const char *obj, const char *obj_end, fa
         }
         p = skip_ws(p + 1);
         if (p < obj_end && *p == '"') {
-            char voice[40] = "";
+            char voice[FARI_VOICE_ID_BYTES] = "";
             if (parse_json_str(&p, voice, sizeof voice) && fam[0] != '\0' && voice[0] != '\0') {
                 fari_cast_family_voice *slot = &out[(*out_count)++];
                 copy_text(slot->family, sizeof slot->family, fam);
@@ -7149,14 +7223,15 @@ void fari_voice_pref_put(fari_cast_family_voice *entries, size_t *count, const c
     copy_text(entries[i].voice, sizeof entries[i].voice, value);
 }
 
-static void parse_cast_snapshot(const char *root, const char *root_end, fari_cast_snapshot *out) {
+/* False only when memory runs out, so a list is never shown with voices missing. */
+static bool parse_cast_snapshot(const char *root, const char *root_end, fari_cast_snapshot *out) {
     const char *cval = find_obj_field(root, root_end, "cast");
     if (cval == NULL || *cval != '{') {
-        return;
+        return true;
     }
     const char *cend = find_matching_brace(cval);
     if (cend == NULL || cend > root_end) {
-        return;
+        return true;
     }
     out->present = true;
 
@@ -7183,6 +7258,7 @@ static void parse_cast_snapshot(const char *root, const char *root_end, fari_cas
                     break;
                 }
                 fari_cast_family fam = {0};
+                size_t voice_cap = 0U;
                 (void)extract_direct_string(p, oe, "id", fam.id, sizeof fam.id);
                 (void)extract_direct_string(p, oe, "label", fam.label, sizeof fam.label);
                 (void)extract_direct_bool(p, oe, "active", &fam.active);
@@ -7194,7 +7270,7 @@ static void parse_cast_snapshot(const char *root, const char *root_end, fari_cas
                     const char *vend = find_matching_bracket(varr);
                     if (vend != NULL && vend <= oe) {
                         const char *q = varr + 1;
-                        while (q < vend && fam.voice_count < (size_t)FARI_MAX_CAST_VOICES) {
+                        while (q < vend) {
                             q = skip_ws(q);
                             if (q >= vend || *q == ']') {
                                 break;
@@ -7214,9 +7290,21 @@ static void parse_cast_snapshot(const char *root, const char *root_end, fari_cas
                             (void)extract_direct_string(q, voe, "id", v.id, sizeof v.id);
                             (void)extract_direct_string(q, voe, "label", v.label, sizeof v.label);
                             (void)extract_direct_string(q, voe, "description", v.description, sizeof v.description);
+                            (void)extract_direct_string(q, voe, "gender", v.gender, sizeof v.gender);
+                            (void)extract_direct_string(q, voe, "accent", v.accent, sizeof v.accent);
                             if (v.id[0] != '\0') {
                                 if (v.label[0] == '\0') {
                                     copy_text(v.label, sizeof v.label, v.id);
+                                }
+                                if (fam.voice_count == voice_cap) {
+                                    size_t ncap = (voice_cap == 0U) ? 32U : voice_cap * 2U;
+                                    fari_cast_voice *grown = realloc(fam.voices, ncap * sizeof *grown);
+                                    if (grown == NULL) {
+                                        free(fam.voices);
+                                        return false;
+                                    }
+                                    fam.voices = grown;
+                                    voice_cap = ncap;
                                 }
                                 fam.voices[fam.voice_count++] = v;
                             }
@@ -7226,6 +7314,8 @@ static void parse_cast_snapshot(const char *root, const char *root_end, fari_cas
                 }
                 if (fam.id[0] != '\0') {
                     out->families[out->family_count++] = fam;
+                } else {
+                    free(fam.voices);
                 }
                 p = oe + 1;
             }
@@ -7410,6 +7500,7 @@ static void parse_cast_snapshot(const char *root, const char *root_end, fari_cas
             (void)extract_direct_string(eh, ehend, "directed", out->hint_directed, sizeof out->hint_directed);
         }
     }
+    return true;
 }
 
 bool fari_cast_pin_key(const char *speaker, const char *family, char *out, size_t cap) {
@@ -7594,18 +7685,164 @@ const char *fari_cast_speaker_voice_id(const fari_route_catalog *cat, const fari
     return NULL;
 }
 
-const char *fari_cast_voice_label(const fari_cast_family *fam, const char *voice_id) {
-    if (voice_id == NULL || voice_id[0] == '\0') {
-        return "";
+int32_t fari_cast_voice_find(const fari_cast_family *fam, const char *name) {
+    int32_t by_label = -1;
+    if (fam == NULL || name == NULL || name[0] == '\0') {
+        return -1;
     }
-    if (fam != NULL) {
-        for (size_t i = 0U; i < fam->voice_count; ++i) {
-            if (strcmp(fam->voices[i].id, voice_id) == 0 || strcmp(fam->voices[i].label, voice_id) == 0) {
-                return fam->voices[i].label[0] != '\0' ? fam->voices[i].label : fam->voices[i].id;
-            }
+    for (size_t i = 0U; i < fam->voice_count; ++i) {
+        if (strcmp(fam->voices[i].id, name) == 0) {
+            return (int32_t)i;
+        }
+        if (by_label < 0 && strcmp(fam->voices[i].label, name) == 0) {
+            by_label = (int32_t)i;
         }
     }
-    return voice_id;
+    return by_label;
+}
+
+const char *fari_cast_voice_label(const fari_cast_family *fam, const char *voice_id) {
+    int32_t i = fari_cast_voice_find(fam, voice_id);
+    if (i < 0) {
+        return (voice_id != NULL) ? voice_id : "";
+    }
+    return fam->voices[i].label[0] != '\0' ? fam->voices[i].label : fam->voices[i].id;
+}
+
+static bool word_byte(char c) {
+    return isalnum((unsigned char)c) != 0 || ((unsigned char)c & 0x80U) != 0U;
+}
+
+/* Matching from the start of a word keeps "male" from finding "female". */
+static bool starts_a_word(const char *text, const char *word, size_t n) {
+    for (const char *p = text; *p != '\0'; ++p) {
+        if ((p == text || !word_byte(p[-1])) && strncasecmp(p, word, n) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool fari_cast_voice_matches(const fari_cast_voice *v, const char *filter) {
+    if (v == NULL) {
+        return false;
+    }
+    for (const char *p = (filter != NULL) ? filter : ""; *p != '\0';) {
+        size_t n = strcspn(p, " ");
+        if (n > 0U && !starts_a_word(v->label, p, n) && !starts_a_word(v->id, p, n) &&
+            !starts_a_word(v->gender, p, n) && !starts_a_word(v->accent, p, n) &&
+            !starts_a_word(v->description, p, n)) {
+            return false;
+        }
+        p += n;
+        p += strspn(p, " ");
+    }
+    return true;
+}
+
+void fari_cast_family_set_filter(fari_cast_family *fam, const char *filter) {
+    if (fam == NULL) {
+        return;
+    }
+    filter = (filter != NULL) ? filter + strspn(filter, " ") : "";
+    if (strcmp(fam->filter, filter) == 0) {
+        return;
+    }
+    fam->filter[0] = '\0';
+    fam->match_count = 0U;
+    if (filter[0] == '\0') {
+        return;
+    }
+    if (fam->matches == NULL && fam->voice_count > 0U) {
+        fam->matches = malloc(fam->voice_count * sizeof *fam->matches);
+        if (fam->matches == NULL) {
+            return; /* unfiltered, but complete */
+        }
+    }
+    copy_text(fam->filter, sizeof fam->filter, filter);
+    for (size_t i = 0U; i < fam->voice_count; ++i) {
+        if (fari_cast_voice_matches(&fam->voices[i], fam->filter)) {
+            fam->matches[fam->match_count++] = (uint32_t)i;
+        }
+    }
+}
+
+void fari_cast_voice_detail(const fari_cast_voice *v, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return;
+    }
+    out[0] = '\0';
+    if (v == NULL) {
+        return;
+    }
+    snprintf(out, cap, "%s%s%s", v->accent, (v->accent[0] != '\0' && v->gender[0] != '\0') ? ", " : "", v->gender);
+    bool says_more = false;
+    for (const char *p = v->description; *p != '\0' && !says_more;) {
+        size_t n = strcspn(p, " ,;");
+        says_more = n > 0U && !starts_a_word(out, p, n);
+        p += n;
+        p += strspn(p, " ,;");
+    }
+    if (says_more) {
+        size_t len = strlen(out);
+        snprintf(out + len, cap - len, "%s%s", (len > 0U) ? ", " : "", v->description);
+    }
+}
+
+void fari_args_add(fari_args *a, const char *value) {
+    if (a->failed) {
+        return;
+    }
+    if (a->count + 1U >= a->cap) {
+        size_t ncap = (a->cap == 0U) ? 32U : a->cap * 2U;
+        char **grown = realloc(a->items, ncap * sizeof *grown);
+        if (grown == NULL) {
+            a->failed = true;
+            return;
+        }
+        a->items = grown;
+        a->cap = ncap;
+    }
+    char *copy = (value != NULL) ? strdup(value) : NULL;
+    if (copy == NULL) {
+        a->failed = true;
+        return;
+    }
+    a->items[a->count++] = copy;
+    a->items[a->count] = NULL;
+}
+
+void fari_args_option(fari_args *a, const char *name, const char *value) {
+    if (value == NULL || value[0] == '\0') {
+        return;
+    }
+    if (value[0] != '-') {
+        fari_args_add(a, name);
+        fari_args_add(a, value);
+        return;
+    }
+    /* The CLI reads a separate value with a leading dash as another option. */
+    size_t cap = strlen(name) + strlen(value) + 2U;
+    char *joined = malloc(cap);
+    if (joined == NULL) {
+        a->failed = true;
+        return;
+    }
+    snprintf(joined, cap, "%s=%s", name, value);
+    fari_args_add(a, joined);
+    free(joined);
+}
+
+char *const *fari_args_argv(const fari_args *a) {
+    return (a->failed || a->count == 0U) ? NULL : a->items;
+}
+
+void fari_args_free(fari_args *a) {
+    for (size_t i = 0U; i < a->count; ++i) {
+        free(a->items[i]);
+    }
+    free(a->items);
+    *a = (fari_args){0};
 }
 
 bool fari_cast_speaker_is_narrator(const fari_route_catalog *cat, const char *speaker) {
@@ -7659,9 +7896,8 @@ bool fari_cast_is_narrator_voice_for_speaker(const fari_route_catalog *cat, cons
             continue;
         }
         const fari_cast_family *fam = &cat->cast.families[i];
-        const char *nv_lbl = fari_cast_voice_label(fam, nv);
-        const char *v_lbl = fari_cast_voice_label(fam, voice_id);
-        return (nv_lbl[0] != '\0' && strcmp(nv_lbl, v_lbl) == 0);
+        int32_t narrator = fari_cast_voice_find(fam, nv);
+        return narrator >= 0 && narrator == fari_cast_voice_find(fam, voice_id);
     }
     return false;
 }
@@ -7687,6 +7923,21 @@ bool fari_cast_speaker_is_pinned(const fari_route_catalog *cat, const char *spea
         }
     }
     return false;
+}
+
+void fari_catalog_deinit(fari_route_catalog *cat) {
+    if (cat == NULL) {
+        return;
+    }
+    for (size_t i = 0U; i < cat->cast.family_count; ++i) {
+        free(cat->cast.families[i].voices);
+        cat->cast.families[i].voices = NULL;
+        cat->cast.families[i].voice_count = 0U;
+        free(cat->cast.families[i].matches);
+        cat->cast.families[i].matches = NULL;
+        cat->cast.families[i].match_count = 0U;
+        cat->cast.families[i].filter[0] = '\0';
+    }
 }
 
 bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
@@ -7748,7 +7999,11 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
         parse_prep_entries(start, root_end, parsed);
         parse_settings_snapshot(start, root_end, &parsed->settings);
         parse_keys_snapshot(start, root_end, parsed);
-        parse_cast_snapshot(start, root_end, &parsed->cast);
+        if (!parse_cast_snapshot(start, root_end, &parsed->cast)) {
+            fari_catalog_deinit(parsed);
+            free(parsed);
+            return false;
+        }
         parse_voice_prefs(start, root_end, &parsed->voice_prefs);
         /* Fallback when an older snapshot omits prep_entries: synthesize from prep_items. */
         if (parsed->prep_entry_count == 0U && parsed->prep_count > 0U) {
@@ -7796,6 +8051,7 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
     }
 
     if (arr_start == NULL || arr_end == NULL) {
+        fari_catalog_deinit(parsed);
         free(parsed);
         return false;
     }
@@ -7873,6 +8129,7 @@ bool fari_catalog_parse_json(const char *json, fari_route_catalog *out) {
     }
 
     if (parsed->count == 0U) {
+        fari_catalog_deinit(parsed);
         free(parsed);
         return false;
     }

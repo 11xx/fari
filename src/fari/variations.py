@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import wave
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -14,9 +16,7 @@ from typing import Any
 from . import (
     audio,
     cache,
-    casting,
     catalog,
-    dialects,
     errors,
     ids,
     library,
@@ -76,61 +76,91 @@ def _write_wav_atomic(path: Path, sample_rate: int, pcm: bytes) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
-def _resolve_line_voice(
-    seg: script.Segment,
-    state: pipeline._RouteState,
-    configured: Mapping[str, Any],
-    brief: script.DocumentBrief | None,
+@contextlib.contextmanager
+def open_route(
+    resolved_cfg: dict[str, Any],
     *,
-    expressive_mode: bool,
-) -> tuple[str, str]:
-    if not expressive_mode:
-        return state.voice_name, state.lang_code
-    family = casting.route_family(state.spec)
-    pins = dict(configured.get("cast", {}) or {})
-    if brief is not None:
-        narr_lower = (brief.narrator or "narrator").strip().lower()
-        brief_pins: dict[str, dict[str, dict[str, str]]] = {}
-        for member in brief.cast:
-            mname = member.name.strip()
-            if not mname or member.is_narrator or mname.lower() in {"narrator", narr_lower}:
-                continue
-            v_for_fam = member.voices.get(family, "").strip()
-            if v_for_fam and v_for_fam.lower() != state.voice_name.lower():
-                brief_pins[mname] = {"voices": {family: v_for_fam}}
-        if brief_pins:
-            pins = library.merge_cast_pins(brief_pins, pins)
-    scene_accent = casting.scene_accent(configured["speech"], state.spec)
-    roster = casting.available_roster(
-        state.spec,
-        daemon_python=str(configured.get("daemon", {}).get("python", "")),
+    opening: str,
+    est_chars: int,
+    route_catalog: dict[str, catalog.RouteSpec] | None = None,
+    today: date | None = None,
+) -> Iterator[pipeline._RouteState]:
+    """Open the configured speech route for single-line requests after policy and cost checks."""
+    state, _ = pipeline._prepare_route_state(
+        str(resolved_cfg.get("speech", {}).get("route", "local:kokoro") or "local:kokoro"),
+        resolved_cfg,
+        priv_policy=pipeline._privacy_policy(resolved_cfg),
+        opening=opening,
+        now_date=date.today() if today is None else today,
+        max_cost_usd=float(resolved_cfg.get("routing", {}).get("max_cost_usd", 0.25)),
+        est_chars=est_chars,
+        extra_usd=0.0,
+        loaded_catalog=catalog.load_catalog() if route_catalog is None else route_catalog,
+        use_explicit_catalog=route_catalog is not None,
     )
-    caster = casting.RunCaster(
-        family=family,
-        narrator_voice=state.voice_name,
-        narrator_lang=state.lang_code,
-        roster=roster,
-        pins=pins,
-        spec=state.spec,
-        accent=scene_accent,
+    try:
+        yield state
+    finally:
+        close_fn = getattr(state.adapter, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+def synthesize_line(
+    state: pipeline._RouteState, request: SynthesisRequest, configuration: Mapping[str, Any]
+) -> bytes:
+    """Synthesize one request and record its metered cost."""
+    with state.adapter.frames(request) as stream:
+        pcm = b"".join(chunk for chunk in stream if chunk)
+    pcm = pcm[: len(pcm) - (len(pcm) % SAMPLE_WIDTH)]
+    cost_usd = getattr(state.adapter, "last_cost_usd", None)
+    if not bool(configuration.get("logs", {}).get("keep", True)) or not cost_usd or cost_usd <= 0:
+        return pcm
+    credential = getattr(state.adapter, "credential", None)
+    chars = len(request.text)
+    seconds = (len(pcm) // SAMPLE_WIDTH) / state.adapter.sample_rate
+    try:
+        usage.record(
+            usage.Receipt(
+                stage="vary",
+                route=state.route,
+                model=state.model_id,
+                provider=state.spec.provider,
+                key_fingerprint=getattr(credential, "fingerprint", ""),
+                credential_source=getattr(credential, "source", ""),
+                declared_tier=state.adapter.declared_tier(),
+                privacy_claims=state.adapter.privacy_claims(),
+                policy_satisfied=state.policy_label,
+                cost_basis=state.adapter.cost_basis(),
+                estimated_units={"chars": chars},
+                actual_units={"chars": chars, "audio_seconds": round(seconds, 3)},
+                estimated_usd=0.0,
+                actual_usd=float(cost_usd),
+                ephemeral=False,
+                outcome="complete",
+            )
+        )
+    except OSError:
+        pass
+    return pcm
+
+
+def play_pcm(pcm: bytes, state: pipeline._RouteState, configuration: Mapping[str, Any]) -> None:
+    """Play one preview to its end."""
+    speech = configuration.get("speech", {})
+    player = audio.Player(
+        command=str(speech.get("player", "") or ""),
+        window=False,
+        speed=float(speech.get("speed", 1.0)),
+        sample_rate=state.adapter.sample_rate,
+        route=state.route,
+        preempt=False,
     )
-    canonical = brief.canonical_speaker(seg.speaker) if brief is not None else seg.speaker
-    is_narr = (
-        bool(brief is not None and brief.narrator and canonical.lower() == brief.narrator.lower())
-        or canonical.lower() == "narrator"
-    )
-    voice = caster.assign(
-        canonical,
-        voice_hint=brief.voice_hint_for(canonical) if brief is not None else "",
-        is_narrator=is_narr,
-        brief=None,
-    )
-    lang = (
-        casting.kokoro_lang_for_voice(voice, state.lang_code)
-        if state.route == "local:kokoro"
-        else state.lang_code
-    )
-    return voice, lang
+    try:
+        player.write(pcm)
+    finally:
+        player.close()
+    player.wait()
 
 
 def vary_line(
@@ -173,41 +203,37 @@ def vary_line(
     project_cast = library.load_project_cast(reading.root)
     if project_cast:
         resolved_cfg["cast"] = library.merge_cast_pins(resolved_cfg.get("cast"), project_cast)
-    project_lexicon = library.load_project_lexicon(reading.root)
-    merged_lex = library.merge_lexicon(brief.lexicon if brief is not None else {}, project_lexicon)
-
-    route_id = str(resolved_cfg.get("speech", {}).get("route", "local:kokoro") or "local:kokoro")
-    loaded_catalog = catalog.load_catalog() if route_catalog is None else route_catalog
-    use_explicit_catalog = route_catalog is not None
-    priv_policy = pipeline._privacy_policy(resolved_cfg)
-    max_cost_usd = float(resolved_cfg.get("routing", {}).get("max_cost_usd", 0.25))
-    now_date = date.today() if today is None else today
-    expression = str(resolved_cfg.get("speech", {}).get("expression", "clean") or "clean").strip().lower()
-    expressive_mode = expression != "clean" or any(
-        s.speaker.lower() != "narrator" or s.style or s.cues for s in segments
+    # The render path resolves voice, delivery and pronunciation, so a picked
+    # variation carries the key that a render of the script asks for.
+    planned_line = replace(
+        target_seg, variant=0, variations=(), line_id=target_seg.line_id or ids.new_id("line")
     )
-
-    state, _ = pipeline._prepare_route_state(
-        route_id,
+    planned = pipeline.plan_script(
+        [planned_line if idx == target_idx else seg for idx, seg in enumerate(segments)],
+        brief,
         resolved_cfg,
-        priv_policy=priv_policy,
-        opening=target_seg.text,
-        now_date=now_date,
-        max_cost_usd=max_cost_usd,
-        est_chars=len(target_seg.text) * count,
-        extra_usd=0.0,
-        loaded_catalog=loaded_catalog,
-        use_explicit_catalog=use_explicit_catalog,
+        root=reading.root,
+        no_pack=True,
+        today=today,
+        route_catalog=route_catalog,
     )
-    try:
-        route_dialect = dialects.dialect_for_route(state.route, state.spec)
-        voice, lang = _resolve_line_voice(
-            target_seg, state, resolved_cfg, brief, expressive_mode=expressive_mode
+    planned_request = next(
+        req for req in planned.requests if req.segments[0].line_id == planned_line.line_id
+    )
+    base_seg = planned_request.segments[0]
+    if base_seg.text != target_seg.text:
+        raise errors.FariError(
+            errors.INVALID_REQUEST,
+            f"line {line_ref!r} is longer than one request on {planned.spec.route}; split it first",
         )
-        allowed_cues = route_dialect.allowed_cues(expression)
-        effective_cues = tuple(c for c in target_seg.cues if c.cue in allowed_cues)
+    with open_route(
+        resolved_cfg,
+        opening=target_seg.text,
+        est_chars=len(target_seg.text) * count,
+        route_catalog=route_catalog,
+        today=today,
+    ) as state:
         cache_enabled = bool(resolved_cfg.get("cache", {}).get("enabled", True))
-        keep_logs = bool(resolved_cfg.get("logs", {}).get("keep", True))
         sample_rate = state.adapter.sample_rate
         line_key = target_seg.line_id or target_seg.alias or target_seg.id
 
@@ -221,8 +247,6 @@ def vary_line(
 
         new_records: list[script.LineVariation] = []
         reported: list[dict[str, Any]] = []
-        prev_text = segments[target_idx - 1].text[-200:] if target_idx > 0 else ""
-        next_text = segments[target_idx + 1].text[:200] if target_idx + 1 < len(segments) else ""
 
         for offset in range(1, count + 1):
             variant_num = existing_max + offset
@@ -232,57 +256,23 @@ def vary_line(
                 model=state.model_id,
                 model_revision=state.model_revision,
                 sample_rate=sample_rate,
-                lang=lang,
-                voice_spec=voice,
+                lang=base_seg.lang,
+                voice_spec=planned_request.request.voice,
                 render_params=state.render_params,
-                style=target_seg.style,
-                cues=effective_cues,
+                style=base_seg.style,
+                cues=base_seg.cues,
                 text=target_seg.text,
-                lexicon=merged_lex,
+                lexicon=dict(planned_request.request.lexicon),
                 variant=variant_num,
                 seed=seed,
             )
-            var_seg = script.Segment(
-                id=target_seg.id,
-                render_key=rkey,
-                text=target_seg.text,
-                speaker=target_seg.speaker,
-                lang=lang,
-                style=target_seg.style,
-                cues=effective_cues,
-                kind=target_seg.kind,
-                source_span=target_seg.source_span,
-                route=state.route,
-                group=target_seg.group,
-                line_id=target_seg.line_id,
-                alias=target_seg.alias,
-                group_title=target_seg.group_title,
-                target_seconds=target_seg.target_seconds,
-                variant=variant_num,
-                variations=target_seg.variations,
+            var_seg = replace(base_seg, render_key=rkey, variant=variant_num)
+            pcm = synthesize_line(
+                state,
+                replace(planned_request.request, segments=(var_seg,), seed=seed),
+                resolved_cfg,
             )
-            req = SynthesisRequest(
-                segments=(var_seg,),
-                voice=voice,
-                lang=lang,
-                speed=state.gen_speed,
-                device=str(resolved_cfg.get("speech", {}).get("gen_device", "cpu") or "cpu"),
-                style=target_seg.style,
-                previous_text=prev_text,
-                next_text=next_text,
-                speaker_voices=((target_seg.speaker, voice),) if target_seg.speaker else (),
-                lexicon=tuple(merged_lex.items()) if merged_lex else (),
-                seed=seed,
-            )
-            chunks: list[bytes] = []
-            with state.adapter.frames(req) as stream:
-                for chunk in stream:
-                    if chunk:
-                        chunks.append(chunk)
-            pcm = b"".join(chunks)
-            usable = len(pcm) - (len(pcm) % SAMPLE_WIDTH)
-            pcm = pcm[:usable]
-            audio_seconds = (usable // SAMPLE_WIDTH) / sample_rate if sample_rate > 0 else 0.0
+            audio_seconds = (len(pcm) // SAMPLE_WIDTH) / sample_rate if sample_rate > 0 else 0.0
             batch_cache_key = cache.audio_cache_key(sample_rate, [rkey])
             cache_path: Path | None = None
             if cache_enabled and pcm:
@@ -293,45 +283,7 @@ def vary_line(
                 preview_path = preview_dir / f"{label}-v{variant_num}.wav"
                 _write_wav_atomic(preview_path, sample_rate, pcm)
             if play and pcm:
-                player = audio.Player(
-                    command=str(resolved_cfg.get("speech", {}).get("player", "") or ""),
-                    window=False,
-                    speed=float(resolved_cfg.get("speech", {}).get("speed", 1.0)),
-                    sample_rate=sample_rate,
-                    route=state.route,
-                    preempt=False,
-                )
-                try:
-                    player.write(pcm)
-                finally:
-                    player.close()
-                player.wait()
-
-            cost_usd = getattr(state.adapter, "last_cost_usd", None)
-            if keep_logs and cost_usd is not None and cost_usd > 0:
-                try:
-                    usage.record(
-                        usage.Receipt(
-                            stage="vary",
-                            route=state.route,
-                            model=state.model_id,
-                            provider=state.spec.provider,
-                            key_fingerprint=getattr(getattr(state.adapter, "credential", None), "fingerprint", ""),
-                            credential_source=getattr(getattr(state.adapter, "credential", None), "source", ""),
-                            declared_tier=state.adapter.declared_tier(),
-                            privacy_claims=state.adapter.privacy_claims(),
-                            policy_satisfied=priv_policy.policy_label(),
-                            cost_basis=state.adapter.cost_basis(),
-                            estimated_units={"chars": len(target_seg.text)},
-                            actual_units={"chars": len(target_seg.text), "audio_seconds": round(audio_seconds, 3)},
-                            estimated_usd=0.0,
-                            actual_usd=float(cost_usd),
-                            ephemeral=False,
-                            outcome="complete",
-                        )
-                    )
-                except OSError:
-                    pass
+                play_pcm(pcm, state, resolved_cfg)
 
             rec = script.LineVariation(
                 variant=variant_num,
@@ -376,7 +328,11 @@ def vary_line(
         updated_segments[target_idx] = updated_target
         new_script_id = ids.new_id("script")
         new_dir = reading.add_script(new_script_id, parent=script_id)
-        script.write_script(new_dir / "script.json", updated_segments)
+        script.write_script(
+            new_dir / "script.json",
+            updated_segments,
+            change_summary=script.read_change_summary(script_file),
+        )
         if brief is not None:
             script.write_brief(new_dir / "brief.json", brief)
 
@@ -392,10 +348,6 @@ def vary_line(
             "sample_rate": sample_rate,
             "variations": reported,
         }
-    finally:
-        close_fn = getattr(state.adapter, "close", None)
-        if callable(close_fn):
-            close_fn()
 
 
 def pick_variation(
@@ -456,7 +408,11 @@ def pick_variation(
     updated_segments[target_idx] = updated_target
     new_script_id = ids.new_id("script")
     new_dir = reading.add_script(new_script_id, parent=script_id)
-    script.write_script(new_dir / "script.json", updated_segments)
+    script.write_script(
+        new_dir / "script.json",
+        updated_segments,
+        change_summary=script.read_change_summary(script_file),
+    )
     if brief is not None:
         script.write_brief(new_dir / "brief.json", brief)
 

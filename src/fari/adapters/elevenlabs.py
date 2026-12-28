@@ -21,7 +21,7 @@ from ..catalog import RouteSpec
 from ..credentials import ResolvedCredential
 from ..protocol import SAMPLE_WIDTH
 from . import http_transport
-from .contract import CancelToken, SynthesisRequest
+from .contract import CancelToken, SynthesisRequest, render_passage
 from .http_transport import (
     DEFAULT_MAX_RETRIES,
     HttpRequestError,
@@ -449,7 +449,7 @@ class ElevenLabsAdapter:
             assigned_one: dict[str, str] = {}
             voice_name = self._voice_for_speaker(speakers[0], default_voice, assigned_one, speaker_voices)
         voice_id = self.spec.resolve_voice_id(voice_name)
-        rendered_text = "\n\n".join(dialects.render_segment_text(seg, dialect) for seg in non_empty)
+        rendered_text = render_passage(non_empty, dialect)
         payload = {
             "text": rendered_text,
             "model_id": self.spec.model,

@@ -44,6 +44,7 @@ from . import (
     export as export_mod,
     ids,
     jobs,
+    joins,
     library,
     lipsync as lipsync_mod,
     manifest as manifest_mod,
@@ -51,6 +52,7 @@ from . import (
     playback as playback_mod,
     policy,
     prep,
+    project_flow,
     protocol,
     provenance as provenance_mod,
     region,
@@ -58,6 +60,7 @@ from . import (
     script,
     script_text,
     status as status_mod,
+    steer,
     subtitles as subtitles_mod,
     synth,
     telemetry,
@@ -244,6 +247,7 @@ def _request_conflicts(args: argparse.Namespace) -> list[str]:
         ("gen_voice", "--voice/--gen-voice", False),
         ("voice_variety", "--voice-variety", False),
         ("accent", "--accent", False),
+        ("steer", "--steer", False),
         ("gen_speed", "--gen-speed", False),
         ("gen_lang", "--lang/--gen-lang", False),
         ("gen_device", "--device/--gen-device", False),
@@ -272,6 +276,18 @@ def _request_conflicts(args: argparse.Namespace) -> list[str]:
         elif val is not None:
             conflicts.append(label)
     return conflicts
+
+
+def _steer_plan(args: argparse.Namespace) -> steer.SteerPlan | None:
+    """Read ``--steer``, leaving out whatever a dedicated flag already decides."""
+    planned = steer.as_plan(getattr(args, "steer", None))
+    if planned is None:
+        return None
+    return planned.yielding(
+        direction=getattr(args, "style", None) is not None,
+        pace=getattr(args, "speed", None) is not None,
+        accent=getattr(args, "accent", None) is not None,
+    )
 
 
 def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
@@ -330,6 +346,7 @@ def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> in
             root=getattr(args, "root", None),
             keep=getattr(args, "keep", None),
             no_pack=getattr(args, "no_pack", None),
+            steer=_steer_plan(args),
         )
     finally:
         if owned_emitter and emitter is not None:
@@ -378,7 +395,9 @@ def init_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) ->
 
 
 def _parse_project_setting_value(key: str, raw: str) -> Any:
-    if key in {"lossless", "no_pack"}:
+    if key in library.EXPORT_SETTINGS:
+        return raw.strip().lower()
+    if key in {"lossless", "no_pack", "stems"}:
         low = raw.strip().lower()
         if low in config.TRUE:
             return True
@@ -457,6 +476,118 @@ def project_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]])
         print(f"unset {key}")
         return 0
     raise ValueError(f"unknown project action: {action}")
+
+
+def _project_plan_lines(item: dict[str, Any]) -> None:
+    state = "up to date" if item["up_to_date"] else (
+        f"{len(item['render'])} of {item['lines']} lines to synthesize, "
+        f"{len(item['changed_joins'])} joins change, about ${item['estimated_usd']:.4f}"
+    )
+    print(f"{item['source']}  {item['reading_id']}  {state}")
+    for line in item["render"]:
+        print(f"  {line['alias']:<16} {line['speaker']} ({line['voice']}): {library.title(line['text'])}")
+
+
+def project_flow_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """Prepare, plan, render, or check the chapters of a project."""
+    root = library.resolve_root(getattr(args, "root", None)).path
+    action = args.project_action
+    if action == "prepare":
+        if args.prep_enabled is None and args.prep_backend is None:
+            trial = deepcopy(configured)
+            trial["prep"]["enabled"] = True
+            if pipeline._requested_prep_label(trial) != "none":
+                configured = trial
+        payload = project_flow.prepare(root, configured, args.files, force=args.force)
+        if args.json:
+            cli_output.emit_success(payload)
+            return 0
+        for item in payload["chapters"]:
+            state = "prepared" if item["changed"] else "unchanged"
+            print(f"{item['source']}  {item['reading_id']}  {state}, {item['lines']} lines")
+            for alias in item.get("picks_dropped", ()):
+                print(f"fari: the text of {alias} changed, so its pick was dropped", file=sys.stderr)
+        for message in payload["notices"]:
+            print(f"fari: {message}", file=sys.stderr)
+        return 0
+    if action == "check":
+        checked = [
+            {"source": chapter.source, "take_id": take.id, "joins": joins.check_take(take)}
+            for chapter in project_flow.load_chapters(root, args.chapters)
+            for take in [library.find_take_for_ref(root, chapter.reading.id)]
+        ]
+        if args.json:
+            cli_output.emit_success({"chapters": checked})
+            return 0
+        _print_joins(checked, every=True)
+        return 0
+    plans, cfg = project_flow.plan_render(root, configured, args.chapters)
+    planned = [plan.to_dict() for plan in plans]
+    if not args.json:
+        for item in planned:
+            _project_plan_lines(item)
+        print(f"estimated total: ${sum(item['estimated_usd'] for item in planned):.4f}", flush=True)
+    if args.dry_run:
+        if args.json:
+            cli_output.emit_success({"chapters": planned})
+        return 0
+    rendered = project_flow.render(root, plans, cfg)
+    if args.json:
+        cli_output.emit_success({"chapters": rendered})
+        return 0
+    for item in rendered:
+        print(f"{item['source']}  {item['take_id']}")
+        for message in item.get("notices", ()):
+            print(f"fari: {message}", file=sys.stderr)
+    _print_joins(rendered)
+    return 0
+
+
+def _print_joins(chapters: list[dict[str, Any]], *, every: bool = False) -> None:
+    for item in chapters:
+        flagged = [join for join in item["joins"] if join["issues"]]
+        print(f"{item['source']}: {len(item['joins'])} joins, {len(flagged)} to listen to")
+        for join in item["joins"] if every else flagged:
+            if not join["measured"]:
+                detail = "not measured, both lines share one request"
+            else:
+                level = join.get("level_jump_db")
+                detail = f"{join['silence_ms']} ms silence" + (
+                    f", level {level:+.1f} dB" if level is not None else ""
+                )
+            issues = f"  [{', '.join(join['issues'])}]" if join["issues"] else ""
+            print(f"  {join['at_seconds']:>8.2f}s  {join['before']} > {join['after']}: {detail}{issues}")
+
+
+def lexicon_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
+    """List or edit the pronunciations every reading in the project uses."""
+    root = library.resolve_root(getattr(args, "root", None)).path
+    words = library.load_project_lexicon(root)
+    if args.lexicon_action != "list":
+        word = " ".join(args.word.split())
+        if not word:
+            raise ValueError("word must not be empty")
+        words = {known: value for known, value in words.items() if known.lower() != word.lower()}
+        if args.lexicon_action == "set":
+            respelling = " ".join(args.respelling.split())
+            if not respelling:
+                raise ValueError("respelling must not be empty")
+            words[word] = respelling
+        library.save_project_lexicon(root, words)
+    found: dict[str, str] = {}
+    for chapter in project_flow.load_chapters(root):
+        found = library.merge_lexicon(chapter.brief.lexicon, found)
+    pinned = {word.lower() for word in words}
+    suggested = {word: value for word, value in found.items() if word.lower() not in pinned}
+    if args.json:
+        cli_output.emit_success({"root": str(root), "words": words, "from_preparation": suggested})
+        return 0
+    for word in sorted(words, key=str.lower):
+        print(f"{word} = {words[word]}")
+    if args.lexicon_action == "list":
+        for word in sorted(suggested, key=str.lower):
+            print(f"{word} = {suggested[word]}  (from preparation, not pinned)")
+    return 0
 
 
 def readings_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
@@ -757,10 +888,15 @@ def replay(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
         if recording is None:
             raise FileNotFoundError(f"take {take.id} kept no audio")
         print(f"{take.id}  {take.title}", file=sys.stderr)
+        change_summary = script.read_change_summary(take.script_path)
+        if change_summary is not None:
+            print(f"fari: the text of this reading was changed: {change_summary}", file=sys.stderr)
         route_label = take.route or "replay"
         if pcm_fd is not None:
             if emitter is not None:
-                emitter.identify(reading_id=take.reading.id, keep="everything")
+                emitter.identify(
+                    reading_id=take.reading.id, keep="everything", **script.altered_fields(change_summary)
+                )
                 emitter.emit("accepted", route=route_label)
                 _emit_replay_text(take, emitter)
             player_fd = audio.FdPlayer(pcm_fd, sample_rate=audio.SAMPLE_RATE)
@@ -816,17 +952,30 @@ def export_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
             "opus_bitrate", config.DEFAULTS["library"]["opus_bitrate"]
         )
     )
+    project = library.load_project_settings(resolved.path)
+    fmt = args.export_format or project.get("format") or export_mod.DEFAULT_FORMAT
+    loudness = project.get("loudness") if args.loudness is None else args.loudness
+    subtitles = args.subtitles or project.get("subtitles") or "none"
+    if subtitles != "none":
+        subtitle_path = export_mod.resolve_output_path(take, fmt, args.out, cwd=Path.cwd()).with_suffix(
+            f".{subtitles}"
+        )
+        if subtitle_path.exists() and not args.force:
+            raise errors.FariError(
+                errors.INVALID_REQUEST,
+                f"output file already exists: {subtitle_path}; pass --force to overwrite",
+            )
     payload = export_mod.export_take(
         take,
-        fmt=args.export_format,
+        fmt=fmt,
         out=args.out,
-        stems=bool(args.stems),
+        stems=bool(project.get("stems", False) if args.stems is None else args.stems),
         bitrate=args.bitrate,
         default_opus_bitrate=default_bitrate,
         force=bool(args.force),
-        loudness=args.loudness,
+        loudness=None if loudness == "off" else loudness,
         true_peak=args.true_peak,
-        sample_rate=args.sample_rate,
+        sample_rate=project.get("sample_rate") if args.sample_rate is None else args.sample_rate,
         bit_depth=args.bit_depth,
         trim_silence=bool(args.trim_silence),
         pad_ms=args.pad_ms,
@@ -837,10 +986,21 @@ def export_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         strict_cuts=bool(args.strict_cuts),
         embed_provenance=bool(getattr(args, "embed_provenance", False)),
     )
+    if subtitles != "none":
+        written = subtitles_mod.export_subtitles(
+            take,
+            fmt=subtitles,
+            out=subtitle_path,
+            force=bool(args.force),
+            cache_enabled=bool(configured.get("cache", {}).get("enabled", True)),
+        )
+        payload["subtitles"] = {"path": str(written["path"]), "format": subtitles}
     if args.json:
         cli_output.emit_success(payload)
         return 0
     print(payload["path"])
+    if payload.get("subtitles"):
+        print(payload["subtitles"]["path"])
     for message in payload["notices"]:
         print(f"fari: {message}", file=sys.stderr)
     return 0
@@ -1207,6 +1367,44 @@ def cast_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) ->
     project_cast = library.load_project_cast(resolved.path)
     cast_file = library.cast_path(resolved.path)
 
+    if action == "audition":
+        payload = project_flow.audition(
+            resolved.path,
+            configured,
+            args.speaker,
+            voices=args.voice,
+            count=args.count,
+            accent=args.character_accent,
+            line=args.line,
+            out_dir=args.out_dir,
+            play=args.play,
+        )
+        if args.json:
+            cli_output.emit_success(payload)
+            return 0
+        print(f"{payload['speaker']}, {payload['chapter']} {payload['line']}: {payload['text']}")
+        for item in payload["voices"]:
+            print(f"  {item['voice']:<16} {item['path']}")
+        print(
+            f"pin one: fari cast set {shlex.quote(payload['speaker'])} "
+            f"--family {payload['family']} --voice VOICE"
+        )
+        return 0
+
+    if action == "list" and args.evidence:
+        evidence = project_flow.cast_evidence(resolved.path, configured)
+        if args.json:
+            cli_output.emit_success({"root": str(resolved.path), "evidence": evidence})
+            return 0
+        for item in evidence:
+            accent = f", {item['accent']}" if item["accent"] else ""
+            state = "pinned" if item["pinned"] else "proposed"
+            hint = f"  hint: {item['voice_hint']}" if item["voice_hint"] else ""
+            print(f"{item['speaker']}: {item['lines']} lines, {item['voice']}{accent} ({state}){hint}")
+            for sample in item["samples"]:
+                print(f"  {sample['chapter']} {sample['line']}: {library.title(sample['text'])}")
+        return 0
+
     if action == "list":
         effective = library.merge_cast_pins(configured.get("cast"), project_cast)
         payload = {
@@ -1379,6 +1577,7 @@ def estimate_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]
             route=route_override,
             prep_override=prep_override,
             batch=batch_mode,
+            steer=_steer_plan(args),
         )
     else:
         if words:
@@ -1393,6 +1592,7 @@ def estimate_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]
             route=route_override,
             prep_override=prep_override,
             batch=batch_mode,
+            steer=_steer_plan(args),
         )
     if args.json:
         cli_output.emit_success(payload)
@@ -1475,6 +1675,7 @@ def _run_script_render(
     args: argparse.Namespace,
     configured: dict[str, dict[str, Any]],
 ) -> int:
+    configured = project_flow.project_config(reading.root, configured, reading=reading)
     emitter = getattr(args, "_status_emitter", None)
     status_fd = getattr(args, "status_fd", None)
     owned_emitter = False
@@ -1632,7 +1833,11 @@ def script_edit_cmd(args: argparse.Namespace, configured: dict[str, dict[str, An
             is_narrator=(seg.speaker.strip().lower() == "narrator"),
         )
     new_dir = reading.add_script(new_script_id, parent=source_script_id)
-    script.write_script(new_dir / "script.json", new_segments)
+    script.write_script(
+        new_dir / "script.json",
+        new_segments,
+        change_summary=script.read_change_summary(parent_dir / "script.json"),
+    )
     script.write_brief(new_dir / "brief.json", new_brief)
 
     if getattr(args, "render", False):
@@ -1677,6 +1882,7 @@ def script_vary_cmd(args: argparse.Namespace, configured: dict[str, dict[str, An
         script_ref=getattr(args, "script", None),
         prefer="newest_script",
     )
+    configured = project_flow.project_config(reading.root, configured, reading=reading)
     payload = variations_mod.vary_line(
         reading,
         script_id,
@@ -1716,6 +1922,7 @@ def script_pick_cmd(args: argparse.Namespace, configured: dict[str, dict[str, An
         variant=int(args.variant),
     )
     if getattr(args, "render", False):
+        configured = project_flow.project_config(reading.root, configured, reading=reading)
         result = pipeline.render_script(
             reading,
             payload["script_id"],
@@ -2170,7 +2377,20 @@ def _print_job_summary(job: jobs.JobRecord, *, as_json: bool) -> None:
 
 
 def batch_submit_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
-    source_text = " ".join(args.words) if args.words else read_input(args.input)
+    script_args: dict[str, Any] = {}
+    if args.ref:
+        if args.words or args.input != "-":
+            raise ValueError("--ref cannot be combined with text or -i/--input")
+        root = library.resolve_root(getattr(args, "root", None)).path
+        reading, take = library.find_reading_for_ref(root, args.ref)
+        script_id = library.resolve_reading_script(
+            reading, take=take, script_ref=args.script, prefer="newest_script"
+        )
+        configured = project_flow.project_config(root, configured, reading=reading)
+        script_args = {"reading": reading, "script_id": script_id}
+        source_text = ""
+    else:
+        source_text = " ".join(args.words) if args.words else read_input(args.input)
     job = batch.submit_job(
         source_text,
         configured,
@@ -2178,6 +2398,7 @@ def batch_submit_cmd(args: argparse.Namespace, configured: dict[str, dict[str, A
         verify_hook=args.verify_hook,
         root=getattr(args, "root", None),
         keep=getattr(args, "keep", None),
+        **script_args,
     )
     _print_job_summary(job, as_json=args.json)
     return 0
@@ -3532,6 +3753,15 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
         ),
     )
     generation.add_argument(
+        "--steer",
+        metavar="TEXT",
+        help=(
+            "one instruction for this reading, in your own words: tone, pace and accent "
+            '("slower, warm, British accent"), or a change to the text ("summarize, skip the part on Venice"), '
+            "which needs a preparation model; --style, --speed and --accent win over it"
+        ),
+    )
+    generation.add_argument(
         "--gen-speed",
         type=float,
         metavar="RATE",
@@ -3945,6 +4175,54 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     again.set_defaults(handler=replay, **_speech_defaults())
     add_playback_options(again, settings)
 
+    proj_prepare = project_sub.add_parser(
+        "prepare",
+        help="prepare chapter files into scripts with one shared cast, without rendering",
+        description=(
+            "Register FILEs as chapters, in order, and prepare new or changed ones. Without FILE, "
+            "every chapter whose source changed. Picks and manual edits stay on lines whose text "
+            "did not change."
+        ),
+        formatter_class=Help,
+    )
+    proj_prepare.add_argument("files", nargs="*", metavar="FILE", help="chapter source files")
+    proj_prepare.add_argument("--force", action="store_true", help="prepare again even if the source did not change")
+    proj_render = project_sub.add_parser(
+        "render",
+        help="show what would be synthesized and its cost, then render only that",
+        formatter_class=Help,
+    )
+    proj_render.add_argument("--dry-run", action="store_true", help="stop after showing the plan")
+    proj_check = project_sub.add_parser(
+        "check", help="report silence, clipped edges and level jumps at every join", formatter_class=Help
+    )
+    for sub in (proj_render, proj_check):
+        sub.add_argument("chapters", nargs="*", metavar="CHAPTER", help="chapter file name or reading [all]")
+    for sub in (proj_prepare, proj_render, proj_check):
+        sub.add_argument("--json", action="store_true", help="emit one fari.result/1 JSON envelope")
+    add_speech_options(proj_prepare, settings)
+    add_speech_options(proj_render, settings)
+    proj_check.set_defaults(**_speech_defaults())
+    for sub in (proj_prepare, proj_render, proj_check):
+        sub.set_defaults(handler=project_flow_cmd)
+
+    lexicon_parser = subcommands.add_parser(
+        "lexicon", help="pin pronunciations for every reading in the project", formatter_class=Help
+    )
+    lexicon_sub = lexicon_parser.add_subparsers(dest="lexicon_action", required=True)
+    for name, text in (
+        ("list", "show pinned pronunciations and those found by preparation"),
+        ("set", "pin the respelling of a word"),
+        ("unset", "remove a pinned word"),
+    ):
+        lex = lexicon_sub.add_parser(name, help=text, formatter_class=Help)
+        if name != "list":
+            lex.add_argument("word", metavar="WORD", help="word as written")
+        if name == "set":
+            lex.add_argument("respelling", metavar="RESPELLING", help="how to say it")
+        lex.add_argument("--json", action="store_true", help="emit pronunciations as JSON")
+        lex.set_defaults(handler=lexicon_cmd, **_speech_defaults())
+
     export_parser = subcommands.add_parser(
         "export",
         help="export a retained take to FLAC, WAV, or Opus with optional speaker stems",
@@ -3966,8 +4244,8 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         "--format",
         dest="export_format",
         choices=export_mod.EXPORT_FORMATS,
-        default=export_mod.DEFAULT_FORMAT,
-        help=f"output audio format [{export_mod.DEFAULT_FORMAT}]",
+        default=None,
+        help=f"output audio format [project setting, else {export_mod.DEFAULT_FORMAT}]",
     )
     export_parser.add_argument(
         "--out",
@@ -3977,9 +4255,15 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     )
     export_parser.add_argument(
         "--stems",
-        action="store_true",
-        default=False,
-        help="write sample-aligned per-speaker stems beside the output file",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="write sample-aligned per-speaker stems beside the output file [project setting, else off]",
+    )
+    export_parser.add_argument(
+        "--subtitles",
+        choices=(*subtitles_mod.SUBTITLE_FORMATS, "none"),
+        default=None,
+        help="write subtitles beside the output file [project setting, else none]",
     )
     export_parser.add_argument(
         "--bitrate",
@@ -3997,7 +4281,8 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         metavar="PRESET|LUFS",
         help=(
             "programme-wide loudness target: streaming/video (-14), podcast (-16), "
-            "broadcast (-23), or LUFS in [-36, -5] (off by default)"
+            "broadcast (-23), LUFS in [-36, -5], or off "
+            "[project setting, else off]"
         ),
     )
     export_parser.add_argument(
@@ -4513,8 +4798,33 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         formatter_class=Help,
     )
     cast_list.add_argument("--root", dest="root", default=argparse.SUPPRESS, metavar="DIR", help="project root directory")
+    cast_list.add_argument(
+        "--evidence",
+        action="store_true",
+        help="show who speaks in the prepared chapters, sample lines, and proposed voices",
+    )
     cast_list.add_argument("--json", action="store_true", help="emit cast entries as JSON")
     cast_list.set_defaults(handler=cast_cmd, **_speech_defaults())
+
+    cast_audition = cast_sub.add_parser(
+        "audition",
+        help="hear one of a character's own lines in several voices before pinning one",
+        formatter_class=Help,
+    )
+    cast_audition.add_argument("speaker", metavar="SPEAKER", help="character in a prepared chapter")
+    cast_audition.add_argument(
+        "--voice", action="append", default=[], metavar="VOICE", help="voice to try, repeatable [best matches]"
+    )
+    cast_audition.add_argument("--count", type=int, default=3, metavar="N", help="voices to try without --voice [3]")
+    cast_audition.add_argument("--line", default="", metavar="LINE_REF", help="line_id or alias [a medium length line]")
+    cast_audition.add_argument("--out-dir", default=None, metavar="DIR", help="WAV directory [<root>/auditions/<speaker>]")
+    cast_audition.add_argument("--play", action="store_true", help="play each voice")
+    cast_audition.add_argument("--root", dest="root", default=argparse.SUPPRESS, metavar="DIR", help="project root directory")
+    cast_audition.add_argument("--json", action="store_true", help="emit audition files as JSON")
+    cast_audition.set_defaults(handler=cast_cmd, **_speech_defaults())
+    cast_audition.add_argument("--accent", dest="character_accent", default="", metavar="ACCENT", help="accent to try")
+    cast_audition.add_argument("--route", default=None, metavar="ROUTE", help="speech route")
+    cast_audition.add_argument("--max-cost", type=float, default=None, metavar="USD", help="spend ceiling")
 
     cast_set = cast_sub.add_parser(
         "set",
@@ -4574,6 +4884,7 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         metavar="BACKEND",
         help="preparation backend override (or none)",
     )
+    estimate_parser.add_argument("--steer", default=None, metavar="TEXT", help="instruction for the reading; a change to the text adds one preparation call")
     estimate_parser.add_argument("--max-cost", type=float, default=None, metavar="USD", help="budget ceiling override")
     estimate_parser.add_argument("--zdr", action=argparse.BooleanOptionalAction, default=None, help="require zero data retention")
     estimate_parser.add_argument("--batch", action="store_true", default=False, help="estimate using batch pricing")
@@ -5104,6 +5415,10 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
     b_submit = batch_sub.add_parser("submit", help="submit a durable batch synthesis job", formatter_class=Help)
     b_submit.add_argument("words", nargs="*", help="text to submit directly")
     b_submit.add_argument("-i", "--input", default="-", help="input file or '-' for stdin")
+    b_submit.add_argument(
+        "--ref", default=None, metavar="REF", help="submit the prepared script of a chapter or reading, line by line"
+    )
+    b_submit.add_argument("--script", default=None, metavar="SCRIPT_ID", help="script version with --ref [newest]")
     b_submit.add_argument("--source", default="batch", help="label for manifest source")
     b_submit.add_argument("--setup", help="named [setups.<name>] bundle")
     b_submit.add_argument("--route", help="batch-capable catalog route")
@@ -5523,7 +5838,7 @@ def _speech_defaults() -> dict[str, Any]:
         "prep_enabled": None, "prep_backend": None, "prep_model": None, "unwrap": None,
         "chunk_chars": None, "first_chunk_chars": None, "prep_max_in_flight": None,
         "setup": None, "route": None, "fallback_route": None, "local_fallback": None, "expression": None, "style": None, "clip": None, "gen_voice": None,
-        "voice_variety": None, "accent": None,
+        "voice_variety": None, "accent": None, "steer": None,
         "gen_speed": None, "gen_lang": None, "gen_device": None,
         "speed": None, "player": None, "linger": None, "window": None, "cover": None,
         "max_cost": None, "zdr": None, "allow_training": False,
@@ -5627,6 +5942,7 @@ def main() -> None:
                 "status",
                 "init",
                 "project",
+                "lexicon",
                 "library",
                 "readings",
                 "cache",

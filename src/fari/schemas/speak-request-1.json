@@ -229,6 +229,10 @@
       },
       "additionalProperties": false
     },
+    "steer": {
+      "type": "string",
+      "maxLength": 1000
+    },
     "clip": {
       "type": "string"
     },

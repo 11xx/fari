@@ -810,7 +810,7 @@ def test_schema_files_match_python_validator_and_errors():
 
     # speak-result-1.json parity
     res_props = res_schema["properties"]
-    assert set(res_props.keys()) == contract.SPEAK_RESULT_FIELDS
+    assert set(res_props.keys()) == contract.SPEAK_RESULT_FIELDS | contract.SPEAK_RESULT_OPTIONAL_FIELDS
     assert set(res_schema["required"]) == contract.SPEAK_RESULT_FIELDS
     assert res_props["outcome"]["enum"] == list(contract.OUTCOME_VALUES)
     assert res_props["keep"]["enum"] == list(contract.KEEP_VALUES)

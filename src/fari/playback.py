@@ -1439,6 +1439,16 @@ def prep_snapshot_items(
     return out
 
 
+def saved_speed(fallback: float) -> float:
+    """Return the listening speed ``fari-ui`` remembers, or ``fallback`` when it has none."""
+    try:
+        raw = json.loads((configlib.state_dir() / "player.json").read_text(encoding="utf-8"))
+        value = float(raw["speed"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return fallback
+    return value if 0.25 <= value <= 4.0 else fallback
+
+
 def write_ui_snapshot(
     configured: dict[str, Any],
     *,

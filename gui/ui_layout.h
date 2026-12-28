@@ -23,10 +23,10 @@ enum {
     FARI_MAX_KEYS = 16,
     FARI_MAX_KEY_ITEMS = 8,
     FARI_MAX_CAST_FAMILIES = 6,
-    FARI_MAX_CAST_VOICES = 36,
     FARI_MAX_CAST_PINS = 24,
     FARI_MAX_VOICE_PREFS = 16,
     FARI_MAX_CAST_SPEAKERS = 24,
+    FARI_VOICE_ID_BYTES = 96,
     FARI_PICKER_FILTER_BYTES = 64,
     FARI_SHADOW_GUTTER = 12,
     FARI_LEGEND_KEYS = 5,
@@ -691,9 +691,18 @@ typedef struct fari_settings_cast_layout {
     float content_h;
 } fari_settings_cast_layout;
 
+enum {
+    FARI_VOICE_AUTO = -1, /* the "auto" row, shown while no filter is typed */
+    FARI_VOICE_NONE = -2, /* no row */
+};
+
+/* Voices are named by their index in the family; rows exist only for voices that match its filter.
+ * Lists hold thousands of voices: every lookup below is constant or logarithmic. */
 typedef struct fari_settings_voice_layout {
     int32_t catalog_family;
+    const struct fari_cast_family *family; /* borrowed from the catalog */
     size_t voice_count;
+    size_t row_count;
     bool is_narrator_speaker;
     int32_t pinned_voice_idx;
     int32_t narrator_voice_idx;
@@ -1043,23 +1052,30 @@ typedef struct fari_key_record {
 } fari_key_record;
 
 typedef struct fari_cast_voice {
-    char id[40];
+    char id[FARI_VOICE_ID_BYTES];
     char label[40];
     char description[64];
+    char gender[24]; /* empty when the voice data does not say */
+    char accent[40]; /* empty when the voice data does not say */
 } fari_cast_voice;
 
 typedef struct fari_cast_family {
     char id[32];
     char label[40];
     bool active;
-    fari_cast_voice voices[FARI_MAX_CAST_VOICES];
+    fari_cast_voice *voices; /* owned by the catalog, released by fari_catalog_deinit */
     size_t voice_count;
+    /* Indices of the voices that match `filter`, ascending; meaningful while `filter` is not empty.
+     * They live with the voices they index, so replaced voices never meet rows of the old ones. */
+    uint32_t *matches;
+    size_t match_count;
+    char filter[FARI_PICKER_FILTER_BYTES];
     char summary[160];
 } fari_cast_family;
 
 typedef struct fari_cast_family_voice {
     char family[32];
-    char voice[40];
+    char voice[FARI_VOICE_ID_BYTES];
 } fari_cast_family_voice;
 
 typedef struct fari_cast_pin {
@@ -1293,6 +1309,18 @@ fari_settings_cast_layout fari_layout_settings_cast(const fari_skin *skin, float
 fari_settings_voice_layout fari_layout_settings_voice(const fari_skin *skin, float s, fari_rect body,
                                                       const fari_route_catalog *cat, int32_t active_fam_idx,
                                                       const char *speaker_name);
+/* Voice index shown in `row`, FARI_VOICE_AUTO for the auto row, FARI_VOICE_NONE past the end. */
+int32_t fari_settings_voice_at_row(const fari_settings_voice_layout *L, size_t row);
+/* Row showing `voice` (an index or FARI_VOICE_AUTO), or -1 when the filter hides it. */
+int32_t fari_settings_voice_row(const fari_settings_voice_layout *L, int32_t voice);
+bool fari_settings_voice_pickable(const fari_settings_voice_layout *L, int32_t voice);
+/* `voice` when it has a pickable row, otherwise the first pickable one. */
+int32_t fari_settings_voice_resolve(const fari_settings_voice_layout *L, int32_t voice);
+/* Moves `delta` pickable rows from `voice`; a single step wraps, a longer one stops at the ends. */
+int32_t fari_settings_voice_step(const fari_settings_voice_layout *L, int32_t voice, int delta);
+float fari_settings_voice_clamp_scroll(const fari_settings_voice_layout *L, float scroll);
+/* The smallest change of `scroll` that shows the whole row of `voice`. */
+float fari_settings_voice_reveal(const fari_settings_voice_layout *L, int32_t voice, float scroll);
 fari_rect fari_settings_voice_preview_rect(const fari_settings_voice_layout *L, const fari_skin *skin, float s,
                                            size_t voice_idx, float scroll);
 fari_settings_privacy_layout fari_layout_settings_privacy(const fari_skin *skin, float s, fari_rect body,
@@ -1438,7 +1466,10 @@ const char *fari_notice_latest_text(const fari_run_notice *notice);
 /* Catalog snapshot parsing (supports fari settings snapshot JSON and fari models --json) */
 void fari_catalog_fill_display(fari_route_item *item);
 void fari_catalog_init_fallback(fari_route_catalog *cat);
+/* Writes a fresh catalog over `out` without releasing what it held. The result owns heap memory:
+ * hand it over by assignment, never keep two copies, and release it with fari_catalog_deinit. */
 bool fari_catalog_parse_json(const char *json, fari_route_catalog *out);
+void fari_catalog_deinit(fari_route_catalog *cat);
 bool fari_catalog_load_file(const char *path, fari_route_catalog *out);
 size_t fari_catalog_find_selection(const fari_route_catalog *cat, const char *route, const char *setup);
 void fari_catalog_format_price(const fari_route_item *item, char *out, size_t cap);
@@ -1504,6 +1535,29 @@ int32_t fari_cast_find_active_family(const fari_route_catalog *cat, const char *
 const char *fari_cast_pin_find(const fari_route_catalog *cat, const char *speaker, const char *family);
 const char *fari_cast_speaker_voice_id(const fari_route_catalog *cat, const fari_cast_speaker *sp, const char *family);
 const char *fari_cast_voice_label(const fari_cast_family *fam, const char *voice_id);
+/* Index of the voice with this id, or else with this label, or -1. */
+int32_t fari_cast_voice_find(const fari_cast_family *fam, const char *name);
+/* Keeps only the voices that match `filter`; an empty one shows all. */
+void fari_cast_family_set_filter(fari_cast_family *fam, const char *filter);
+/* True when every word of `filter` starts a word of the voice's name, id, gender, accent or description. */
+bool fari_cast_voice_matches(const fari_cast_voice *v, const char *filter);
+/* One line for a voice row: accent, gender, then the description when it says more. */
+void fari_cast_voice_detail(const fari_cast_voice *v, char *out, size_t cap);
+
+/* Growing argument vector for launching the CLI. Every value is copied whole. When memory runs out
+ * the vector is marked failed and fari_args_argv returns NULL, so nothing starts with arguments missing. */
+typedef struct fari_args {
+    char **items;
+    size_t count;
+    size_t cap;
+    bool failed;
+} fari_args;
+
+void fari_args_add(fari_args *a, const char *value);
+/* Appends `name value`; nothing when `value` is NULL or empty. */
+void fari_args_option(fari_args *a, const char *name, const char *value);
+char *const *fari_args_argv(const fari_args *a);
+void fari_args_free(fari_args *a);
 bool fari_cast_speaker_is_narrator(const fari_route_catalog *cat, const char *speaker);
 const char *fari_cast_narrator_voice_id(const fari_route_catalog *cat, const char *family);
 bool fari_cast_is_narrator_voice_for_speaker(const fari_route_catalog *cat, const char *family, const char *speaker,

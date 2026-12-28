@@ -90,6 +90,9 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "horizon_seconds": 90.0,
         # Maximum concurrent synthesis requests for non-local, non-streaming cloud routes (1 to 4).
         "max_in_flight": 3,
+        # Most speaker turns in one multi-speaker request: -1 uses the route's
+        # own limit and 0 removes it.
+        "max_turns_per_request": -1,
         # A window gives the speech somewhere to be: artwork, controls, and an
         # elapsed-time readout. Callers that speak in the background turn it off.
         "window": True,
@@ -310,6 +313,8 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
             raise ValueError(f"{name} must be a whole number, not {value!r}") from None
         if section == "speech" and key == "max_in_flight" and not (1 <= num_int <= 4):
             raise ValueError(f"{name} must be between 1 and 4, not {value!r}")
+        if section == "speech" and key == "max_turns_per_request" and num_int < -1:
+            raise ValueError(f"{name} must be -1 (route default), 0 (no limit) or positive, not {value!r}")
         if section == "library" and key == "opus_bitrate" and num_int <= 0:
             raise ValueError(f"{name} must be positive, not {value!r}")
         if section == "library" and key == "prune_audio_days" and not (0 <= num_int <= 365):
