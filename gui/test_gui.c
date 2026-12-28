@@ -9378,6 +9378,36 @@ static void test_offscreen_voice_preferences_write_settings(void) {
     rig_start(&r, bin);
     rig_send(&r, "{\"verb\":\"settings_tab\",\"arg\":\"speech\"}");
     assert(rig_status(&r, "\"accents_known\": 2"));
+
+    /* Pointer: each control writes its own key. A dump settles the card before it is aimed at. */
+    char req[256];
+    snprintf(req, sizeof req, "{\"verb\":\"dump\",\"arg\":\"%s/settled.png\"}", r.dir);
+    rig_send(&r, req);
+    rig_send(&r, "{\"verb\":\"status\"}");
+    double w = 0.0;
+    double h = 0.0;
+    assert(extract_json_num_field(r.resp, "width", &w) && extract_json_num_field(r.resp, "height", &h));
+    static fari_route_catalog cat;
+    assert(fari_catalog_parse_json(VOICE_PREFS_SNAPSHOT, &cat));
+    const fari_skin *sk = fari_skin_get(FARI_SKIN_LIQUID);
+    fari_rect body =
+        fari_layout_settings_header(sk, 1.0f, (float)w, (float)h, FARI_SETTINGS_TAB_SPEECH, true, false).body;
+    fari_settings_speech_layout S = fari_layout_settings_speech_family(sk, 1.0f, body, &cat, 0);
+    fari_catalog_deinit(&cat);
+    const fari_rect target[] = {S.voices.accent_inc, S.voices.fam_accent_dec, S.voices.variety_row};
+    const char *const wrote[] = {"<settings><set><speech.accent><irish>", "<settings><set><speech.accents.kokoro><",
+                                 "<settings><set><speech.voice_variety><"};
+    float max_scroll = fmaxf(0.0f, S.content_h - body.h);
+    for (size_t i = 0U; i < 3U; ++i) {
+        float cy = target[i].y + target[i].h * 0.5f;
+        float scroll = fminf(max_scroll, fmaxf(0.0f, cy - body.y - body.h * 0.5f));
+        snprintf(req, sizeof req, "{\"verb\":\"settings_scroll\",\"arg\":\"%.1f\"}", (double)scroll);
+        rig_send(&r, req);
+        snprintf(req, sizeof req, "{\"verb\":\"click\",\"arg\":\"%.1f,%.1f\"}",
+                 (double)(target[i].x + target[i].w * 0.5f), (double)(cy - scroll));
+        rig_send(&r, req);
+        assert(wait_log_contains(r.log, wrote[i]));
+    }
     rig_send(&r, "{\"verb\":\"settings_cast_speaker\",\"arg\":\"" FARI_DEFAULT_VOICE_SPEAKER "\"}");
     assert(strstr(r.resp, "\"settings_sub\": \"voice\"") != NULL);
     rig_send(&r, "{\"verb\":\"settings_cast_pick\",\"arg\":\"af_heart\"}");
