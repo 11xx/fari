@@ -28,6 +28,7 @@ from typing import Any
 from . import (
     adapters,
     audio,
+    background,
     cache,
     casting,
     catalog,
@@ -2835,9 +2836,13 @@ def _speak(
                         message=message,
                     )
 
+            background_pull: background.BackgroundPull[prep.Preparation] | None = None
             if is_prebuilt:
                 prepared_stream = None
             else:
+                prep_cancel = CancelToken()
+                run_cancel.register_closer(prep_cancel.cancel)
+                stack.callback(run_cancel.unregister_closer, prep_cancel.cancel)
                 prepared_stream = _prepared(
                     configuration,
                     parts_iter,
@@ -2854,7 +2859,7 @@ def _speak(
                         else None
                     ),
                     opening_excerpt=opening_excerpt,
-                    cancel=run_cancel,
+                    cancel=prep_cancel,
                     cache_read=prep_cache_can_read,
                     cache_write=prep_cache_can_write,
                     cache_max_bytes=prep_cache_max_bytes,
@@ -2863,6 +2868,12 @@ def _speak(
                     on_cache_notice=_on_prep_cache_notice,
                     known_brief=plan.known if plan is not None else None,
                 )
+                if prep_enabled and use_render_window and plan is None:
+                    # The window keeps audio moving while a chunk is prepared.
+                    background_pull = background.BackgroundPull(
+                        prepared_stream, prep_cancel, lambda: done_event.set()
+                    )
+                    prepared_stream = background_pull
                 stack.callback(prepared_stream.close)
             if speech_file is not None:
                 stack.callback(lambda: speech_file.write("\n") if any(spoken) else None)
@@ -4083,14 +4094,32 @@ def _speak(
                         cursor_seq += 1
                 next_seq_index = max(next_seq_index, cursor_seq - 1)
 
+            def _emit_prepping() -> None:
+                nonlocal prep_emitted
+                if status is not None and not prep_emitted and prep_backend != "none":
+                    prep_emitted = True
+                    status.emit("prepping", route=active.route, prep_backend=prep_backend)
+
+            def _must_wait_for_preparation() -> bool:
+                """Whether the window has nothing to send until the next chunk is prepared.
+
+                A pending chunk is always whole, so no request is cut short by
+                one that has yet to arrive. An error waits its turn too: what
+                precedes it is spoken first.
+                """
+                if background_pull is None or pending_segments or prepared_exhausted:
+                    return False
+                if not background_pull.ready():
+                    _emit_prepping()
+                    return True
+                return background_pull.failed and bool(in_flight_slots or ready_slots or retry_slots)
+
             def _ensure_pending_segments() -> bool:
-                nonlocal prepared_exhausted, pulled_chunk_index, next_seq_index, recent_spoken_tail, prep_emitted
+                nonlocal prepared_exhausted, pulled_chunk_index, next_seq_index, recent_spoken_tail
                 while not pending_segments:
                     if prepared_exhausted:
                         return False
-                    if status is not None and not prep_emitted and prep_backend != "none":
-                        prep_emitted = True
-                        status.emit("prepping", route=active.route, prep_backend=prep_backend)
+                    _emit_prepping()
                     try:
                         prepared = next(prepared_iter)
                     except StopIteration:
@@ -4487,6 +4516,8 @@ def _speak(
                 ):
                     if run_cancel.is_cancelled or (player is not None and player.stopped):
                         break
+                    if _must_wait_for_preparation():
+                        break
                     batch = _pull_next_batch(active)
                     if batch is None:
                         break
@@ -4843,7 +4874,7 @@ def _speak(
                         ):
                             if not pending_segments and prepared_exhausted:
                                 break
-                            # Waiting for playhead to advance within horizon_seconds.
+                            # Waiting for a prepared chunk, or for the playhead to come within horizon_seconds.
                             done_event.clear()
                             if run_cancel.is_cancelled or (player is not None and player.stopped):
                                 run_cancel.cancel()
