@@ -2292,12 +2292,71 @@ def preview_voice(
     return spec, canonical, result
 
 
+VOICE_CHOICES = ("keep", "avoid", "allow")
+
+
+def choose_voice_cmd(args: argparse.Namespace, configured: dict[str, Any], action: str, voice: str) -> int:
+    """Save a voice as its family's own, or decide whether it may be drawn."""
+    spec = catalog.get_route(args.route or str(configured["speech"].get("route") or "local:kokoro"))
+    family = casting.route_family(spec)
+    canonical = catalog._canonical_voice_name(spec, voice.strip()) if voice.strip() else None
+    if not canonical:
+        raise ValueError(f"voice {voice!r} is not supported by route {spec.route!r}")
+
+    def save(key: str, value: Any) -> None:
+        config.set_setting(key, value, config_path=args.config_path)
+
+    if action == "keep":
+        save(f"speech.voices.{family}", canonical)
+        if (configured["speech"].get("voices") or {}).get(spec.route):
+            # An exact route entry would go on hiding the family's voice.
+            save(f"speech.voices.{spec.route}", canonical)
+    before = casting.avoided_voices(configured["speech"], family)
+    avoided = [v for v in before if v.strip().lower() != canonical.lower()]
+    if action == "avoid":
+        avoided.append(canonical)
+    if avoided != list(before):
+        save(f"speech.voices_avoided.{family}", avoided)
+    reloaded, _ = config.load(args.config_path)
+    playback_mod.refresh_ui_snapshot(reloaded, config_path=args.config_path)
+    saved = catalog.saved_voice(spec, reloaded["speech"])[0]
+    if args.json:
+        cli_output.emit_success(
+            {
+                "action": action,
+                "route": spec.route,
+                "family": family,
+                "voice": canonical,
+                "saved_voice": saved,
+                "avoided": avoided,
+            }
+        )
+        return 0
+    label = casting.family_label(family)
+    if action == "keep":
+        print(f"{canonical} now reads everything on {label}")
+    elif action == "allow":
+        print(f"{canonical} may be drawn on {label}")
+    else:
+        print(f"{canonical} is never drawn on {label}")
+        if saved.lower() == canonical.lower():
+            print(f"it is still the saved voice: fari settings unset speech.voices.{family}")
+    return 0
+
+
 def voices_cmd(args: argparse.Namespace, configured: dict[str, Any]) -> int:
-    """List voices for a route, or preview one voice via ``fari voices preview <family> <voice>``."""
+    """List voices for a route, preview one, or keep, avoid and allow one."""
     pos = list(getattr(args, "voice_args", ()) or ())
+    if pos and pos[0] in VOICE_CHOICES:
+        if len(pos) != 2:
+            raise ValueError(f"usage: fari voices {pos[0]} VOICE [--route ROUTE]")
+        return choose_voice_cmd(args, configured, pos[0], pos[1])
     if pos:
         if pos[0] != "preview" or len(pos) != 3:
-            raise ValueError("usage: fari voices preview <family> <voice> (or fari voices --route ROUTE)")
+            raise ValueError(
+                "usage: fari voices preview <family> <voice>, fari voices keep|avoid|allow VOICE "
+                "(or fari voices --route ROUTE)"
+            )
         _, family, voice = pos
         spec, canonical, result = preview_voice(
             family,
@@ -5441,14 +5500,18 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
 
     voices_parser = subcommands.add_parser(
         "voices",
-        help="list voices for a route, or preview one voice (fari voices preview <family> <voice>)",
+        help="list voices for a route, preview one, or keep, avoid and allow one",
+        description=(
+            "List the voices of a route, preview one (preview <family> <voice>), save one as the "
+            "family's own (keep VOICE), or decide whether it may be drawn (avoid VOICE, allow VOICE)."
+        ),
         formatter_class=Help,
     )
     voices_parser.add_argument(
         "voice_args",
         nargs="*",
         metavar="ARG",
-        help="optional 'preview <family> <voice>' to audition one voice",
+        help="'preview <family> <voice>', 'keep VOICE', 'avoid VOICE' or 'allow VOICE'",
     )
     voices_parser.add_argument("--route", metavar="ROUTE", help="catalog route id")
     voices_parser.add_argument(
