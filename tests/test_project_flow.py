@@ -132,7 +132,7 @@ class Project:
 
         monkeypatch.setitem(prep.CORRECTORS, "openrouter", corrector)
         self.cfg = copy.deepcopy(config.DEFAULTS)
-        self.cfg["speech"].update(route=ROUTE, play=False, voice_variety="subtle")
+        self.cfg["speech"].update(route=ROUTE, play=False)
         self.cfg["prep"].update(enabled=True, backend="openrouter")
         library.init_root(root)
         (root / "one.md").write_text(ONE)
@@ -292,7 +292,7 @@ def test_cast_is_shared_shown_and_auditioned_before_pinning(project, capsys):
     evidence = {item["speaker"]: item for item in project_flow.cast_evidence(project.root, project.cfg)}
     mara = evidence["Mara"]
     assert (mara["lines"], mara["chapters"]) == (3, {"one.md": 2, "two.md": 1})
-    assert mara["voice_hint"] == "warm woman" and not mara["pinned"]
+    assert mara["voice_hint"] == "warm woman" and mara["pinned"]
     assert len({item["voice"] for item in evidence.values()}) == 3
 
     project.render()

@@ -132,14 +132,76 @@ def _require_chapters(root: Path, references: Sequence[str] = ()) -> list[Chapte
 
 
 def _base_config(configuration: Mapping[str, Any]) -> dict[str, Any]:
-    """Resolve the setup and hold the narrator still across chapters and renders."""
+    """Resolve the setup and hold the narrator still across chapters and renders.
+
+    A cast drawn from every voice still finds voices for new characters there.
+    """
     cfg = deepcopy(dict(configuration))
     setup = str(cfg.get("routing", {}).get("setup", "")).strip()
     if setup:
         configlib.apply_setup(cfg, setup)
         cfg["routing"]["setup"] = ""
-    cfg["speech"]["voice_variety"] = "off"
+    if casting.variety_mode(cfg["speech"]) != "any":
+        cfg["speech"]["voice_variety"] = "off"
     return cfg
+
+
+def _draw_narrator(
+    root: Path,
+    cfg: Mapping[str, Any],
+    mode: str,
+    brief: script.DocumentBrief,
+    text: str,
+    route_catalog: Catalog | None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Draw the voice that narrates a whole project, as a cast entry, or nothing where one is chosen."""
+    speech = cfg["speech"]
+    routes = catalog.load_catalog() if route_catalog is None else route_catalog
+    spec = routes.get(str(speech.get("route") or "local:kokoro"))
+    cast = library.merge_cast_pins(cfg.get("cast"), library.load_project_cast(root))
+    if spec is None or mode == "off" or casting.narrator_is_chosen(spec, speech, cast):
+        return {}, []
+    family = casting.route_family(spec)
+    voice, notices = casting.select_narrator_voice(
+        spec,
+        variety_mode=mode,
+        accent=casting.scene_accent(speech, spec),
+        gender=str(speech.get("voice_gender") or ""),
+        avoided=casting.avoided_voices(speech, family),
+        configured_voice=catalog.resolve_route_voice(spec, speech),
+        voice_hint=brief.voice_hint_for(brief.narrator or "narrator"),
+        cast_cfg=cast,
+        daemon_python=str(cfg.get("daemon", {}).get("python", "")),
+        text=text,
+    )
+    if not voice:
+        return {}, notices
+    entry: dict[str, Any] = {"voices": {family: voice}}
+    if mode == "any" and not casting.cast_accent_for(cast, "narrator"):
+        entry["accent"] = casting.OWN_ACCENT
+    return entry, notices
+
+
+def _pin_cast(
+    root: Path,
+    cfg: Mapping[str, Any],
+    plan: pipeline.ScriptPlan,
+    narrator: Mapping[str, Any],
+) -> None:
+    """Keep the voices found for a project in its cast, beside those already pinned."""
+    project = library.load_project_cast(root)
+    effective = library.merge_cast_pins(cfg.get("cast"), project)
+    found: dict[str, Any] = {"narrator": dict(narrator)} if narrator else {}
+    accents = {member.name.lower(): member.accent for member in plan.brief.cast}
+    for name, entry in plan.cast.items():
+        if _is_narrator(name, plan.brief) or casting.cast_pin_for(effective, name, entry["family"]):
+            continue
+        found[name] = {
+            "voices": {entry["family"]: entry["voice"]},
+            "accent": accents.get(name.lower(), ""),
+        }
+    if found:
+        library.save_project_cast(root, library.merge_cast_pins(found, project))
 
 
 def _shared_brief(briefs: Sequence[script.DocumentBrief]) -> script.DocumentBrief:
@@ -196,10 +258,13 @@ def project_config(
     cfg = _base_config(configuration)
     chapters = load_chapters(root)
     scripts = [(chapter.segments, chapter.brief) for chapter in chapters]
-    _, cast = _propose_cast(root, cfg, scripts, today=today, route_catalog=route_catalog)
+    plan, cast = _propose_cast(root, cfg, scripts, today=today, route_catalog=route_catalog)
     merged = _shared_brief([brief for _, brief in scripts])
     proposals = {
-        name: {"voices": {entry["family"]: entry["voice"]}}
+        name: {
+            "voices": {entry["family"]: entry["voice"]},
+            "accent": next((m.accent for m in plan.brief.cast if m.name == name), ""),
+        }
         for name, entry in cast.items()
         if not _is_narrator(name, merged)
     }
@@ -335,11 +400,15 @@ def prepare(
 ) -> dict[str, Any]:
     """Prepare new and changed chapters into script versions without synthesizing.
 
+    The first preparation draws the narrator, and every one pins the voices it
+    finds in the project's cast, where later chapters and renders read them.
     Nothing is saved unless every chapter was prepared.
     """
     if not (root / library.MARKER).is_file():
         raise library.LibraryError(f"no initialized fari root at {root}; run 'fari init'")
     cfg = _base_config(configuration)
+    # Preparing is asked for by a person, so an unset preference draws here too.
+    mode = casting.variety_mode(configuration["speech"], interactive=True)
     # Nobody is waiting to hear the opening, so it gets a full-sized chunk.
     cfg["prep"]["first_chunk_chars"] = cfg["prep"]["chunk_chars"]
     entries = library.load_chapters(root)
@@ -373,7 +442,12 @@ def prepare(
             continue
         assert text is not None
         plan, result = pipeline.prepare_script(
-            text, cfg, root=root, known=_known(briefs), today=today, route_catalog=route_catalog
+            text,
+            {**cfg, "speech": {**cfg["speech"], "voice_variety": "off"}},
+            root=root,
+            known=_known(briefs),
+            today=today,
+            route_catalog=route_catalog,
         )
         failed = next(
             (
@@ -392,7 +466,7 @@ def prepare(
         fresh = _prepared_lines(plan, cfg, root)
         brief = plan.brief
         for member in brief.cast:
-            member.voices = {}
+            member.voices, member.varied, member.accent = {}, False, ""
         lines, base = fresh, fresh
         dropped: list[str] = []
         if chapter is not None:
@@ -416,7 +490,15 @@ def prepare(
         )
 
     if pending:
-        _, cast = _propose_cast(
+        narrator: dict[str, Any] = {}
+        if not existing:
+            narrator, pick_notices = _draw_narrator(
+                root, cfg, mode, _shared_brief(briefs), pending[min(pending)]["text"], route_catalog
+            )
+            notices.extend(n for n in pick_notices if n not in notices)
+            if narrator:
+                cfg["cast"] = library.merge_cast_pins(cfg.get("cast"), {"narrator": narrator})
+        plan, cast = _propose_cast(
             root, cfg, list(zip(scripts, briefs)), today=today, route_catalog=route_catalog
         )
         if "no_pack" not in library.load_project_settings(root):
@@ -447,6 +529,7 @@ def prepare(
             script.write_brief(directory / "brief.json", brief)
             entry.update(reading_id=reading.id, prepared_script=script_id)
         library.save_chapters(root, entries)
+        _pin_cast(root, cfg, plan, narrator)
     for item, entry in zip(report, entries):
         item["reading_id"] = entry["reading_id"]
     return {"chapters": report, "notices": notices}
@@ -544,8 +627,25 @@ def audition(
     current = plan_for({})
     assert current.spec is not None
     family = casting.route_family(current.spec)
-    infos = casting.list_voices_for_route(
-        current.spec, accent=accent, daemon_python=str(cfg.get("daemon", {}).get("python", ""))
+    wanted = casting.normalize_accent(accent) or casting.speaker_accent(
+        cfg["cast"], name, casting.scene_accent(cfg["speech"], current.spec)
+    )
+    now = current.requests[0].request.voice
+    pool = casting.voice_pool(
+        family,
+        casting.available_roster(
+            current.spec, daemon_python=str(cfg.get("daemon", {}).get("python", ""))
+        ),
+        library=current.spec.voice_library,
+        accent=wanted,
+        gender=casting.hinted_gender(brief.voice_hint_for(name)),
+        avoided=casting.avoided_voices(cfg["speech"], family),
+        everything=casting.variety_mode(cfg["speech"]) == "any" and not accent,
+    )
+    infos = (
+        []
+        if accent and not pool.native
+        else [casting.describe_voice(family, voice) for voice in pool.voices]
     )
     if voices:
         chosen = []
@@ -559,8 +659,7 @@ def audition(
     else:
         hint = brief.voice_hint_for(name)
         ranked = sorted(infos, key=lambda info: -casting.voice_hint_score(info, hint))
-        now = current.requests[0].request.voice
-        chosen = ([now] if any(info.id == now for info in infos) else [])
+        chosen = [now] if any(info.id == now for info in infos) else []
         chosen = (chosen + [info.id for info in ranked if info.id not in chosen])[: max(1, count)]
     if not chosen:
         raise errors.FariError(errors.INVALID_REQUEST, f"{current.spec.route} lists no matching voices")
