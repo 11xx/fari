@@ -741,6 +741,44 @@ When the resolved ElevenLabs credential declares `zdr_enterprise` and `zdr` is
 enabled, `POST /v1/dubbing` sends `enable_logging=false`. Audio and transcript
 downloads are written atomically and refuse to overwrite without `--force`.
 
+## Project Chapters, Lexicon, and Export Defaults
+
+A chapter is an ordinary reading listed, in order, under `chapters` in
+`fari.json` (`source`, `reading_id`, `prepared_script`). Wherever a command
+accepts `REF` for a reading or take, a chapter's file name with or without its
+suffix is accepted too, except in `fari replay`.
+
+- `fari project prepare [FILE...] [--force] [speech options] [--json]` returns
+  `chapters` (`source`, `reading_id`, `changed`, `lines`, and for changed
+  chapters `picks_kept` and `picks_dropped`) and `notices`. Later chapters are
+  prepared with the cast and pronunciations of earlier ones. Lines whose text did not change keep
+  their identity, pick, variations, target duration and manual edits. When any
+  chapter cannot be prepared, nothing is saved. The first preparation sets
+  `no_pack = true` unless the project already has that setting.
+- `fari project render [CHAPTER...] [--dry-run] [speech options] [--json]`
+  returns `chapters` with `up_to_date`, `lines`, `render` (lines without
+  reusable audio), `changed`, `changed_joins`, `picks`, `chars` and
+  `estimated_usd`. A render adds `take_id` and `joins`. The cost ceiling applies
+  to the estimate of the whole command as well as to each chapter.
+- `fari project check [CHAPTER...] [--json]` returns `joins` per chapter:
+  `before`, `after`, `at_seconds`, `measured`, `silence_ms`, `level_jump_db`,
+  and `issues` from `too_little_silence`, `too_much_silence`, `clipped_start`,
+  `clipped_end` and `level_jump`. Lines sharing one request have
+  `measured: false`.
+- `fari cast list --evidence` and
+  `fari cast audition SPEAKER [--voice V]... [--count N] [--accent A] [--line REF] [--out-dir DIR] [--play]`
+  leave scripts and `cast.toml` unchanged.
+- `fari lexicon list|set WORD RESPELLING|unset WORD [--json]` edits `lexicon.toml` and returns
+  `words` and `from_preparation`.
+- `fari batch submit --ref REF [--script SCRIPT_ID]` submits prepared lines
+  that have no reusable audio. The job record gains `script_id` and `lexicon`,
+  and its segments gain `voice`, `line_id`, `alias`, `group`, `group_title` and
+  `seed`.
+- `fari export` takes `format`, `loudness`, `sample_rate`, `stems` and
+  `subtitles` from the project settings when the matching flag is absent.
+  `--loudness off`, `--no-stems` and `--subtitles none` override them. Written
+  subtitles add `subtitles` (`path`, `format`) to the result.
+
 ## Per-Line Variations (`fari.variations/1`) and Picks
 
 Scripts support optional per-line `target_seconds`, `variant` (`0` = default
