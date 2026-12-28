@@ -16,12 +16,12 @@ import ssl
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -61,7 +61,6 @@ from .adapters.http_transport import (
     PersistentHttpsClient,
     QuotaExhaustedError,
     RateLimitError,
-    format_http_error,
 )
 from .protocol import SAMPLE_RATE, SAMPLE_WIDTH
 
@@ -226,6 +225,7 @@ def _prepared(
     cache_evict: bool = True,
     on_cache_write: Callable[[], None] | None = None,
     on_cache_notice: Callable[[str], None] | None = None,
+    known_brief: script.DocumentBrief | None = None,
 ):
     prep_config = configuration["prep"]
     primary, fallback, primary_unavail = (
@@ -240,6 +240,8 @@ def _prepared(
             extra_opts["dialect"] = dialect
         if opening_excerpt:
             extra_opts["opening_excerpt"] = opening_excerpt
+        if known_brief is not None:
+            extra_opts["known_brief"] = known_brief
     if cancel is not None:
         extra_opts["cancel"] = cancel
     if cache_read:
@@ -1145,6 +1147,7 @@ def speak(
     no_pack: bool | None = None,
     lossless: bool | None = None,
     steer: str | steer_mod.SteerPlan | None = None,
+    plan: ScriptPlan | None = None,
 ) -> Result:
     """Speak ``source_text`` (string or stream), returning once synthesis completes.
 
@@ -1277,6 +1280,8 @@ def speak(
         max_cost_usd = float(resolved_cfg.get("routing", {}).get("max_cost_usd", 0.25))
         raw_est_chars = len(stream_source) if isinstance(stream_source, str) else len(opening)
         prep_est_chars = raw_est_chars
+        if plan is not None:
+            raw_est_chars = 0
         if clip is not None and clip[0] == "chars":
             prep_est_chars = min(prep_est_chars, int(clip[1]))
         primary_target, fallback_target, primary_unavail = prep_targets
@@ -1458,7 +1463,7 @@ def speak(
     caller_cancel = cancel or CancelToken()
     preconnect_cancel = CancelToken()
     caller_cancel.register_closer(preconnect_cancel.cancel)
-    preconnect_tasks = _build_preconnect_tasks(
+    preconnect_tasks = [] if plan is not None else _build_preconnect_tasks(
         active_state,
         prep_targets,
         prep_timeout=float(resolved_cfg["prep"]["timeout"]),
@@ -1527,6 +1532,7 @@ def speak(
                 steer_plan=steer_plan,
                 changed=changed,
                 change_calls=change_calls,
+                plan=plan,
             )
     finally:
         preconnect_cancel.cancel()
@@ -1574,6 +1580,8 @@ def _run_prebuilt_script(
     no_pack: bool | None = None,
     lossless: bool | None = None,
     steer: str | steer_mod.SteerPlan | None = None,
+    uncached_chars: int | None = None,
+    plan: ScriptPlan | None = None,
 ) -> Result:
     """Shared execution path for ``render_script`` and ``speak_script``."""
     timings = Timings(started=time.monotonic())
@@ -1608,6 +1616,8 @@ def _run_prebuilt_script(
                 resolved_cfg["cast"] = library.merge_cast_pins(
                     resolved_cfg.get("cast"), project_cast
                 )
+            if plan is not None and plan.pins:
+                resolved_cfg["cast"] = library.merge_cast_pins(resolved_cfg.get("cast"), plan.pins)
             project_lexicon = library.load_project_lexicon(lib_root)
             project_settings = library.load_project_settings(lib_root)
             resolved_keep = library.effective_keep(
@@ -1637,6 +1647,10 @@ def _run_prebuilt_script(
         priv_policy = _privacy_policy(resolved_cfg)
         opening = "\n\n".join(seg.text for seg in source_segments if seg.text)
         raw_est_chars = sum(len(seg.text) for seg in source_segments)
+        if plan is not None:
+            raw_est_chars = 0
+        elif uncached_chars is not None:
+            raw_est_chars = min(raw_est_chars, max(0, uncached_chars))
 
         daemon = resolved_cfg["daemon"]
         use_explicit_catalog = route_catalog is not None
@@ -1756,7 +1770,7 @@ def _run_prebuilt_script(
     caller_cancel = cancel or CancelToken()
     preconnect_cancel = CancelToken()
     caller_cancel.register_closer(preconnect_cancel.cancel)
-    preconnect_tasks = _build_preconnect_tasks(
+    preconnect_tasks = [] if plan is not None else _build_preconnect_tasks(
         active_state,
         none_prep_targets,
         prep_timeout=float(resolved_cfg["prep"]["timeout"]),
@@ -1821,6 +1835,7 @@ def _run_prebuilt_script(
                 lossless=resolved_lossless,
                 prebuilt_script=prebuilt,
                 steer_plan=steer_plan,
+                plan=plan,
             )
     finally:
         preconnect_cancel.cancel()
@@ -1844,8 +1859,13 @@ def render_script(
     keep: str | None = None,
     no_pack: bool | None = None,
     lossless: bool | None = None,
+    uncached_chars: int | None = None,
 ) -> Result:
-    """Render an existing script version into a new take on ``reading`` without prep."""
+    """Render an existing script version into a new take on ``reading`` without prep.
+
+    ``uncached_chars`` limits the preflight cost estimate to text that has no
+    reusable audio. Every request is still held to the cost ceiling.
+    """
     sdir = reading.script_dir(script_id)
     script_file = sdir / "script.json"
     try:
@@ -1918,6 +1938,7 @@ def render_script(
         existing_reading=reading,
         no_pack=no_pack,
         lossless=lossless,
+        uncached_chars=uncached_chars,
     )
 
 
@@ -2050,6 +2071,43 @@ def _build_preconnect_tasks(
                 tasks.append(lambda fn=preconnect_fn: _safe_call(fn, timeout=60.0))
 
     return tasks
+
+
+@dataclass(frozen=True)
+class PlannedRequest:
+    """One speech request a render would make, and whether its audio already exists."""
+
+    items: tuple[_PendingSegment, ...]
+    segments: tuple[script.Segment, ...]
+    request: SynthesisRequest
+    cache_key: str
+    cached: bool
+
+    @property
+    def chars(self) -> int:
+        return sum(len(seg.text) for seg in self.segments)
+
+
+@dataclass
+class ScriptPlan:
+    """Requests collected by a planning pass, in reading order."""
+
+    known: script.DocumentBrief | None = None
+    pins: Mapping[str, Any] = field(default_factory=dict)
+    requests: list[PlannedRequest] = field(default_factory=list)
+    brief: script.DocumentBrief = field(default_factory=script.DocumentBrief)
+    spec: catalog.RouteSpec | None = None
+    cast: dict[str, dict[str, str]] = field(default_factory=dict)
+    sample_rate: int = SAMPLE_RATE
+    metered: bool = False
+
+    @property
+    def segments(self) -> list[script.Segment]:
+        return [seg for req in self.requests for seg in req.segments]
+
+    @property
+    def missing(self) -> list[PlannedRequest]:
+        return [req for req in self.requests if not req.cached]
 
 
 @dataclass
@@ -2193,6 +2251,7 @@ def _speak(
     steer_plan: steer_mod.SteerPlan | None = None,
     changed: steer_mod.Change | None = None,
     change_calls: Sequence[prep.Preparation] = (),
+    plan: ScriptPlan | None = None,
 ) -> Result:
     change_summary = (
         changed.summary
@@ -2211,8 +2270,10 @@ def _speak(
     prep_cache_max_bytes = (
         int(cache_config.get("prep_max_mb", cache.DEFAULT_PREP_MAX_MB)) * cache.BYTES_PER_MB
     )
-    prep_cache_can_read = cache_enabled and resolved_keep != "nothing"
-    prep_cache_can_write = cache_enabled and resolved_keep in {"everything", "text"}
+    prep_cache_can_read = cache_enabled and (plan is not None or resolved_keep != "nothing")
+    prep_cache_can_write = cache_enabled and (
+        plan is not None or resolved_keep in {"everything", "text"}
+    )
     audio_cache_dirty = False
     prep_cache_dirty = False
     prep_cache_dirty_lock = threading.Lock()
@@ -2486,6 +2547,8 @@ def _speak(
         if (prebuilt_script is not None and prebuilt_script.brief is not None)
         else script.DocumentBrief()
     )
+    if plan is not None and plan.known is not None:
+        run_brief.merge(plan.known)
     prebuilt_active_speakers: set[str] = (
         {
             seg.speaker.strip().lower()
@@ -2798,6 +2861,7 @@ def _speak(
                     cache_evict=False,
                     on_cache_write=_mark_prep_cache_dirty,
                     on_cache_notice=_on_prep_cache_notice,
+                    known_brief=plan.known if plan is not None else None,
                 )
                 stack.callback(prepared_stream.close)
             if speech_file is not None:
@@ -4561,7 +4625,31 @@ def _speak(
                             consecutive_successes = 0
 
             try:
-                while True:
+                if plan is not None:
+                    while (batch := _pull_next_batch(active)) is not None:
+                        batch_segments, request = _make_batch(batch)
+                        batch_cache_key = cache.audio_cache_key(
+                            sample_rate, [seg.render_key for seg in batch_segments]
+                        )
+                        results.extend(
+                            it.prepared
+                            for it in batch
+                            if it.prepared is not None and it.is_first_in_chunk
+                        )
+                        plan.requests.append(
+                            PlannedRequest(
+                                items=tuple(batch),
+                                segments=batch_segments,
+                                request=request,
+                                cache_key=batch_cache_key,
+                                cached=(
+                                    cache_enabled
+                                    and active.route != "fixture:silence"
+                                    and cache.audio_entry_path(batch_cache_key).is_file()
+                                ),
+                            )
+                        )
+                while plan is None:
                     if run_cancel.is_cancelled or (player is not None and player.stopped):
                         run_cancel.cancel()
                         break
@@ -5101,7 +5189,7 @@ def _speak(
         ]
         if not receipt_states:
             receipt_states = [active]
-        if keep_logs:
+        if keep_logs and plan is None:
             for st in receipt_states:
                 st_seconds = _seconds(st.audio_bytes_rendered, sample_rate)
                 st_actual_usd = (
@@ -5216,6 +5304,21 @@ def _speak(
                 setattr(telemetry_error, "_fari_telemetry_recorded", True)
             except Exception:
                 pass
+    if plan is not None:
+        plan.brief = run_brief
+        plan.spec = active.spec
+        plan.cast = dict(frozen_cast)
+        plan.sample_rate = sample_rate
+        plan.metered = active.adapter.cost_basis() == "metered"
+        return Result(
+            speech="",
+            run_path=None,
+            timings=timings,
+            synth_source="",
+            preparations=results,
+            notices=notices,
+            route=active.route,
+        )
     if local_daemon_warmed and active.adapter.source == "oneshot":
         notices.append(
             "the synthesis daemon was unavailable. Using a fresh process can delay speech. "
@@ -5395,6 +5498,78 @@ def _speak(
         keep_logs=keep_logs,
     )
     return result
+
+
+def _planning_config(configuration: Mapping[str, Any]) -> dict[str, Any]:
+    """Configuration for a pass that makes no speech request and starts no player or daemon."""
+    cfg = deepcopy(dict(configuration))
+    cfg["daemon"] = {**cfg.get("daemon", {}), "enabled": False}
+    cfg["speech"] = {**cfg["speech"], "local_fallback": False, "fallback_route": "", "clip": ""}
+    return cfg
+
+
+def prepare_script(
+    source_text: str,
+    configuration: Mapping[str, Any],
+    *,
+    root: Path | str,
+    known: script.DocumentBrief | None = None,
+    today: date | None = None,
+    route_catalog: dict[str, catalog.RouteSpec] | None = None,
+) -> tuple[ScriptPlan, Result]:
+    """Prepare text into script lines without synthesizing or saving a reading.
+
+    ``known`` carries the cast and pronunciations established by earlier text.
+    """
+    plan = ScriptPlan(known=known)
+    result = speak(
+        source_text,
+        _planning_config(configuration),
+        play=False,
+        root=root,
+        keep="nothing",
+        no_pack=True,
+        today=today,
+        route_catalog=route_catalog,
+        plan=plan,
+    )
+    return plan, result
+
+
+def plan_script(
+    segments: Sequence[script.Segment],
+    brief: script.DocumentBrief | None,
+    configuration: Mapping[str, Any],
+    *,
+    root: Path,
+    pins: Mapping[str, Any] | None = None,
+    no_pack: bool | None = None,
+    today: date | None = None,
+    route_catalog: dict[str, catalog.RouteSpec] | None = None,
+) -> ScriptPlan:
+    """Resolve the exact requests a render of ``segments`` would make, without making them.
+
+    ``pins`` are trial cast entries that take precedence over the project cast.
+    """
+    plan = ScriptPlan(pins=pins or {})
+    _run_prebuilt_script(
+        segments,
+        _planning_config(configuration),
+        prebuilt=_PrebuiltScript(
+            reading=None, script_id=None, segments=tuple(segments), brief=brief
+        ),
+        source="script",
+        lib_root=root,
+        kind="speak",
+        retain_source=False,
+        play=False,
+        keep="nothing",
+        no_pack=no_pack,
+        today=today,
+        route_catalog=route_catalog,
+        plan=plan,
+    )
+    return plan
 
 
 def _seconds(frames_written: int, sample_rate: int = SAMPLE_RATE) -> float:

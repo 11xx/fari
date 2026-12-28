@@ -3003,7 +3003,7 @@ def _correct(
         text_input = build_expressive_user_text(
             baseline,
             opening_excerpt=opening_excerpt if is_first else None,
-            brief_context=brief_context if not is_first else None,
+            brief_context=brief_context,
         )
 
     settle: Callable[[float], None] | None = None
@@ -3327,7 +3327,7 @@ def _prep_cache_key_for(
         ),
         brief_context=(
             brief_context.prompt_context()
-            if (is_expressive and not is_first and brief_context is not None)
+            if (is_expressive and brief_context is not None)
             else None
         ),
     )
@@ -3620,6 +3620,7 @@ def prepare_stream(
     """
     source = iter(chunks)
     canonical = resolve_backend(backend)
+    known_brief = options.pop("known_brief", None)
     if not canonical or canonical == "none":
         for chunk in source:
             yield prepare(chunk, "none", model, **options)  # type: ignore[arg-type]
@@ -3661,6 +3662,8 @@ def prepare_stream(
     ready: queue.Queue[tuple[str, object]] = queue.Queue()
     brief_ready = threading.Event()
     shared_brief = script.DocumentBrief()
+    if isinstance(known_brief, script.DocumentBrief):
+        shared_brief.merge(known_brief)
 
     def produce() -> None:
         try:
@@ -3682,7 +3685,7 @@ def prepare_stream(
                     if chunk_idx == 0:
                         call_opts["is_first"] = True
                         call_opts["opening_excerpt"] = opening_excerpt
-                        call_opts["brief_context"] = None
+                        call_opts["brief_context"] = deepcopy(known_brief)
                     else:
                         brief_ready.wait()
                         if stop.is_set() or stream_cancel.is_cancelled:

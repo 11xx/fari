@@ -6,14 +6,15 @@ import base64
 import json
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any, Protocol
 
 from . import (
     adapters,
     audio,
+    cache,
     casting,
     catalog,
     config as configlib,
@@ -23,6 +24,7 @@ from . import (
     jobs,
     library,
     packing,
+    pipeline,
     policy,
     prep,
     script,
@@ -58,6 +60,31 @@ class BatchAdapter(Protocol):
     def submit(self, job: jobs.JobRecord, segments: list[jobs.JobSegment]) -> str: ...
     def poll(self, job: jobs.JobRecord) -> BatchPollResult: ...
     def cancel(self, job: jobs.JobRecord) -> None: ...
+
+
+def segment_request(job: jobs.JobRecord, seg: jobs.JobSegment) -> SynthesisRequest:
+    """The request for one job line, with its own voice, delivery and pronunciations."""
+    line = script.Segment(
+        id=seg.id,
+        render_key=seg.render_key,
+        text=seg.text,
+        speaker=seg.speaker,
+        lang=seg.lang,
+        style=seg.style,
+        cues=seg.cues,
+        kind=seg.kind,
+        source_span=seg.source_span,
+    )
+    voice = seg.voice or job.voice
+    return SynthesisRequest(
+        segments=(line,),
+        voice=voice,
+        lang=seg.lang,
+        style=job.style if job.script_id else seg.style,
+        speaker_voices=((seg.speaker, voice),) if job.script_id else (),
+        lexicon=tuple(job.lexicon.items()),
+        seed=seg.seed,
+    )
 
 
 class GeminiBatchAdapter:
@@ -99,21 +126,9 @@ class GeminiBatchAdapter:
     def submit(self, job: jobs.JobRecord, segments: list[jobs.JobSegment]) -> str:
         requests_list = []
         for seg in segments:
-            s_obj = script.Segment(
-                id=seg.id,
-                render_key=seg.render_key,
-                text=seg.text,
-                speaker=seg.speaker,
-                lang=seg.lang,
-                style=seg.style,
-                cues=seg.cues,
-                kind=seg.kind,
-                source_span=seg.source_span,
-            )
-            req = SynthesisRequest(segments=(s_obj,), voice=job.voice, lang=seg.lang, style=seg.style)
             requests_list.append(
                 {
-                    "request": self._tts.build_payload(req),
+                    "request": self._tts.build_payload(segment_request(job, seg)),
                     "metadata": {"segment_id": seg.id, "render_key": seg.render_key},
                 }
             )
@@ -269,6 +284,47 @@ def _privacy_policy(configuration: dict[str, Any]) -> policy.PrivacyPolicy:
     )
 
 
+def _script_lines(plan: pipeline.ScriptPlan, take_dir: Path) -> list[jobs.JobSegment]:
+    """Job lines for a planned script; lines with existing audio are already complete."""
+    lines: list[jobs.JobSegment] = []
+    for req in plan.requests:
+        seg = req.segments[0]
+        line = jobs.JobSegment(
+            id=seg.id,
+            render_key=seg.render_key,
+            text=seg.text,
+            speaker=seg.speaker,
+            lang=seg.lang,
+            style=seg.style,
+            cues=seg.cues,
+            kind=seg.kind,
+            source_span=seg.source_span,
+            voice=req.request.voice,
+            line_id=seg.line_id,
+            alias=seg.alias,
+            group=seg.group,
+            group_title=seg.group_title,
+            seed=req.request.seed,
+        )
+        pcm = cache.get_audio(req.cache_key, plan.sample_rate) if req.cached else None
+        if pcm is not None:
+            _store_line(line, pcm, take_dir, plan.sample_rate)
+        lines.append(line)
+    return lines
+
+
+def _store_line(seg: jobs.JobSegment, pcm: bytes, take_dir: Path, sample_rate: int) -> None:
+    """Keep one line's verified audio with its job."""
+    path = take_dir / "segments" / f"{seg.id}.pcm"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(pcm)
+    seg.audio_path = f"segments/{seg.id}.pcm"
+    seg.audio_sha256 = jobs.sha256_bytes(pcm)
+    seg.audio_seconds = (len(pcm) // SAMPLE_WIDTH) / sample_rate
+    seg.error = ""
+    seg.state = "complete"
+
+
 def submit_job(
     source_text: str,
     configuration: dict[str, Any],
@@ -280,8 +336,20 @@ def submit_job(
     adapter_factory: BatchAdapterFactory = default_batch_adapter_factory,
     root: Path | str | None = None,
     keep: str | None = None,
+    reading: library.Reading | None = None,
+    script_id: str | None = None,
 ) -> jobs.JobRecord:
-    """Validate policy & ceiling, create reading + take + job.json, and submit batch segments."""
+    """Validate policy & ceiling, create reading + take + job.json, and submit batch segments.
+
+    With ``reading`` and ``script_id`` the prepared lines are submitted as they
+    are, under the keys a realtime render uses. Lines that already have audio
+    join the job complete.
+    """
+    prepared: list[script.Segment] = []
+    if reading is not None and script_id is not None:
+        root = reading.root
+        prepared = script.read_script(reading.script_dir(script_id) / "script.json")
+        source_text = "\n\n".join(seg.text for seg in prepared)
     if not source_text.strip():
         raise ValueError("no text to submit")
     resolved_cfg = deepcopy(configuration)
@@ -323,7 +391,23 @@ def submit_job(
 
     # Nobody waits for the opening, so every request takes the later size.
     chunk_limit = packing.resolve(spec, resolved_cfg).ramp[1]
-    parts = textlib.chunks(source_text, chunk_limit)
+    plan: pipeline.ScriptPlan | None = None
+    if prepared:
+        assert reading is not None and script_id is not None
+        plan = pipeline.plan_script(
+            prepared,
+            script.read_brief(reading.script_dir(script_id) / "brief.json"),
+            resolved_cfg,
+            root=lib_root,
+            no_pack=True,
+            today=now_date,
+            route_catalog=route_catalog,
+        )
+        parts = [req.segments[0].text for req in plan.missing]
+        if not parts:
+            raise ValueError("every line already has audio; render the script instead")
+    else:
+        parts = textlib.chunks(source_text, chunk_limit)
     if not parts:
         raise ValueError("no text chunks to submit")
 
@@ -366,15 +450,17 @@ def submit_job(
     lib_cfg = resolved_cfg.get("library", configlib.DEFAULTS["library"])
     opus_bitrate = int(lib_cfg.get("opus_bitrate", 24))
     audio_format, downgrade = audio.retained_format("opus")
-    reading = library.create_reading(
-        lib_root,
-        kind="batch",
-        source=source,
-        title_text=library.title(source_text),
-        source_text=source_text,
-    )
-    script_id = ids.new_id("script")
-    script_dir = reading.add_script(script_id, parent=None)
+    if reading is None or script_id is None:
+        reading = library.create_reading(
+            lib_root,
+            kind="batch",
+            source=source,
+            title_text=library.title(source_text),
+            source_text=source_text,
+        )
+        script_id = ids.new_id("script")
+        reading.add_script(script_id, parent=None)
+    script_dir = reading.script_dir(script_id)
     proj_lexicon = library.load_project_lexicon(lib_root)
     audio_meta: dict[str, Any] = {"format": audio_format}
     if audio_format == "opus":
@@ -387,7 +473,7 @@ def submit_job(
         script_id=script_id,
         keep="everything",
         settings={
-            "chunks": len(parts),
+            "chunks": len(plan.requests) if plan is not None else len(parts),
             "mode": "batch",
             "prep": dict(resolved_cfg["prep"]),
             "speech": dict(speech_cfg),
@@ -404,8 +490,8 @@ def submit_job(
         },
         audio_meta=audio_meta,
         source=source,
-        title_text=library.title(source_text),
-        cast={"narrator": narr_cast_entry},
+        title_text=reading.title or library.title(source_text),
+        cast=plan.cast if plan is not None else {"narrator": narr_cast_entry},
         lexicon=proj_lexicon,
     )
     take.artifact("source", "../../source.txt")
@@ -414,8 +500,10 @@ def submit_job(
 
     segments: list[jobs.JobSegment] = []
     script_segments: list[script.Segment] = []
-    spans = textlib.source_spans(source_text, parts)
-    for idx, part in enumerate(parts, start=1):
+    if plan is not None:
+        segments = _script_lines(plan, take.path)
+    spans = textlib.source_spans(source_text, parts) if plan is None else []
+    for idx, part in enumerate(parts if plan is None else (), start=1):
         clean_part = prep.unwrap(part) if bool(resolved_cfg["prep"]["unwrap"]) else prep.clean(part)
         rkey = script.render_key(
             route=spec.route,
@@ -453,7 +541,10 @@ def submit_job(
                 style=style,
             )
         )
-    script.write_script(script_dir / "script.json", script_segments)
+    if plan is None:
+        script.write_script(script_dir / "script.json", script_segments)
+    elif (script_dir / "brief.json").is_file():
+        take.artifact("brief", f"../../scripts/{script_id}/brief.json")
 
     job = jobs.JobRecord(
         job_id=take.id,
@@ -461,7 +552,7 @@ def submit_job(
         route=spec.route,
         model=model_str,
         voice=voice,
-        style=style,
+        style=style if plan is None else str(speech_cfg.get("style", "") or "").strip(),
         sample_rate=spec.sample_rate,
         status="pending",
         policy_satisfied=pol_label,
@@ -475,14 +566,17 @@ def submit_job(
         opus_bitrate=opus_bitrate,
         verify_hook=verify_hook,
         segments=segments,
+        script_id=script_id if plan is not None else "",
+        lexicon=dict(plan.requests[0].request.lexicon) if plan is not None else {},
     )
     jobs.save_job(job)
 
     adapter = adapter_factory(spec, cred, resolved_cfg)
-    provider_id = adapter.submit(job, segments)
+    waiting = [seg for seg in segments if seg.state == "pending"]
+    provider_id = adapter.submit(job, waiting)
     job.provider_batch_id = provider_id
     job.status = "submitted"
-    for seg in job.segments:
+    for seg in waiting:
         seg.state = "submitted"
         seg.provider_request_id = provider_id
     jobs.save_job(job)
@@ -517,10 +611,14 @@ def _assemble_completed_job(job: jobs.JobRecord, run_dir: Path) -> None:
         pcm_list.append((seg, data))
 
     source_file = run_dir.parent.parent / "source.txt"
-    source = source_file.read_text(encoding="utf-8") if source_file.is_file() else ""
+    # A script render classifies pauses without the source text.
+    source = (
+        source_file.read_text(encoding="utf-8") if source_file.is_file() and not job.script_id else ""
+    )
     sink = audio.open_sink(audio_path, job.audio_format, job.opus_bitrate)
     timeline = script.TimelineWriter(timeline_path)
     total_samples = 0
+    batches: list[dict[str, Any]] = []
     pauses = continuity.RequestPauses(job.sample_rate)
     previous = None
     try:
@@ -547,8 +645,26 @@ def _assemble_completed_job(job: jobs.JobRecord, run_dir: Path) -> None:
                     speaker=seg.speaker,
                     kind=seg.kind,
                     source_span=seg.source_span,
+                    route=job.route if job.script_id else "",
+                    line_id=seg.line_id,
+                    alias=seg.alias,
+                    group=seg.group,
+                    group_title=seg.group_title,
                 )
             )
+            if job.script_id:
+                key = cache.audio_cache_key(job.sample_rate, [seg.render_key])
+                cache.put_audio(key, job.sample_rate, data, evict=False)
+                batches.append(
+                    {
+                        "cache_key": key,
+                        "start_sample": start_sample,
+                        "end_sample": total_samples,
+                        "segment_ids": [seg.id],
+                        "cached": False,
+                        "complete": True,
+                    }
+                )
     finally:
         timeline.close()
         if sink is not None:
@@ -567,6 +683,8 @@ def _assemble_completed_job(job: jobs.JobRecord, run_dir: Path) -> None:
     take_path = run_dir / "take.json"
     if take_path.exists():
         take = library.Take.open_path(run_dir)
+        if batches:
+            take.manifest["batches"] = batches
         take.manifest.setdefault("artifacts", {}).update(
             {
                 "audio": audio_name,
@@ -696,18 +814,20 @@ def fetch_job(
             seg.state = "failed"
             seg.error = str(exc)
             continue
-        out_file = seg_dir / f"{seg.id}.pcm"
-        out_file.write_bytes(res.pcm)
-        seg.audio_path = f"segments/{seg.id}.pcm"
-        seg.audio_sha256 = jobs.sha256_bytes(res.pcm)
-        seg.audio_seconds = audio_sec
+        _store_line(seg, res.pcm, run_dir, job.sample_rate)
+        if job.script_id:
+            # A finished line is reusable even while others in the job have failed.
+            cache.put_audio(
+                cache.audio_cache_key(job.sample_rate, [seg.render_key]),
+                job.sample_rate,
+                res.pcm,
+                evict=False,
+            )
         seg.actual_usd = (
             float(res.actual_usd)
             if res.actual_usd is not None
             else spec.actual_usd(chars=len(seg.text), audio_seconds=audio_sec, today=now_date, batch=True)
         )
-        seg.error = ""
-        seg.state = "complete"
 
     # Any submitted segment missing from a terminal response is marked failed.
     for seg in job.segments:
@@ -797,15 +917,7 @@ def resume_job(
         rt_secs = 0.0
         for seg in todo:
             guard.check_before_chunk(len(seg.text))
-            s_obj = script.Segment(
-                id=seg.id,
-                render_key=seg.render_key,
-                text=seg.text,
-                speaker=seg.speaker,
-                lang=seg.lang,
-                style=seg.style,
-            )
-            req = SynthesisRequest(segments=(s_obj,), voice=job.voice, lang=seg.lang, style=seg.style)
+            req = segment_request(job, seg)
             chunks: list[bytes] = []
             with rt_adapter.frames(req, CancelToken()) as stream:
                 for frame in stream:

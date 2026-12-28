@@ -83,6 +83,9 @@ LATER_CHUNK_SHAPE = (
 
 EXCERPT_HEADER = "OPENING EXCERPT (read-only context for the document brief; segment only CHUNK below):"
 BRIEF_HEADER = "DOCUMENT BRIEF (read-only context; keep canonical speaker names):"
+KNOWN_HEADER = (
+    "KNOWN CAST AND PRONUNCIATIONS (read-only context from earlier chapters; keep canonical speaker names):"
+)
 
 TEXT_SCHEMA = {
     "type": "object",
@@ -248,13 +251,13 @@ def build_expressive_user_text(
     brief_context: script.DocumentBrief | None = None,
 ) -> str:
     """Format the user message for one expressive chunk with its optional context."""
-    if opening_excerpt:
-        context = f"{EXCERPT_HEADER}\n{opening_excerpt[:OPENING_EXCERPT_CHARS].strip()}\n\n"
-    elif brief_context is not None:
+    context = ""
+    if brief_context is not None:
+        header = KNOWN_HEADER if opening_excerpt else BRIEF_HEADER
         brief_json = json.dumps(brief_context.prompt_context(), ensure_ascii=False)
-        context = f"{BRIEF_HEADER}\n{brief_json}\n\n"
-    else:
-        context = ""
+        context = f"{header}\n{brief_json}\n\n"
+    if opening_excerpt:
+        context += f"{EXCERPT_HEADER}\n{opening_excerpt[:OPENING_EXCERPT_CHARS].strip()}\n\n"
     return f"{context}CHUNK:\n{chunk}"
 
 
