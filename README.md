@@ -154,7 +154,7 @@ fari speak --steer "slower, warm, British accent" -i chapter.txt
 fari speak --prep --steer "summarize, skip the part on Venice" -i article.md
 ```
 
-`fari region` takes `--steer` and `--accent` too.
+`fari region` takes `--steer`, `--accent`, `--voice-gender` and `--voice-variety` too.
 Tone, pace and accent are understood locally and cost nothing. Pace changes the
 playback speed, not the recording. A change to the text needs a preparation
 model and runs before the reading starts. If it fails, nothing is read, and the

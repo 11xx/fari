@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+from pathlib import Path
 import threading
 import time
 from copy import deepcopy
@@ -480,6 +481,34 @@ def test_a_region_reading_takes_an_instruction_and_an_accent(monkeypatch):
     assert not done.value.code
     assert seen["steer"] == "summarize, warm"
     assert (seen["speech"]["accent"], seen["speech"]["accents"]) == ("irish", {})
+
+
+@pytest.mark.parametrize("action", [[], ["read"], ["single"], ["scroll"]])
+def test_a_region_reading_takes_voice_wishes_over_a_saved_voice(monkeypatch, action):
+    seen = {}
+
+    def run(configured, **kwargs):
+        seen.update(configured["speech"])
+        return 0
+
+    for name in ("cmd_read", "cmd_single", "cmd_scroll_toggle"):
+        monkeypatch.setattr(region, name, run)
+    saved = deepcopy(config.DEFAULTS)
+    saved["speech"]["voices"] = {"gemini": "Kore"}
+    monkeypatch.setattr(config, "load", lambda path: (deepcopy(saved), Path("config.toml")))
+
+    def ask(*options):
+        monkeypatch.setattr(sys, "argv", ["fari", "region", *action, "--geometry", "0,0 10x10", *options])
+        with pytest.raises(SystemExit) as done:
+            cli.main()
+        assert not done.value.code
+        return seen["voice_gender"], seen["voice_variety"], seen["accent"], seen["voices"]
+
+    assert ask("--voice-gender", "female", "--voice-variety", "any", "--accent", "irish") == (
+        "female", "any", "irish", {},
+    )
+    assert ask("--accent", "irish")[3] == {"gemini": "Kore"}
+    assert "af_heart" in ask("--voice-gender", "male", "--voice", "af_heart")[3].values()
 
 
 def test_a_captured_text_is_read_as_the_pending_instruction_asks(monkeypatch, tmp_path):

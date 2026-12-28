@@ -2561,11 +2561,6 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         region_cfg["prep_model"] = args.region_prep_model
     if getattr(args, "region_steer", None):
         region_cfg["steer"] = steer.plan(args.region_steer).instruction
-    if getattr(args, "region_accent", None) is not None:
-        speech_cfg = configured.setdefault("speech", dict(config.DEFAULTS["speech"]))
-        speech_cfg["accent"] = args.region_accent
-        speech_cfg["accents"] = {}
-        casting.choose_for_one_reading(speech_cfg, accent=args.region_accent)
     if getattr(args, "window", None) is not None:
         region_cfg["window"] = args.window
     if getattr(args, "overlay", None) is not None:
@@ -5681,7 +5676,19 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
             help="one instruction for this reading, as in fari speak --steer",
         )
         rp.add_argument(
-            "--accent", dest="region_accent", metavar="ACCENT", help="accent for this reading (natural to clear)"
+            "--accent", dest="accent", metavar="ACCENT", help="accent for this reading (natural to clear)"
+        )
+        rp.add_argument(
+            "--voice-variety",
+            choices=config.VOICE_VARIETY_MODES,
+            metavar="MODE",
+            help="how this reading picks its voice, as in fari speak --voice-variety",
+        )
+        rp.add_argument(
+            "--voice-gender",
+            choices=config.VOICE_GENDERS,
+            metavar="GENDER",
+            help="gender of the voice for this reading (female or male)",
         )
         rp.add_argument("--setup", dest="region_setup", help="explicit named setup override for region")
         rp.add_argument(
