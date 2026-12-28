@@ -583,6 +583,8 @@ class CastMember:
     voice_hint: str = ""
     is_narrator: bool = False
     voices: dict[str, str] = field(default_factory=dict)
+    # Set when voice variety, not a preference, chose the voice.
+    varied: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -593,6 +595,8 @@ class CastMember:
             record["is_narrator"] = True
         if self.voices:
             record["voices"] = dict(sorted(self.voices.items()))
+        if self.varied:
+            record["varied"] = True
         return record
 
     @classmethod
@@ -612,6 +616,7 @@ class CastMember:
             voice_hint=hint,
             is_narrator=bool(data.get("is_narrator", False)),
             voices=voices,
+            varied=bool(data.get("varied", False)),
         )
 
 

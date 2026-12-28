@@ -72,8 +72,9 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "gen_voice": "af_heart",
         # Voice defaults by family or exact route, with exact routes taking priority.
         "voices": {},
-        # Automatic voice variety for quick readings: off, rotate, or random.
-        "voice_variety": "off",
+        # Automatic narrator variety: off, rotate, or random. Empty varies interactive
+        # readings with expressive preparation and leaves every other reading alone.
+        "voice_variety": "",
         # A family preference overrides the scene default for that backend.
         "accents": {},
         "accent": "",
@@ -328,7 +329,7 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
         return norm
     if section == "speech" and key == "voice_variety":
         norm = text_val.strip().lower()
-        if norm not in VOICE_VARIETY_MODES:
+        if norm and norm not in VOICE_VARIETY_MODES:
             allowed = ", ".join(VOICE_VARIETY_MODES)
             raise ValueError(f"{name} must be one of {allowed}, not {value!r}")
         return norm

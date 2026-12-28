@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from .. import casting, dialects
+from .. import casting, dialects, direction
 from ..catalog import RouteSpec
 from ..credentials import ResolvedCredential
 from ..protocol import SAMPLE_WIDTH
@@ -210,6 +210,8 @@ class GeminiTTSAdapter:
                 or self.voice
             )
             speech_config = {"voiceConfig": {"voice": single_voice}}
+        if request.language_code:
+            speech_config["languageCode"] = request.language_code
 
         return {
             "contents": [{"role": "user", "parts": parts}],
@@ -436,9 +438,7 @@ def _iter_sse_json(
 
 def _compose_style(base: str, styles: Any) -> str:
     """Join a route style and segment delivery directions into one style string."""
-    pieces = [base] if base else []
-    pieces.extend(dict.fromkeys(str(item).strip() for item in styles if str(item).strip()))
-    return "; ".join(dict.fromkeys(pieces))
+    return direction.join([base, *(str(item) for item in styles)])
 
 
 def inline_pcm(data: bytes, mime_type: str = "") -> bytes:

@@ -78,6 +78,8 @@ class SynthesisRequest:
     seed: int | None = None
     # Set on the opening request of a reading someone is waiting to hear.
     lead: bool = False
+    # BCP-47 code for engines that take one beside the direction, or empty.
+    language_code: str = ""
 
     @property
     def text(self) -> str:

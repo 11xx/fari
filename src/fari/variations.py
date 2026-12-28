@@ -87,6 +87,9 @@ def _resolve_line_voice(
     if not expressive_mode:
         return state.voice_name, state.lang_code
     family = casting.route_family(state.spec)
+    narrator_voice = state.voice_name
+    if not casting.narrator_is_chosen(state.spec, configured["speech"], configured.get("cast")):
+        narrator_voice = casting.varied_narrator(brief, family) or narrator_voice
     pins = dict(configured.get("cast", {}) or {})
     if brief is not None:
         narr_lower = (brief.narrator or "narrator").strip().lower()
@@ -96,7 +99,7 @@ def _resolve_line_voice(
             if not mname or member.is_narrator or mname.lower() in {"narrator", narr_lower}:
                 continue
             v_for_fam = member.voices.get(family, "").strip()
-            if v_for_fam and v_for_fam.lower() != state.voice_name.lower():
+            if v_for_fam and v_for_fam.lower() != narrator_voice.lower():
                 brief_pins[mname] = {"voices": {family: v_for_fam}}
         if brief_pins:
             pins = library.merge_cast_pins(brief_pins, pins)
@@ -107,7 +110,7 @@ def _resolve_line_voice(
     )
     caster = casting.RunCaster(
         family=family,
-        narrator_voice=state.voice_name,
+        narrator_voice=narrator_voice,
         narrator_lang=state.lang_code,
         roster=roster,
         pins=pins,
@@ -204,6 +207,10 @@ def vary_line(
         voice, lang = _resolve_line_voice(
             target_seg, state, resolved_cfg, brief, expressive_mode=expressive_mode
         )
+        accent = casting.cast_accent_for(
+            resolved_cfg.get("cast"), target_seg.speaker
+        ) or casting.scene_accent(resolved_cfg["speech"], state.spec)
+        language_code = casting.language_code(state.spec, accent, voice)
         allowed_cues = route_dialect.allowed_cues(expression)
         effective_cues = tuple(c for c in target_seg.cues if c.cue in allowed_cues)
         cache_enabled = bool(resolved_cfg.get("cache", {}).get("enabled", True))
@@ -234,7 +241,7 @@ def vary_line(
                 sample_rate=sample_rate,
                 lang=lang,
                 voice_spec=voice,
-                render_params=state.render_params,
+                render_params=casting.request_params(state.render_params, language_code),
                 style=target_seg.style,
                 cues=effective_cues,
                 text=target_seg.text,
@@ -273,6 +280,7 @@ def vary_line(
                 speaker_voices=((target_seg.speaker, voice),) if target_seg.speaker else (),
                 lexicon=tuple(merged_lex.items()) if merged_lex else (),
                 seed=seed,
+                language_code=language_code,
             )
             chunks: list[bytes] = []
             with state.adapter.frames(req) as stream:

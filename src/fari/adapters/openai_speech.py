@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from .. import dialects
+from .. import dialects, direction
 from ..catalog import RouteSpec
 from ..credentials import ResolvedCredential
 from ..policy import PolicyError
@@ -229,7 +229,7 @@ class OpenAISpeechAdapter:
                 lex_guide = dialects.lexicon_guide_for_text(request.text, request.lexicon)
                 if lex_guide:
                     pieces.append(lex_guide)
-            instructions = "; ".join(dict.fromkeys(pieces))
+            instructions = direction.join(pieces)
             if instructions:
                 payload["instructions"] = instructions
         if self.spec.provider == "openrouter":

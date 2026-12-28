@@ -942,10 +942,7 @@ def _apply_request_to_config(
         speech_cfg["route"] = normalized["route"]
     if normalized.get("voice") is not None:
         active_route = str(speech_cfg.get("route") or "local:kokoro") or "local:kokoro"
-        speech_cfg["gen_voice"] = normalized["voice"]
-        voices_map = dict(speech_cfg.get("voices") or {})
-        voices_map[active_route] = normalized["voice"]
-        speech_cfg["voices"] = voices_map
+        catalog.set_reading_voice(speech_cfg, active_route, normalized["voice"])
     if normalized.get("expression") is not None:
         speech_cfg["expression"] = normalized["expression"]
     if normalized.get("speed") is not None:

@@ -58,9 +58,11 @@ class JobSegment:
     audio_seconds: float = 0.0
     actual_usd: float = 0.0
     error: str = ""
+    language_code: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            **({"language_code": self.language_code} if self.language_code else {}),
             "id": self.id,
             "render_key": self.render_key,
             "text": self.text,
@@ -107,6 +109,7 @@ class JobSegment:
             audio_seconds=float(data.get("audio_seconds", 0.0)),
             actual_usd=float(data.get("actual_usd", 0.0)),
             error=str(data.get("error", "")),
+            language_code=str(data.get("language_code", "")),
         )
 
 

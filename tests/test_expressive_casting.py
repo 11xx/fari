@@ -64,9 +64,9 @@ def test_kokoro_casting_matches_narrator_language_and_excludes_uninstalled(tmp_p
     kokoro_root = tmp_path / "kokoro"
     voices_dir = kokoro_root / "voices"
     voices_dir.mkdir(parents=True)
-    # Only install 4 voices across American, British, and Mandarin.
-    installed_set = ["af_heart", "am_adam", "bf_emma", "zf_xiaoni"]
-    for vid in installed_set:
+    # The Mandarin voice has a file but no pronunciation in the synthesizer.
+    installed_set = ["af_heart", "am_adam", "bf_emma", "ff_siwis"]
+    for vid in [*installed_set, "zf_xiaoni"]:
         (voices_dir / f"{vid}.bin").write_bytes(b"\x00" * 16)
 
     spec = catalog.load_catalog()["local:kokoro"]

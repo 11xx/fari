@@ -109,7 +109,7 @@ class GeminiBatchAdapter:
                 kind=seg.kind,
                 source_span=seg.source_span,
             )
-            req = SynthesisRequest(segments=(s_obj,), voice=job.voice, lang=seg.lang, style=seg.style)
+            req = SynthesisRequest(segments=(s_obj,), voice=job.voice, lang=seg.lang, style=seg.style, language_code=seg.language_code)
             requests_list.append(
                 {
                     "request": self._tts.build_payload(req),
@@ -343,23 +343,27 @@ def submit_job(
     speech_cfg = resolved_cfg["speech"]
     family = casting.route_family(spec)
     cast_cfg = resolved_cfg.get("cast")
-    narr_pin = casting.cast_pin_for(cast_cfg, "narrator", family)
-    explicit_route_voice = ""
-    voices_map = speech_cfg.get("voices")
-    if isinstance(voices_map, dict):
-        explicit_route_voice = str(voices_map.get(spec.route, "") or "").strip()
-    if explicit_route_voice:
-        voice = catalog.resolve_route_voice(spec, speech_cfg)
-    elif narr_pin:
-        matched_pin = catalog._canonical_voice_name(spec, narr_pin)
-        voice = matched_pin if matched_pin is not None else catalog.resolve_route_voice(spec, speech_cfg)
-    else:
-        voice = catalog.resolve_route_voice(spec, speech_cfg)
+    configured_voice, origin = catalog.voice_preference(spec, speech_cfg)
+    picked_voice, _ = casting.select_narrator_voice(
+        spec,
+        accent=casting.scene_accent(speech_cfg, spec),
+        explicit_voice=configured_voice if origin == "route" else "",
+        family_voice=configured_voice if origin == "family" else "",
+        configured_voice=configured_voice,
+        cast_cfg=cast_cfg,
+    )
+    voice = picked_voice or configured_voice
     narr_accent = casting.cast_accent_for(cast_cfg, "narrator") or casting.scene_accent(speech_cfg, spec)
     narr_cast_style = casting.cast_style_for(cast_cfg, "narrator")
     style = str(speech_cfg.get("style", "") or "").strip() or narr_cast_style
     if narr_accent and "style" in spec.capabilities:
-        style = casting.compose_accent_style(style, narr_accent)
+        style = casting.compose_accent_style(
+            style,
+            narr_accent,
+            support=casting.accent_support(spec, narr_accent, voice),
+            model=spec.model,
+        )
+    language_code = casting.language_code(spec, narr_accent, voice)
     lang = str(speech_cfg.get("gen_lang", "a"))
     model_str = f"{spec.model}@{spec.model_revision}" if spec.model_revision else spec.model
 
@@ -424,7 +428,10 @@ def submit_job(
             sample_rate=spec.sample_rate,
             lang=lang,
             voice_spec=voice,
-            render_params={"provider": spec.provider, "output": spec.output, "style": style, "batch": True},
+            render_params=casting.request_params(
+                {"provider": spec.provider, "output": spec.output, "style": style, "batch": True},
+                language_code,
+            ),
             style=style,
             cues=(),
             text=clean_part,
@@ -440,6 +447,7 @@ def submit_job(
                 lang=lang,
                 style=style,
                 state="pending",
+                language_code=language_code,
             )
         )
         script_segments.append(
@@ -805,7 +813,7 @@ def resume_job(
                 lang=seg.lang,
                 style=seg.style,
             )
-            req = SynthesisRequest(segments=(s_obj,), voice=job.voice, lang=seg.lang, style=seg.style)
+            req = SynthesisRequest(segments=(s_obj,), voice=job.voice, lang=seg.lang, style=seg.style, language_code=seg.language_code)
             chunks: list[bytes] = []
             with rt_adapter.frames(req, CancelToken()) as stream:
                 for frame in stream:
