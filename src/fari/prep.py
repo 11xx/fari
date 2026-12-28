@@ -3660,6 +3660,7 @@ def prepare_stream(
     if isinstance(caller_cancel, _CancelToken):
         caller_cancel.register_closer(stream_cancel.cancel)
     ready: queue.Queue[tuple[str, object]] = queue.Queue()
+    submitted: list[concurrent.futures.Future[Preparation]] = []
     brief_ready = threading.Event()
     shared_brief = script.DocumentBrief()
     if isinstance(known_brief, script.DocumentBrief):
@@ -3696,10 +3697,14 @@ def prepare_stream(
                         call_opts["brief_context"] = deepcopy(shared_brief)
                     call_opts["dialect"] = current_dialect() if callable(current_dialect) else current_dialect
                 future = pool.submit(prepare, chunk, canonical, model, **call_opts)  # type: ignore[arg-type]
+                submitted[:] = [*(f for f in submitted if not f.done()), future]
                 ready.put(("future", future))
                 chunk_idx += 1
         except BaseException as exc:  # noqa: BLE001
             ready.put(("error", exc))
+        finally:
+            # A consumer already waiting must not outlive a cancelled feed.
+            ready.put(("done", None))
 
     producer = threading.Thread(target=produce, name="fari-prep-feed", daemon=True)
     producer.start()
@@ -3748,3 +3753,5 @@ def prepare_stream(
         brief_ready.set()
         slots.release()
         pool.shutdown(wait=False, cancel_futures=True)
+        # Cancelled calls settle their reserved cost as they return.
+        concurrent.futures.wait(list(submitted), timeout=1.0)

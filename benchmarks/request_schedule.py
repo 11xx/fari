@@ -35,8 +35,6 @@ class Conditions:
     in_flight: int = 3
     horizon: float = 90.0
     speed: float = 1.0
-    # Whether the player waits while the window blocks on preparation.
-    prep_blocks_audio: bool = True
 
 
 @dataclass
@@ -126,9 +124,8 @@ def simulate(chunks: Sequence[Sequence[int]], given: Conditions) -> Outcome:
     while written < total - 1e-6:
         while len(window) < given.in_flight and (pending or pulled < len(chunks)):
             if not pending:
-                if not given.prep_blocks_audio and window and prep_ready > now:
+                if prep_ready > now:
                     break
-                play_until(max(now, prep_ready))
                 pending = list(chunks[pulled])
                 pulled += 1
                 # A chunk carries the cast of the one before it, so it starts when that is taken.
@@ -171,12 +168,10 @@ def main() -> None:
     parser.add_argument("--rate", type=numbers, default=Conditions.rate, help="audio seconds per second, cycled")
     parser.add_argument("--in-flight", type=int, default=Conditions.in_flight)
     parser.add_argument("--horizon", type=float, default=Conditions.horizon)
-    parser.add_argument("--prep-overlaps-audio", action="store_true", help="model a window that never blocks on preparation")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     given = Conditions(
         args.prep, args.first_byte, args.rate, in_flight=args.in_flight, horizon=args.horizon,
-        prep_blocks_audio=not args.prep_overlaps_audio,
     )
     policy = packing.PackingPolicy(True, 2, 4000, 6)
     text = reading(args.chars)
