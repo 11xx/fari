@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from . import (
+    breaks,
     catalog,
     config as configlib,
     credentials,
@@ -353,7 +354,8 @@ def estimate_text(
         requests = sum(len(script.split_text_with_cues(part, (), grouping.max_chars)) for part in parts)
     segments = int(segment_count) if (segment_count is not None and segment_count >= 0) else chunk_count
 
-    audio_seconds = round(chars / max(spec.chars_per_second, 1.0), 3) if chars > 0 else 0.0
+    spoken = breaks.spoken_length(text)
+    audio_seconds = round(spoken / max(spec.chars_per_second, 1.0), 3) if chars > 0 else 0.0
     synth_concurrency = (
         1
         if (spec.is_local or batch)

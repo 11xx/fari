@@ -8,7 +8,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from . import dialects, fidelity, script
+from . import breaks, dialects, fidelity, script
 
 if TYPE_CHECKING:
     from .prep import PreparedSegment
@@ -16,7 +16,8 @@ if TYPE_CHECKING:
 VALIDATION_FALLBACK_NOTICE = "Prep changed the wording, reading this part plainly"
 
 _QUOTE_CHARS = re.compile(r'["“”«»]')
-_WORD_RE = re.compile(r"[^\W_]+(?:'[^\W_]+)*", re.UNICODE)
+# Where words have no spaces between them, each character counts as one.
+_WORD_RE = re.compile(rf"{breaks.WIDE_LETTER}|(?:(?!{breaks.WIDE_LETTER})[^\W_])+(?:'[^\W_]+)*")
 _FORBIDDEN_DELIVERY_CHARS = frozenset('[]<>{}()"\'“”‘’`\n\r')
 _ORDINARY_NARRATION = frozenset(
     {

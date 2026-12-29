@@ -29,6 +29,7 @@ from . import (
     adapters,
     audio,
     background,
+    breaks,
     cache,
     casting,
     catalog,
@@ -4601,7 +4602,7 @@ def _speak(
                 cleaned = text.strip()
                 if not cleaned:
                     return 0.0
-                return len(cleaned) / max(float(spec.chars_per_second), 1.0)
+                return breaks.spoken_length(cleaned) / max(float(spec.chars_per_second), 1.0)
 
             def _settle_slot_cost(slot: _WindowSlot, frames: list[bytes], chunk_cost: float | None) -> float:
                 rate = slot.state.adapter.sample_rate

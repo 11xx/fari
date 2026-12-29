@@ -7,14 +7,22 @@ import re
 import pytest
 
 from fari import (
+    api,
     breaks,
+    dialects,
     engine,
+    estimate,
+    fidelity,
     library,
     packing,
+    policy,
     script,
     script_text,
+    steer,
     text,
+    validate,
 )
+from fari.prep import PreparedSegment
 
 JAPANESE = (
     "朝の市場は、まだ静かだった。店の人が箱を並べ、魚の値段を黒い板に書いていく。"
@@ -127,6 +135,64 @@ def test_titles_and_clips_end_between_words():
     assert len(library.title(JAPANESE, 30)) <= 30
     assert library.title("one two three four", 10) == "one two…"
     assert "".join(text.clip_chars([JAPANESE], 30)) == JAPANESE[:30]
+
+
+def test_content_accounting_counts_characters_where_words_have_no_spaces():
+    assert validate.check_content_accounting(JAPANESE, JAPANESE)[0]
+    one_changed = JAPANESE.replace("黒", "白")
+    assert validate.check_content_accounting(JAPANESE, one_changed)[0]
+    assert not validate.check_content_accounting(JAPANESE, JAPANESE.replace("魚の値段を黒い板に", ""))[0]
+
+
+def test_lost_japanese_narration_is_put_back():
+    segments = [
+        PreparedSegment("narrator", "", "prose", JAPANESE[: JAPANESE.index("「")]),
+        PreparedSegment("母", "", "quote", "今日は寒いですね。"),
+        PreparedSegment("narrator", "", "prose", JAPANESE[JAPANESE.index("私は") :]),
+    ]
+    restored = fidelity.restore_narration(JAPANESE, segments, names=["母"])
+    assert [segment.text for segment in restored][-1] == JAPANESE[JAPANESE.index("と母") :]
+
+
+def test_a_summary_of_japanese_is_measured_in_characters():
+    source = JAPANESE * 10
+    assert "characters" in steer.change_input(source, "summarize")
+    assert steer._reads_as_asked("summarize", source, JAPANESE * 2)
+    assert not steer._reads_as_asked("summarize", source, source)
+    assert "words" in steer.change_input(ENGLISH * 10, "summarize")
+
+
+def test_dense_scripts_are_expected_to_take_longer():
+    assert breaks.spoken_length(ENGLISH) == len(ENGLISH)
+    assert breaks.spoken_length(HINDI) == len(HINDI)
+    for sample in (JAPANESE, CHINESE, KOREAN):
+        assert breaks.spoken_length(sample) > 1.8 * len(sample)
+    # Rare Han characters weigh as much as common ones.
+    assert breaks.spoken_length("𠮷" * 10) == breaks.spoken_length("吉" * 10)
+
+
+def test_slow_chinese_speech_is_not_taken_for_a_runaway_reading():
+    line = "清晨的市场还很安静" * 27
+    policy.check_audio_plausibility(line, 90.0, 15.0)
+    with pytest.raises(policy.PlausibilityError):
+        policy.check_audio_plausibility(line, 2.0, 15.0)
+
+
+def test_the_estimate_expects_more_audio_from_dense_scripts():
+    config = api.default_config()
+    config["speech"]["route"] = "fixture:silence"
+
+    def seconds(line):
+        return estimate.estimate_text(line, config)["estimated_audio_seconds"]
+
+    assert seconds("静" * 400) > 2 * seconds("a" * 400)
+
+
+def test_a_lexicon_word_is_found_inside_japanese_text():
+    lexicon = {"市場": "いちば", "cat": "kat"}
+    guide = dialects.lexicon_guide_for_text(JAPANESE + " concatenate", lexicon)
+    assert "いちば" in guide
+    assert "kat" not in guide
 
 
 def test_local_speech_never_gets_more_than_it_can_say_at_once():

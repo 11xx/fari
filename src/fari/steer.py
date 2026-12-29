@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from . import casting, errors, playback, policy, prep
+from . import breaks, casting, errors, playback, policy, prep
 from .adapters.contract import CancelToken
 
 MAX_INSTRUCTION_CHARS = 1000
@@ -451,6 +451,11 @@ SUMMARY_SHARE = 0.3
 MIN_SUMMARY_WORDS = 40
 
 
+def _size(text: str) -> int:
+    """Count words, or characters where words have no spaces between them."""
+    return sum(len(breaks.units(token)) if breaks.has_wide(token) else 1 for token in text.split())
+
+
 def change_input(text: str, change: str) -> str:
     """The message sent for one change, which is also what it is billed on.
 
@@ -460,8 +465,9 @@ def change_input(text: str, change: str) -> str:
     lines = []
     for _, clause in _clauses(change):
         if _SUMMARY.search(clause) and not _HAS_LENGTH.search(change):
-            words = max(MIN_SUMMARY_WORDS, round(len(text.split()) * SUMMARY_SHARE, -1))
-            clause = f"{clause} (the whole result is about {words} words)"
+            unit = "characters" if breaks.has_wide(text) and len(text.split()) < _size(text) / 2 else "words"
+            size = max(MIN_SUMMARY_WORDS, round(_size(text) * SUMMARY_SHARE, -1))
+            clause = f"{clause} (the whole result is about {size} {unit})"
         lines.append(f"- {clause}")
     requests = "\n".join(lines)
     return f"REQUESTS:\n{requests}\n\nTEXT:\n{text}"
@@ -480,7 +486,7 @@ def _parse_change(raw: str) -> tuple[str, str]:
 
 def _reads_as_asked(change: str, original: str, text: str) -> bool:
     """Whether a requested summary is really shorter than a long enough original."""
-    before, after = len(original.split()), len(text.split())
+    before, after = _size(original), _size(text)
     return not _SUMMARY.search(change) or before < 2 * MIN_SUMMARY_WORDS or after <= 0.6 * before
 
 

@@ -16,20 +16,23 @@ from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from typing import TYPE_CHECKING
 
-from . import script
+from . import breaks, script
 from .text import SPEAKER_LABEL_LINE
 
 if TYPE_CHECKING:
     from .prep import PreparedSegment
 
 # A standalone pipe is a misread "I", so both spellings align.
-_WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*|(?<![\w|])\|(?![\w|])")
+# Where words have no spaces between them, each character aligns by itself.
+_WORD = re.compile(
+    rf"{breaks.WIDE_LETTER}|(?:(?!{breaks.WIDE_LETTER})[^\W_])+(?:['’][^\W_]+)*|(?<![\w|])\|(?![\w|])"
+)
 _QUOTED = re.compile(
-    r'"[^"]*(?:"|$)|“[^”]*(?:”|$)|«[^»]*(?:»|$)|(?<!\w)‘.*?(?:(?<=[.,!?\u2026\u2014-])’(?!\w)|$)', re.DOTALL
+    r'"[^"]*(?:"|$)|“[^”]*(?:”|$)|«[^»]*(?:»|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|(?<!\w)‘.*?(?:(?<=[.,!?\u2026\u2014-])’(?!\w)|$)', re.DOTALL
 )
 _PARAGRAPH = re.compile(r"\S.*?(?=\n\s*\n|\Z)", re.DOTALL)
-_OPENERS = " \t\r\n\"“”«»‘(["
-_QUOTE_EDGE = " \t\r\n\"“”«»"
+_OPENERS = " \t\r\n\"“”«»‘([「『（"
+_QUOTE_EDGE = " \t\r\n\"“”«»「」『』"
 _PRONOUNS = frozenset({"he", "she", "they"})
 _SPEECH_VERBS = frozenset(
     "said says asked asks replied replies answered answers whispered whispers murmured murmurs "
@@ -234,9 +237,10 @@ def _join(pieces: list[_Piece], narrators: frozenset[str]) -> list[PreparedSegme
             and prose(piece)
             and (last.restored or piece.restored or last.origin == piece.origin)
         ):
-            gap = " " if last.paragraphs[1] == piece.paragraphs[0] else "\n\n"
             before = last.segment.text
-            if piece.runs_on and gap == " " and before.endswith("."):
+            same = last.paragraphs[1] == piece.paragraphs[0]
+            gap = breaks.glue(before, piece.segment.text) if same else "\n\n"
+            if piece.runs_on and same and before.endswith("."):
                 before = before[:-1]
             shift = len(before) + len(gap)
             keep = piece if last.restored else last

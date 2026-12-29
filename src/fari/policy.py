@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import date
 import threading
 
+from . import breaks
 from .catalog import PrivacyClaims, RouteSpec
 
 BUILTIN_PREVIEW_SENTENCES: tuple[str, ...] = (
@@ -383,7 +384,7 @@ def check_audio_plausibility(text: str, audio_seconds: float, chars_per_second: 
         raise PlausibilityError("synthesizer returned empty audio for non-empty text")
     if len(cleaned) < 20:
         return
-    expected = len(cleaned) / max(chars_per_second, 1.0)
+    expected = breaks.spoken_length(cleaned) / max(chars_per_second, 1.0)
     if audio_seconds < expected * 0.1:
         raise PlausibilityError(
             f"synthesized audio ({audio_seconds:.2f}s) is suspiciously short for "

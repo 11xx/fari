@@ -13,6 +13,8 @@ from functools import lru_cache
 from importlib import resources
 from typing import TYPE_CHECKING
 
+from .. import breaks
+
 if TYPE_CHECKING:
     from .. import catalog, script
 
@@ -384,7 +386,10 @@ def lexicon_guide_for_text(
         key = word.lower()
         if key in seen:
             continue
-        if re.search(rf"(?<!\w){re.escape(word)}(?!\w)", text, flags=re.IGNORECASE):
+        # A word written without spaces around it has letters beside it.
+        before = "" if breaks.is_wide(word[0]) else r"(?<!\w)"
+        after = "" if breaks.is_wide(word[-1]) else r"(?!\w)"
+        if re.search(rf"{before}{re.escape(word)}{after}", text, flags=re.IGNORECASE):
             seen.add(key)
             guides.append(f"Pronounce {word} as {respelling}")
     return "; ".join(guides)
