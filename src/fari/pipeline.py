@@ -41,6 +41,7 @@ from . import (
     direction,
     errors,
     ids,
+    language,
     library,
     packing,
     playback as playback_mod,
@@ -131,6 +132,8 @@ class Result:
     replayed: bool = False
     # What changed when the spoken text differs from the source, else None.
     change_summary: str | None = None
+    # Tag of the text's language where it is known, else empty.
+    language: str = ""
 
     @property
     def fallbacks(self) -> list[str]:
@@ -165,6 +168,7 @@ class Result:
             request_digest=self.request_digest,
             replayed=self.replayed,
             change_summary=self.change_summary,
+            language=self.language,
         )
 
     def report(self) -> dict[str, Any]:
@@ -176,6 +180,7 @@ class Result:
             "notices": list(self.notices),
             "preparation": preparation_report(self.preparations),
             **script.altered_fields(self.change_summary),
+            **({"language": self.language} if self.language else {}),
             "segments": [
                 {
                     "id": seg.id,
@@ -302,6 +307,22 @@ def _peek_stream(source: Iterable[str]) -> tuple[str, Iterator[str]]:
         if piece and piece.strip():
             return piece, itertools.chain((piece,), it)
     raise ValueError("no text to speak")
+
+
+# Enough of a paragraph to tell its language by.
+_PEEK_CHARS = 300
+
+
+def _peek_paragraph(source: Iterator[str]) -> tuple[str, Iterator[str]]:
+    """Read the first paragraph, which synthesis waits for anyway, and give it back to the stream."""
+    pieces: list[str] = []
+    seen = ""
+    for piece in source:
+        pieces.append(piece)
+        seen += piece
+        if "\n\n" in seen.lstrip() or len(seen) >= _PEEK_CHARS:
+            break
+    return seen, itertools.chain(pieces, source)
 
 
 def _tee_source(
@@ -1012,6 +1033,19 @@ def _prepare_route_state(
                 loaded_catalog[route_id], cand_cfg["speech"], cand_cfg.get("cast")
             )
         )
+    text_language = language.foreign(cand_cfg["speech"])
+    if text_language and route_id in loaded_catalog:
+        target_spec = loaded_catalog[route_id]
+        python = str(cand_cfg.get("daemon", {}).get("python", ""))
+        if not casting.speaks(
+            target_spec, text_language, casting.available_roster(target_spec, daemon_python=python)
+        ):
+            raise policy.PolicyError(
+                casting.language_refusal(target_spec, text_language, routes=loaded_catalog)
+            )
+        if route_id != adapters.LOCAL_ROUTE:
+            # Only the local synthesizer reads its own codes; elsewhere this one times the words.
+            cand_cfg["speech"]["gen_lang"] = text_language
     if existing_adapter is None and route_id in loaded_catalog:
         cand_spec = loaded_catalog[route_id]
         cand_speech = cand_cfg["speech"]
@@ -1027,17 +1061,25 @@ def _prepare_route_state(
             )
         gender = str(cand_speech.get("voice_gender") or "")
         avoided = casting.avoided_voices(cand_speech, family)
-        if scene_accent or gender or avoided or casting.cast_entry_for(cand_cfg.get("cast"), "narrator"):
+        asked = catalog.asked_voice(cand_spec, cand_speech) if text_language else ""
+        if (
+            scene_accent
+            or gender
+            or avoided
+            or text_language
+            or casting.cast_entry_for(cand_cfg.get("cast"), "narrator")
+        ):
             picked_voice, pick_notices = casting.select_narrator_voice(
                 cand_spec,
                 accent=scene_accent,
                 gender=gender,
                 avoided=avoided,
-                explicit_voice=chosen_voice if origin == "route" else "",
+                explicit_voice=asked or (chosen_voice if origin == "route" else ""),
                 family_voice=chosen_voice if origin == "family" else "",
                 configured_voice=catalog.resolve_route_voice(cand_spec, cand_speech),
                 cast_cfg=cand_cfg.get("cast"),
                 daemon_python=str(cand_cfg.get("daemon", {}).get("python", "")),
+                text_language=text_language,
             )
             if casting.variety_mode(cand_speech) != "any":
                 route_notices.extend(pick_notices)
@@ -1124,6 +1166,10 @@ def _prepare_route_state(
             render_params=adapter.render_params(),
             narrator_open=narrator_open,
         )
+        if text_language and not narrator_open:
+            mismatch = casting.language_mismatch(spec, text_language, state.voice_name)
+            if mismatch:
+                route_notices.append(mismatch)
         if spec.promo_expired(now_date) and spec.promotion is not None:
             route_notices.append(
                 f"promotion for {spec.route} ended {spec.promotion.last_day.isoformat()}; "
@@ -1265,6 +1311,7 @@ def speak(
         clip = textlib.parse_clip(str(resolved_cfg["speech"].get("clip", "")))
         now_date = date.today() if today is None else today
         priv_policy = _privacy_policy(resolved_cfg)
+        language_sample = ""
         if isinstance(source_text, str):
             if not source_text.strip():
                 raise ValueError("no text to speak")
@@ -1277,6 +1324,7 @@ def speak(
             stream_source = opening
         else:
             opening, stream_source = _peek_stream(source_text)
+            language_sample, stream_source = _peek_paragraph(stream_source)
 
         prep_targets = prep.resolve_prep_targets(resolved_cfg)
         requested_prep = prep_targets[0].backend or "none"
@@ -1342,6 +1390,13 @@ def speak(
             )
 
         primary_route = requested_route
+        changes_text = steer_plan is not None and bool(steer_plan.change)
+        if not changes_text:
+            prep_preflight_notices.extend(
+                casting.settle_language(
+                    resolved_cfg, language_sample or opening, loaded_catalog.get(primary_route)
+                )
+            )
         fallback_candidates = _build_fallback_candidates(
             primary_route, resolved_cfg["speech"], loaded_catalog
         )
@@ -1434,6 +1489,32 @@ def speak(
                     status.emit("notice", route=active_state.route, message=preflight_notices[-1])
             else:
                 stream_source = changed.text
+            # What is read decides the language, which the change may have been about.
+            language_notices = casting.settle_language(resolved_cfg, stream_source, active_state.spec)
+            if language.foreign(resolved_cfg["speech"]):
+                previous = active_state
+                try:
+                    active_state, route_notices = _prepare_route_state(
+                        previous.route,
+                        resolved_cfg,
+                        priv_policy=priv_policy,
+                        opening=stream_source,
+                        now_date=now_date,
+                        max_cost_usd=max_cost_usd,
+                        est_chars=0,
+                        extra_usd=0.0,
+                        loaded_catalog=loaded_catalog,
+                        use_explicit_catalog=use_explicit_catalog,
+                        clip=clip,
+                    )
+                finally:
+                    _close_adapter_quietly(previous.adapter)
+                # The change is already paid for out of this guard.
+                active_state.cost_guard = previous.cost_guard
+                for message in [*language_notices, *(n for n in route_notices if n not in preflight_notices)]:
+                    preflight_notices.append(message)
+                    if status is not None:
+                        status.emit("notice", route=active_state.route, message=message)
     except BaseException as error:
         _record_prep_receipts(
             change_calls,
@@ -1688,11 +1769,18 @@ def _run_prebuilt_script(
         max_cost_usd = float(resolved_cfg.get("routing", {}).get("max_cost_usd", 0.25))
 
         primary_route = requested_route
+        language_notices = casting.settle_language(
+            resolved_cfg,
+            opening,
+            loaded_catalog.get(primary_route),
+            known=prebuilt.brief.language if prebuilt.brief is not None else "",
+        )
         fallback_candidates = _build_fallback_candidates(
             primary_route, resolved_cfg["speech"], loaded_catalog
         )
         preflight_switches: list[tuple[str, str, str]] = []
         preflight_notices: list[str] = [steer_plan.notice] if steer_plan is not None and steer_plan.notice else []
+        preflight_notices.extend(language_notices)
         try:
             active_state, route_notices = _prepare_route_state(
                 primary_route,
@@ -2293,6 +2381,9 @@ def _speak(
     )
     prep_config = configuration["prep"]
     speech_config = configuration["speech"]
+    # What the text is written in, where that is known, and only if it is not English.
+    text_tag = language.known(speech_config)
+    text_language = language.foreign(speech_config)
     library_config = configuration.get("library", configlib.DEFAULTS["library"])
     cache_config = configuration.get("cache", configlib.DEFAULTS["cache"])
     opus_bitrate = int(library_config.get("opus_bitrate", 24))
@@ -2564,6 +2655,7 @@ def _speak(
         "reading_id": active_reading.id if active_reading is not None else None,
         "keep": resolved_keep,
         **script.altered_fields(change_summary),
+        **({"language": text_tag} if text_tag else {}),
     }
     if status is not None:
         status.identify(**identity_of_run)
@@ -2590,6 +2682,7 @@ def _speak(
     )
     if plan is not None and plan.known is not None:
         run_brief.merge(plan.known)
+    run_brief.language = text_tag
     prebuilt_active_speakers: set[str] = (
         {
             seg.speaker.strip().lower()
@@ -3081,6 +3174,7 @@ def _speak(
                     if reused_adapter is not None and (
                         (cand_route in loaded_catalog and casting.scene_accent(speech_config, loaded_catalog[cand_route]))
                         or casting.cast_pin_for(configuration.get("cast"), "narrator", "kokoro")
+                        or text_language
                     ):
                         # Warming the daemon does not select the narrator for this reading.
                         _close_adapter_quietly(reused_adapter)
@@ -3228,6 +3322,7 @@ def _speak(
                         seed="" if is_prebuilt or casting.variety_mode(speech_config) == "off"
                         else casting.text_seed(draw_text),
                         drawn=drawn_before,
+                        text_language=text_language,
                     )
                     # Reserve prior voices for unchanged active speakers so a newly
                     # added speaker in an earlier group does not displace them.
@@ -3289,6 +3384,7 @@ def _speak(
                         cast_cfg=cast_cfg,
                         daemon_python=str(daemon_config.get("python", "")),
                         text=draw_text,
+                        text_language=text_language,
                     )
                     for pick_notice in pick_notices:
                         if pick_notice not in notices:
@@ -3300,11 +3396,12 @@ def _speak(
                             narrators_own_accent.add(family)
                 st.narrator_open = False
                 narrator_voices.setdefault(family, st.voice_name)
-                if family in narrators_drawn and not expressive_mode:
-                    run_brief.set_voice("narrator", family, st.voice_name, is_narrator=True)
-                    _mark_drawn_narrator("narrator", family)
+                if (family in narrators_drawn or text_language) and not expressive_mode:
+                    if family in narrators_drawn:
+                        run_brief.set_voice("narrator", family, st.voice_name, is_narrator=True)
+                        _mark_drawn_narrator("narrator", family)
                     if brief_path is None and script_path is not None:
-                        # Only the brief says later that chance picked this voice.
+                        # Only the brief says later what the text is in, and that chance picked this voice.
                         brief_path = script_path.parent / "brief.json"
                         run.artifact(
                             "brief",
@@ -5634,6 +5731,7 @@ def _speak(
         "speech_fallbacks": speech_fallbacks,
         "usage": usage_totals,
         **script.altered_fields(change_summary),
+        **({"language": text_tag} if text_tag else {}),
         **({"steer": steer_plan.instruction} if steer_plan is not None else {}),
         "cast": dict(frozen_cast),
         "lexicon": {
@@ -5686,6 +5784,7 @@ def _speak(
         request_digest=request_digest,
         replayed=False,
         change_summary=change_summary,
+        language=text_tag,
     )
     run.phase(
         "stopped" if stopped else "complete",
@@ -5734,6 +5833,7 @@ def _speak(
         request_digest=request_digest,
         replayed=False,
         change_summary=change_summary,
+        language=text_tag,
     )
     # Synthesis outruns playback by roughly sevenfold, so the pipeline finishes
     # with most of the audio still unheard. Waiting keeps a foreground command

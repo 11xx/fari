@@ -114,6 +114,10 @@
 # "australian", "irish", "scottish", "indian", or "neutral").
 # accent = ""
 
+# Language of the text. "auto" tells it from the text when it is sure, and picks a
+# voice that speaks it. A tag such as "pt" or "pt-BR" states it for every reading.
+# language = "auto"
+
 # Kokoro's own speaking rate. Prefer `speed` below: generating faster speech
 # changes pronunciation and the saved recording keeps it.
 # gen_speed = 1.0

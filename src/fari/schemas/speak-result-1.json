@@ -119,6 +119,9 @@
     },
     "change_summary": {
       "type": "string"
+    },
+    "language": {
+      "type": "string"
     }
   },
   "additionalProperties": false

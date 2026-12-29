@@ -372,6 +372,7 @@ def build_take_provenance(
         "ai_generated": True,
         "disclosure": disclosure,
         **script.altered_fields(script.read_change_summary(take.script_path)),
+        **({"language": str(manifest["language"])} if manifest.get("language") else {}),
         "synthesizer": {
             "route": route_id,
             "provider": provider,

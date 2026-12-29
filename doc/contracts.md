@@ -137,6 +137,7 @@ Accepted fields:
 - `speed` (optional): positive finite playback speed multiplier.
 - `prep` (optional): object with optional boolean `enabled` and string `entry`.
 - `steer` (optional): one free-form instruction for this reading, at most 1000 characters. Blank is the same as omitted. Delivery (tone, pace, accent) is read locally, without a model call: tone becomes the baseline style under each segment's own delivery, accent overrides the configured accent for this reading, and pace sets the playback speed. A request for different content ("summarize", "skip the part on Venice", "translate to Spanish") runs once over the whole text through the configured preparation entry before anything is spoken, and the changed text is what is prepared, validated and read. `speed` wins over a pace in `steer`. Wording that could mean either is read as delivery and reported in `notices`. With `script` or `script_file` only delivery is accepted.
+- `language` (optional): language of the text, as `"auto"`, a BCP 47 tag (`"pt"`, `"pt-BR"`) or an English name (`"Portuguese"`). Omitted means `speech.language`, whose default `"auto"` tells the language from the text, offline, when it is sure. A text known not to be English is read with a voice that speaks its language, without accents of English. `voice` wins over that choice. A route that cannot speak the language is refused with `invalid_configuration` before anything is synthesized, and the message names routes that can.
 - `clip` (optional): duration or character bound (for example `"60s"`, `"800c"`).
 - `play` (optional): boolean, default `false`.
 
@@ -172,6 +173,7 @@ Both `fari speak --json` (with or without `--request`) and
 - `replayed`: boolean, `true` when returned from an existing operation-key receipt.
 - `altered` (present only when the spoken text differs from the source because `steer` asked for it): `true`.
 - `change_summary` (present only with `altered`): one short sentence saying what changed.
+- `language` (present only when it is known): BCP 47 tag of the language the text is in, whether stated or told from the text.
 
 ### Changed content
 
@@ -187,6 +189,11 @@ beside `script.json`, under the same retention level. `script.json`, every
 status event after the reading is identified, `fari.provenance/1` and the replay
 of the reading carry the same `altered` and `change_summary`, omitted when the
 text was not changed. A script edited from a changed one stays marked.
+
+Status events after the reading is identified, `take.json`, `brief.json`,
+`fari.provenance/1` and the replay of the reading carry the same `language`,
+omitted when it is not known. A line rendered again from a stored script keeps
+the language in its `brief.json`.
 
 Once a speaker's voice is decided, status events carry `cast`: a list of
 `{"speaker", "voice"[, "accent"][, "label"][, "about"][, "drawn"]}` that grows as
@@ -204,7 +211,7 @@ validated normalized request with:
 - `text_file` replaced by `"text"` containing the file's UTF-8 contents (or `capture_file` replaced by `"capture"` containing the validated capture record with resolved image paths; or `script` / `script_file` replaced by `"script"` containing the normalized canonical `fari/script-2` object without minting random `line_` IDs);
 - schema defaults filled in;
 - `play` and `tags` excluded (they do not change synthesized output);
-- `steer` present only when the request has a non-blank one.
+- `steer` present only when the request has a non-blank one, and `language` only when the request has it.
 
 ## Caller Tags and Operation-Key Replay
 

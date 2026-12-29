@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import contextlib
 import contextvars
 import getpass
@@ -11,6 +12,7 @@ import json
 import math
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -47,6 +49,7 @@ from . import (
     ids,
     jobs,
     joins,
+    language,
     library,
     lipsync as lipsync_mod,
     manifest as manifest_mod,
@@ -83,12 +86,47 @@ def read_input(source: str) -> str:
     return Path(source).expanduser().read_text(encoding="utf-8")
 
 
+def _language_tag(value: str) -> str:
+    try:
+        return language.normalize(value)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(str(err)) from err
+
+
+# How long a pipe that has delivered something may take to deliver more of the opening.
+_BURST_SECONDS = 0.05
+_READ_BYTES = 1 << 16
+
+
 def _iter_stdin() -> Iterator[str]:
+    """Yield the lines a pipe holds at first as one piece, and every later line as it comes.
+
+    What the opening is written in decides the voice, and one line is often only a title.
+    """
+    try:
+        fd = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        yield from iter(sys.stdin.readline, "")
+        return
+    decode = codecs.getincrementaldecoder(sys.stdin.encoding or "utf-8")(sys.stdin.errors or "strict")
+    decoder = io.IncrementalNewlineDecoder(decode, translate=True)
+    opened = False
+    tail = ""
     while True:
-        line = sys.stdin.readline()
-        if not line:
-            break
-        yield line
+        data = os.read(fd, _READ_BYTES)
+        ended = not data
+        while not opened and not ended and len(data) < _READ_BYTES and select.select([fd], [], [], _BURST_SECONDS)[0]:
+            more = os.read(fd, _READ_BYTES)
+            data += more
+            ended = not more
+        lines, newline, tail = (tail + decoder.decode(data, final=ended)).rpartition("\n")
+        if lines or newline:
+            yield from io.StringIO(lines + newline, newline="\n") if opened else (lines + newline,)
+            opened = True
+        if ended:
+            if tail:
+                yield tail
+            return
 
 
 def _stdin_is_regular_file() -> bool:
@@ -136,6 +174,7 @@ def apply_overrides(configured: dict[str, dict[str, Any]], args: argparse.Namesp
             "voice_variety": getattr(args, "voice_variety", None),
             "voice_gender": getattr(args, "voice_gender", None),
             "accent": getattr(args, "accent", None),
+            "language": getattr(args, "text_language", None),
             "gen_speed": args.gen_speed,
             "gen_lang": args.gen_lang,
             "gen_device": args.gen_device,
@@ -255,6 +294,7 @@ def _request_conflicts(args: argparse.Namespace) -> list[str]:
         ("voice_variety", "--voice-variety", False),
         ("voice_gender", "--voice-gender", False),
         ("accent", "--accent", False),
+        ("text_language", "--language", False),
         ("steer", "--steer", False),
         ("gen_speed", "--gen-speed", False),
         ("gen_lang", "--lang/--gen-lang", False),
@@ -916,13 +956,17 @@ def replay(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> i
             raise FileNotFoundError(f"take {take.id} kept no audio")
         print(f"{take.id}  {take.title}", file=sys.stderr)
         change_summary = script.read_change_summary(take.script_path)
+        text_language = str(take.manifest.get("language") or "") or None
         if change_summary is not None:
             print(f"fari: the text of this reading was changed: {change_summary}", file=sys.stderr)
         route_label = take.route or "replay"
         if pcm_fd is not None:
             if emitter is not None:
                 emitter.identify(
-                    reading_id=take.reading.id, keep="everything", **script.altered_fields(change_summary)
+                    reading_id=take.reading.id,
+                    keep="everything",
+                    language=text_language,
+                    **script.altered_fields(change_summary),
                 )
                 emitter.name_cast(casting.described_cast(take.manifest.get("cast") or {}))
                 emitter.emit("accepted", route=route_label)
@@ -2297,6 +2341,8 @@ def preview_voice(
     speech_cfg["voices"] = {spec.route: canonical}
     speech_cfg["accent"] = ""
     speech_cfg["accents"] = {}
+    # The line is in English, and its voice is the one asked about.
+    speech_cfg["language"] = "en"
     if spec.route == "local:kokoro":
         speech_cfg["gen_lang"] = casting.kokoro_lang_for_voice(
             canonical, str(speech_cfg.get("gen_lang", "a"))
@@ -2686,6 +2732,7 @@ def _collect_cli_overrides(
             "voice_variety": getattr(args, "voice_variety", None),
             "voice_gender": getattr(args, "voice_gender", None),
             "accent": getattr(args, "accent", None),
+            "language": getattr(args, "text_language", None),
             "gen_speed": args.gen_speed,
             "gen_lang": args.gen_lang,
             "gen_device": args.gen_device,
@@ -3894,6 +3941,17 @@ def add_speech_options(parser: argparse.ArgumentParser, settings: Settings) -> N
             "speech",
             "accent",
             "accent for this reading, overriding backend defaults (natural to clear)",
+        ),
+    )
+    generation.add_argument(
+        "--language",
+        dest="text_language",
+        type=_language_tag,
+        metavar="TAG",
+        help=about(
+            "speech",
+            "language",
+            'language of the text: auto tells it from the text, or a tag or name such as "pt" or "Portuguese"',
         ),
     )
     generation.add_argument(
@@ -6036,7 +6094,7 @@ def _speech_defaults() -> dict[str, Any]:
         "prep_enabled": None, "prep_backend": None, "prep_model": None, "unwrap": None,
         "chunk_chars": None, "first_chunk_chars": None, "prep_max_in_flight": None,
         "setup": None, "route": None, "fallback_route": None, "local_fallback": None, "expression": None, "style": None, "clip": None, "gen_voice": None,
-        "voice_variety": None, "voice_gender": None, "accent": None, "steer": None,
+        "voice_variety": None, "voice_gender": None, "accent": None, "text_language": None, "steer": None,
         "gen_speed": None, "gen_lang": None, "gen_device": None,
         "speed": None, "player": None, "linger": None, "window": None, "cover": None,
         "max_cost": None, "zdr": None, "allow_training": False,

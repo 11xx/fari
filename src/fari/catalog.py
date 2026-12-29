@@ -115,6 +115,8 @@ class RouteSpec:
     accents: tuple[tuple[str, str], ...] = ()
     # Name of a bundled voice library the route accepts beyond ``voices``.
     voice_library: str = ""
+    # Primary tags of every language the model speaks, empty where its voices or nothing say it.
+    languages: tuple[str, ...] = ()
 
     def voice_id_map(self) -> dict[str, str]:
         """Return ``{voice_name: provider_voice_id}`` for routes that separate names and ids."""
@@ -327,6 +329,7 @@ def _parse_route(route_id: str, raw: dict[str, Any]) -> RouteSpec:
         voices_observed_on=_parse_date(raw.get("voices_observed_on")),
         accents=_parse_accents(route_id, raw.get("accents")),
         voice_library=str(raw.get("voice_library", "")),
+        languages=tuple(str(tag) for tag in raw.get("languages", ())),
     )
 
 
@@ -411,6 +414,21 @@ def saved_voice(spec: RouteSpec, speech_cfg: Mapping[str, Any]) -> tuple[str, st
     shared = str(voices.get(route_family(spec)) or "").strip()
     canonical = _canonical_voice_name(spec, shared) if shared else None
     return (canonical, "family") if canonical else ("", "")
+
+
+def asked_voice(spec: RouteSpec, speech_cfg: Mapping[str, Any]) -> str:
+    """Return the voice named for this reading where ``spec`` has it, or empty.
+
+    ``set_reading_voice`` leaves the same voice as the general one and as the
+    entry of a route, which a sibling route honours too.
+    """
+    general = str(speech_cfg.get("gen_voice") or "").strip()
+    family = route_family(spec)
+    named = any(
+        ":" in str(key) and route_family(str(key)) == family and str(voice or "").strip() == general
+        for key, voice in dict(speech_cfg.get("voices") or {}).items()
+    )
+    return (_canonical_voice_name(spec, general) or "") if general and named else ""
 
 
 def voice_preference(spec: RouteSpec, speech_cfg: Mapping[str, Any]) -> tuple[str, str]:

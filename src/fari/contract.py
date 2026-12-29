@@ -18,6 +18,7 @@ from . import (
     config as configlib,
     errors,
     ids,
+    language as language_mod,
     library,
     script as script_mod,
     script_text,
@@ -62,6 +63,7 @@ SPEAK_REQUEST_FIELDS: frozenset[str] = frozenset(
         "speed",
         "prep",
         "steer",
+        "language",
         "clip",
         "play",
     }
@@ -111,8 +113,8 @@ SPEAK_RESULT_FIELDS: frozenset[str] = frozenset(
         "replayed",
     }
 )
-# Present only when the spoken text differs from its source.
-SPEAK_RESULT_OPTIONAL_FIELDS: frozenset[str] = frozenset({"altered", "change_summary"})
+# Present only when the spoken text differs from its source, and when its language is known.
+SPEAK_RESULT_OPTIONAL_FIELDS: frozenset[str] = frozenset({"altered", "change_summary", "language"})
 USAGE_FIELDS: frozenset[str] = frozenset({"synth_usd", "prep_usd", "total_usd", "chars"})
 
 
@@ -735,6 +737,14 @@ def validate_speak_request(request: Mapping[str, Any]) -> dict[str, Any]:
             )
         steer_val = raw_steer.strip() or None
 
+    language_val: str | None = None
+    if "language" in request:
+        raw_language = _require_nonempty_str("language", request["language"])
+        try:
+            language_val = language_mod.normalize(raw_language)
+        except ValueError as err:
+            raise errors.FariError(errors.INVALID_REQUEST, f"field 'language': {err}") from err
+
     clip_val: str | None = None
     if "clip" in request:
         raw_clip = request["clip"]
@@ -793,6 +803,8 @@ def validate_speak_request(request: Mapping[str, Any]) -> dict[str, Any]:
         normalized["prep"] = prep_val
     if steer_val is not None:
         normalized["steer"] = steer_val
+    if language_val is not None:
+        normalized["language"] = language_val
     if clip_val is not None:
         normalized["clip"] = clip_val
     return normalized
@@ -835,6 +847,8 @@ def compute_request_digest(
     if normalized.get("steer") is not None:
         # Present only when given, so requests without it keep their digest.
         payload["steer"] = normalized["steer"]
+    if normalized.get("language") is not None:
+        payload["language"] = normalized["language"]
     if resolved_capture is not None:
         payload["capture"] = resolved_capture
     elif resolved_script is not None:
@@ -868,6 +882,7 @@ def build_speak_result(
     request_digest: str | None = None,
     replayed: bool = False,
     change_summary: str | None = None,
+    language: str = "",
 ) -> dict[str, Any]:
     """Assemble the canonical ``fari.speak-result/1`` payload."""
     fallbacks_list: list[dict[str, Any]] = []
@@ -905,6 +920,7 @@ def build_speak_result(
         "request_digest": request_digest,
         "replayed": bool(replayed),
         **script_mod.altered_fields(change_summary),
+        **({"language": language} if language else {}),
     }
 
 
@@ -945,6 +961,7 @@ def _reconstruct_receipt_from_take(take: library.Take, *, replayed: bool) -> dic
         request_digest=op.get("request_digest"),
         replayed=replayed,
         change_summary=script_mod.read_change_summary(take.script_path),
+        language=str(manifest.get("language") or ""),
     )
 
 
@@ -971,6 +988,8 @@ def _apply_request_to_config(
         speech_cfg["expression"] = normalized["expression"]
     if normalized.get("speed") is not None:
         speech_cfg["speed"] = normalized["speed"]
+    if normalized.get("language") is not None:
+        speech_cfg["language"] = normalized["language"]
     if normalized.get("clip") is not None:
         speech_cfg["clip"] = normalized["clip"]
     speech_cfg["play"] = bool(normalized.get("play", False))

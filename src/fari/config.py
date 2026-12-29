@@ -23,7 +23,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from . import prep
+from . import language, prep
 
 DEFAULT_IDLE_TIMEOUT = 120.0
 EXPRESSION_LEVELS: tuple[str, ...] = ("clean", "speakers", "directed")
@@ -85,6 +85,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         # A family preference overrides the scene default for that backend.
         "accents": {},
         "accent": "",
+        # Language of the text: auto tells it from the text, a tag such as "pt" states it.
+        "language": "auto",
         "gen_speed": 1.0,
         "gen_lang": "a",
         "gen_device": "cpu",
@@ -355,6 +357,11 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
         if norm and norm not in VOICE_GENDERS:
             raise ValueError(f"{name} must be one of {', '.join(VOICE_GENDERS)}, or empty, not {value!r}")
         return norm
+    if section == "speech" and key == "language":
+        try:
+            return language.normalize(text_val)
+        except ValueError as err:
+            raise ValueError(f"{name}: {err}") from err
     if section == "speech" and key == "accent":
         return text_val.strip().lower()
     if section == "region" and key == "then":

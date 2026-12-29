@@ -146,6 +146,26 @@ fari voices avoid Puck --route gemini:gemini-3.8-flash-tts            # never dr
 fari voices allow Puck --route gemini:gemini-3.8-flash-tts            # draw it again
 ```
 
+## The language of a text
+
+fari tells the language from the text, on this computer, and reads it with a
+voice that speaks it. With `speech.accent` set to British, a Portuguese page
+gets a Portuguese voice on Kokoro, or your usual voice without the accent on
+routes whose voices speak many languages. A short or mixed text is read as
+before.
+
+Kokoro speaks English, Spanish, French, Hindi, Italian and Portuguese. When a
+route cannot speak the language of a text, fari says so before it starts and
+names routes that can.
+
+```sh
+fari speak --language pt "Bom dia"            # state it for one reading
+fari settings set speech.language en          # never look, everything is English
+```
+
+A voice you name with `--voice` is always used. A saved voice that only speaks
+another language gives way for that reading, and so do accents of English.
+
 ## Steering one reading
 
 `--steer` takes one instruction in your own words:

@@ -110,13 +110,15 @@ class StatusEmitter:
         keep: str | None = None,
         altered: bool | None = None,
         change_summary: str | None = None,
+        language: str | None = None,
     ) -> None:
-        """Name the reading, how much is kept, and any change to its text on every later event."""
+        """Name the reading, how much is kept, any change to its text and its language on every later event."""
         named = {
             "reading_id": reading_id,
             "keep": keep,
             "altered": altered,
             "change_summary": change_summary,
+            "language": language,
         }
         self._identity = {key: value for key, value in named.items() if value is not None}
 
@@ -216,10 +218,15 @@ class MultiStatusEmitter:
         keep: str | None = None,
         altered: bool | None = None,
         change_summary: str | None = None,
+        language: str | None = None,
     ) -> None:
         for emitter in self._emitters:
             emitter.identify(
-                reading_id=reading_id, keep=keep, altered=altered, change_summary=change_summary
+                reading_id=reading_id,
+                keep=keep,
+                altered=altered,
+                change_summary=change_summary,
+                language=language,
             )
 
     def name_cast(self, cast: Mapping[str, Mapping[str, Any]]) -> None:

@@ -13,7 +13,7 @@ import re
 import tempfile
 from typing import Any, NamedTuple
 
-from . import catalog, direction, engine, script, synth, voice_library
+from . import catalog, direction, engine, language, script, synth, voice_library
 from .catalog import route_family
 
 # Canonical family ids (one per distinct voice roster) and display labels.
@@ -336,6 +336,115 @@ def directed_style(spec: catalog.RouteSpec, delivery: str, accent: str, voice: s
     return direction.hold_accent(delivery, heard_accent(spec, norm, voice), spec.model)
 
 
+_ENGLISH_ACCENTS = frozenset(direction.LABELS) | frozenset(voice_library.ACCENT_IDS.values())
+
+
+def settle_language(
+    configuration: dict[str, Any], text: str, spec: catalog.RouteSpec | None, *, known: str = ""
+) -> list[str]:
+    """Fix the language of one reading in its own settings, and say what gives way to it.
+
+    A language in the settings wins, then ``known`` from an earlier reading of
+    the same script, then what ``text`` is surely written in. Accents of English
+    and saved voices made for another language do not reach a text that is not
+    English. A voice named for this reading and cast pins stay.
+    """
+    speech = configuration["speech"]
+    tag = language.normalize(speech.get("language", ""))
+    if tag == language.AUTO:
+        if str(speech.get("gen_lang") or "a") not in engine.ENGLISH:
+            # The local synthesizer was told how to pronounce this reading.
+            return []
+        tag = known or language.detect(text)
+    speech["language"] = tag or language.AUTO
+    target = language.foreign(speech)
+    if not target:
+        return []
+    dropped: list[str] = []
+    if spec is not None:
+        accent = scene_accent(speech, spec)
+        if accent in _ENGLISH_ACCENTS:
+            dropped.append(f"the {direction.label(accent)} accent")
+    if normalize_accent(str(speech.get("accent") or "")) in _ENGLISH_ACCENTS:
+        speech["accent"] = ""
+    speech["accents"] = {
+        family: accent
+        for family, accent in (speech.get("accents") or {}).items()
+        if normalize_accent(str(accent)) not in _ENGLISH_ACCENTS
+    }
+    general = str(speech.get("gen_voice") or "").strip()
+    saved = catalog.saved_voice(spec, speech)[0] if spec is not None else ""
+    voices: dict[str, Any] = {}
+    for key, value in (speech.get("voices") or {}).items():
+        voice, exact = str(value or "").strip(), ":" in str(key)
+        made_for = describe_voice(route_family(str(key)) if exact else str(key), voice).language
+        if made_for in {"", target} or (exact and voice == general):
+            voices[key] = value
+    speech["voices"] = voices
+    if spec is not None and saved and not catalog.saved_voice(spec, speech)[0]:
+        dropped.append(f"voice {saved}")
+    configuration["cast"] = {
+        name: {k: v for k, v in entry.items() if k != "accent" or normalize_accent(str(v)) not in _ENGLISH_ACCENTS}
+        if isinstance(entry, Mapping)
+        else entry
+        for name, entry in (configuration.get("cast") or {}).items()
+    }
+    if not dropped:
+        return []
+    verb = "is" if len(dropped) == 1 else "are"
+    return [f"The text is in {language.label(target)}, so {' and '.join(dropped)} {verb} left out."]
+
+
+def speaks(spec: catalog.RouteSpec, tag: str, roster: Sequence[str] = ()) -> bool:
+    """Report whether ``spec`` can read a text in the language ``tag``.
+
+    A multilingual voice is taken to speak every language, unless the catalog
+    lists those of its model.
+    """
+    if spec.languages:
+        return tag in spec.languages
+    voices = roster or spec.voices
+    made_for = {describe_voice(route_family(spec), v).language for v in voices}
+    return not voices or bool(made_for & {"", tag}) or _library_speaks(spec, tag)
+
+
+def _library_speaks(spec: catalog.RouteSpec, tag: str) -> bool:
+    library = voice_library.load(spec.voice_library) if spec.voice_library else {}
+    return any(language.primary(v.language_code) == tag for v in library.values())
+
+
+def language_refusal(
+    spec: catalog.RouteSpec, tag: str, *, routes: Mapping[str, catalog.RouteSpec] | None = None
+) -> str:
+    """Say that ``spec`` cannot read a language, and which routes are known to."""
+    name = language.label(tag)
+    ranked = [s for s in catalog.rank_routes(dict(routes) if routes else None) if s.route != spec.route]
+    family = {s.route: {describe_voice(route_family(s), v).language for v in s.voices} for s in ranked}
+    sure = [s.route for s in ranked if tag in s.languages or tag in family[s.route] or _library_speaks(s, tag)]
+    likely = [s.route for s in ranked if s.voices and speaks(s, tag)]
+    if sure:
+        others = f"--route {sure[0]} can" + (f", and so can {' and '.join(sure[1:3])}" if sure[1:] else "")
+    elif likely:
+        others = f"a multilingual route such as {likely[0]} may"
+    else:
+        others = "no route in the catalog is known to"
+    return (
+        f"The text is in {name}, which {spec.route} cannot speak; {others}. "
+        "If the text is in English, pass --language en."
+    )
+
+
+def language_mismatch(spec: catalog.RouteSpec, tag: str, voice: str) -> str:
+    """Say that a chosen voice was made for another language than the text's, or nothing."""
+    made_for = describe_voice(route_family(spec), voice).language
+    if made_for in {"", tag}:
+        return ""
+    return (
+        f"Voice {voice} was chosen, but it speaks {language.label(made_for)} and the text is in "
+        f"{language.label(tag)}, so words may sound wrong."
+    )
+
+
 class VoicePool(NamedTuple):
     """Voices a speaker may be given, and whether the wanted gender had to be given up."""
 
@@ -355,6 +464,7 @@ def voice_pool(
     avoided: Collection[str] = (),
     everything: bool = False,
     language: str = "en",
+    text_language: str = "",
 ) -> VoicePool:
     """Return every voice that fits the listed traits, usable catalog voices first.
 
@@ -362,7 +472,10 @@ def voice_pool(
     larger listing it accepts. An accent is looked for in both. Without one, the
     roster is what the route offers. ``everything`` takes both whatever their
     accent or language. A trait nobody has is given up, gender before accent.
+    ``text_language`` is the language of a text known not to be English, which
+    every voice in the pool then speaks.
     """
+    language = text_language or language
     shunned = {v.strip().lower() for v in avoided}
     listed = {v.lower() for v in roster}
     further = [v for v in (voice_library.load(library) if library else {}) if v not in listed]
@@ -371,9 +484,11 @@ def voice_pool(
     norm = normalize_accent(accent)
     native: list[VoiceInfo] = []
     if everything:
-        pool = usable + larger
+        pool = [i for i in usable + larger if not text_language or i.language in {"", text_language}]
     else:
         pool = [info for info in usable if info.language in {"", language}]
+        if text_language and not pool:
+            pool = [info for info in larger if info.language == text_language]
         if norm:
             preferred = {v: i for i, v in enumerate(voice_library.narrators(library, norm))}
             native = [info for info in pool + larger if voice_matches_accent(info, norm)]
@@ -390,10 +505,11 @@ def avoided_voices(speech: Mapping[str, Any], family: str) -> tuple[str, ...]:
     return tuple(str(v) for v in listed or ())
 
 
-def gender_notice(spec: catalog.RouteSpec, gender: str, accent: str) -> str:
-    """Say that no voice has both the wanted gender and accent."""
+def gender_notice(spec: catalog.RouteSpec, gender: str, accent: str, text_language: str = "") -> str:
+    """Say that no voice has both the wanted gender and accent, or speaks the text's language."""
     norm = normalize_accent(accent)
-    described = f"{gender} voice" + (f" with a {direction.label(norm)} accent" if norm else "")
+    kind = f"{gender} {language.label(text_language)}" if text_language else gender
+    described = f"{kind} voice" + (f" with a {direction.label(norm)} accent" if norm else "")
     return f"{spec.route} has no {described}, using another gender"
 
 
@@ -957,6 +1073,7 @@ def select_narrator_voice(
     environ: Mapping[str, str] | None = None,
     rng: random.Random | None = None,
     text: str = "",
+    text_language: str = "",
 ) -> tuple[str, list[str]]:
     """Resolve the narrator voice, or an empty string to keep the configured one.
 
@@ -965,7 +1082,8 @@ def select_narrator_voice(
     choose, never one of ``avoided``. ``voice_hint`` supplies the gender where
     none is preferred. A random choice made for ``text`` is the same whenever
     that text is read again, so a repeated reading keeps its voice and reuses
-    its audio.
+    its audio. ``text_language`` is the language of a text known not to be
+    English, which replaces a configured voice that cannot speak it.
     """
     if explicit_voice.strip():
         return "", []
@@ -987,8 +1105,8 @@ def select_narrator_voice(
         notices.append(f"narrator voice {narr_pin} is not available on {spec.route}")
     if family_voice.strip():
         return "", notices
-    language = describe_voice(family, configured_voice).language or "en"
-    if language != "en":
+    voice_language = describe_voice(family, configured_voice).language or "en"
+    if text_language or voice_language != "en":
         # A voice made for another language has no English accent to look for.
         narr_accent = ""
     everything = norm_mode == "any"
@@ -1004,14 +1122,15 @@ def select_narrator_voice(
         gender=wanted,
         avoided=avoided,
         everything=everything,
-        language=language,
+        language=voice_language,
+        text_language=text_language,
     )
     if not pool:
         if drawn:
             notices.append(f"{spec.route} has no other voice to choose from")
         return "", notices
     if relaxed:
-        notices.append(gender_notice(spec, wanted, narr_accent if native else ""))
+        notices.append(gender_notice(spec, wanted, narr_accent if native else "", text_language))
     if not drawn:
         current = usable_voice(spec, configured_voice, roster)
         info = describe_voice(family, current)
@@ -1019,10 +1138,11 @@ def select_narrator_voice(
             current
             and current.lower() not in {v.strip().lower() for v in avoided}
             and (not native or info.accent == narr_accent)
+            and (not text_language or info.language in {"", text_language})
             and (not wanted or relaxed or info.gender == wanted)
         ):
             return (current if native else ""), notices
-        if not (native or wanted or avoided):
+        if not (native or wanted or avoided or text_language):
             return "", notices
         steady = [v for v in voice_library.narrators(spec.voice_library, narr_accent) if v in pool]
         return closest_voice(spec, steady or pool, configured_voice or spec.default_voice), notices
@@ -1237,13 +1357,16 @@ class RunCaster:
         everything: bool = False,
         seed: str = "",
         drawn: Collection[str] = (),
+        text_language: str = "",
     ) -> None:
         """``everything`` draws from the full listing and leaves voices to their own accent.
 
         ``seed`` ties the choice to one text. Without it a name gets the same
         voice in every reading. ``drawn`` names speakers whose pin is an earlier
-        draw rather than somebody's choice.
+        draw rather than somebody's choice. ``text_language`` is the language
+        of a text known not to be English.
         """
+        self._text_language = text_language
         self.family = family
         self._avoided = tuple(avoided)
         self._everything = everything
@@ -1423,6 +1546,7 @@ class RunCaster:
             avoided=self._avoided,
             everything=everything,
             language=describe_voice(self.family, self.narrator_voice).language or "en",
+            text_language=self._text_language,
         )
 
     def _auto_pick(self, speaker_key: str, voice_hint: str, *, accent: str = "") -> str:
@@ -1435,7 +1559,9 @@ class RunCaster:
             return self._pick_from_tier(speaker_key, pool, gender) or self._reuse(speaker_key, pool)
         wanted = self._pool(norm_accent, gender)
         if wanted.gender_relaxed and self._spec is not None:
-            notice = gender_notice(self._spec, gender, norm_accent if wanted.native else "")
+            notice = gender_notice(
+                self._spec, gender, norm_accent if wanted.native else "", self._text_language
+            )
             if notice not in self.notices:
                 self.notices.append(notice)
         if norm_accent:

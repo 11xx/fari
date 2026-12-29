@@ -674,6 +674,9 @@ class DocumentBrief:
     cast: list[CastMember] = field(default_factory=list)
     lexicon: dict[str, str] = field(default_factory=dict)
     narrator: str = ""
+    # Tag of the language the text is in where it is known, so that one line rendered
+    # again is spoken like the rest.
+    language: str = ""
     schema: str = BRIEF_SCHEMA
 
     def _find_member(self, name: str) -> CastMember | None:
@@ -753,6 +756,7 @@ class DocumentBrief:
             self.register = other.register
         if other.narrator and not self.narrator:
             self.narrator = other.narrator
+        self.language = self.language or other.language
         for member in other.cast:
             if not member.name.strip():
                 continue
@@ -798,6 +802,8 @@ class DocumentBrief:
         }
         if self.narrator:
             payload["narrator"] = self.narrator
+        if self.language:
+            payload["language"] = self.language
         return payload
 
     @classmethod
@@ -832,6 +838,7 @@ class DocumentBrief:
                     member.is_narrator = True
         return cls(
             kind=str(data.get("kind", "") or "").strip(),
+            language=str(data.get("language", "") or "").strip(),
             register=str(data.get("register", "") or "").strip(),
             cast=cast_members,
             lexicon=lexicon,

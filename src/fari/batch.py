@@ -22,6 +22,7 @@ from . import (
     credentials,
     ids,
     jobs,
+    language,
     library,
     packing,
     pipeline,
@@ -353,7 +354,10 @@ def submit_job(
     join the job complete.
     """
     prepared: list[script.Segment] = []
+    known_language = ""
     if reading is not None and script_id is not None:
+        stored = script.read_brief(reading.script_dir(script_id) / "brief.json")
+        known_language = stored.language if stored is not None else ""
         root = reading.root
         prepared = script.read_script(reading.script_dir(script_id) / "script.json")
         source_text = "\n\n".join(seg.text for seg in prepared)
@@ -395,6 +399,11 @@ def submit_job(
         today=now_date,
         tier_warning=cred.tier_warning,
     )
+
+    casting.settle_language(resolved_cfg, source_text, spec, known=known_language)
+    text_language = language.foreign(resolved_cfg["speech"])
+    if text_language and not casting.speaks(spec, text_language):
+        raise policy.PolicyError(casting.language_refusal(spec, text_language, routes=route_catalog))
 
     # Nobody waits for the opening, so every request takes the later size.
     chunk_limit = packing.resolve(spec, resolved_cfg).ramp[1]
@@ -440,10 +449,11 @@ def submit_job(
         accent=casting.scene_accent(speech_cfg, spec),
         gender=str(speech_cfg.get("voice_gender") or ""),
         avoided=casting.avoided_voices(speech_cfg, family),
-        explicit_voice=configured_voice if origin == "route" else "",
+        explicit_voice=configured_voice if origin == "route" or catalog.asked_voice(spec, speech_cfg) else "",
         family_voice=configured_voice if origin == "family" else "",
         configured_voice=configured_voice,
         cast_cfg=cast_cfg,
+        text_language=text_language,
     )
     voice = picked_voice or configured_voice
     narr_accent = casting.speaker_accent(cast_cfg, "narrator", casting.scene_accent(speech_cfg, spec))
@@ -453,7 +463,7 @@ def submit_job(
     if "style" in spec.capabilities:
         style = casting.directed_style(spec, style, narr_accent, voice)
     language_code = casting.language_code(spec, narr_accent, voice)
-    lang = str(speech_cfg.get("gen_lang", "a"))
+    lang = text_language or str(speech_cfg.get("gen_lang", "a"))
     model_str = f"{spec.model}@{spec.model_revision}" if spec.model_revision else spec.model
 
     lib_cfg = resolved_cfg.get("library", configlib.DEFAULTS["library"])
@@ -502,6 +512,7 @@ def submit_job(
         title_text=reading.title or library.title(source_text),
         cast=plan.cast if plan is not None else {"narrator": narr_cast_entry},
         lexicon=proj_lexicon,
+        extra_fields={"language": tag} if (tag := language.known(speech_cfg)) else None,
     )
     take.artifact("source", "../../source.txt")
     take.artifact("job", "job.json")

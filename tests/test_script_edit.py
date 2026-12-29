@@ -759,7 +759,7 @@ elif mode == "bad_syntax":
     assert render_env["schema"] == "fari.result/1"
     assert render_env["ok"] is True
     render_res = render_env["result"]
-    assert set(render_res.keys()) == contract.SPEAK_RESULT_FIELDS
+    assert set(render_res) - contract.SPEAK_RESULT_OPTIONAL_FIELDS == contract.SPEAK_RESULT_FIELDS
     assert render_res["reading_id"] == reading.id
     assert render_res["script_id"] == v2_id
     assert render_res["outcome"] == "complete"

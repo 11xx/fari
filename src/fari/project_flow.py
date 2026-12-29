@@ -24,6 +24,7 @@ from . import (
     export,
     ids,
     joins,
+    language,
     library,
     pipeline,
     policy,
@@ -159,7 +160,12 @@ def _draw_narrator(
     routes = catalog.load_catalog() if route_catalog is None else route_catalog
     spec = routes.get(str(speech.get("route") or "local:kokoro"))
     cast = library.merge_cast_pins(cfg.get("cast"), library.load_project_cast(root))
-    if spec is None or mode == "off" or casting.narrator_is_chosen(spec, speech, cast):
+    if spec is None:
+        return {}, []
+    own = {"speech": deepcopy(speech), "cast": cast}
+    casting.settle_language(own, text, spec, known=brief.language)
+    speech, cast = own["speech"], own["cast"]
+    if mode == "off" or casting.narrator_is_chosen(spec, speech, cast):
         return {}, []
     family = casting.route_family(spec)
     voice, notices = casting.select_narrator_voice(
@@ -173,6 +179,7 @@ def _draw_narrator(
         cast_cfg=cast,
         daemon_python=str(cfg.get("daemon", {}).get("python", "")),
         text=text,
+        text_language=language.foreign(speech),
     )
     if not voice:
         return {}, notices
@@ -627,6 +634,7 @@ def audition(
     current = plan_for({})
     assert current.spec is not None
     family = casting.route_family(current.spec)
+    casting.settle_language(cfg, "", current.spec, known=current.brief.language if current.brief else "")
     wanted = casting.normalize_accent(accent) or casting.speaker_accent(
         cfg["cast"], name, casting.scene_accent(cfg["speech"], current.spec)
     )
@@ -641,6 +649,7 @@ def audition(
         gender=casting.hinted_gender(brief.voice_hint_for(name)),
         avoided=casting.avoided_voices(cfg["speech"], family),
         everything=casting.variety_mode(cfg["speech"]) == "any" and not accent,
+        text_language=language.foreign(cfg["speech"]),
     )
     infos = (
         []
