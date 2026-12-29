@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import sys
 from pathlib import Path
@@ -295,3 +296,9 @@ def test_a_held_capture_says_how_it_was_read(tools: Tools, tmp_path: Path, monke
     assert json.loads((held / recognize.RECORD).read_text(encoding="utf-8")) == {
         "schema": "fari.recognition/1", "reader": "ppocr/small", "languages": ["en"], "warnings": ["tilted"],
     }
+
+
+def test_region_reading_keeps_the_saved_language_of_the_text() -> None:
+    configured = deepcopy(config.DEFAULTS)
+    configured["speech"]["language"] = "pt"
+    assert region.build_region_speech_config(configured)["speech"]["language"] == "pt"
