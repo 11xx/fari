@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from urllib.parse import urlsplit
+
+from . import layout
 
 # Sentence-shaped runs: everything up to terminal punctuation with its trailing
 # quotes or brackets, or the remaining tail when a paragraph ends unpunctuated.
@@ -413,6 +415,8 @@ _CODE_LINE = re.compile(
     r"|^\s*[\w./-]+:\d+(?::|\b)|^\s*\[?\d{1,2}:\d{2}(?::\d{2})?\b|^\s*[\"']?[\w.-]+[\"']?:\s*[\"'\[{]"
 )
 _HYPHEN_WRAP = re.compile(r"([^\W\d_]+)[-\u2010\u00ad]$")
+# Marks that end a sentence, in every script that has its own.
+_SENTENCE_ENDS = ".!?:…。！？：．؟۔।॥"
 # A break after these falls at the compound's own hyphen.
 _HYPHEN_KEEPERS = frozenset({"self", "well"})
 
@@ -456,10 +460,22 @@ def _joined(before: str, after: str, whole: str) -> str:
         return before[:-1] + after
     if re.search(r"\d-$", before) or (divided and after[:1].isdigit()) or re.search(r"\S—$", before):
         return before + after
+    if before and after and (layout.is_unspaced(before[-1]) or layout.is_unspaced(after[0])):
+        return before + after
     return f"{before} {after}"
 
 
-def reflow(text: str) -> str:
+def _reads_on(before: str, after: str) -> bool:
+    """Whether a script without capitals leaves a sentence open between two lines."""
+    ended = before.rstrip().rstrip("\"'”’»」』）)]】》")
+    last, first = ended[-1:], after.lstrip()[:1]
+    if not last or last in _SENTENCE_ENDS or not first:
+        return False
+    caseless = [char.isalpha() and char.lower() == char.upper() for char in (last, first)]
+    return caseless[1] or ((caseless[0] or last in "、，،") and (first.isalnum() or first in "「『（(《【"))
+
+
+def reflow(text: str, boxes: Sequence[layout.Box | None] | None = None) -> str:
     """Put recognized or hard-wrapped text back into paragraphs that can be edited.
 
     A line is joined to the next only when it ran as wide as the lines around it
@@ -467,15 +483,55 @@ def reflow(text: str) -> str:
     tables and short entries keep their breaks, and so does whatever could be
     either. Words are never changed, except that one divided at the end of a line
     is mended.
+
+    ``boxes`` has the place of each line of ``text``, and ``None`` for one whose
+    place is not known. Places decide where the lines around a break have them.
     """
     lines = [line.rstrip() for line in text.replace("\r\n", "\n").splitlines()]
-    literal = _literal_lines(lines)
+    placed = boxes is not None and len(boxes) == len(lines) and any(box is not None for box in boxes)
+    # Room that the reader itself saw between two lines.
+    parted = [False] * len(lines)
+    places: layout.Layout | None = None
+
+    def is_item(line: str) -> bool:
+        return bool(_is_list_item(line) or _MARKED_ITEM.match(line))
+
+    def goes_on(idx: int) -> bool:
+        """Whether the words themselves run over the end of line ``idx``."""
+        before, after = lines[idx].rstrip(), lines[idx + 1].lstrip()
+        if not before or not after:
+            return False
+        return (after[0].islower() and before[-1] not in ".!?:…") or (placed and _reads_on(before, after))
+
+    if placed:
+        assert boxes is not None
+        kept = [idx for idx, line in enumerate(lines) if line.strip()]
+        parted = [idx + 1 < len(lines) and not lines[idx + 1].strip() for idx in kept]
+        lines = [lines[idx] for idx in kept]
+        places = layout.Layout(
+            lines,
+            [boxes[idx] for idx in kept],
+            [idx + 1 < len(lines) and goes_on(idx) for idx in range(len(lines))],
+            [is_item(line) for line in lines],
+        )
+        # Code is told by several lines near each other, and a gap ends what is near.
+        spread: list[str] = []
+        at: list[int] = []
+        for idx, line in enumerate(lines):
+            at.append(len(spread))
+            spread.append(line)
+            if idx + 1 < len(lines) and (parted[idx] or places.gap(idx)):
+                spread.append("")
+        marked = _literal_lines(spread)
+        literal = [marked[idx] for idx in at]
+    else:
+        literal = _literal_lines(lines)
     count = len(lines)
     labels = [bool(SPEAKER_LABEL_LINE.match(line)) for line in lines]
     turns = sum(labels) >= 2
 
-    def is_item(line: str) -> bool:
-        return bool(_is_list_item(line) or _MARKED_ITEM.match(line))
+    def relation(idx: int) -> str | None:
+        return places.relation(idx) if places is not None else None
 
     def may_join(idx: int) -> bool:
         """Whether nothing in the shape of line ``idx`` or the next forbids joining them."""
@@ -490,10 +546,15 @@ def reflow(text: str) -> str:
             or _SETEXT_UNDERLINE.match(lines[after])
             or is_item(lines[after])
             or (turns and labels[after])
+            or relation(idx) == layout.APART
+            or ((parted[idx] or relation(idx) == layout.DOUBT) and not goes_on(idx))
         )
 
     def is_full(idx: int) -> bool:
         """Whether the next line's first word would not have fitted on line ``idx``."""
+        seen = places.full(idx) if places is not None else None
+        if seen is not None:
+            return seen
         around = []
         for step in (-1, 1):
             for near in range(idx if step < 0 else idx + 1, idx + step * (_WRAP_REACH + 1), step):
@@ -504,22 +565,38 @@ def reflow(text: str) -> str:
         first_word = lines[idx + 1].split()[0]
         return widest >= _WRAP_MIN_CHARS and len(lines[idx].strip()) + 1 + len(first_word) >= _WRAP_FILL * widest
 
-    def goes_on(idx: int) -> bool:
-        """Whether the words themselves run over the end of line ``idx``."""
-        before, after = lines[idx].rstrip(), lines[idx + 1].lstrip()
-        return after[0].islower() and before[-1] not in ".!?:…"
-
-    full = [idx + 1 < count and may_join(idx) and is_full(idx) for idx in range(count)]
+    joinable = [idx + 1 < count and may_join(idx) for idx in range(count)]
+    full = [joinable[idx] and is_full(idx) for idx in range(count)]
     divided = [
-        idx + 1 < count and may_join(idx) and bool(_HYPHEN_WRAP.search(lines[idx])) and lines[idx + 1].lstrip()[0].islower()
+        joinable[idx] and bool(_HYPHEN_WRAP.search(lines[idx])) and lines[idx + 1].lstrip()[0].islower()
         for idx in range(count)
     ]
-    sure = [divided[idx] or (full[idx] and goes_on(idx)) for idx in range(count)]
-    joins = [
+    sure = [
+        divided[idx]
+        or (full[idx] and goes_on(idx))
+        or (joinable[idx] and places is not None and goes_on(idx) and places.full_like_last(idx))
+        for idx in range(count)
+    ]
+
+    def is_backed(idx: int) -> bool:
+        """Whether something beside the words puts the full line ``idx`` and the next into one paragraph."""
         # A capital or a number may open a sentence or an entry, so prose has to be on one side of it.
-        sure[idx] or (full[idx] and ((idx > 0 and sure[idx - 1]) or (idx + 1 < count and sure[idx + 1])))
-        for idx in range(count)
-    ]
+        if (idx > 0 and sure[idx - 1]) or (idx + 1 < count and sure[idx + 1]):
+            return True
+        return places is not None and relation(idx) == layout.NEAR and places.spaced(idx)
+
+    joins = [sure[idx] or (full[idx] and is_backed(idx)) for idx in range(count)]
+
+    def is_prose(start: int, end: int) -> bool:
+        """Whether lines ``start`` to ``end`` are more than a list of names, which has no punctuation."""
+        whole = " ".join(lines[start : end + 1])
+        if any(divided[start:end]):
+            return True
+        if places is None:
+            return bool(re.search(r"[.,;:!?…]", whole))
+        if any(_reads_on(lines[idx], lines[idx + 1]) for idx in range(start, end)):
+            return any(mark in whole for mark in _SENTENCE_ENDS)
+        return all(sure[start:end]) or bool(re.search(r"[.,;:!?…]", whole))
 
     out: list[str] = []
     idx = 0
@@ -529,20 +606,19 @@ def reflow(text: str) -> str:
         while joins[idx]:
             idx += 1
         block = lines[start : idx + 1]
-        # Prose of more than one line has some punctuation; a run without any may be a list of names.
-        if len(block) > 1 and (any(divided[start:idx]) or re.search(r"[.,;:!?…]", " ".join(block))):
+        paragraph = len(block) > 1 and is_prose(start, idx)
+        if paragraph:
             unit = block[0]
             for line in block[1:]:
                 unit = _joined(unit, line, text)
             lead = unit[: len(unit) - len(unit.lstrip())]
             block = [lead + " ".join(unit.split())]
-            paragraph = True
-        else:
-            paragraph = False
         tight = bool(out) and is_item(lines[start]) and is_item(out[-1])
         between = bool(out) and bool(out[-1].strip()) and bool(lines[start].strip())
-        if between and (paragraph or after_paragraph) and not tight and not goes_on(start - 1):
-            out.append("")
+        if between and not tight:
+            room = places is not None and (parted[start - 1] or places.gap(start - 1))
+            if room or ((paragraph or after_paragraph) and not goes_on(start - 1)):
+                out.append("")
         out.extend(block)
         after_paragraph = paragraph
         idx += 1
