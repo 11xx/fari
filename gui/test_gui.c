@@ -1908,6 +1908,10 @@ static void test_truncation_sweep_all_skins(void) {
                 fari_capture_choice_layout ch = fari_layout_capture_choice(sk, s, body, NULL);
                 check_slot_fits(g, sk, s, "output.then_text", "Put the text in the box", sk->type.button,
                                 ch.segs[0].w - 8.0f * s, &failures);
+                check_slot_fits(g, sk, s, "output.reader_btn", "Change", sk->type.tag, ch.reader_btn.w - 8.0f * s,
+                                &failures);
+                check_slot_fits(g, sk, s, "output.reader_note", "Tesseract. PP-OCR small reads better, 39 MB",
+                                sk->type.row_sub, ch.reader_note.w, &failures);
             }
             assert(cl.btn_speak.w > cl.btn_region.w * 1.4f);
             {
@@ -4630,6 +4634,10 @@ static void test_settings_view_layouts_and_hit_testing(void) {
             fari_hit_result then = fari_hit_test(&ctx, ch.segs[t].x + 9.0f, ch.segs[t].y + 9.0f);
             assert(then.kind == FARI_HIT_SETTINGS_CAPTURE_THEN && then.item_index == t);
         }
+        assert(fari_hit_test(&ctx, ch.reader_btn.x + 5.0f, ch.reader_btn.y + 5.0f).kind == FARI_HIT_NONE);
+        ctx.reader_button = true;
+        assert(fari_hit_test(&ctx, ch.reader_btn.x + 5.0f, ch.reader_btn.y + 5.0f).kind == FARI_HIT_SETTINGS_TEXT_READER);
+        assert(ch.reader_btn.y > ch.segs[0].y + ch.segs[0].h && ch.outputs.y > ch.reader_note.y + ch.reader_note.h);
         assert(ch.outputs.y >= ch.segs[0].y + ch.segs[0].h && ch.outputs.y + ch.outputs.h <= H.body.y + H.body.h + 0.1f);
         fari_sink_layout sinks = fari_layout_sinks(ch.outputs, 1.0f, ctx.output_rows, 0.0f);
         float sx = sinks.list.x + 30.0f;
@@ -7641,7 +7649,71 @@ static void test_scroll_offer_on_cards(void) {
     assert(!ev.scroll);
     assert(fari_status_parse_line(
         "{\"event\":\"capture_region\",\"mode\":\"single\",\"geometry\":\"1,2 3x4\",\"scroll\":true}", &ev));
-    assert(ev.scroll);
+    assert(ev.scroll && !ev.clear);
+    assert(fari_status_parse_line("{\"event\":\"capture_region\",\"mode\":\"single\",\"geometry\":\"1,2 3x4\","
+                                  "\"scroll\":true,\"clear\":true}", &ev));
+    assert(ev.clear);
+    assert(fari_status_parse_line("{\"event\":\"recognized\",\"capture\":\"c\",\"text_path\":\"/t\",\"languages\":[\"de\"],"
+                                  "\"warnings\":[\"Read with Tesseract. It \\\"failed\\\".\",\"Second.\"]}", &ev));
+    assert(strcmp(ev.warning, "Read with Tesseract. It \"failed\".") == 0 && ev.facts.language[0] == '\0');
+    char first[64];
+    fari_first_sentence(ev.warning, first, sizeof first);
+    assert(strcmp(first, "Read with Tesseract") == 0);
+    fari_first_sentence("Version 1.2 has no data for de.", first, sizeof first);
+    assert(strcmp(first, "Version 1.2 has no data for de") == 0);
+    assert(fari_status_parse_line("{\"event\":\"recognized\",\"capture\":\"c\",\"text_path\":\"/t\",\"warnings\":[]}", &ev));
+    assert(ev.warning[0] == '\0');
+}
+
+/* The row of settings in the words a person reads. */
+static void test_text_reader_line(void) {
+    static const struct {
+        const char *result;
+        const char *line;
+        bool settings;
+    } cases[] = {
+        {"\"rotulus\":true,\"settings\":true,\"reader\":\"ppocr/small\",\"label\":\"PP-OCR small\",\"state\":\"ready\","
+         "\"suggested\":null", "PP-OCR small", true},
+        {"\"rotulus\":true,\"settings\":true,\"reader\":\"tesseract/system\",\"label\":\"Tesseract\",\"state\":\"ready\","
+         "\"suggested\":{\"reader\":\"ppocr/small\",\"label\":\"PP-OCR small\",\"download_bytes\":39100000}",
+         "Tesseract. PP-OCR small reads better, 39 MB", true},
+        {"\"rotulus\":true,\"settings\":false,\"reader\":\"tesseract\",\"label\":\"Tesseract\",\"state\":\"ready\","
+         "\"suggested\":{\"reader\":\"a/b\",\"label\":\"B\",\"download_bytes\":null}", "Tesseract. B reads better", false},
+        {"\"rotulus\":false,\"settings\":false,\"reader\":\"tesseract\",\"label\":\"Tesseract\",\"state\":\"ready\"",
+         "Tesseract. Rotulus is not installed", false},
+        {"\"rotulus\":false,\"settings\":false,\"reader\":\"tesseract\",\"label\":\"Tesseract\","
+         "\"state\":\"unavailable\"", "Rotulus and Tesseract are not installed", false},
+        {"\"rotulus\":false,\"settings\":false,\"reader\":\"\",\"label\":\"\",\"state\":\"unavailable\"",
+         "Rotulus is not installed", false},
+        {"\"rotulus\":true,\"settings\":true,\"reader\":\"\",\"label\":\"\",\"state\":\"unavailable\"",
+         "No text reader is ready", true},
+        {"\"rotulus\":true,\"settings\":true,\"reader\":\"ppocr/small\",\"label\":\"PP-OCR small\","
+         "\"state\":\"not-enabled\"", "PP-OCR small, not installed", true},
+        {"\"rotulus\":true,\"settings\":true,\"reader\":\"ppocr/small\",\"label\":\"PP-OCR small\",\"state\":\"damaged\"",
+         "PP-OCR small, damaged", true},
+        {"\"rotulus\":true,\"settings\":true,\"reader\":\"x/y\",\"label\":\"Cloud\",\"state\":\"ready\","
+         "\"network\":\"example.com\"", "Cloud, sends pictures to example.com", true},
+    };
+    for (size_t i = 0U; i < sizeof cases / sizeof cases[0]; ++i) {
+        char json[512];
+        char line[192];
+        fari_text_reader r = {0};
+        snprintf(json, sizeof json, "{\"ok\":true,\"result\":{%s}}", cases[i].result);
+        assert(fari_text_reader_parse_json(json, &r) && r.known && r.settings == cases[i].settings);
+        fari_text_reader_line(&r, line, sizeof line);
+        assert(strcmp(line, cases[i].line) == 0);
+        char small[12];
+        fari_text_reader_line(&r, small, sizeof small);
+        assert(strlen(small) < sizeof small);
+    }
+    fari_text_reader kept = {.known = true, .settings = true};
+    assert(!fari_text_reader_parse_json("", &kept) && !fari_text_reader_parse_json("{\"ok\":false}", &kept));
+    assert(kept.known && kept.settings);
+
+    assert(fari_reading_language("en") == NULL && fari_reading_language("en-GB") == NULL);
+    assert(fari_reading_language("") == NULL && fari_reading_language("auto") == NULL);
+    assert(strcmp(fari_reading_language("pt-BR"), "Portuguese") == 0);
+    assert(strcmp(fari_reading_language("eo"), "eo") == 0 && strcmp(fari_reading_language("enm"), "enm") == 0);
 }
 
 static bool extract_test_json_int(const char *json, const char *key, int32_t *out) {
@@ -9129,6 +9201,11 @@ static void test_reading_accents_facts_and_instruction_text(void) {
     assert(fari_status_parse_line("{\"event\":\"complete\"}", &ev));
     fari_reading_facts_merge(&facts, &ev.facts);
     assert(facts.altered && facts.cast_count == 2U);
+    assert(fari_status_parse_line("{\"event\":\"playing\",\"language\":\"pt\"}", &ev));
+    fari_reading_facts_merge(&facts, &ev.facts);
+    assert(fari_status_parse_line("{\"event\":\"complete\"}", &ev));
+    fari_reading_facts_merge(&facts, &ev.facts);
+    assert(strcmp(facts.language, "pt") == 0);
 }
 
 static bool rects_meet(fari_rect a, fari_rect b) {
@@ -9278,6 +9355,14 @@ static void test_instruction_line_and_reading_facts_layout(void) {
         assert(hit_centre(&pc, who.btn_avoid) == FARI_HIT_VOICE_AVOID);
         pc.voice_acted = true;
         assert(hit_centre(&pc, who.btn_undo) == FARI_HIT_VOICE_UNDO);
+        /* Another language is named where the voice is, without the actions of a drawn voice. English is not. */
+        fari_reading_facts spoken = {.has_cast = true, .cast_count = 1U, .language = "en"};
+        fari_nowplaying_layout said = fari_layout_nowplaying_facts(sk, 1.0f, 440.0f, 360.0f, false, &spoken);
+        assert(memcmp(&plain, &said, sizeof plain) == 0);
+        snprintf(spoken.language, sizeof spoken.language, "pt");
+        said = fari_layout_nowplaying_facts(sk, 1.0f, 440.0f, 360.0f, false, &spoken);
+        assert(said.who.h > 0.0f && said.btn_keep.w <= 0.0f && said.btn_avoid.w <= 0.0f && said.btn_undo.w <= 0.0f);
+        assert(said.body.y >= said.who.y + said.who.h);
         /* A long summary shortens before the names of several speakers go. */
         fari_reading_facts talk = facts;
         talk.cast_count = 3U;
@@ -9478,6 +9563,7 @@ static void rig_start(one_reading_rig *r, const char *bin) {
           "  'readings --json') cat \"$D/recent.json\" 2>/dev/null; exit;;\n"
           "  'voices --route') cat \"$D/accents.json\"; exit;;\n"
           "  'voices '*) [ -e \"$D/refuse\" ] && exit 1; exit 0;;\n"
+          "  'region reader') cat \"$D/reader.json\"; exit;;\n"
           "  speak*|region*) ;;\n"
           "  *) exit;;\n"
           "esac\n"
@@ -9489,7 +9575,7 @@ static void rig_start(one_reading_rig *r, const char *bin) {
           "    say '{\"event\":\"failed\",\"error_class\":\"EmptyOCR\",\"reason\":\"No text\"}'; exit 1; }\n"
           "  N=$(cat \"$D/capture\"); cp \"$D/text\" \"$D/$N.txt\"; : > \"$D/$N.png\"\n"
           "  say \"{\\\"event\\\":\\\"recognized\\\",\\\"capture\\\":\\\"$N\\\",\\\"text_path\\\":\\\"$D/$N.txt\\\","
-          "\\\"picture_path\\\":\\\"$D/$N.png\\\"}\"; exit 0; }\n"
+          "\\\"picture_path\\\":\\\"$D/$N.png\\\"$(cat \"$D/extra\" 2>/dev/null)}\"; exit 0; }\n"
           "hold() { while [ ! -e \"$D/go\" ]; do sleep 0.02; done; rm \"$D/go\"; }\n"
           "G=5,5 ; [ -e \"$D/geometry\" ] && G=$(cat \"$D/geometry\")\n"
           "if [ $verb = region ] && [ $action = read ]; then\n"
@@ -9547,6 +9633,12 @@ static void rig_start(one_reading_rig *r, const char *bin) {
     fprintf(sh, "#!/bin/bash\necho \"OPEN:$1\" >> '%s'\n", r->log);
     fclose(sh);
     assert(chmod(open_shim, 0700) == 0);
+    rig_path(r, "rotulus", open_shim, sizeof open_shim);
+    sh = fopen(open_shim, "w");
+    assert(sh != NULL);
+    fprintf(sh, "#!/bin/bash\necho \"ROTULUS:$*\" >> '%s'\n", r->log);
+    fclose(sh);
+    assert(chmod(open_shim, 0700) == 0);
 
     r->pid = fork();
     assert(r->pid >= 0);
@@ -9555,6 +9647,7 @@ static void rig_start(one_reading_rig *r, const char *bin) {
                                             "XDG_RUNTIME_DIR"};
         (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
         unsetenv("WAYLAND_DISPLAY");
+        unsetenv("FARI_REGION_CAPTURE_BIN");
         for (size_t i = 0U; i < sizeof homes / sizeof homes[0]; ++i) {
             setenv(homes[i], r->dir, 1);
         }
@@ -10080,6 +10173,77 @@ static void test_offscreen_capture_leaves_the_reading_alone(void) {
     rig_stop(&r);
 }
 
+static void test_offscreen_covered_region_keeps_the_card(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    one_reading_rig r = {0};
+    rig_start(&r, bin);
+    rig_file(&r, "text", "Words.");
+    rig_file(&r, "capture", "cap-1");
+    rig_file(&r, "excluded", "");
+    rig_file(&r, "extra", ",\"warnings\":[\"Read with Tesseract. The other one failed.\"]");
+    rig_send(&r, "{\"verb\":\"open\"}");
+    rig_send(&r, "{\"verb\":\"dump\",\"arg\":\"/dev/null\"}");
+    rig_send(&r, "{\"verb\":\"status\"}");
+    int32_t left = rig_int(&r, "margin_left");
+    int32_t top = rig_int(&r, "margin_top");
+    char place[64];
+    snprintf(place, sizeof place, "%d,%d 60x40", left + 40, top + 40);
+    rig_file(&r, "geometry", place);
+    rig_send(&r, "{\"verb\":\"capture\"}");
+    rig_file(&r, "go", "");
+    rig_wait_log(&r, "COVERED", 1U);
+    for (int i = 0; i < 10; ++i) {
+        rig_send(&r, "{\"verb\":\"status\"}");
+        assert(rig_int(&r, "margin_left") == left && rig_int(&r, "margin_top") == top);
+        assert(strstr(r.resp, "\"card_blank\": false") != NULL && strstr(r.resp, "\"capture_hidden\": false") != NULL);
+        sleep_ms(20);
+    }
+    assert(rig_status(&r, "\"scroll_offered\": true"));
+    rig_file(&r, "go", "");
+    assert(rig_status(&r, "\"capture_note\": \"Read with Tesseract\"") && rig_int(&r, "margin_top") == top);
+    assert(strstr(r.resp, "\"compose_len\": 6,") != NULL && rig_count(&r, "ACK:") == 0U);
+    rig_stop(&r);
+}
+
+static void test_offscreen_text_reader_row(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    one_reading_rig r = {0};
+    rig_start(&r, bin);
+    rig_file(&r, "reader.json",
+             "{\"ok\":true,\"result\":{\"rotulus\":true,\"settings\":true,\"reader\":\"ppocr/small\","
+             "\"label\":\"PP-OCR small\",\"state\":\"ready\",\"suggested\":null}}");
+    rig_send(&r, "{\"verb\":\"open\"}");
+    assert(rig_count(&r, "<region><reader>") == 0U);
+    rig_send(&r, "{\"verb\":\"settings\",\"arg\":\"output\"}");
+    assert(rig_status(&r, "\"text_reader\": \"PP-OCR small\"") && strstr(r.resp, "\"settings_tab\": \"output\"") != NULL);
+    assert(rig_count(&r, "ARGV:<region><reader><--json>") == 1U);
+    rig_send(&r, "{\"verb\":\"dump\",\"arg\":\"/dev/null\"}");
+    rig_send(&r, "{\"verb\":\"status\"}");
+    const fari_skin *sk = fari_skin_get(FARI_SKIN_LIQUID);
+    fari_settings_header_layout H =
+        fari_layout_settings_header(sk, 1.0f, (float)rig_int(&r, "width"), (float)rig_int(&r, "height"),
+                                    FARI_SETTINGS_TAB_OUTPUT, true, false);
+    rig_click(&r, fari_layout_capture_choice(sk, 1.0f, H.body, NULL).reader_btn);
+    rig_wait_log(&r, "ROTULUS:settings", 1U);
+    /* Opening Settings asks anew, and an older rotulus has nothing to open. */
+    rig_file(&r, "reader.json",
+             "{\"ok\":true,\"result\":{\"rotulus\":true,\"settings\":false,\"reader\":\"tesseract\","
+             "\"label\":\"Tesseract\",\"state\":\"ready\",\"suggested\":null}}");
+    rig_send(&r, "{\"verb\":\"back\"}");
+    rig_send(&r, "{\"verb\":\"settings\",\"arg\":\"output\"}");
+    assert(rig_status(&r, "\"text_reader\": \"Tesseract\"") && strstr(r.resp, "\"text_reader_button\": false") != NULL);
+    rig_click(&r, fari_layout_capture_choice(sk, 1.0f, H.body, NULL).reader_btn);
+    sleep_ms(100);
+    assert(rig_count(&r, "ROTULUS:") == 1U);
+    rig_stop(&r);
+}
+
 static void test_offscreen_region_picture(void) {
     const char *bin = getenv("FARI_UI_BIN");
     if (bin == NULL || access(bin, X_OK) != 0) {
@@ -10431,6 +10595,7 @@ int main(void) {
     test_liquid_light_in_its_glass();
     test_forget_queue_and_undo();
     test_reading_accents_facts_and_instruction_text();
+    test_text_reader_line();
     test_instruction_line_and_reading_facts_layout();
     test_voice_preferences_layout_and_hits();
     test_offscreen_instruction_belongs_to_one_reading();
@@ -10439,6 +10604,8 @@ int main(void) {
     test_offscreen_scroll_button_leaves();
     test_offscreen_capture_goes_to_the_box();
     test_offscreen_capture_leaves_the_reading_alone();
+    test_offscreen_covered_region_keeps_the_card();
+    test_offscreen_text_reader_row();
     test_offscreen_region_picture();
     test_offscreen_voice_preferences_write_settings();
     test_offscreen_voice_of_one_reading();

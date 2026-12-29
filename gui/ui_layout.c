@@ -1682,10 +1682,11 @@ fari_nowplaying_layout fari_layout_nowplaying_facts(const fari_skin *skin, float
         float line = 16.0f * s;
         /* The spoken text keeps three lines before the voices take any. */
         float body_min = 3.0f * skin->type.pill_reading.size * s * 1.75f;
-        float who_h = 0.0f;
+        bool drawn = false;
         for (size_t i = 0U; i < facts->cast_count; ++i) {
-            who_h = facts->cast[i].drawn ? 26.0f * s : who_h;
+            drawn = drawn || facts->cast[i].drawn;
         }
+        float who_h = (drawn || fari_reading_language(facts->language) != NULL) ? 26.0f * s : 0.0f;
         if (facts->altered) {
             /* A summary too long for the room beside its mark continues on a second line. */
             float beside = avail_w - text_w(skin->type.group_note, s, 7U) - 26.0f * s;
@@ -1711,12 +1712,16 @@ fari_nowplaying_layout fari_layout_nowplaying_facts(const fari_skin *skin, float
         }
         if (who_h > 0.0f) {
             y += (y > body_y) ? 3.0f * s : 0.0f;
+            L.who = (fari_rect){pad, y, avail_w, who_h};
+            y += who_h;
+        }
+        if (who_h > 0.0f && drawn) {
+            y = L.who.y;
             /* The marks stand smaller than their buttons, so the last one lines up with the margin. */
             L.btn_avoid = (fari_rect){pad + avail_w - who_h + 6.0f * s, y, who_h, who_h};
             L.btn_keep = (fari_rect){L.btn_avoid.x - 1.0f * s - who_h, y, who_h, who_h};
             float undo_w = text_w(skin->type.pill_small, s, 4U) + 22.0f * s;
             L.btn_undo = (fari_rect){pad + avail_w - undo_w, y + 1.0f * s, undo_w, who_h - 2.0f * s};
-            L.who = (fari_rect){pad, y, avail_w, who_h};
             y += who_h;
         }
         body_y = (y > body_y) ? y + 6.0f * s : body_y;
@@ -2241,7 +2246,14 @@ fari_capture_choice_layout fari_layout_capture_choice(const fari_skin *skin, flo
     float w = (fmaxf(60.0f, body.w - 2.0f * inset) - gap) * 0.5f;
     L.segs[0] = (fari_rect){body.x + inset, y, w, h};
     L.segs[1] = (fari_rect){body.x + inset + w + gap, y, w, h};
-    float used = 30.0f * s + h + 16.0f * s;
+    float used = 30.0f * s + h + 14.0f * s;
+    float btn_w = fmaxf(64.0f * s, text_w(skin->type.tag, s, 6U) + 24.0f * s);
+    float btn_h = 25.0f * s;
+    y = body.y + used;
+    L.reader_btn = (fari_rect){body.x + body.w - inset - btn_w, y + 7.0f * s, btn_w, btn_h};
+    L.reader_title = (fari_rect){body.x, y, L.reader_btn.x - 10.0f * s - body.x, 20.0f * s};
+    L.reader_note = (fari_rect){body.x, y + 20.0f * s, L.reader_title.w, 18.0f * s};
+    used += 38.0f * s + 14.0f * s;
     L.outputs = (fari_rect){body.x, body.y + used, body.w, fmaxf(0.0f, body.h - used)};
     return L;
 }
@@ -3870,6 +3882,9 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
                     return hit(FARI_HIT_SETTINGS_CAPTURE_THEN, i);
                 }
             }
+            if (c->reader_button && fari_rect_contains(C.reader_btn, px, py)) {
+                return hit(FARI_HIT_SETTINGS_TEXT_READER, -1);
+            }
             fari_sink_layout layout = fari_layout_sinks(C.outputs, c->scale, c->output_rows, c->settings_scroll);
             if (fari_rect_contains(layout.list, px, py)) {
                 int32_t i = (int32_t)((py - layout.list.y + layout.scroll) / layout.row_h);
@@ -5138,6 +5153,7 @@ static bool extract_obj_bool(const char *obj_start, const char *obj_end, const c
 }
 
 static void parse_reading_facts(const char *obj, const char *obj_end, fari_reading_facts *out);
+static const char *find_obj_field(const char *obj_start, const char *obj_end, const char *key);
 static bool extract_direct_double(const char *obj, const char *obj_end, const char *key, double *out);
 
 bool fari_status_parse_line(const char *line, fari_status_event *out) {
@@ -5220,6 +5236,11 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
         (void)extract_obj_string(start, end, "capture", parsed.capture, sizeof parsed.capture);
         (void)extract_obj_string(start, end, "text_path", parsed.text_path, sizeof parsed.text_path);
         (void)extract_obj_string(start, end, "picture_path", parsed.picture_path, sizeof parsed.picture_path);
+        const char *warnings = find_obj_field(start, end, "warnings");
+        if (warnings != NULL && *warnings == '[') {
+            ++warnings;
+            (void)parse_json_str(&warnings, parsed.warning, sizeof parsed.warning);
+        }
         if (parsed.capture[0] == '\0' || parsed.text_path[0] == '\0') {
             return false;
         }
@@ -7667,7 +7688,32 @@ bool fari_accents_parse_json(const char *json, fari_accent_list *out) {
     return true;
 }
 
+bool fari_text_reader_parse_json(const char *json, fari_text_reader *out) {
+    const char *root = (json != NULL) ? skip_ws(json) : "";
+    const char *root_end = (*root == '{') ? find_matching_brace(root) : NULL;
+    const char *res = (root_end != NULL) ? find_obj_field(root, root_end, "result") : NULL;
+    const char *end = (res != NULL && *res == '{') ? find_matching_brace(res) : NULL;
+    fari_text_reader r = {.known = true};
+    if (end == NULL || !extract_direct_string(res, end, "state", r.state, sizeof r.state)) {
+        return false;
+    }
+    (void)extract_direct_bool(res, end, "rotulus", &r.rotulus);
+    (void)extract_direct_bool(res, end, "settings", &r.settings);
+    (void)extract_direct_string(res, end, "reader", r.reader, sizeof r.reader);
+    (void)extract_direct_string(res, end, "label", r.label, sizeof r.label);
+    (void)extract_direct_string(res, end, "network", r.network, sizeof r.network);
+    const char *better = find_obj_field(res, end, "suggested");
+    const char *better_end = (better != NULL && *better == '{') ? find_matching_brace(better) : NULL;
+    if (better_end != NULL) {
+        (void)extract_direct_string(better, better_end, "label", r.suggested, sizeof r.suggested);
+        (void)extract_direct_double(better, better_end, "download_bytes", &r.suggested_bytes);
+    }
+    *out = r;
+    return true;
+}
+
 static void parse_reading_facts(const char *obj, const char *obj_end, fari_reading_facts *out) {
+    (void)extract_direct_string(obj, obj_end, "language", out->language, sizeof out->language);
     out->has_altered = extract_direct_bool(obj, obj_end, "altered", &out->altered);
     (void)extract_direct_string(obj, obj_end, "change_summary", out->change_summary, sizeof out->change_summary);
     const char *arr = find_obj_field(obj, obj_end, "cast");

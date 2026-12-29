@@ -64,6 +64,7 @@ typedef struct fari_reading_facts {
     bool has_cast;
     fari_fact_voice cast[FARI_MAX_FACT_VOICES];
     size_t cast_count;
+    char language[24]; /* BCP 47 tag of the text, empty when unknown */
 } fari_reading_facts;
 
 /* Reads `accents` from a `fari voices --json` envelope. A route that reports none gives an empty list. */
@@ -91,6 +92,31 @@ void fari_read_by_line(const fari_fact_voice *v, const char *name, bool bare, ch
 
 /* Whether ROUTE speaks with voices of FAMILY, by the same names as catalog.route_family in Python. */
 bool fari_route_in_family(const char *route, const char *family);
+
+/* English name of the language a reading is in, NULL for English and for a text whose language is unknown.
+ * A tag without a listed name stands for itself. */
+const char *fari_reading_language(const char *tag);
+
+/* Which reader recognizes the text of captures, as `fari region reader` tells it. */
+typedef struct fari_text_reader {
+    bool known;    /* a report was read */
+    bool rotulus;  /* installed */
+    bool settings; /* it has a settings card to open */
+    char reader[96];
+    char label[64];
+    char state[24]; /* ready, not-enabled, damaged, unavailable, unchecked */
+    char network[64]; /* where pictures are sent, empty when they stay here */
+    char suggested[64]; /* name of a better reader that only misses its download */
+    double suggested_bytes;
+} fari_text_reader;
+
+/* Reads a `fari region reader --json` envelope. OUT is untouched when it returns false. */
+bool fari_text_reader_parse_json(const char *json, fari_text_reader *out);
+/* One line for a settings row: "Tesseract. PP-OCR small reads better, 39 MB". */
+void fari_text_reader_line(const fari_text_reader *r, char *out, size_t cap);
+
+/* The first sentence of TEXT without its full stop, for a line that is short. */
+void fari_first_sentence(const char *text, char *out, size_t cap);
 
 /* Takes over the facts EV carries and keeps those it leaves out. */
 void fari_reading_facts_merge(fari_reading_facts *facts, const fari_reading_facts *ev);

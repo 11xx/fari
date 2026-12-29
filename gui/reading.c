@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -201,6 +202,76 @@ bool fari_route_in_family(const char *route, const char *family) {
     return *slug == *tail;
 }
 
+const char *fari_reading_language(const char *tag) {
+    static const struct {
+        char tag[3];
+        const char *name;
+    } NAMES[] = {
+        {"ar", "Arabic"},    {"bg", "Bulgarian"},  {"bn", "Bengali"},    {"ca", "Catalan"},   {"cs", "Czech"},
+        {"da", "Danish"},    {"de", "German"},     {"el", "Greek"},      {"es", "Spanish"},   {"fa", "Persian"},
+        {"fi", "Finnish"},   {"fr", "French"},     {"gl", "Galician"},   {"gu", "Gujarati"},  {"he", "Hebrew"},
+        {"hi", "Hindi"},     {"hu", "Hungarian"},  {"hy", "Armenian"},   {"id", "Indonesian"}, {"it", "Italian"},
+        {"ja", "Japanese"},  {"ka", "Georgian"},   {"kn", "Kannada"},    {"ko", "Korean"},    {"ml", "Malayalam"},
+        {"mr", "Marathi"},   {"nb", "Norwegian"},  {"ne", "Nepali"},     {"nl", "Dutch"},     {"pa", "Punjabi"},
+        {"pl", "Polish"},    {"pt", "Portuguese"}, {"ro", "Romanian"},   {"ru", "Russian"},   {"sr", "Serbian"},
+        {"sv", "Swedish"},   {"ta", "Tamil"},      {"te", "Telugu"},     {"th", "Thai"},      {"tr", "Turkish"},
+        {"uk", "Ukrainian"}, {"ur", "Urdu"},       {"vi", "Vietnamese"}, {"zh", "Chinese"},
+    };
+    size_t len = (tag != NULL) ? strcspn(tag, "-_") : 0U;
+    if (len == 0U || strcasecmp(tag, "auto") == 0 || (len == 2U && strncasecmp(tag, "en", 2U) == 0)) {
+        return NULL;
+    }
+    for (size_t i = 0U; len == 2U && i < sizeof NAMES / sizeof NAMES[0]; ++i) {
+        if (strncasecmp(tag, NAMES[i].tag, 2U) == 0) {
+            return NAMES[i].name;
+        }
+    }
+    return tag;
+}
+
+void fari_text_reader_line(const fari_text_reader *r, char *out, size_t cap) {
+    bool ready = strcmp(r->state, "ready") == 0 || strcmp(r->state, "unchecked") == 0;
+    bool direct = strcmp(r->reader, "tesseract") == 0;
+    if (!r->rotulus) {
+        if (ready && r->label[0] != '\0') {
+            snprintf(out, cap, "%s. Rotulus is not installed", r->label);
+        } else {
+            snprintf(out, cap, "%s", direct ? "Rotulus and Tesseract are not installed" : "Rotulus is not installed");
+        }
+        return;
+    }
+    const char *state = "";
+    if (!ready) {
+        state = (direct || strcmp(r->state, "not-enabled") == 0) ? ", not installed"
+                : (strcmp(r->state, "damaged") == 0)             ? ", damaged"
+                                                                 : ", not available";
+    }
+    int n = (r->label[0] != '\0') ? snprintf(out, cap, "%s%s", r->label, state)
+                                  : snprintf(out, cap, "No text reader is ready");
+    if (n < 0 || (size_t)n >= cap) {
+        return;
+    }
+    size_t at = (size_t)n;
+    if (r->network[0] != '\0') {
+        snprintf(out + at, cap - at, ", sends pictures to %s", r->network);
+    } else if (r->suggested[0] != '\0') {
+        n = snprintf(out + at, cap - at, ". %s reads better", r->suggested);
+        at += (n > 0) ? (size_t)n : 0U;
+        if (r->suggested_bytes > 0.0 && at < cap) {
+            snprintf(out + at, cap - at, ", %.0f MB", fmax(1.0, round(r->suggested_bytes / 1e6)));
+        }
+    }
+}
+
+void fari_first_sentence(const char *text, char *out, size_t cap) {
+    const char *stop = strstr(text, ". ");
+    size_t len = (stop != NULL) ? (size_t)(stop - text) : strlen(text);
+    if (stop == NULL && len > 0U && text[len - 1U] == '.') {
+        --len;
+    }
+    (void)fari_steer_clean(text, len, out, cap);
+}
+
 void fari_reading_facts_merge(fari_reading_facts *facts, const fari_reading_facts *ev) {
     if (facts == NULL || ev == NULL) {
         return;
@@ -219,6 +290,9 @@ void fari_reading_facts_merge(fari_reading_facts *facts, const fari_reading_fact
         facts->has_cast = true;
         memcpy(facts->cast, ev->cast, sizeof facts->cast);
         facts->cast_count = ev->cast_count;
+    }
+    if (ev->language[0] != '\0') {
+        memcpy(facts->language, ev->language, sizeof facts->language);
     }
 }
 

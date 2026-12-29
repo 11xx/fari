@@ -183,6 +183,7 @@ typedef struct fari_status_event {
     char capture[64];
     char text_path[512];
     char picture_path[512];
+    char warning[256]; /* the first thing to know about how the text was read */
     fari_cost_refusal_info cost;
     /* FARI_STATUS_TEXT: one spoken chunk (post-prep) and where its audio starts. */
     char title[128];
@@ -325,6 +326,7 @@ typedef enum fari_hit_kind {
     FARI_HIT_SETTINGS_KEY_UNBIND,
     FARI_HIT_SETTINGS_KEEP,
     FARI_HIT_SETTINGS_CAPTURE_THEN,
+    FARI_HIT_SETTINGS_TEXT_READER,
     FARI_HIT_SETTINGS_LOGS_KEEP,
     FARI_HIT_SETTINGS_CLEAR_AUDIO,
     FARI_HIT_SETTINGS_CLEAR_PREP,
@@ -933,6 +935,7 @@ typedef struct fari_hit_ctx {
     bool settings_fallback_open;
     float settings_scroll;
     size_t output_rows;
+    bool reader_button; /* the text reader can be changed */
     float settings_prov_scroll;
     int32_t settings_entry_idx;
     int32_t settings_add_backend;
@@ -1396,11 +1399,14 @@ typedef struct fari_sink_layout {
 
 fari_sink_layout fari_layout_sinks(fari_rect body, float scale, size_t count, float scroll);
 
-/* What follows a capture, above the list of playback outputs. */
+/* What reads a capture and what follows it, above the list of playback outputs. */
 typedef struct fari_capture_choice_layout {
     fari_rect group;
     fari_rect reset;
     fari_rect segs[2]; /* into the box, read at once */
+    fari_rect reader_title;
+    fari_rect reader_note;
+    fari_rect reader_btn;
     fari_rect outputs; /* what is left for the outputs */
 } fari_capture_choice_layout;
 

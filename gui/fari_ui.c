@@ -549,6 +549,16 @@ typedef struct accent_cache {
     uint64_t failed_ms;
 } accent_cache;
 
+/* The reader of captured text, asked for when Settings opens and when the keyboard comes back to it. */
+typedef struct text_reader_row {
+    fari_capture fetch;
+    fari_text_reader info;
+    uint64_t asked_ms;
+    bool wanted;
+    bool failed;
+    bool was_open; /* Settings was on the screen at the last look */
+} text_reader_row;
+
 /* What `fari region` is asked to do. A scroll of a known region selects nothing. */
 typedef struct region_request {
     job_launch_kind kind;
@@ -800,6 +810,7 @@ typedef struct player_app {
     bool steer_moving;
     one_reading once;
     accent_cache accents;
+    text_reader_row text_reader;
     float settings_speech_scroll; /* where the speech tab returns to from the voice picker */
     char own_voice_before[FARI_VOICE_ID_BYTES]; /* the voice "Same voice" returns to */
     char own_voice_family[32];
@@ -1046,6 +1057,18 @@ static bool spawn_detached(char *const argv[], int stdin_fd) {
     while (waitpid(mid, &status, 0) < 0 && errno == EINTR) {
     }
     return true;
+}
+
+/* Opens the settings of rotulus, where text readers are installed and languages chosen. */
+static void open_rotulus_settings(void) {
+    const char *env = getenv("FARI_REGION_CAPTURE_BIN");
+    const char *name = (env != NULL) ? strrchr(env, '/') : NULL;
+    name = (name != NULL) ? name + 1 : env;
+    char program[512];
+    snprintf(program, sizeof program, "%s", (name != NULL && strcmp(name, "rotulus") == 0) ? env : "rotulus");
+    char verb[] = "settings";
+    char *const argv[] = {program, verb, NULL};
+    (void)spawn_detached(argv, -1);
 }
 
 static const fari_route_item *current_route_item(const player_app *app) {
@@ -6176,6 +6199,7 @@ static void morph_to_mode(player_app *app, fari_ui_mode next_mode) {
         app->needs_redraw = true;
         return;
     }
+    app->text_reader.wanted = next_mode == FARI_MODE_SETTINGS;
     fari_geom save_g = app->morph.active ? app->morph.to : app->geom;
     if (app->mode == FARI_MODE_COMPOSE) {
         app->saved_compose_w = save_g.width;
@@ -6720,6 +6744,8 @@ static void step_reading_accent(player_app *app, int dir);
 static void accent_choices(const player_app *app, fari_accent_choices *out);
 static void choose_reading_who(player_app *app, int32_t who);
 static void voice_tray_set(player_app *app, bool open);
+
+static void text_reader_text(const player_app *app, char *out, size_t cap);
 
 static void morph_pill_size(player_app *app, uint32_t target_w, uint32_t target_h) {
     if (app->mode != FARI_MODE_PLAYBACK) {
@@ -8467,6 +8493,11 @@ static void text_capture_recognized(player_app *app, const fari_status_event *ev
     snprintf(app->scroll.capture, sizeof app->scroll.capture, "%s", ev->capture);
     compose_replace_text(app, now.text, now.len, now.caret);
     free(now.text);
+    if (ev->warning[0] != '\0') {
+        char note[sizeof app->capture.note];
+        fari_first_sentence(ev->warning, note, sizeof note);
+        capture_note(app, note);
+    }
     app->capture.step = CAPTURE_NONE;
     app->capture.job.got_terminal_event = true;
 }
@@ -9639,7 +9670,13 @@ static void handle_ipc_client(player_app *app, int fd) {
     static const char *const heard_names[] = {"open", "kept", "avoided", "failed"};
     char esc_accent[96] = "";
     escape_json_str(app->reading_accent, esc_accent, sizeof esc_accent);
-    char resp[5120];
+    char reader[192];
+    char esc_reader[384];
+    text_reader_text(app, reader, sizeof reader);
+    escape_json_str(reader, esc_reader, sizeof esc_reader);
+    char esc_language[64];
+    escape_json_str(app->spoken.facts.language, esc_language, sizeof esc_language);
+    char resp[5632];
     static const char *const step_names[CAPTURE_STEP_COUNT] = {"none", "selecting", "reading", "starting", "scrolling"};
     char esc_note[256];
     escape_json_str(app->capture.note_until_ms != 0U ? app->capture.note : "", esc_note, sizeof esc_note);
@@ -9664,6 +9701,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"reading_gender\": \"%s\", \"reading_surprise\": %s, \"voice_choice_open\": %s, "
                      "\"voice_heard\": \"%s\", \"voice_saved\": %s, \"cast_focus\": %d, "
                      "\"accents_known\": %zu, \"altered\": %s, \"cast_count\": %zu, "
+                     "\"language\": \"%s\", \"text_reader\": \"%s\", \"text_reader_button\": %s, "
                      "\"settings_error\": \"%s\", "
                      "\"last_skin_switch_ms\": %.3f, \"mapped\": %s, \"resident\": %s, \"has_audio\": %s, "
                      "\"job_state\": \"%s\", \"job_running\": %s, \"job_stage\": \"%s\", "
@@ -9703,6 +9741,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      (route_accents(app, compose_route(app)) != NULL) ? route_accents(app, compose_route(app))->count
                                                                       : (size_t)0U,
                      app->spoken.facts.altered ? "true" : "false", app->spoken.facts.cast_count,
+                     esc_language, esc_reader, app->text_reader.info.settings ? "true" : "false",
                      esc_settings_err,
                      app->last_skin_switch_ms, app->mapped ? "true" : "false", app->resident_mode ? "true" : "false",
                      app->has_audio ? "true" : "false", fari_job_state_name(app->job.state),
@@ -10168,6 +10207,7 @@ static fari_hit_result hit_test_app(const player_app *app, float w, float h, flo
         .settings_fallback_open = app->settings_fallback_open,
         .settings_scroll = app->settings_scroll,
         .output_rows = app->picker_audio.list.count + 1U,
+        .reader_button = app->text_reader.info.settings,
         .settings_prov_scroll = app->settings_prov_scroll,
         .settings_entry_idx = entry_idx,
         .settings_add_backend = app->settings_add_backend,
@@ -11636,6 +11676,9 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
                 settings_do_set(app, "region.then", hit.item_index == 1 ? "read" : "text");
             }
             break;
+        case FARI_HIT_SETTINGS_TEXT_READER:
+            open_rotulus_settings();
+            break;
         case FARI_HIT_SETTINGS_KEEP:
             if (!fari_setting_origin_readonly(app->catalog.settings.library_keep.origin) && hit.item_index >= 0 &&
                 hit.item_index < 3) {
@@ -11768,9 +11811,17 @@ static void voice_list_key(player_app *app, const ush_layer_key_event *ev) {
     }
 }
 
+/* The reader may have been changed in another window, unless the question was only just asked. */
+static void text_reader_refocused(player_app *app) {
+    enum { JUST_ASKED_MS = 500 };
+    text_reader_row *r = &app->text_reader;
+    r->wanted = r->wanted || (r->was_open && mono_ms() >= r->asked_ms + (uint64_t)JUST_ASKED_MS);
+}
+
 static void on_overlay_key(void *user_data, const ush_layer_key_event *ev) {
     player_app *app = user_data;
     if (ev->kind == USH_LAYER_KEY_ENTER) {
+        text_reader_refocused(app);
         if (app->editor != NULL && app->mode == FARI_MODE_COMPOSE) {
             focus_steer(app, app->steer_refocus && app->steer_open);
         }
@@ -15494,17 +15545,32 @@ static void draw_icon_never(draw_ctx *d, fari_rect r, float sz, uint32_t col, ui
 
 /* Who is reading, when chance picked the voice, with a way to keep it and a way never to hear it again. */
 static void draw_voice_heard(const player_app *app, draw_ctx *d, const fari_nowplaying_layout *L) {
+    const fari_palette *p = &app->pal;
+    const fari_reading_facts *facts = &app->spoken.facts;
     int32_t at = heard_speaker(app);
-    if (L->who.h <= 0.0f || at < 0) {
+    if (L->who.h <= 0.0f) {
         return;
     }
-    const fari_palette *p = &app->pal;
-    const fari_fact_voice *v = &app->spoken.facts.cast[at];
-    float s = app->ui_scale;
     bool low = app->skin->metrics.lowercase;
+    float x = L->who.x;
+    const char *language = fari_reading_language(facts->language);
+    if (language != NULL) {
+        char name[32];
+        snprintf(name, sizeof name, "%s", language);
+        name[0] = low ? (char)tolower((unsigned char)name[0]) : name[0];
+        x = draw_settings_tag_at(app, d, x, true, L->who.y + L->who.h * 0.5f, name, TAG_TONE_DEFAULT, 0U) +
+            2.0f * app->ui_scale;
+    }
+    /* Several speakers that nobody drew are named in the list above. */
+    if (at < 0 && facts->cast_count != 1U) {
+        return;
+    }
+    const fari_fact_voice *v = &facts->cast[(at >= 0) ? at : 0];
+    float s = app->ui_scale;
     heard_state state = heard_state_now(app);
     fari_hit_kind hover = app->hover_hit.kind;
     bool done = state == HEARD_KEPT || state == HEARD_AVOIDED;
+    float right = done ? L->btn_undo.x : (v->drawn ? L->btn_keep.x : L->who.x + L->who.w);
     char line[256];
     uint32_t col = p->text2;
     if (state == HEARD_KEPT) {
@@ -15529,13 +15595,12 @@ static void draw_voice_heard(const player_app *app, draw_ctx *d, const fari_nowp
         /* A line too long for the card gives up its first words before the place it ends in. */
         bool bare = app->spoken.facts.cast_count > 1U;
         fari_read_by_line(v, fact_voice_label(app, v), bare, line, sizeof line);
-        if (!bare && measure_text_logical_w(app, d, line, app->skin->type.group_note) > L->btn_keep.x - 4.0f * s - L->who.x) {
+        if (!bare && measure_text_logical_w(app, d, line, app->skin->type.group_note) > right - 4.0f * s - x) {
             fari_read_by_line(v, fact_voice_label(app, v), true, line, sizeof line);
         }
     }
     line[0] = low ? (char)tolower((unsigned char)line[0]) : line[0];
-    float right = done ? L->btn_undo.x : (v->drawn ? L->btn_keep.x : L->who.x + L->who.w);
-    push_text_font(app, d, (fari_rect){L->who.x, L->who.y, fmaxf(20.0f, right - 4.0f * s - L->who.x), L->who.h}, line,
+    push_text_font(app, d, (fari_rect){x, L->who.y, fmaxf(20.0f, right - 4.0f * s - x), L->who.h}, line,
                    app->skin->type.group_note, col, 0U, 0, true);
     if (done) {
         bool hot = hover == FARI_HIT_VOICE_UNDO;
@@ -17942,7 +18007,7 @@ static void draw_storage_bar_segment(draw_ctx *d, float x, float y, float w, flo
     }
 }
 
-static void draw_storage_clear_btn(const player_app *app, draw_ctx *d, fari_rect r, const char *label, bool armed,
+static void draw_settings_small_btn(const player_app *app, draw_ctx *d, fari_rect r, const char *label, bool armed,
                                    bool disabled, bool hovered, bool focused, uint16_t clip) {
     const fari_palette *p = &app->pal;
     fari_skin_metrics m = fari_skin_metrics_scaled(&app->skin->metrics, app->ui_scale);
@@ -18237,7 +18302,7 @@ static void draw_settings_storage(player_app *app, draw_ctx *d, fari_rect body) 
                 } else {
                     snprintf(blbl, sizeof blbl, "%s", m.lowercase ? "clear" : "Clear");
                 }
-                draw_storage_clear_btn(app, d, br, blbl, is_armed, dis, hov, foc, bclip);
+                draw_settings_small_btn(app, d, br, blbl, is_armed, dis, hov, foc, bclip);
             }
         }
     }
@@ -18364,6 +18429,15 @@ static void draw_settings_storage(player_app *app, draw_ctx *d, fari_rect body) 
     }
 }
 
+static void text_reader_text(const player_app *app, char *out, size_t cap) {
+    const text_reader_row *r = &app->text_reader;
+    if (r->info.known) {
+        fari_text_reader_line(&r->info, out, cap);
+    } else {
+        snprintf(out, cap, "%s", r->failed ? "Could not find out what reads captures" : "Checking what reads captures");
+    }
+}
+
 static void draw_settings_output(player_app *app, draw_ctx *d, fari_rect tab) {
     float s = app->ui_scale;
     const fari_setting_str *then = &app->catalog.settings.region_then;
@@ -18378,6 +18452,17 @@ static void draw_settings_output(player_app *app, draw_ctx *d, fari_rect tab) {
     draw_settings_segmented_n(app, d, C.segs, low ? then_low : then_cap, 2U, strcmp(then->value, "read") == 0 ? 1 : 0,
                               false, fari_setting_origin_readonly(then->origin), FARI_HIT_SETTINGS_CAPTURE_THEN,
                               FARI_ANIM_SEG_CAPTURE_THEN, 0U);
+    char reader[192];
+    text_reader_text(app, reader, sizeof reader);
+    push_text_font(app, d, C.reader_title, low ? "text reading" : "Text reading", app->skin->type.title,
+                   app->pal.text, 0U, 0, true);
+    float reader_w = app->text_reader.info.settings ? C.reader_note.w : C.group.w;
+    push_text_font(app, d, (fari_rect){C.reader_note.x, C.reader_note.y, reader_w, C.reader_note.h}, reader,
+                   app->skin->type.row_sub, app->pal.text2, 0U, 0, true);
+    if (app->text_reader.info.settings) {
+        draw_settings_small_btn(app, d, C.reader_btn, low ? "change" : "Change", false, false,
+                                app->hover_hit.kind == FARI_HIT_SETTINGS_TEXT_READER, false, 0U);
+    }
     fari_rect body = C.outputs;
     const sink_list *list = &app->picker_audio.list;
     const char *saved = app->state_store.preferred_sink;
@@ -19460,6 +19545,8 @@ static void hide_overlay_surface(player_app *app) {
         return_unheard_reading(app);
     }
     fari_capture_stop(&app->accents.fetch);
+    fari_capture_stop(&app->text_reader.fetch);
+    app->text_reader.was_open = false;
     stop_text_capture(app);
     scroll_offer_end(app);
     forget_submitted(app);
@@ -20931,6 +21018,31 @@ static void poll_accents(player_app *app) {
     }
 }
 
+static void poll_text_reader(player_app *app) {
+    text_reader_row *r = &app->text_reader;
+    bool open = app->mode == FARI_MODE_SETTINGS && (app->mapped || app->offscreen.enabled);
+    r->wanted = open && (r->wanted || !r->was_open);
+    r->was_open = open;
+    fari_capture_state st = fari_capture_poll(&r->fetch);
+    if (st == FARI_CAPTURE_DONE || st == FARI_CAPTURE_FAILED) {
+        r->failed = st == FARI_CAPTURE_FAILED || !fari_text_reader_parse_json(r->fetch.buf, &r->info);
+        fari_capture_stop(&r->fetch);
+        app->needs_redraw = true;
+    }
+    if (!r->wanted || st == FARI_CAPTURE_RUNNING) {
+        return;
+    }
+    r->wanted = false;
+    r->asked_ms = mono_ms();
+    char bin[256];
+    snprintf(bin, sizeof bin, "%s", fari_cli_bin());
+    char verb[] = "region";
+    char what[] = "reader";
+    char arg_json[] = "--json";
+    char *argv[] = {bin, verb, what, arg_json, NULL};
+    r->failed = !fari_capture_start(&r->fetch, argv);
+}
+
 int main(int argc, char **argv) {
     player_app app = {
         .mpv_wake_pipe = {-1, -1},
@@ -21429,7 +21541,7 @@ int main(int argc, char **argv) {
             timeout_ms = 250;
         }
         if ((app.job.pid > 0 || app.capture.job.pid > 0 || app.refresh.pid > 0 || app.settings_writer.pid > 0 || app.voice_preview.pid > 0 ||
-             app.providers.pid > 0 || app.accents.fetch.pid > 0 || app.storage.pid > 0 || app.recent_fetch.pid > 0 || app.cache_clear.pid > 0 ||
+             app.providers.pid > 0 || app.accents.fetch.pid > 0 || app.text_reader.fetch.pid > 0 || app.storage.pid > 0 || app.recent_fetch.pid > 0 || app.cache_clear.pid > 0 ||
              app.key_browse[0].pid > 0 || app.key_browse[1].pid > 0 || app.key_action.pid > 0) &&
             (timeout_ms < 0 || timeout_ms > 50)) {
             timeout_ms = 50;
@@ -21539,6 +21651,7 @@ int main(int argc, char **argv) {
         poll_voice_preview(&app);
         poll_provider_fetch(&app);
         poll_accents(&app);
+        poll_text_reader(&app);
         poll_key_browse(&app);
         poll_key_action(&app);
         poll_storage_fetch(&app);
@@ -21647,6 +21760,7 @@ int main(int argc, char **argv) {
     stop_voice_preview(&app);
     stop_provider_fetch(&app);
     fari_capture_stop(&app.accents.fetch);
+    fari_capture_stop(&app.text_reader.fetch);
     stop_key_browse_all(&app);
     stop_key_action(&app);
     stop_storage_fetch(&app);
