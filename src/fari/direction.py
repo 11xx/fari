@@ -65,7 +65,9 @@ MODEL_WORDINGS: dict[str, dict[str, Wording]] = {
 }
 
 # Words in a delivery that were heard to turn a requested accent back into the
-# model's own, by the route's model name. Extend it by measurement only.
+# model's own, by the route's model name. "deliberate" does it beside other solemn
+# words more often than alone, and "sober" was only heard to beside "deliberate".
+# Extend it by measurement only.
 _GEMINI_BREAKING = frozenset({"sober", "deliberate"})
 ACCENT_BREAKING_WORDS: dict[str, frozenset[str]] = {
     "gemini-3.8-flash-tts": _GEMINI_BREAKING,
