@@ -2611,9 +2611,11 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
             region_extra["capture_ack_fd"] = capture_ack_fd
         if surface is not None:
             region_extra["surface"] = surface
+        if getattr(args, "to_text", False):
+            region_extra["to_text"] = True
     try:
         if action == "read":
-            return region.cmd_read(configured, geometry=args.geometry, to_text=args.to_text, **region_extra)
+            return region.cmd_read(configured, geometry=args.geometry, **region_extra)
         if action == "single":
             try:
                 run_dir = region.cmd_single(configured, geometry=args.geometry, **region_extra)
@@ -2634,7 +2636,6 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         if action == "scroll":
             if args.replaces is not None:
                 region_extra["replaces"] = args.replaces
-            region_extra["to_text"] = args.to_text
             return region.cmd_scroll_toggle(configured, geometry=args.geometry, **region_extra)
     finally:
         if owned_emitter and emitter is not None:
