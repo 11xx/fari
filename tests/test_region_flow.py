@@ -155,6 +155,67 @@ def test_a_card_over_the_region_moves_only_when_it_cannot_be_left_out(tools, lay
     assert done["layers"] == ("excluded" if layers == "excluded" else "included")
 
 
+def _scroll_under_the_card(env: dict[str, str], *options: str, on_event: Any = _finish_when_capturing):
+    asked: list[bool] = []
+    proc, status, pcm, ack_w = _launch_supervised_region("scroll", env, ["--geometry", PLACE, *options])
+
+    def answer(event: dict[str, Any]) -> None:
+        if event["event"] == "capture_region":
+            assert event["mode"] == "scroll"
+            asked.append(event.get("clear", False))
+            os.write(ack_w, b"ok\n" if event.get("clear") else b"covered\n")
+        on_event(proc, event)
+
+    try:
+        events, _ = _read_events_until(status, pcm, on_event=answer)
+    finally:
+        for fd in (status, pcm, ack_w):
+            os.close(fd)
+    _, stderr = proc.communicate(timeout=10)
+    return proc.returncode, events, asked, stderr
+
+
+@pytest.mark.parametrize("layers", ["excluded", "included", "silent", ""])
+def test_a_scroll_under_the_card_starts_again_only_when_it_shows_the_card(tools, layers: str) -> None:
+    env, log = tools
+    env["FAKE_LAYERS"] = layers
+    code, events, asked, stderr = _scroll_under_the_card(env, "--to-text")
+    assert code == 0, stderr
+    calls = _calls(log)
+    assert calls[0][-2:] == ["--layers", "exclude"]
+    if layers == "excluded":
+        assert asked == [False] and len(calls) == 1
+    else:
+        assert asked == [False, True] and len(calls) == 2 and "--layers" not in calls[1]
+    names = [event["event"] for event in events]
+    assert names == ["selecting", *["capture_region"] * len(asked), "capturing", "ocr", "recognized"]
+    assert events[-1]["layers"] == ("excluded" if layers == "excluded" else "included")
+    assert not list(Path(events[-1]["picture_path"]).parent.rglob("left-behind.png"))
+
+
+def test_a_scroll_beside_the_card_does_not_ask_to_leave_it_out(tools) -> None:
+    env, log = tools
+    code, _, stderr = _run("scroll", env, "--geometry", PLACE, "--to-text", on_event=_finish_when_capturing)
+    assert code == 0, stderr
+    (call,) = _calls(log)
+    assert "--layers" not in call
+
+
+@pytest.mark.parametrize("sent, code", [(signal.SIGUSR1, 0), (signal.SIGTERM, 130)])
+def test_a_signal_while_a_scroll_starts_again_is_not_lost(tools, sent: signal.Signals, code: int) -> None:
+    env, log = tools
+    env["FAKE_LAYERS"] = "included"
+
+    def early(proc: subprocess.Popen[str], event: dict[str, Any]) -> None:
+        if event.get("clear"):
+            proc.send_signal(sent)
+
+    done, events, _, stderr = _scroll_under_the_card(env, "--to-text", on_event=early)
+    assert done == code, stderr
+    assert events[-1]["event"] == ("recognized" if code == 0 else "cancelled")
+    assert not list((Path(env["XDG_RUNTIME_DIR"]) / "fari" / "region").glob("ready-*"))
+
+
 def test_the_places_of_lines_make_paragraphs_of_a_capture(tools) -> None:
     env, log = tools
     lines = ["Harbour news", "The harbour opens at dawn, when the boats", "come in.", "A keeper counts lamps."]

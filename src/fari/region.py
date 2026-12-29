@@ -1303,6 +1303,46 @@ def _build_rotulus_scroll_cmd(
     return cmd
 
 
+def _start_scroll(command: list[str]) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+
+
+def _first_view(child: subprocess.Popen[str], ready_file: Path) -> str | None:
+    """Wait for the first view of a scroll and return what it says about overlays, or None if there is no view.
+
+    The answer is empty for a rotulus that says nothing about them. Lines that
+    are not known are left alone.
+    """
+    while True:
+        ended = child.poll() is not None
+        try:
+            lines = ready_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except FileNotFoundError:
+            if ended:
+                return None
+            time.sleep(0.02)
+            continue
+        return next((line.removeprefix("layers=") for line in lines if line.startswith("layers=")), "")
+
+
+def _discard_scroll(
+    child: subprocess.Popen[str], attachments: Path, image_format: str, result_json: Path, ready_file: Path
+) -> None:
+    """End a scroll and remove what it wrote. It has let go of its session when this returns."""
+    if child.poll() is None:
+        child.terminate()
+    try:
+        child.communicate(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.communicate()
+    shutil.rmtree(attachments / "strips", ignore_errors=True)
+    for leftover in (attachments / f"scroll.{image_format}", result_json, ready_file):
+        leftover.unlink(missing_ok=True)
+
+
 def _parse_geometry(geometry: object) -> tuple[int, ...] | None:
     found = re.fullmatch(r"\s*(-?\d+)\s*,\s*(-?\d+)\s+(\d+)\s*x\s*(\d+)\s*", str(geometry or ""))
     return tuple(int(part) for part in found.groups()) if found else None
@@ -1759,9 +1799,7 @@ def _run_supervised_scroll(
 
         if status is not None:
             status.emit("capture_region", geometry=selected, mode="scroll")
-        _wait_capture_ack(ack_fd)
-        _close_fd_quietly(ack_fd)
-        ack_fd = None
+        covered = _wait_capture_ack(ack_fd) == "covered"
 
         region_cfg = configured.get("region", configlib.DEFAULTS["region"])
         img_fmt = str(region_cfg.get("image_format", configlib.DEFAULTS["region"]["image_format"]))
@@ -1817,46 +1855,47 @@ def _run_supervised_scroll(
             }
         )
 
-        child = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        child: subprocess.Popen[str] | None = None
         sigterm_received = False
+        finish_asked = False
 
         def _on_usr1(_signum: int, _frame: Any) -> None:
-            if child.poll() is None:
-                try:
-                    child.send_signal(signal.SIGUSR1)
-                except OSError:
-                    pass
+            nonlocal finish_asked
+            finish_asked = True
+            if child is not None and child.poll() is None:
+                child.send_signal(signal.SIGUSR1)
 
         def _on_term(_signum: int, _frame: Any) -> None:
             nonlocal sigterm_received
             sigterm_received = True
-            if child.poll() is None:
-                try:
-                    child.terminate()
-                except OSError:
-                    pass
+            if child is not None and child.poll() is None:
+                child.terminate()
 
         signal.signal(signal.SIGUSR1, _on_usr1)
         signal.signal(signal.SIGTERM, _on_term)
         handlers_installed = True
 
-        ready_sent = False
-        while child.poll() is None:
-            if not ready_sent and ready_file.exists():
-                ready_sent = True
-                if status is not None:
-                    status.emit("capturing", geometry=selected, mode="scroll")
-            time.sleep(0.02)
-        if not ready_sent and ready_file.exists():
-            ready_sent = True
+        child = _start_scroll([*cmd, "--layers", "exclude"] if covered else cmd)
+        if sigterm_received:
+            child.terminate()
+        layers = _first_view(child, ready_file)
+        given_up = sigterm_received or (layers is None and child.returncode == 130)
+        if covered and layers != "excluded" and not given_up:
+            # The view that was just taken may show the card, so nothing of it is kept.
             if status is not None:
-                status.emit("capturing", geometry=selected, mode="scroll")
+                status.emit("capture_region", geometry=selected, mode="scroll", clear=True)
+            _discard_scroll(child, attachments, img_fmt, result_json, ready_file)
+            _wait_capture_ack(ack_fd)
+            child = _start_scroll(cmd)
+            if sigterm_received:
+                child.terminate()
+            layers = _first_view(child, ready_file)
+            if finish_asked and child.poll() is None:
+                child.send_signal(signal.SIGUSR1)
+        _close_fd_quietly(ack_fd)
+        ack_fd = None
+        if layers is not None and status is not None:
+            status.emit("capturing", geometry=selected, mode="scroll")
         _, stderr = child.communicate()
         # Nobody may be told to finish this capture once the signal for it is let go.
         _clear_own_scroll_session()

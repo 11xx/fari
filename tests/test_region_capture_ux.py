@@ -94,10 +94,10 @@ elif os.environ.get("FAKE_SELECT_CANCEL") == "1":
 else:
     geom = "100,200 500x300"
 layers = os.environ.get("FAKE_LAYERS") if "--layers" in args else "included"
+if not layers:
+    sys.stderr.write("rotulus: unknown option --layers\\n")
+    sys.exit(2)
 if sub == "shot":
-    if not layers:
-        sys.stderr.write("rotulus: unknown option --layers\\n")
-        sys.exit(2)
     if "--geometry" in args and os.environ.get("FAKE_RETAKE_FAIL") == "1":
         sys.exit(1)
     with log.open("a", encoding="utf-8") as fp:
@@ -134,11 +134,15 @@ if sub == "scroll":
     signal.signal(signal.SIGUSR1, on_usr1)
     signal.signal(signal.SIGTERM, on_term)
     ready.parent.mkdir(parents=True, exist_ok=True)
-    ready.write_text("ready\\n", encoding="utf-8")
+    said = "" if layers == "silent" else f"layers={{layers}}\\n"
+    ready.write_text(f"ready\\n{{said}}later=line\\n", encoding="utf-8")
     deadline = time.monotonic() + 10.0
     while not finish and not cancelled and time.monotonic() < deadline:
         time.sleep(0.02)
+    ready.unlink(missing_ok=True)
     if cancelled:
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "left-behind.png").write_bytes(b"STRIP")
         sys.exit(130)
     if not finish:
         sys.stderr.write("timed out waiting for SIGUSR1\\n")
@@ -155,6 +159,7 @@ if sub == "scroll":
         "geometry": geom,
         "width": 500,
         "height": 900,
+        "layers": layers,
         "gaps": [],
         "strips": [{{"index": 1, "path": str(s1), "y_start": 0, "y_end": 900, "height": 900, "cut_kind": "end"}}],
     }}), encoding="utf-8")

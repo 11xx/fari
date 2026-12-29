@@ -679,6 +679,15 @@ A selection that is given up ends with `cancelled` and exit status 130. A `read`
 that finished a live scroll capture ends with `cancelled` and exit status 0,
 without `selecting`.
 
+A supervised `scroll` emits `capture_region` with `mode: "scroll"` before it
+starts, and `capturing` with the first view. `ok`, and silence, start it at once.
+`covered` says that the windows of the supervising process are in the region and
+stay there. The scroll then starts without overlays (`rotulus scroll --layers
+exclude`). If rotulus says that they are in the first view all the same, or does
+not know the option, that scroll is given up and nothing of it is kept.
+`capture_region` follows once more with `clear: true`, and the scroll starts
+again after the answer.
+
 `fari region scroll --geometry G --replaces READING_ID` sets the named reading
 aside once the page's text is recognized, as `fari library delete --set-aside`
 does. It must be a kept single-region reading of the same geometry with at least
