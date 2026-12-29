@@ -5374,7 +5374,7 @@ static uint8_t compose_text_hint_target(const player_app *app, char *out, size_t
         hover = region_hint(app, lower);
         break;
     case FARI_HIT_BTN_PICTURE:
-        hover = lower ? "show the picture" : "Show the picture";
+        hover = lower ? "picture" : "Picture";
         break;
     case FARI_HIT_BTN_SCROLL:
         hover = lower ? "whole page" : "Whole page";
@@ -14125,7 +14125,13 @@ static void draw_compose_ui(player_app *app, draw_ctx *d, float w, float h) {
             if (app->text_hint_shown_mode == TEXT_HINT_UNKEPT) {
                 hcol = dark ? 0xFFFFA3B9U : 0xFFD9286DU; /* #B9A3FF, #6D28D9 */
             }
-            push_text_font(app, d, hbox, app->text_hint_text, app->skin->type.kbd, dim_rgba(hcol, ha), hclip, 0,
+            char hint[sizeof app->text_hint_text];
+            snprintf(hint, sizeof hint, "%s", app->text_hint_text);
+            char *aside = strstr(hint, " (");
+            if (aside != NULL && measure_text_logical_w(app, d, hint, app->skin->type.kbd) > hbox.w) {
+                *aside = '\0'; /* whole words read better than a cut remark */
+            }
+            push_text_font(app, d, hbox, hint, app->skin->type.kbd, dim_rgba(hcol, ha), hclip, 0,
                            true);
         }
 
