@@ -7096,8 +7096,8 @@ static void capture_settled(player_app *app) {
 }
 
 /* Clears the region of the card, whose shadow reaches less far than the distance kept, and returns the answer to the
- * capture. A picture that is already taken and shows the card is first left to a capture without overlays, for which
- * the card stays. Only when that cannot be done does the card make way for another picture. */
+ * capture. A picture that shows the card, or a scroll that would, is first left to a capture without overlays, for
+ * which the card stays. Only when that cannot be done does the card make way. */
 static const char *capture_make_way(player_app *app, const fari_status_event *ev) {
     enum { DISTANCE = 16 };
     _Static_assert((int)DISTANCE >= (int)FARI_SHADOW_GUTTER, "the shadow must stay out of the picture");
@@ -7118,7 +7118,8 @@ static const char *capture_make_way(player_app *app, const fari_status_event *ev
     fari_capture_dodge_result res =
         fari_dodge_capture_region(app->geom, out_x, out_y, out_w, out_h, rx, ry, rw, rh, DISTANCE);
     bool in_the_way = res.moved || res.hide_needed;
-    bool covered = in_the_way && ev->scroll && !ev->clear;
+    bool scroll_starts = strcmp(ev->capture_mode, "scroll") == 0;
+    bool covered = in_the_way && (ev->scroll || scroll_starts) && !ev->clear;
     if (covered) {
         res.moved = false;
     } else if (res.moved || (in_the_way && ev->scroll)) {

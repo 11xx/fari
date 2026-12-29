@@ -7807,6 +7807,9 @@ static void test_offscreen_capture_ux_lifecycle(void) {
           "time.sleep(0.05)\n"
           "emit('capture_region', geometry=geom, mode='scroll')\n"
           "ack = os.read(afd, 32)\n"
+          "if ack == b'covered\\n':\n"
+          "    emit('capture_region', geometry=geom, mode='scroll', clear=True)\n"
+          "    ack = os.read(afd, 32)\n"
           "open(os.environ['CAP_ACK_LOG'], 'w').write(ack.decode('utf-8', 'replace'))\n"
           "emit('capturing', geometry=geom, mode='scroll')\n"
           "deadline = time.monotonic() + 5.0\n"
@@ -9595,7 +9598,10 @@ static void rig_start(one_reading_rig *r, const char *bin) {
           "elif [ $verb = region ] && [ -n \"$known\" ]; then\n"
           "  trap 'fin=1' USR1\n"
           "  say \"{\\\"event\\\":\\\"capture_region\\\",\\\"mode\\\":\\\"scroll\\\",\\\"geometry\\\":\\\"$known\\\"}\"\n"
-          "  read -r ok <&\"$A\"; echo \"ACK:$ok\" >> \"$D/argv.log\"\n"
+          "  read -r ok <&\"$A\"; [ \"$ok\" = covered ] && echo SCROLL-COVERED >> \"$D/argv.log\" || echo \"ACK:$ok\" >> \"$D/argv.log\"\n"
+          "  [ \"$ok\" = covered ] && [ ! -e \"$D/excluded\" ] && {\n"
+          "    say \"{\\\"event\\\":\\\"capture_region\\\",\\\"mode\\\":\\\"scroll\\\",\\\"geometry\\\":\\\"$known\\\",\\\"clear\\\":true}\"\n"
+          "    read -r ok <&\"$A\"; echo \"ACK:$ok\" >> \"$D/argv.log\"; }\n"
           "  say '{\"event\":\"capturing\",\"mode\":\"scroll\"}'\n"
           "  while [ -z \"$fin\" ]; do sleep 0.02; done; say '{\"event\":\"ocr\",\"mode\":\"scroll\"}'\n"
           "  [ -n \"$text\" ] && hand_over\n"
@@ -10190,7 +10196,8 @@ static void test_offscreen_covered_region_keeps_the_card(void) {
     int32_t left = rig_int(&r, "margin_left");
     int32_t top = rig_int(&r, "margin_top");
     char place[64];
-    snprintf(place, sizeof place, "%d,%d 60x40", left + 40, top + 40);
+    /* The upper edge of the card crosses it, which leaves room for the button above. */
+    snprintf(place, sizeof place, "%d,%d 60x60", left + 40, top - 30);
     rig_file(&r, "geometry", place);
     rig_send(&r, "{\"verb\":\"capture\"}");
     rig_file(&r, "go", "");
@@ -10205,6 +10212,36 @@ static void test_offscreen_covered_region_keeps_the_card(void) {
     rig_file(&r, "go", "");
     assert(rig_status(&r, "\"capture_note\": \"Read with Tesseract\"") && rig_int(&r, "margin_top") == top);
     assert(strstr(r.resp, "\"compose_len\": 6,") != NULL && rig_count(&r, "ACK:") == 0U);
+
+    /* A scroll that leaves overlays out runs beneath the card, which can finish it. */
+    rig_send(&r, "{\"verb\":\"scroll_float\",\"arg\":\"click\"}");
+    rig_wait_log(&r, "SCROLL-COVERED", 1U);
+    assert(rig_status(&r, "\"capture_step\": \"scrolling\"") && rig_count(&r, "ACK:") == 0U);
+    assert(rig_int(&r, "margin_left") == left && rig_int(&r, "margin_top") == top);
+    assert(strstr(r.resp, "\"card_blank\": false") != NULL && strstr(r.resp, "\"mode\": \"compose\"") != NULL);
+    rig_file(&r, "text", "Words and more.");
+    rig_send(&r, "{\"verb\":\"finish_capture\"}");
+    rig_file(&r, "go", "");
+    assert(rig_status(&r, "\"compose_len\": 15,") && rig_int(&r, "margin_top") == top);
+
+    /* One that cannot leave them out asks once more, and the card stands clear of it. */
+    rig_send(&r, "{\"verb\":\"capture\"}");
+    rig_file(&r, "go", "");
+    assert(rig_status(&r, "\"scroll_offered\": true"));
+    rig_file(&r, "go", "");
+    assert(rig_status(&r, "\"capture_step\": \"none\""));
+    char excluded[96];
+    rig_path(&r, "excluded", excluded, sizeof excluded);
+    unlink(excluded);
+    rig_send(&r, "{\"verb\":\"scroll_float\",\"arg\":\"click\"}");
+    rig_wait_log(&r, "ACK:ok", 1U);
+    assert(rig_count(&r, "SCROLL-COVERED") == 2U && rig_status(&r, "\"capture_step\": \"scrolling\""));
+    fari_area card = {rig_int(&r, "margin_left"), rig_int(&r, "margin_top"), rig_int(&r, "width"),
+                      rig_int(&r, "height")};
+    assert(areas_apart(card, (fari_area){left + 40, top - 30, 60, 60}));
+    rig_send(&r, "{\"verb\":\"finish_capture\"}");
+    rig_file(&r, "go", "");
+    assert(rig_status(&r, "\"capture_step\": \"none\""));
     rig_stop(&r);
 }
 

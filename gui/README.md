@@ -107,7 +107,8 @@ box, where the reading that is playing goes on undisturbed; `read` reads it at
 once. The card stays on the screen. Only when a region overlaps it does it step
 aside, or show nothing for a few frames where there is no room, and the picture
 is taken again. During a scroll `capture` ends that scroll instead.
-A capture that can be taken again without overlays leaves the card where it is.
+Where the capture can leave overlays out, the card stays where it is, over a
+picture as over a scroll.
 `capture_single` and `capture_scroll` read at once whatever the setting says.
 Offscreen, `scroll_float` takes `over`, `away` or `click` for the Scroll button
 beside the region, and `dump` draws that button where it stands.
