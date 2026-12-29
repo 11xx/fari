@@ -749,6 +749,11 @@ reader that rotulus prefers and that only misses its download: `reader`,
 The setting `region.then` tells the overlay what to do with captured text:
 `text` puts it in the text box, `read` reads it at once. It does not change the
 command line, where `fari region` reads at once unless `--to-text` is given.
+`region.next` tells it where the text of a further capture goes: `add` puts it
+in a new paragraph below the text in the box, `replace` puts it in the place of
+a capture that has the box for itself, unedited. Either way a text that was read
+makes room for the next capture, and the scroll of a region takes the place of
+the short text of the same region.
 
 ## Cost and Time Estimate (`fari.estimate/1`)
 

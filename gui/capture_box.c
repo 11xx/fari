@@ -127,18 +127,40 @@ static bool shares_words(const char *text, const char *but, const char *box, siz
     return found;
 }
 
+static size_t places(const char *box, size_t box_len, const char *text, size_t len) {
+    size_t n = 0U;
+    const char *from = box;
+    while (len > 0U && (from = memmem(from, box_len - (size_t)(from - box), text, len)) != NULL) {
+        from += len;
+        ++n;
+    }
+    return n;
+}
+
+/* Of captures with the same text, as many count as the box has places for them, and the latest ones first. */
+static bool repeated(const fari_capture_box *cb, size_t at, const char *box, size_t box_len) {
+    const char *text = cb->items[at].text;
+    size_t later = 0U;
+    for (size_t i = at + 1U; i < cb->count; ++i) {
+        later += (strcmp(cb->items[i].text, text) == 0) ? 1U : 0U;
+    }
+    size_t room = (later > 0U) ? places(box, box_len, text, strlen(text)) : 0U;
+    return later > 0U && later >= ((room > 0U) ? room : 1U);
+}
+
 size_t fari_capture_box_held(const fari_capture_box *cb, const char *box, size_t box_len,
                              const fari_box_capture *out[FARI_BOX_CAPTURES]) {
     size_t n = 0U;
     for (size_t i = 0U; i < cb->count; ++i) {
         const fari_box_capture *c = &cb->items[i];
-        bool held = shares_words(c->text, NULL, box, box_len);
+        bool held = shares_words(c->text, NULL, box, box_len) && !repeated(cb, i, box, box_len);
         for (size_t j = 0U; held && j < cb->count; ++j) {
             const fari_box_capture *o = &cb->items[j];
             if (j != i && strcmp(c->set_aside_by, o->id) == 0) {
                 /* The later capture covers this one, unless undoing it left only what they have in common. */
                 held = !shares_words(o->text, c->text, box, box_len);
-            } else if (j != i && strcmp(o->set_aside_by, c->id) == 0 && shares_words(o->text, NULL, box, box_len)) {
+            } else if (j != i && strcmp(o->set_aside_by, c->id) == 0 && strcmp(o->text, c->text) != 0 &&
+                       shares_words(o->text, NULL, box, box_len)) {
                 held = shares_words(c->text, o->text, box, box_len);
             }
         }
@@ -149,16 +171,16 @@ size_t fari_capture_box_held(const fari_capture_box *cb, const char *box, size_t
     return n;
 }
 
-static void drop_first(fari_capture_box *cb) {
-    free(cb->items[0].text);
+static void drop_at(fari_capture_box *cb, size_t at) {
+    free(cb->items[at].text);
     cb->count -= 1U;
-    memmove(&cb->items[0], &cb->items[1], cb->count * sizeof cb->items[0]);
+    memmove(&cb->items[at], &cb->items[at + 1U], (cb->count - at) * sizeof cb->items[0]);
     cb->items[cb->count] = (fari_box_capture){0};
 }
 
 void fari_capture_box_clear(fari_capture_box *cb) {
     while (cb->count > 0U) {
-        drop_first(cb);
+        drop_at(cb, cb->count - 1U);
     }
     free(cb->spoken);
     *cb = (fari_capture_box){0};
@@ -216,7 +238,7 @@ static size_t last_place(const char *box, size_t box_len, const char *text, size
 }
 
 bool fari_capture_box_take(fari_capture_box *cb, const char *box, size_t box_len, const char *id, const char *picture,
-                           const char *text, size_t text_len, const char *continues, fari_box_text *out) {
+                           const char *text, size_t text_len, const char *continues, bool replace, fari_box_text *out) {
     size_t len = 0U;
     char *clean = clean_text(text, text_len, &len);
     if (clean == NULL || len == 0U) {
@@ -227,7 +249,8 @@ bool fari_capture_box_take(fari_capture_box *cb, const char *box, size_t box_len
     size_t to = box_len;
     const char *gap = "";
     fari_box_capture *aside = NULL;
-    for (size_t i = 0U; continues != NULL && continues[0] != '\0' && i < cb->count; ++i) {
+    bool whole = blank(box, box_len) || (cb->spoken != NULL && same_text(box, box_len, cb->spoken, cb->spoken_len));
+    for (size_t i = 0U; !whole && continues != NULL && continues[0] != '\0' && i < cb->count; ++i) {
         fari_box_capture *c = &cb->items[i];
         size_t at = (strcmp(c->id, continues) == 0) ? last_place(box, box_len, c->text, strlen(c->text)) : box_len;
         if (at < box_len) {
@@ -236,8 +259,7 @@ bool fari_capture_box_take(fari_capture_box *cb, const char *box, size_t box_len
             to = at + strlen(c->text);
         }
     }
-    bool whole = blank(box, box_len) || (cb->spoken != NULL && same_text(box, box_len, cb->spoken, cb->spoken_len));
-    for (size_t i = 0U; aside == NULL && !whole && i < cb->count; ++i) {
+    for (size_t i = 0U; replace && aside == NULL && !whole && i < cb->count; ++i) {
         whole = same_text(box, box_len, cb->items[i].text, strlen(cb->items[i].text));
     }
     const fari_box_capture *held[FARI_BOX_CAPTURES];
@@ -273,12 +295,17 @@ bool fari_capture_box_take(fari_capture_box *cb, const char *box, size_t box_len
         snprintf(c->set_aside_by, sizeof c->set_aside_by, "%s", id);
     }
     if (cb->count == (size_t)FARI_BOX_CAPTURES) {
-        drop_first(cb);
+        /* The oldest one whose words are gone, before any that the box still holds. */
+        size_t spare = 0U;
+        while (spare < cb->count && shares_words(cb->items[spare].text, NULL, all, total)) {
+            ++spare;
+        }
+        drop_at(cb, (spare < cb->count) ? spare : 0U);
     }
     fari_box_capture *c = &cb->items[cb->count++];
     *c = (fari_box_capture){.text = clean};
     snprintf(c->id, sizeof c->id, "%s", id);
     snprintf(c->picture, sizeof c->picture, "%s", (picture != NULL) ? picture : "");
-    *out = (fari_box_text){.text = all, .len = total, .caret = from + gap_len + len};
+    *out = (fari_box_text){.text = all, .len = total, .caret = from + gap_len + len, .below = gap_len > 0U};
     return true;
 }

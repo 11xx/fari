@@ -1908,6 +1908,12 @@ static void test_truncation_sweep_all_skins(void) {
                 fari_capture_choice_layout ch = fari_layout_capture_choice(sk, s, body, NULL);
                 check_slot_fits(g, sk, s, "output.then_text", "Put the text in the box", sk->type.button,
                                 ch.segs[0].w - 8.0f * s, &failures);
+                check_slot_fits(g, sk, s, "output.next_add", "Add to the text", sk->type.button,
+                                ch.next_segs[0].w - 8.0f * s, &failures);
+                check_slot_fits(g, sk, s, "output.next_replace", "Replace it", sk->type.button,
+                                ch.next_segs[1].w - 8.0f * s, &failures);
+                check_slot_fits(g, sk, s, "output.next_title", "Next capture", sk->type.row_name,
+                                ch.next_title.w - 26.0f * s, &failures);
                 check_slot_fits(g, sk, s, "output.reader_btn", "Change", sk->type.tag, ch.reader_btn.w - 8.0f * s,
                                 &failures);
                 check_slot_fits(g, sk, s, "output.reader_note", "Tesseract. PP-OCR small can be added, 39 MB",
@@ -4633,11 +4639,19 @@ static void test_settings_view_layouts_and_hit_testing(void) {
         for (int32_t t = 0; t < 2; ++t) {
             fari_hit_result then = fari_hit_test(&ctx, ch.segs[t].x + 9.0f, ch.segs[t].y + 9.0f);
             assert(then.kind == FARI_HIT_SETTINGS_CAPTURE_THEN && then.item_index == t);
+            /* Where a further capture goes only matters while captures go to the box. */
+            fari_hit_result next = fari_hit_test(&ctx, ch.next_segs[t].x + 9.0f, ch.next_segs[t].y + 9.0f);
+            assert(next.kind == FARI_HIT_SETTINGS_CAPTURE_NEXT && next.item_index == t);
+            fari_setting_str was = cat.settings.region_then;
+            snprintf(cat.settings.region_then.value, sizeof cat.settings.region_then.value, "read");
+            assert(fari_hit_test(&ctx, ch.next_segs[t].x + 9.0f, ch.next_segs[t].y + 9.0f).kind == FARI_HIT_NONE);
+            cat.settings.region_then = was;
         }
         assert(fari_hit_test(&ctx, ch.reader_btn.x + 5.0f, ch.reader_btn.y + 5.0f).kind == FARI_HIT_NONE);
         ctx.reader_button = true;
         assert(fari_hit_test(&ctx, ch.reader_btn.x + 5.0f, ch.reader_btn.y + 5.0f).kind == FARI_HIT_SETTINGS_TEXT_READER);
-        assert(ch.reader_btn.y > ch.segs[0].y + ch.segs[0].h && ch.outputs.y > ch.reader_note.y + ch.reader_note.h);
+        assert(ch.next_segs[0].y > ch.segs[0].y + ch.segs[0].h && ch.reader_btn.y > ch.next_segs[0].y + ch.next_segs[0].h);
+        assert(ch.outputs.y > ch.reader_note.y + ch.reader_note.h);
         assert(ch.outputs.y >= ch.segs[0].y + ch.segs[0].h && ch.outputs.y + ch.outputs.h <= H.body.y + H.body.h + 0.1f);
         fari_sink_layout sinks = fari_layout_sinks(ch.outputs, 1.0f, ctx.output_rows, 0.0f);
         float sx = sinks.list.x + 30.0f;
@@ -10077,9 +10091,16 @@ static void test_offscreen_capture_goes_to_the_box(void) {
     assert(rig_count(&r, "ARGV:<region><read><--to-text><--surface><overlay>") == 1U);
     assert(rig_count(&r, "ARGV:<speak>") == 0U && rig_count(&r, "<region><read><--to-text>") == 1U);
 
-    /* As it came, it makes room for the next capture, and one undo brings it back with its picture. */
+    /* The next one is added below it, the one after below both, and every undo takes back one of them. */
+    int32_t two = (int32_t)(strlen(first) + 2U + strlen(other));
+    int32_t three = two + 2 + (int32_t)strlen("Third words of all.");
     rig_capture_text(&r, "cap-2", other);
-    assert(rig_len(&r, (int32_t)strlen(other)) && strstr(r.resp, "\"box_captures\": 1") != NULL);
+    assert(rig_len(&r, two) && strstr(r.resp, "\"box_captures\": 2") != NULL);
+    assert(strstr(r.resp, "\"capture_note\": \"Added below\"") != NULL);
+    rig_capture_text(&r, "cap-2b", "Third words of all.");
+    assert(rig_len(&r, three) && strstr(r.resp, "\"box_captures\": 3") != NULL);
+    rig_key(&r, "ctrl+z");
+    assert(rig_len(&r, two) && strstr(r.resp, "\"box_captures\": 2") != NULL);
     rig_key(&r, "ctrl+z");
     assert(rig_len(&r, (int32_t)strlen(first)) && strstr(r.resp, "\"box_captures\": 1") != NULL);
 
@@ -10106,9 +10127,12 @@ static void test_offscreen_capture_goes_to_the_box(void) {
     assert(rig_count(&r, "<--capture><cap-4>") == 1U && rig_count(&r, "<--capture><cap-3") == 0U);
     assert(rig_status(&r, "\"has_audio\": true") && strstr(r.resp, "\"picture\": true") != NULL);
 
-    /* What was heard makes room as well. */
+    /* What was read makes room, and one undo brings it back. */
+    int32_t read = rig_int(&r, "compose_len");
     rig_capture_text(&r, "cap-5", other);
     assert(rig_len(&r, (int32_t)strlen(other)));
+    rig_key(&r, "ctrl+z");
+    assert(rig_len(&r, read));
 
     /* Other words come without a picture. */
     rig_send(&r, "{\"verb\":\"set_text\",\"text\":\"Something else entirely.\"}");
@@ -10117,6 +10141,71 @@ static void test_offscreen_capture_goes_to_the_box(void) {
     rig_send(&r, "{\"verb\":\"speak\"}");
     rig_wait_log(&r, "ARGV:<speak>", 2U);
     assert(rig_count(&r, "<--capture>") == 1U);
+    rig_stop(&r);
+}
+
+static void test_offscreen_next_capture_can_replace(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    static const char first[] = "The harbour was quiet before the light came.";
+    static const char other[] = "Snow lay on every roof of the small town.";
+    one_reading_rig r = {0};
+    rig_start(&r, bin);
+    rig_file(&r, "geometry", "20,20 60x40");
+    /* What the stand-in says after the write must not be taken up. */
+    rig_send(&r, "{\"verb\":\"settings_tab\",\"arg\":\"speech\"}");
+    assert(rig_status(&r, "\"accents_known\": 2"));
+    rig_file(&r, "cat.json", "not json");
+    rig_send(&r, "{\"verb\":\"settings_tab\",\"arg\":\"output\"}");
+    rig_send(&r, "{\"verb\":\"status\"}");
+    double w = 0.0;
+    double h = 0.0;
+    assert(extract_json_num_field(r.resp, "width", &w) && extract_json_num_field(r.resp, "height", &h));
+    const fari_skin *sk = fari_skin_get(FARI_SKIN_LIQUID);
+    fari_rect body =
+        fari_layout_settings_header(sk, 1.0f, (float)w, (float)h, FARI_SETTINGS_TAB_OUTPUT, true, false).body;
+    rig_click(&r, fari_layout_capture_choice(sk, 1.0f, body, NULL).next_segs[1]);
+    assert(wait_log_contains(r.log, "<settings><set><region.next><replace>"));
+
+    rig_send(&r, "{\"verb\":\"open\"}");
+    rig_capture_text(&r, "cap-1", first);
+    rig_capture_text(&r, "cap-2", other);
+    assert(rig_len(&r, (int32_t)strlen(other)) && strstr(r.resp, "\"box_captures\": 1") != NULL);
+    assert(strstr(r.resp, "\"capture_note\": \"\"") != NULL);
+    rig_key(&r, "ctrl+z");
+    assert(rig_len(&r, (int32_t)strlen(first)) && strstr(r.resp, "\"box_captures\": 1") != NULL);
+    rig_stop(&r);
+}
+
+/* A card that grows for added text shows the text before it as well. */
+static void test_offscreen_added_capture_leaves_the_first_in_sight(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    static const char first[] =
+        "The harbour was quiet before the light came. Small boats turned slowly against the rope.";
+    static const char other[] =
+        "Snow lay on every roof of the small town, and nobody had crossed the square yet.";
+    one_reading_rig r = {0};
+    rig_start(&r, bin);
+    rig_file(&r, "geometry", "20,20 60x40");
+    rig_send(&r, "{\"verb\":\"open\"}");
+    rig_capture_text(&r, "cap-1", first);
+    assert(rig_len(&r, (int32_t)strlen(first)));
+    rig_capture_text(&r, "cap-2", other);
+    assert(rig_len(&r, (int32_t)(strlen(first) + 2U + strlen(other))));
+    assert(strstr(r.resp, "\"compose_scroll\": 0.0") != NULL);
+
+    /* A text whose reading was asked for is done with, before the first sound of it. */
+    rig_file(&r, "mode", "wait");
+    rig_send(&r, "{\"verb\":\"speak\"}");
+    rig_wait_log(&r, "ARGV:<speak>", 1U);
+    rig_file(&r, "mode", "play");
+    rig_capture_text(&r, "cap-3", first);
+    assert(rig_len(&r, (int32_t)strlen(first)) && strstr(r.resp, "\"box_captures\": 1") != NULL);
     rig_stop(&r);
 }
 
@@ -10225,6 +10314,7 @@ static void test_offscreen_covered_region_keeps_the_card(void) {
     assert(rig_status(&r, "\"compose_len\": 15,") && rig_int(&r, "margin_top") == top);
 
     /* One that cannot leave them out asks once more, and the card stands clear of it. */
+    rig_send(&r, "{\"verb\":\"set_text\",\"text\":\"\"}");
     rig_send(&r, "{\"verb\":\"capture\"}");
     rig_file(&r, "go", "");
     assert(rig_status(&r, "\"scroll_offered\": true"));
@@ -10349,9 +10439,9 @@ static void test_capture_offers_keep_controls_in_place(void) {
 
 /* Takes TEXT into the box BOX holds, which is replaced by the result. */
 static size_t take_text(fari_capture_box *cb, char *box, size_t cap, const char *id, const char *text,
-                        const char *continues) {
+                        const char *continues, bool replace) {
     fari_box_text now = {0};
-    assert(fari_capture_box_take(cb, box, strlen(box), id, "/p", text, strlen(text), continues, &now));
+    assert(fari_capture_box_take(cb, box, strlen(box), id, "/p", text, strlen(text), continues, replace, &now));
     assert(now.len < cap && strlen(now.text) == now.len);
     memcpy(box, now.text, now.len + 1U);
     free(now.text);
@@ -10361,33 +10451,33 @@ static size_t take_text(fari_capture_box *cb, char *box, size_t cap, const char 
 static void test_capture_box_places_text(void) {
     fari_capture_box cb = {0};
     char box[512] = " \n";
-    assert(take_text(&cb, box, sizeof box, "a", "\n One two three four five. \r\n", NULL) == 24U);
+    assert(take_text(&cb, box, sizeof box, "a", "\n One two three four five. \r\n", NULL, true) == 24U);
     assert(strcmp(box, "One two three four five.") == 0);
-    (void)take_text(&cb, box, sizeof box, "b", "Six seven eight nine ten.", NULL);
+    (void)take_text(&cb, box, sizeof box, "b", "Six seven eight nine ten.", NULL, true);
     assert(strcmp(box, "Six seven eight nine ten.") == 0);
 
     /* A draft before or after the capture is never lost, and the caret stands behind the new words. */
     snprintf(box, sizeof box, "My note.\n\nSix seven eight nine ten.\n\nMore of mine.");
-    size_t caret = take_text(&cb, box, sizeof box, "c", "Six seven eight nine ten.\n\nAnd the rest.", "b");
+    size_t caret = take_text(&cb, box, sizeof box, "c", "Six seven eight nine ten.\n\nAnd the rest.", "b", true);
     assert(strcmp(box, "My note.\n\nSix seven eight nine ten.\n\nAnd the rest.\n\nMore of mine.") == 0);
     assert(strcmp(box + caret, "\n\nMore of mine.") == 0);
-    (void)take_text(&cb, box, sizeof box, "d", "New.", NULL);
+    (void)take_text(&cb, box, sizeof box, "d", "New.", NULL, true);
     assert(strstr(box, "My note.") == box && strcmp(box + strlen(box) - 21U, "\n\nMore of mine.\n\nNew.") == 0);
 
     /* The scroll of an edited capture is added, and heard text makes room. */
     snprintf(box, sizeof box, "Six seven, eight nine ten.");
-    (void)take_text(&cb, box, sizeof box, "e", "Whole page.", "b");
+    (void)take_text(&cb, box, sizeof box, "e", "Whole page.", "b", true);
     assert(strcmp(box, "Six seven, eight nine ten.\n\nWhole page.") == 0);
     fari_capture_box_heard(&cb, box, strlen(box));
-    (void)take_text(&cb, box, sizeof box, "f", "Fresh.", NULL);
+    (void)take_text(&cb, box, sizeof box, "f", "Fresh.", NULL, true);
     assert(strcmp(box, "Fresh.") == 0);
 
     fari_box_text none = {0};
-    assert(!fari_capture_box_take(&cb, box, strlen(box), "g", "", " \n", 2U, NULL, &none) && none.text == NULL);
+    assert(!fari_capture_box_take(&cb, box, strlen(box), "g", "", " \n", 2U, NULL, true, &none) && none.text == NULL);
     for (int i = 0; i < 2 * (int)FARI_BOX_CAPTURES; ++i) {
         char id[16];
         snprintf(id, sizeof id, "n%d", i);
-        (void)take_text(&cb, box, sizeof box, id, "Again and again.", NULL);
+        (void)take_text(&cb, box, sizeof box, id, "Again and again.", NULL, true);
     }
     assert(cb.count == (size_t)FARI_BOX_CAPTURES);
     fari_capture_box_clear(&cb);
@@ -10399,8 +10489,8 @@ static void test_capture_box_knows_what_it_holds(void) {
     fari_capture_box cb = {0};
     const fari_box_capture *held[FARI_BOX_CAPTURES];
     char box[512] = "";
-    (void)take_text(&cb, box, sizeof box, "short", shorter, NULL);
-    (void)take_text(&cb, box, sizeof box, "page", longer, "short");
+    (void)take_text(&cb, box, sizeof box, "short", shorter, NULL, true);
+    (void)take_text(&cb, box, sizeof box, "page", longer, "short", true);
     assert(fari_capture_box_held(&cb, box, strlen(box), held) == 1U && strcmp(held[0]->id, "page") == 0);
     /* Undoing the scroll leaves the short capture. */
     assert(fari_capture_box_held(&cb, shorter, strlen(shorter), held) == 1U && strcmp(held[0]->id, "short") == 0);
@@ -10410,8 +10500,74 @@ static void test_capture_box_knows_what_it_holds(void) {
     static const char pasted[] = "Nothing in here was ever on the screen.";
     assert(fari_capture_box_held(&cb, pasted, strlen(pasted), held) == 0U);
     /* A capture of a word or two counts as well. */
-    (void)take_text(&cb, box, sizeof box, "tiny", "Two words", NULL);
+    (void)take_text(&cb, box, sizeof box, "tiny", "Two words", NULL, true);
     assert(fari_capture_box_held(&cb, "Two words, more", 9U, held) == 1U && strcmp(held[0]->id, "tiny") == 0);
+    fari_capture_box_clear(&cb);
+}
+
+static void test_capture_box_collects_captures(void) {
+    static const char one[] = "The harbour was quiet before the light came.";
+    static const char two[] = "Snow lay on every roof of the small town.";
+    static const char page[] = "The harbour was quiet before the light came. Later the market opened along the quay.";
+    fari_capture_box cb = {0};
+    const fari_box_capture *held[FARI_BOX_CAPTURES];
+    fari_box_text now = {0};
+    char box[4096] = "";
+    char want[512];
+    (void)take_text(&cb, box, sizeof box, "one", one, NULL, false);
+    assert(fari_capture_box_take(&cb, box, strlen(box), "two", "", two, strlen(two), NULL, false, &now) && now.below);
+    snprintf(want, sizeof want, "%s\n\n%s", one, two);
+    assert(strcmp(now.text, want) == 0 && now.caret == strlen(want));
+    snprintf(box, sizeof box, "%s", now.text);
+    free(now.text);
+    assert(fari_capture_box_held(&cb, box, strlen(box), held) == 2U);
+    assert(strcmp(held[0]->id, "one") == 0 && strcmp(held[1]->id, "two") == 0);
+
+    /* The scroll of a region takes only the place of the short text of that region, wherever it stands. */
+    assert(fari_capture_box_take(&cb, box, strlen(box), "page", "", page, strlen(page), "one", false, &now));
+    snprintf(want, sizeof want, "%s\n\n%s", page, two);
+    assert(strcmp(now.text, want) == 0 && now.caret == strlen(page) && !now.below);
+    snprintf(box, sizeof box, "%s", now.text);
+    free(now.text);
+    assert(fari_capture_box_held(&cb, box, strlen(box), held) == 2U);
+    assert(strcmp(held[0]->id, "two") == 0 && strcmp(held[1]->id, "page") == 0);
+
+    /* A text captured again after an undo counts once, and twice where it stands twice. */
+    (void)take_text(&cb, box, sizeof box, "again", two, NULL, false);
+    assert(fari_capture_box_held(&cb, box, strlen(box), held) == 3U && strcmp(held[2]->id, "again") == 0);
+    assert(fari_capture_box_held(&cb, two, strlen(two), held) == 1U && strcmp(held[0]->id, "again") == 0);
+
+    /* Everything in a box that was read is done with, also for the scroll of a part of it. */
+    fari_capture_box_heard(&cb, box, strlen(box));
+    (void)take_text(&cb, box, sizeof box, "more", one, "two", false);
+    assert(strcmp(box, one) == 0);
+    /* The same words captured once more belong to the new capture. */
+    fari_capture_box_heard(&cb, box, strlen(box));
+    (void)take_text(&cb, box, sizeof box, "same", one, NULL, false);
+    assert(strcmp(box, one) == 0 && fari_capture_box_held(&cb, box, strlen(box), held) == 1U);
+    assert(strcmp(held[0]->id, "same") == 0);
+    /* An edit after the reading makes it a draft again. */
+    fari_capture_box_heard(&cb, box, strlen(box));
+    snprintf(box, sizeof box, "%s And mine.", one);
+    (void)take_text(&cb, box, sizeof box, "last", two, NULL, false);
+    snprintf(want, sizeof want, "%s And mine.\n\n%s", one, two);
+    assert(strcmp(box, want) == 0);
+    fari_capture_box_clear(&cb);
+
+    /* When there are too many, one whose words are gone is forgotten first. */
+    box[0] = '\0';
+    (void)take_text(&cb, box, sizeof box, "kept", one, NULL, false);
+    (void)take_text(&cb, box, sizeof box, "gone", two, NULL, false);
+    snprintf(box, sizeof box, "%s", one);
+    for (int i = 0; i < (int)FARI_BOX_CAPTURES - 1; ++i) {
+        char id[16];
+        char text[80];
+        snprintf(id, sizeof id, "n%d", i);
+        snprintf(text, sizeof text, "Page%d word%d line%d end%d.", i, i, i, i);
+        (void)take_text(&cb, box, sizeof box, id, text, NULL, false);
+    }
+    assert(fari_capture_box_held(&cb, box, strlen(box), held) == (size_t)FARI_BOX_CAPTURES);
+    assert(strcmp(held[0]->id, "kept") == 0 && strcmp(held[1]->id, "n0") == 0);
     fari_capture_box_clear(&cb);
 }
 
@@ -10640,6 +10796,8 @@ int main(void) {
     test_offscreen_region_goes_on_to_scroll();
     test_offscreen_scroll_button_leaves();
     test_offscreen_capture_goes_to_the_box();
+    test_offscreen_next_capture_can_replace();
+    test_offscreen_added_capture_leaves_the_first_in_sight();
     test_offscreen_capture_leaves_the_reading_alone();
     test_offscreen_covered_region_keeps_the_card();
     test_offscreen_text_reader_row();
@@ -10655,6 +10813,7 @@ int main(void) {
     test_scroll_offer_on_cards();
     test_capture_offers_keep_controls_in_place();
     test_capture_box_places_text();
+    test_capture_box_collects_captures();
     test_capture_box_knows_what_it_holds();
     test_offscreen_capture_ux_lifecycle();
     test_live_libmpv_fari_ui_ipc_roundtrip();

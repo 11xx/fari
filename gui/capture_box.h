@@ -9,7 +9,7 @@
  * it without being followed. */
 
 enum {
-    FARI_BOX_CAPTURES = 8,
+    FARI_BOX_CAPTURES = 20, /* as many as `fari` holds */
     FARI_CAPTURE_ID_BYTES = 64,
     FARI_CAPTURE_PATH_BYTES = 512,
 };
@@ -32,20 +32,21 @@ typedef struct fari_box_text {
     char *text; /* owned by the caller */
     size_t len;
     size_t caret; /* the end of the new text */
+    bool below;   /* the new text follows what the box held */
 } fari_box_text;
 
 /* Takes the capture ID with TEXT into a box that holds BOX, and gives what the box holds then. The new text replaces an
- * empty box, one that was already spoken, and one that holds a capture as it came. It replaces the text of the capture
- * CONTINUES wherever that still stands as it came. After any other text it becomes a new paragraph. False leaves BOX
- * as it is. */
+ * empty box and one that is done with. It replaces the text of the capture CONTINUES wherever that still stands as it
+ * came. After any other text it becomes a new paragraph, except that with REPLACE it also takes the place of a capture
+ * that has the box for itself, as it came. False leaves BOX as it is. */
 bool fari_capture_box_take(fari_capture_box *cb, const char *box, size_t box_len, const char *id, const char *picture,
-                           const char *text, size_t text_len, const char *continues, fari_box_text *out);
+                           const char *text, size_t text_len, const char *continues, bool replace, fari_box_text *out);
 
 /* The captures BOX still holds words of, oldest first. */
 size_t fari_capture_box_held(const fari_capture_box *cb, const char *box, size_t box_len,
                              const fari_box_capture *out[FARI_BOX_CAPTURES]);
 
-/* BOX was heard, so the next capture may replace it. */
+/* BOX was heard or is being read, so it is done with while it stands unchanged. */
 void fari_capture_box_heard(fari_capture_box *cb, const char *box, size_t box_len);
 
 void fari_capture_box_clear(fari_capture_box *cb);

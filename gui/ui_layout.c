@@ -163,6 +163,8 @@ const char *fari_setting_key_name(fari_setting_key_id key) {
         return "library.prune_audio_days";
     case FARI_SETKEY_REGION_THEN:
         return "region.then";
+    case FARI_SETKEY_REGION_NEXT:
+        return "region.next";
     case FARI_SETKEY_NONE:
     case FARI_SETKEY_COUNT:
         break;
@@ -2246,7 +2248,18 @@ fari_capture_choice_layout fari_layout_capture_choice(const fari_skin *skin, flo
     float w = (fmaxf(60.0f, body.w - 2.0f * inset) - gap) * 0.5f;
     L.segs[0] = (fari_rect){body.x + inset, y, w, h};
     L.segs[1] = (fari_rect){body.x + inset + w + gap, y, w, h};
-    float used = 30.0f * s + h + 14.0f * s;
+    float used = 30.0f * s + h + 10.0f * s;
+    y = body.y + used;
+    float next_w = fmaxf(60.0f, body.w * 0.64f - inset) - gap;
+    float replace_w = next_w * 0.44f;
+    L.next_segs[1] = (fari_rect){body.x + body.w - inset - replace_w, y, replace_w, h};
+    L.next_segs[0] = (fari_rect){L.next_segs[1].x - gap - (next_w - replace_w), y, next_w - replace_w, h};
+    L.next_title = (fari_rect){body.x, y, L.next_segs[0].x - 10.0f * s - body.x, h};
+    L.next_applies = cat == NULL || strcmp(cat->settings.region_then.value, "read") != 0;
+    if (cat != NULL && fari_setting_str_can_reset(&cat->settings.region_next)) {
+        L.next_reset = (fari_rect){L.next_title.x + L.next_title.w - reset, y + (h - reset) * 0.5f, reset, reset};
+    }
+    used += h + 12.0f * s;
     float btn_w = fmaxf(64.0f * s, text_w(skin->type.tag, s, 6U) + 24.0f * s);
     float btn_h = 25.0f * s;
     y = body.y + used;
@@ -3881,6 +3894,12 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
                 if (fari_rect_contains(C.segs[i], px, py)) {
                     return hit(FARI_HIT_SETTINGS_CAPTURE_THEN, i);
                 }
+                if (C.next_applies && fari_rect_contains(C.next_segs[i], px, py)) {
+                    return hit(FARI_HIT_SETTINGS_CAPTURE_NEXT, i);
+                }
+            }
+            if (fari_rect_contains(C.next_reset, px, py)) {
+                return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_REGION_NEXT);
             }
             if (c->reader_button && fari_rect_contains(C.reader_btn, px, py)) {
                 return hit(FARI_HIT_SETTINGS_TEXT_READER, -1);
@@ -5631,6 +5650,9 @@ void fari_settings_init_defaults(fari_settings_snapshot *out) {
     snprintf(out->region_then.value, sizeof out->region_then.value, "text");
     snprintf(out->region_then.config_value, sizeof out->region_then.config_value, "text");
     out->region_then.origin = FARI_ORIGIN_DEFAULT;
+    snprintf(out->region_next.value, sizeof out->region_next.value, "add");
+    snprintf(out->region_next.config_value, sizeof out->region_next.config_value, "add");
+    out->region_next.origin = FARI_ORIGIN_DEFAULT;
 }
 
 bool fari_setting_origin_readonly(fari_setting_origin origin) {
@@ -6159,6 +6181,7 @@ static void parse_settings_snapshot(const char *root, const char *root_end, fari
     parse_setting_bool_entry(sval, send, "logs.keep", &out->logs_keep);
     parse_setting_int_entry(sval, send, "library.prune_audio_days", &out->library_prune_audio_days);
     parse_setting_str_entry(sval, send, "region.then", &out->region_then);
+    parse_setting_str_entry(sval, send, "region.next", &out->region_next);
 }
 
 static bool extract_direct_string(const char *obj, const char *obj_end, const char *key, char *out, size_t cap) {

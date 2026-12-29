@@ -30,6 +30,7 @@ EXPRESSION_LEVELS: tuple[str, ...] = ("clean", "speakers", "directed")
 VOICE_VARIETY_MODES: tuple[str, ...] = ("off", "rotate", "random", "any")
 VOICE_GENDERS: tuple[str, ...] = ("female", "male")
 CAPTURE_THEN: tuple[str, ...] = ("text", "read")
+CAPTURE_NEXT: tuple[str, ...] = ("add", "replace")
 KEEP_LEVELS: tuple[str, ...] = ("everything", "text", "nothing")
 
 DEFAULTS: dict[str, dict[str, Any]] = {
@@ -175,6 +176,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "window": True,
         # What the overlay does with captured text: put it in the text box, or read it at once.
         "then": "text",
+        # Where the text of a further capture goes: below the text in the box, or in its place.
+        "next": "add",
     },
 }
 
@@ -384,10 +387,11 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
             return recognize.check_reader(text_val)
         except ValueError as err:
             raise ValueError(f"{name} {err}") from None
-    if section == "region" and key == "then":
+    if section == "region" and key in {"then", "next"}:
+        choices = CAPTURE_THEN if key == "then" else CAPTURE_NEXT
         norm = text_val.strip().lower()
-        if norm not in CAPTURE_THEN:
-            raise ValueError(f"{name} must be one of {', '.join(CAPTURE_THEN)}, not {value!r}")
+        if norm not in choices:
+            raise ValueError(f"{name} must be one of {', '.join(choices)}, not {value!r}")
         return norm
     if section == "library" and key == "keep":
         norm = text_val.strip().lower()

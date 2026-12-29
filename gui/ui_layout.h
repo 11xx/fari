@@ -116,7 +116,8 @@ typedef enum fari_setting_key_id {
     FARI_SETKEY_LOGS_KEEP = 13,
     FARI_SETKEY_LIBRARY_PRUNE_AUDIO_DAYS = 14,
     FARI_SETKEY_REGION_THEN = 15,
-    FARI_SETKEY_COUNT = 16,
+    FARI_SETKEY_REGION_NEXT = 16,
+    FARI_SETKEY_COUNT = 17,
 } fari_setting_key_id;
 
 typedef enum fari_job_state {
@@ -326,6 +327,7 @@ typedef enum fari_hit_kind {
     FARI_HIT_SETTINGS_KEY_UNBIND,
     FARI_HIT_SETTINGS_KEEP,
     FARI_HIT_SETTINGS_CAPTURE_THEN,
+    FARI_HIT_SETTINGS_CAPTURE_NEXT,
     FARI_HIT_SETTINGS_TEXT_READER,
     FARI_HIT_SETTINGS_LOGS_KEEP,
     FARI_HIT_SETTINGS_CLEAR_AUDIO,
@@ -1052,6 +1054,7 @@ typedef struct fari_settings_snapshot {
     fari_setting_bool logs_keep;
     fari_setting_int library_prune_audio_days;
     fari_setting_str region_then; /* "text" or "read" */
+    fari_setting_str region_next; /* "add" or "replace" */
 } fari_settings_snapshot;
 
 typedef struct fari_prep_pin {
@@ -1404,6 +1407,10 @@ typedef struct fari_capture_choice_layout {
     fari_rect group;
     fari_rect reset;
     fari_rect segs[2]; /* into the box, read at once */
+    fari_rect next_title;
+    fari_rect next_reset;
+    fari_rect next_segs[2]; /* add to the text, replace it */
+    bool next_applies;      /* captures go to the box */
     fari_rect reader_title;
     fari_rect reader_note;
     fari_rect reader_btn;

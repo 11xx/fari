@@ -104,9 +104,11 @@ takes the two checkouts it needs from `UMBER_GALLERY` and `UMBER_GLASS_SO`.
 `capture` captures a region the way the setting `region.then` says, and with
 `"arg": "other"` the other way for once. `text` puts the recognized text in the
 box, where the reading that is playing goes on undisturbed; `read` reads it at
-once. The card stays on the screen. Only when a region overlaps it does it step
-aside, or show nothing for a few frames where there is no room, and the picture
-is taken again. During a scroll `capture` ends that scroll instead.
+once. With the setting `region.next` a further capture is added below the text
+in the box, or replaces it. The card stays on the screen. Only when a region
+overlaps it does it step aside, or show nothing for a few frames where there is
+no room, and the picture is taken again. During a scroll `capture` ends that
+scroll instead.
 Where the capture can leave overlays out, the card stays where it is, over a
 picture as over a scroll.
 `capture_single` and `capture_scroll` read at once whatever the setting says.

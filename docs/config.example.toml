@@ -299,6 +299,11 @@
 # edit and speak, "read" reads it at once. A terminal always reads at once.
 # then = "text"
 
+# Where the text of a further capture goes: "add" puts it below the text in the
+# box, "replace" in the place of a capture nobody edited. What was read makes
+# room either way.
+# next = "add"
+
 # ---------------------------------------------------------------------------
 # Named tables
 # ---------------------------------------------------------------------------

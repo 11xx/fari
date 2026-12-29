@@ -356,7 +356,11 @@ def test_the_overlay_is_told_what_to_do_with_captured_text() -> None:
     assert config.coerce("region", "then", " Read ", "text") == "read"
     with pytest.raises(ValueError):
         config.coerce("region", "then", "both", "text")
+    assert config.coerce("region", "next", " Replace ", "add") == "replace"
+    with pytest.raises(ValueError):
+        config.coerce("region", "next", "read", "add")
     assert playback.build_ui_snapshot(config.DEFAULTS)["settings"]["region.then"]["value"] == "text"
+    assert playback.build_ui_snapshot(config.DEFAULTS)["settings"]["region.next"]["value"] == "add"
 
 
 def test_a_cancelled_selection_leaves_nothing(tools) -> None:

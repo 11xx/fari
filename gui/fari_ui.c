@@ -584,7 +584,8 @@ typedef struct text_capture {
     region_request asked;
     bool was_hidden;       /* what a cancelled capture goes back to */
     fari_ui_mode was_mode;
-    char note[128];        /* why there is no text, shown for a while */
+    char note[128];        /* what became of it, shown for a while */
+    bool note_plain;       /* nothing went wrong */
     uint64_t note_until_ms;
 } text_capture;
 
@@ -3775,6 +3776,7 @@ enum {
     FARI_ANIM_SEG_VOICE_CHOICE = 21,
     FARI_ANIM_SEG_READING_WHO = 22,
     FARI_ANIM_SEG_CAPTURE_THEN = 23,
+    FARI_ANIM_SEG_CAPTURE_NEXT = 24,
 };
 
 static void ui_anims_reset_all(player_app *app) {
@@ -4549,6 +4551,13 @@ static void settings_do_set(player_app *app, const char *key, const char *value)
         snprintf(app->catalog.settings.region_then.value, sizeof app->catalog.settings.region_then.value, "%s", value);
         app->catalog.settings.region_then.origin = FARI_ORIGIN_SETTINGS;
         app->catalog.settings.region_then.present = true;
+    } else if (strcmp(key, "region.next") == 0) {
+        if (fari_setting_origin_readonly(app->catalog.settings.region_next.origin)) {
+            return;
+        }
+        snprintf(app->catalog.settings.region_next.value, sizeof app->catalog.settings.region_next.value, "%s", value);
+        app->catalog.settings.region_next.origin = FARI_ORIGIN_SETTINGS;
+        app->catalog.settings.region_next.present = true;
     } else if (strcmp(key, "logs.keep") == 0) {
         if (fari_setting_origin_readonly(app->catalog.settings.logs_keep.origin)) {
             return;
@@ -4661,6 +4670,10 @@ static void settings_do_unset(player_app *app, const char *key) {
         snprintf(app->catalog.settings.region_then.value, sizeof app->catalog.settings.region_then.value, "%s",
                  app->catalog.settings.region_then.config_value);
         app->catalog.settings.region_then.origin = FARI_ORIGIN_DEFAULT;
+    } else if (strcmp(key, "region.next") == 0) {
+        snprintf(app->catalog.settings.region_next.value, sizeof app->catalog.settings.region_next.value, "%s",
+                 app->catalog.settings.region_next.config_value);
+        app->catalog.settings.region_next.origin = FARI_ORIGIN_DEFAULT;
     } else if (strcmp(key, "logs.keep") == 0) {
         app->catalog.settings.logs_keep.value = app->catalog.settings.logs_keep.config_value;
         app->catalog.settings.logs_keep.origin = FARI_ORIGIN_DEFAULT;
@@ -5426,7 +5439,7 @@ static uint8_t compose_text_hint_target(const player_app *app, char *out, size_t
             (void)snprintf(out, cap, "%.90s", app->capture.note);
         }
         if (out_warning != NULL) {
-            *out_warning = true;
+            *out_warning = !app->capture.note_plain;
         }
         return TEXT_HINT_CAPTURE;
     }
@@ -8365,6 +8378,7 @@ static void submit_region(player_app *app, region_request rq, double max_cost_ov
 
 static void capture_note(player_app *app, const char *text) {
     snprintf(app->capture.note, sizeof app->capture.note, "%.120s", text);
+    app->capture.note_plain = false;
     app->capture.note_until_ms = mono_ms() + (uint64_t)CAPTURE_NOTE_MS;
     app->needs_redraw = true;
 }
@@ -8470,6 +8484,11 @@ static void compose_replace_text(player_app *app, const char *text, size_t len, 
     if (app->mode == FARI_MODE_COMPOSE) {
         focus_steer(app, false);
         compose_fit_height(app, !app->offscreen.enabled);
+        /* In the card as it is going to be, which may be taller. */
+        g = app->morph.active ? app->morph.to : app->geom;
+        L = compose_layout(app, (float)g.width, (float)g.height);
+        vw = L.text_inner.w * ds;
+        vh = L.text_inner.h * ds;
         ush_text_area_ensure_caret_visible(app->editor, vw, vh, ops_ptr);
     }
     app->needs_redraw = true;
@@ -8482,10 +8501,14 @@ static void text_capture_recognized(player_app *app, const fari_status_event *ev
     if (app->editor != NULL) {
         box = ush_text_area_text(app->editor);
     }
+    if (app->submitted != NULL && app->job.pid > 0 && app->job.state == FARI_JOB_LOADING) {
+        fari_capture_box_heard(&app->box, app->submitted, strlen(app->submitted));
+    }
+    bool replace = strcmp(app->catalog.settings.region_next.value, "replace") == 0;
     fari_box_text now = {0};
     bool taken = text != NULL && app->editor != NULL &&
                  fari_capture_box_take(&app->box, (box.data != NULL) ? box.data : "", box.len, ev->capture,
-                                       ev->picture_path, text, len, app->capture.asked.continues, &now);
+                                       ev->picture_path, text, len, app->capture.asked.continues, replace, &now);
     free(text);
     if (!taken) {
         text_capture_failed(app, "EmptyOCR", "");
@@ -8498,6 +8521,9 @@ static void text_capture_recognized(player_app *app, const fari_status_event *ev
         char note[sizeof app->capture.note];
         fari_first_sentence(ev->warning, note, sizeof note);
         capture_note(app, note);
+    } else if (now.below) {
+        capture_note(app, app->skin->metrics.lowercase ? "added below" : "Added below");
+        app->capture.note_plain = true;
     }
     app->capture.step = CAPTURE_NONE;
     app->capture.job.got_terminal_event = true;
@@ -9722,7 +9748,7 @@ static void handle_ipc_client(player_app *app, int fd) {
                      "\"lit_start\": %zu, \"lit_end\": %zu, \"playhead\": %.3f, "
                      "\"compose_len\": %zu, \"time_pos\": %.3f, \"duration\": %.3f, "
                      "\"buffered_seconds\": %.3f, \"paused\": %s, \"speed\": %.3f, \"eof_reached\": %s, "
-                     "\"seekable_ranges\": [{\"start\": 0.0, \"end\": %.3f}]}\n",
+                     "\"seekable_ranges\": [{\"start\": 0.0, \"end\": %.3f}], \"compose_scroll\": %.1f}\n",
                      fari_mode_name(app->mode), fari_skin_id_name(app->theme.skin), app->picker_open ? "true" : "false",
                      fari_settings_tab_name(app->settings_tab), esc_settings_sub,
                      esc_cast_fam, esc_cast_spk, esc_voice, esc_preview, (double)app->settings_scroll,
@@ -9761,7 +9787,8 @@ static void handle_ipc_client(player_app *app, int fd) {
                      app->surface_top, app->surface_w, app->surface_h, app->last_frame_ms,
                      (unsigned long long)frames_drawn, esc_title, esc_spoken_title, app->spoken.len, lit_a,
                      lit_b, playhead, compose_len, app->time_pos, buffered, buffered, app->paused ? "true" : "false",
-                     app->speed, app->eof_reached ? "true" : "false", buffered);
+                     app->speed, app->eof_reached ? "true" : "false", buffered,
+                     (app->editor != NULL) ? (double)ush_text_area_scroll_y(app->editor) : 0.0);
     if (m > 0) {
         size_t rlen = ((size_t)m < sizeof resp) ? (size_t)m : (sizeof resp - 1U);
         (void)write(fd, resp, rlen);
@@ -11675,6 +11702,11 @@ static void on_overlay_pointer(void *user_data, const ush_layer_pointer_event *e
         case FARI_HIT_SETTINGS_CAPTURE_THEN:
             if (!fari_setting_origin_readonly(app->catalog.settings.region_then.origin)) {
                 settings_do_set(app, "region.then", hit.item_index == 1 ? "read" : "text");
+            }
+            break;
+        case FARI_HIT_SETTINGS_CAPTURE_NEXT:
+            if (!fari_setting_origin_readonly(app->catalog.settings.region_next.origin)) {
+                settings_do_set(app, "region.next", hit.item_index == 1 ? "replace" : "add");
             }
             break;
         case FARI_HIT_SETTINGS_TEXT_READER:
@@ -18453,6 +18485,18 @@ static void draw_settings_output(player_app *app, draw_ctx *d, fari_rect tab) {
     draw_settings_segmented_n(app, d, C.segs, low ? then_low : then_cap, 2U, strcmp(then->value, "read") == 0 ? 1 : 0,
                               false, fari_setting_origin_readonly(then->origin), FARI_HIT_SETTINGS_CAPTURE_THEN,
                               FARI_ANIM_SEG_CAPTURE_THEN, 0U);
+    const fari_setting_str *next = &app->catalog.settings.region_next;
+    (void)draw_settings_origin(app, d, C.next_title.x + C.next_title.w, C.next_title.y + C.next_title.h * 0.5f,
+                               next->origin, fari_setting_str_can_reset(next), C.next_reset, FARI_SETKEY_REGION_NEXT,
+                               0U);
+    push_text_font(app, d, C.next_title, low ? "next capture" : "Next capture", app->skin->type.row_name,
+                   C.next_applies ? app->pal.text : app->pal.text3, 0U, 0, true);
+    static const char *const next_cap[2] = {"Add to the text", "Replace it"};
+    static const char *const next_low[2] = {"add to the text", "replace it"};
+    draw_settings_segmented_n(app, d, C.next_segs, low ? next_low : next_cap, 2U,
+                              strcmp(next->value, "replace") == 0 ? 1 : 0, false,
+                              !C.next_applies || fari_setting_origin_readonly(next->origin),
+                              FARI_HIT_SETTINGS_CAPTURE_NEXT, FARI_ANIM_SEG_CAPTURE_NEXT, 0U);
     char reader[192];
     text_reader_text(app, reader, sizeof reader);
     push_text_font(app, d, C.reader_title, low ? "text reading" : "Text reading", app->skin->type.title,
