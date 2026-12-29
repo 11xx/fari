@@ -25,7 +25,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import captures, catalog, config as configlib, deletion, errors, ids, library, pipeline, policy, status as status_mod, steer as steer_mod, telemetry, text as textlib, usage
+from . import captures, catalog, config as configlib, deletion, errors, ids, layout, library, pipeline, policy, recognize, status as status_mod, steer as steer_mod, telemetry, usage
 
 CONTRACT_SCHEMA = "rotulus/capture-1"
 
@@ -131,77 +131,61 @@ def _norm_line(line: str) -> str:
     return " ".join(line.split()).casefold()
 
 
-def deduplicate_overlap_text(previous: str, following: str, max_lines: int = 8) -> str:
-    prev_lines = [line for line in previous.splitlines() if line.strip()]
-    next_lines = following.splitlines()
-    if not prev_lines or not next_lines:
-        return following
-    prev_norm = [_norm_line(line) for line in prev_lines]
-    next_ne = [(idx, _norm_line(line)) for idx, line in enumerate(next_lines) if line.strip()]
-    if not next_ne:
-        return ""
-    limit = min(max_lines, len(prev_norm), len(next_ne))
-    for k in range(limit, 0, -1):
-        if prev_norm[-k:] == [n for _, n in next_ne[:k]]:
-            rem = next_lines[next_ne[k - 1][0] + 1 :]
-            while rem and not rem[0].strip():
-                rem.pop(0)
-            return "\n".join(rem) + ("\n" if rem else "")
-    return following
+Placed = tuple[str, layout.Box | None]
 
 
-def parse_tesseract_tsv_lines(tsv_text: str) -> list[tuple[int, int, str]]:
-    """Group Tesseract TSV words into ``(y_top, y_bottom, line_text)`` tuples."""
-    reader = csv.DictReader(io.StringIO(tsv_text), delimiter="\t")
-    grouped: dict[tuple[str, str, str, str], list[tuple[int, int, str]]] = {}
-    order: list[tuple[str, str, str, str]] = []
-    for row in reader:
+def parse_tesseract_lines(raw: str) -> list[Placed]:
+    """The lines of one strip with their places, and an empty one between paragraphs.
+
+    Text without Tesseract's table of words has lines but no places.
+    """
+    if not raw.startswith("level\t"):
+        return [(line, None) for line in clean_text(raw).splitlines()]
+    # A quotation mark in a word is only a character of it.
+    words: dict[tuple[str, ...], list[tuple[str, layout.Box]]] = {}
+    for row in csv.DictReader(io.StringIO(raw), delimiter="\t", quoting=csv.QUOTE_NONE):
         word = (row.get("text") or "").strip()
         if not word:
             continue
-        key = (
-            row.get("page_num", "0"),
-            row.get("block_num", "0"),
-            row.get("par_num", "0"),
-            row.get("line_num", "0"),
-        )
+        key = tuple(row.get(part) or "0" for part in ("page_num", "block_num", "par_num", "line_num"))
         try:
-            top = int(float(row.get("top", "0")))
-            height = int(float(row.get("height", "0")))
-        except ValueError:
-            top, height = 0, 0
-        if key not in grouped:
-            grouped[key] = []
-            order.append(key)
-        grouped[key].append((top, top + height, word))
-    lines: list[tuple[int, int, str]] = []
-    for key in order:
-        words = grouped[key]
-        y0 = min(w[0] for w in words)
-        y1 = max(w[1] for w in words)
-        lines.append((y0, y1, " ".join(w[2] for w in words)))
+            left, top, width, height = (float(row[part]) for part in ("left", "top", "width", "height"))
+        except (KeyError, TypeError, ValueError):
+            left = top = width = height = 0.0
+        words.setdefault(key, []).append((word, (left, top, left + width, top + height)))
+    lines: list[Placed] = []
+    paragraph: tuple[str, ...] | None = None
+    for key, held in words.items():
+        if paragraph is not None and key[:3] != paragraph:
+            lines.append(("", None))
+        paragraph = key[:3]
+        boxes = [box for _, box in held]
+        lines.append((
+            " ".join(word for word, _ in held),
+            (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)),
+        ))
     return lines
 
 
-def deduplicate_overlap_tsv(
-    previous_text: str,
-    tsv_lines: Sequence[tuple[int, int, str]],
-    overlap_px: int,
-) -> str:
-    """Drop leading lines inside ``overlap_px`` whose text duplicates the previous strip tail."""
-    if not tsv_lines:
-        return ""
-    prev_tail = {_norm_line(line) for line in previous_text.splitlines()[-10:] if line.strip()}
-    kept: list[str] = []
-    skipping = True
-    for y0, y1, line in tsv_lines:
-        mid_y = (y0 + y1) // 2
-        if skipping and overlap_px > 0 and mid_y <= overlap_px and _norm_line(line) in prev_tail:
-            continue
-        skipping = False
-        kept.append(line)
-    plain = "\n".join(kept) + ("\n" if kept else "")
-    return deduplicate_overlap_text(previous_text, plain)
+def without_overlap(previous: Sequence[str], following: Sequence[Placed], overlap_px: float) -> list[Placed]:
+    """The lines of a strip that the strip before, which it overlaps, did not already have."""
+    lines = list(following)
+    before = [_norm_line(line) for line in previous if line.strip()]
+    tail = set(before[-10:])
+    while lines:
+        text, box = lines[0]
+        repeated = box is not None and (box[1] + box[3]) / 2 <= overlap_px and _norm_line(text) in tail
+        if text.strip() and not repeated:
+            break
+        lines.pop(0)
+    named = [(idx, _norm_line(text)) for idx, (text, _) in enumerate(lines) if text.strip()]
+    for size in range(min(8, len(before), len(named)), 0, -1):
+        if before[-size:] == [text for _, text in named[:size]]:
+            del lines[: named[size - 1][0] + 1]
+            break
+    while lines and not lines[0][0].strip():
+        lines.pop(0)
+    return lines
 
 
 def tesseract_strip(path: Path, language: str = "eng", psm: int = 6, *, tsv: bool = False) -> str:
@@ -210,9 +194,49 @@ def tesseract_strip(path: Path, language: str = "eng", psm: int = 6, *, tsv: boo
         cmd.append("tsv")
     # Strips are read side by side, and Tesseract's own threads only spin against each other then.
     env = {"OMP_THREAD_LIMIT": "1", **os.environ}
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, env=env)
+    try:
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, env=env)
+    except FileNotFoundError:
+        raise recognize.ReaderError("not-installed", "Tesseract is not installed.") from None
+    except subprocess.CalledProcessError as err:
+        said = (err.stderr or b"").decode("utf-8", errors="replace").strip()
+        if "Failed loading language" in said or "Error opening data file" in said:
+            raise recognize.ReaderError(
+                "unsupported-language",
+                f"Tesseract has no data for {language}. Install its language package, or change region.language.",
+            ) from err
+        last = said.splitlines()[-1] if said else f"exit status {err.returncode}"
+        raise recognize.ReaderError("failed", f"Tesseract could not read the text: {last}") from err
     decoded = result.stdout.decode("utf-8", errors="replace")
     return decoded if tsv else clean_text(decoded)
+
+
+def tesseract_page(
+    strips: Sequence[dict[str, Any]], language: str = "eng", psm: int = 6, *, max_workers: int = 4
+) -> recognize.Recognition:
+    """Read the strips of a page side by side and put them together by the places of their lines."""
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(strips)))) as pool:
+        raw = list(pool.map(lambda item: tesseract_strip(Path(item["path"]), language, psm, tsv=True), strips))
+    page: list[Placed] = []
+    start = end = 0
+    overlaps = False
+    for item, text in zip(strips, raw):
+        # A strip that does not say where it is follows the one before.
+        start = int(item.get("y_start", end))
+        lines = parse_tesseract_lines(text)
+        if overlaps and page:
+            lines = without_overlap([line for line, _ in page], lines, max(0, end - start))
+        page += [
+            (line, None if box is None else (box[0], box[1] + start, box[2], box[3] + start)) for line, box in lines
+        ]
+        end = int(item.get("y_end", start))
+        overlaps = str(item.get("cut_kind", "")) == "overlap"
+    return recognize.Recognition(
+        tuple(line for line, _ in page),
+        tuple(box for _, box in page),
+        "tesseract",
+        tuple(recognize.tags_of_packs(language)),
+    )
 
 
 def check_ocr_policy(
@@ -220,17 +244,22 @@ def check_ocr_policy(
     priv_policy: policy.PrivacyPolicy,
     *,
     today: date | None = None,
+    reader: str = "",
+    away: str = "",
 ) -> tuple[str, str, dict[str, Any]]:
-    """Enforce unified privacy policy on OCR egress and return ``(label, tier, claims)``."""
+    """Enforce unified privacy policy on OCR egress and return ``(label, tier, claims)``.
+
+    ``away`` is where a rotulus ``reader`` sends pictures, and is empty for one on this machine.
+    """
     now = date.today() if today is None else today
-    if backend == "tesseract":
+    if backend == "tesseract" or (backend == "rotulus" and not away):
         claims = {"training": "none", "retention": "zero"}
         return "local", "local", claims
-    if backend == "luna":
+    if backend in {"luna", "rotulus"}:
         claims_obj = catalog.PrivacyClaims("unknown", "unknown", now)
         label = policy.check_privacy(
             stage="ocr",
-            route_name="ocr:luna",
+            route_name=f"ocr:{reader or backend}",
             claims=claims_obj,
             policy=priv_policy,
             is_local=False,
@@ -241,30 +270,67 @@ def check_ocr_policy(
     raise ValueError(f"unknown OCR backend: {backend!r}")
 
 
-def recognize_strips(
-    strips: Sequence[dict[str, Any]],
+def _luna_page(strips: Sequence[dict[str, Any]]) -> recognize.Recognition:
+    schema = {
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"],
+        "additionalProperties": False,
+    }
+    prompt = (
+        "Transcribe all visible text in these vertically ordered image strips "
+        "exactly as written. Preserve paragraph and line order, punctuation, and "
+        "capitalization. Deduplicate any text repeated across strip boundaries. "
+        "Return only the schema result."
+    )
+    with tempfile.TemporaryDirectory(prefix="fari-region-luna-") as tmpdir:
+        root = Path(tmpdir)
+        image_args: list[str] = []
+        for item in strips:
+            image_args.extend(["--image", str(item["path"])])
+        schema_path = root / "schema.json"
+        schema_path.write_text(json.dumps(schema), encoding="utf-8")
+        out_path = root / "output.json"
+        cmd = [
+            "codex", "exec", "-m", "gpt-5.6-luna",
+            "-c", 'model_reasoning_effort="low"',
+            "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
+            "--sandbox", "read-only",
+            "--output-schema", str(schema_path),
+            "--output-last-message", str(out_path),
+            prompt, *image_args,
+        ]
+        subprocess.run(cmd, check=True)
+        parsed = json.loads(out_path.read_text(encoding="utf-8"))
+    return recognize.Recognition.of_text(clean_text(str(parsed["text"])), "luna")
+
+
+def _read_and_record(
+    read: Callable[[], recognize.Recognition],
     backend: str,
-    language: str = "eng",
-    psm: int = 6,
     *,
+    strips: int,
+    reader: str = "",
+    away: str = "",
+    model: str = "",
     priv_policy: policy.PrivacyPolicy | None = None,
     run_id: str | None = None,
     ephemeral: bool = False,
-    max_workers: int = 4,
     today: date | None = None,
     keep_logs: bool = True,
-) -> str:
-    """Run privacy-gated ordered OCR over ``rotulus/capture-1`` strips and record a usage receipt."""
-    pol = priv_policy or policy.PrivacyPolicy()
+) -> recognize.Recognition:
+    """Run one reader if the privacy policy lets it have the picture, and write a usage receipt."""
     try:
-        pol_label, tier, claims_dict = check_ocr_policy(backend, pol, today=today)
+        pol_label, tier, claims_dict = check_ocr_policy(
+            backend, priv_policy or policy.PrivacyPolicy(), today=today, reader=reader, away=away
+        )
     except policy.PolicyError as err:
         if keep_logs:
             try:
                 telemetry.record(
                     telemetry.TelemetryEvent(
                         surface="region",
-                        route=f"ocr:{backend}",
+                        route=f"ocr:{reader or backend}",
                         prep_backend="none",
                         outcome="refused",
                         exit_code=2,
@@ -276,107 +342,150 @@ def recognize_strips(
             except OSError:
                 pass
         raise
-    if not strips:
-        return ""
-
-    outcome = "complete"
-    text_out = ""
+    page: recognize.Recognition | None = None
     try:
-        if backend == "tesseract":
-            tasks: list[tuple[int, Path, bool]] = []
-            for idx, item in enumerate(strips):
-                need_tsv = idx > 0 and str(strips[idx - 1].get("cut_kind", "")) == "overlap"
-                tasks.append((idx, Path(item["path"]), need_tsv))
-            workers = max(1, min(max_workers, len(tasks)))
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                raw_outputs = list(
-                    pool.map(
-                        lambda t: tesseract_strip(t[1], language=language, psm=psm, tsv=t[2]),
-                        tasks,
-                    )
-                )
-            merged: list[str] = []
-            for idx, item in enumerate(strips):
-                raw = raw_outputs[idx]
-                prev_overlap = idx > 0 and str(strips[idx - 1].get("cut_kind", "")) == "overlap"
-                if prev_overlap and merged:
-                    prev_end = int(strips[idx - 1].get("y_end", 0))
-                    curr_start = int(item.get("y_start", prev_end))
-                    overlap_px = max(0, prev_end - curr_start)
-                    tsv_lines = parse_tesseract_tsv_lines(raw)
-                    piece = (
-                        deduplicate_overlap_tsv(merged[-1], tsv_lines, overlap_px)
-                        if tsv_lines
-                        else deduplicate_overlap_text(merged[-1], clean_text(raw))
-                    )
-                else:
-                    piece = clean_text(raw)
-                if piece:
-                    merged.append(piece.rstrip("\n"))
-            text_out = clean_text("\n".join(merged))
-        else:
-            # Luna batch OCR over all strip PNGs
-            schema = {
-                "type": "object",
-                "properties": {"text": {"type": "string"}},
-                "required": ["text"],
-                "additionalProperties": False,
-            }
-            prompt = (
-                "Transcribe all visible text in these vertically ordered image strips "
-                "exactly as written. Preserve paragraph and line order, punctuation, and "
-                "capitalization. Deduplicate any text repeated across strip boundaries. "
-                "Return only the schema result."
-            )
-            with tempfile.TemporaryDirectory(prefix="fari-region-luna-") as tmpdir:
-                root = Path(tmpdir)
-                image_args: list[str] = []
-                for item in strips:
-                    image_args.extend(["--image", str(item["path"])])
-                schema_path = root / "schema.json"
-                schema_path.write_text(json.dumps(schema), encoding="utf-8")
-                out_path = root / "output.json"
-                cmd = [
-                    "codex", "exec", "-m", "gpt-5.6-luna",
-                    "-c", 'model_reasoning_effort="low"',
-                    "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
-                    "--sandbox", "read-only",
-                    "--output-schema", str(schema_path),
-                    "--output-last-message", str(out_path),
-                    prompt, *image_args,
-                ]
-                subprocess.run(cmd, check=True)
-                parsed = json.loads(out_path.read_text(encoding="utf-8"))
-            text_out = clean_text(str(parsed["text"]))
-        return text_out
-    except BaseException:
-        outcome = "failed"
-        raise
+        page = read()
+        return page
     finally:
-        cost_basis = "local" if backend == "tesseract" else "subscription"
+        used = page.reader if page is not None else (reader or backend)
         if keep_logs:
             try:
                 usage.record(
                     usage.Receipt(
                         stage="ocr",
-                        route=f"ocr:{backend}",
-                        model="tesseract" if backend == "tesseract" else "gpt-5.6-luna",
+                        route=f"ocr:{used}",
+                        model=model or used,
                         key_fingerprint=None,
                         declared_tier=tier,
                         privacy_claims=claims_dict,
                         policy_satisfied=pol_label,
-                        cost_basis=cost_basis,
-                        estimated_units={"strips": len(strips)},
-                        actual_units={"strips": len(strips), "chars": len(text_out)},
+                        cost_basis="local" if tier == "local" else "subscription",
+                        estimated_units={"strips": strips},
+                        actual_units={"strips": strips, "chars": len(page.text) if page is not None else 0},
                         estimated_usd=0.0,
                         actual_usd=0.0,
                         run_id=run_id,
                         ephemeral=ephemeral,
-                        outcome=outcome,
+                        outcome="complete" if page is not None else "failed",
                     )
                 )
             except OSError:
                 pass
+
+
+def text_binary() -> str | None:
+    """The rotulus that reads text, which is the one that takes the pictures if there is a choice."""
+    binary = capture_binary()
+    return shutil.which(binary if is_rotulus(binary) else "rotulus")
+
+
+def wanted_languages(region_cfg: dict[str, Any]) -> list[str]:
+    """The languages to ask rotulus for, or nothing to leave them to it."""
+    listed = list(region_cfg.get("languages") or [])
+    packs = str(region_cfg.get("language") or "")
+    if listed or packs == configlib.DEFAULTS["region"]["language"]:
+        return listed
+    return recognize.tags_of_packs(packs)
+
+
+def _tesseract_packs(region_cfg: dict[str, Any]) -> tuple[str, list[str]]:
+    """The language setting for Tesseract itself, and what it does not cover."""
+    default = str(configlib.DEFAULTS["region"]["language"])
+    packs = str(region_cfg.get("language") or default)
+    listed = list(region_cfg.get("languages") or [])
+    if packs != default or not listed:
+        return packs, []
+    try:
+        shown = subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True, check=False).stdout
+    except OSError:
+        return packs, []
+    installed = set(shown.split())
+    found = {tag: [pack for pack in recognize.packs_of_tags([tag]) if pack in installed] for tag in listed}
+    covered = list(dict.fromkeys(pack for held in found.values() for pack in held))
+    return "+".join(covered) or packs, [tag for tag, held in found.items() if not held]
+
+
+def reader_status(region_cfg: dict[str, Any]) -> dict[str, Any]:
+    """The text reader that the next capture gets."""
+    return recognize.status(
+        text_binary(), str(region_cfg.get("ocr", "auto")), str(region_cfg.get("reader") or ""), wanted_languages(region_cfg)
+    )
+
+
+def _whole_picture(record: dict[str, Any]) -> Path | None:
+    strips = list(record.get("strips") or [])
+    if len(strips) == 1:  # the page itself, and always a PNG
+        return Path(strips[0]["path"])
+    return Path(record["path"]) if record.get("path") else None
+
+
+def _read_with_rotulus(
+    record: dict[str, Any], region_cfg: dict[str, Any], *, insisted: bool, **recording: Any
+) -> recognize.Recognition:
+    binary, picture = text_binary(), _whole_picture(record)
+    if binary is None:
+        raise recognize.ReaderError(
+            "not-installed", "rotulus is not installed. Install it, or set region.ocr to tesseract."
+        )
+    if picture is None:
+        raise recognize.ReaderError("bad-input", "rotulus reads whole pages, and this capture only has strips.")
+    reader = str(region_cfg.get("reader") or "")
+    away = recognize.destination(binary, reader)
+    if away and not insisted and not reader:
+        raise recognize.ReaderError("network", f"rotulus is set to a reader that sends pictures to {away}.")
+    languages = wanted_languages(region_cfg)
+    return _read_and_record(
+        lambda: recognize.read(binary, picture, reader=reader, languages=languages),
+        "rotulus",
+        reader=reader,
+        away=away,
+        strips=len(record.get("strips") or ()) or 1,
+        **recording,
+    )
+
+
+def recognize_capture(record: dict[str, Any], region_cfg: dict[str, Any], **recording: Any) -> recognize.Recognition:
+    """Read a captured page with the reader the region settings name.
+
+    ``auto`` reads with Tesseract itself whenever rotulus cannot, and says so. It
+    never sends a picture away unless ``region.reader`` names a reader that does.
+    """
+    backend = str(region_cfg.get("ocr", "auto"))
+    strips = list(record.get("strips") or [])
+    if not strips and record.get("path"):
+        strips = [{"index": 1, "path": str(record["path"]), "cut_kind": "end"}]
+    if not strips:
+        return recognize.Recognition((), (), backend)
+    if backend == "luna":
+        return _read_and_record(
+            lambda: _luna_page(strips), "luna", model="gpt-5.6-luna", strips=len(strips), **recording
+        )
+    if backend not in recognize.BACKENDS:
+        raise ValueError(f"unknown OCR backend: {backend!r}")
+
+    problem = ""
+    if backend != "tesseract":
+        try:
+            return _read_with_rotulus(record, region_cfg, insisted=backend == "rotulus", **recording)
+        except recognize.ReaderError as err:
+            if backend == "rotulus":
+                raise
+            problem = str(err)
+    packs, uncovered = _tesseract_packs(region_cfg)
+    try:
+        page = _read_and_record(
+            lambda: tesseract_page(strips, packs, int(region_cfg.get("psm", 6))),
+            "tesseract",
+            strips=len(strips),
+            **recording,
+        )
+    except recognize.ReaderError as err:
+        if problem:
+            raise recognize.ReaderError(err.reason, f"{problem} {err}") from err
+        raise
+    if uncovered:
+        page = page.warned(f"Tesseract has no data for {', '.join(uncovered)}.")
+    return page.warned(f"Read with Tesseract. {problem}") if problem else page
 
 
 def build_region_speech_config(configured: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -779,7 +888,7 @@ def _recognize_record(
     run_id: str | None,
     ephemeral: bool,
     today: date | None = None,
-) -> str:
+) -> recognize.Recognition:
     """Recognize the text of a captured record under the region settings."""
     region_cfg = configured.get("region", configlib.DEFAULTS["region"])
     gaps = list(record.get("gaps", []))
@@ -792,10 +901,6 @@ def _recognize_record(
             urgency="critical",
         )
 
-    strips = list(record.get("strips", []))
-    if not strips and record.get("path"):
-        strips = [{"index": 1, "path": str(record["path"]), "cut_kind": "end"}]
-
     routing = configured.get("routing", {})
     priv_policy = policy.PrivacyPolicy(
         zdr=bool(routing.get("zdr", False)),
@@ -804,18 +909,23 @@ def _recognize_record(
         allow_subscription_cli=bool(routing.get("allow_subscription_cli", False)),
         public_preview=bool(routing.get("public_preview", False)),
     )
-    ocr_backend = str(region_cfg.get("ocr", "tesseract"))
-    keep_logs = bool(configured.get("logs", {}).get("keep", True))
-    return recognize_strips(
-        strips,
-        ocr_backend,
-        language=str(region_cfg.get("language", "eng")),
-        psm=int(region_cfg.get("psm", 6)),
+    return recognize_capture(
+        record,
+        region_cfg,
         priv_policy=priv_policy,
         run_id=run_id,
         ephemeral=ephemeral,
-        keep_logs=keep_logs,
         today=today,
+        keep_logs=bool(configured.get("logs", {}).get("keep", True)),
+    )
+
+
+def _write_recognition(directory: Path, page: recognize.Recognition) -> None:
+    """Keep the text as recognized, and how it was read, beside its picture."""
+    (directory / captures.RECOGNIZED).write_text(page.text, encoding="utf-8")
+    (directory / recognize.RECORD).write_text(
+        json.dumps({"schema": "fari.recognition/1", **page.details()}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
     )
 
 
@@ -838,10 +948,10 @@ def _hand_over_text(
 ) -> None:
     """Recognize a capture held in ``capture_dir`` and report its text instead of reading it."""
     try:
-        recognized = _recognize_record(record, configured, run_id=None, ephemeral=True)
-        _require_text(recognized, status)
-        text = textlib.reflow(recognized)
-        (capture_dir / captures.RECOGNIZED).write_text(recognized, encoding="utf-8")
+        page = _recognize_record(record, configured, run_id=None, ephemeral=True)
+        _require_text(page.text, status)
+        text = page.paragraphs()
+        _write_recognition(capture_dir, page)
         text_path = capture_dir / captures.TEXT
         text_path.write_text(text, encoding="utf-8")
     except BaseException as err:
@@ -849,6 +959,8 @@ def _hand_over_text(
             status.emit("failed", error_class=type(err).__name__, reason=str(err))
         raise
     if status is None:
+        for warning in page.warnings:
+            print(f"fari: {warning}", file=sys.stderr)
         print(text, end="")
         return
     status.emit(
@@ -861,6 +973,8 @@ def _hand_over_text(
         width=record.get("width"),
         height=record.get("height"),
         chars=len(text),
+        **page.details(),
+        layers=record.get("layers"),
     )
 
 
@@ -876,6 +990,8 @@ def attach_captures(reading: library.Reading, held: Sequence[Path]) -> list[str]
         try:
             _copy_capture_to_attachments(load_capture_record(capture_dir / captures.RECORD), target)
             shutil.copy2(capture_dir / captures.RECOGNIZED, target / "ocr.txt")
+            if (capture_dir / recognize.RECORD).is_file():
+                shutil.copy2(capture_dir / recognize.RECORD, target / recognize.RECORD)
         except (OSError, errors.FariError) as err:
             notices.append(f"The picture of capture {capture_dir.name} could not be kept with this reading: {err}")
     return notices
@@ -911,7 +1027,7 @@ def speak_captured_record(
         if steer is None:
             # A one-reading instruction crosses to a detached scroll worker with its settings.
             steer = steer_mod.as_plan(configured.get("region", configlib.DEFAULTS["region"]).get("steer"))
-        text = _recognize_record(
+        page = _recognize_record(
             record,
             configured,
             run_id=reading.id if reading is not None else (run_dir.name if run_dir is not None else None),
@@ -920,13 +1036,15 @@ def speak_captured_record(
         )
         if reading is not None:
             reading.attachments_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            (reading.attachments_dir / "ocr.txt").write_text(text, encoding="utf-8")
+            _write_recognition(reading.attachments_dir, page)
         elif run_dir is not None:
-            (run_dir / "ocr.txt").write_text(text, encoding="utf-8")
-        _require_text(text, status)
+            _write_recognition(run_dir, page)
+        _require_text(page.text, status)
 
         if on_text is not None:
-            on_text(text)
+            on_text(page.text)
+        # Places tell paragraphs apart that would be spoken as one without them.
+        text = page.paragraphs() if page.placed else page.text
 
         effective_speech_cfg = (
             build_region_speech_config(configured) if speech_cfg is None else deepcopy(speech_cfg)
@@ -1176,13 +1294,9 @@ def _earlier_text(reading: library.Reading, record: dict[str, Any], region_cfg: 
     try:
         return (reading.attachments_dir / "ocr.txt").read_text(encoding="utf-8")
     except FileNotFoundError:
-        return recognize_strips(
-            list(record.get("strips") or []),
-            "tesseract",
-            language=str(region_cfg.get("language", "eng")),
-            psm=int(region_cfg.get("psm", 6)),
-            keep_logs=False,
-        )
+        # Only the words are compared, which is no reason to send the picture anywhere.
+        ocr = "tesseract" if region_cfg.get("ocr") == "luna" else region_cfg.get("ocr", "auto")
+        return recognize_capture(record, {**region_cfg, "ocr": ocr}, keep_logs=False).text
 
 
 def replace_reading(root: Path, reading_id: str, *, geometry: str, text: str, region_cfg: dict[str, Any]) -> bool:
@@ -1262,7 +1376,9 @@ def _finish_scroll_session(active: dict[str, Any]) -> None:
     notify("Finishing text capture", "Assembling the page and recognizing its text")
 
 
-def _shoot_into(directory: Path, geometry: str | None, image_format: str, binary: str) -> dict[str, Any]:
+def _shoot_into(
+    directory: Path, geometry: str | None, image_format: str, binary: str
+) -> dict[str, Any]:
     directory.mkdir(mode=0o700)
     return run_capture_shot(
         geometry,
@@ -1290,8 +1406,9 @@ def _capture_and_read(
     """Take a picture of one region, report its place and read it, or hand over its text.
 
     An overlay that was in the picture answers ``retake`` once it has stepped
-    aside. The library holds nothing of the capture until there is a picture,
-    and never anything of a capture whose text is handed over.
+    aside. The library holds nothing of the
+    capture until there is a picture, and never anything of a capture whose text
+    is handed over.
     """
     ack_fd = capture_ack_fd
     pcm_handed_off = False

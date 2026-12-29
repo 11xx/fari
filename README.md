@@ -33,7 +33,7 @@ make install      # stage the pinned Kokoro runtime and install the fari CLI via
 make install-gui  # optional: build and install the native Wayland overlay (fari-ui)
 ```
 
-Screen-region reading (`fari region`) uses [`rotulus`](https://github.com/11xx/rotulus) and `tesseract`. `slurp` is only needed to select a region for `fari region scroll` without `--geometry`, or with another capture tool. Building `fari-ui` requires a C11 compiler, `pkg-config`, `libmpv` (>= 2.0 headers; loaded at runtime via `dlopen`), [`umber`](https://github.com/11xx/umber), [`gishur`](https://github.com/11xx/gishur), and [`umber-shell`](https://github.com/11xx/umber-shell).
+Screen-region reading (`fari region`) uses [`rotulus`](https://github.com/11xx/rotulus) to take pictures and to read their text on this machine. `rotulus text --providers` lists its readers and languages, and `fari region reader` tells which one is in use. Without a reader that is ready, `tesseract` is called directly. `slurp` is only needed to select a region for `fari region scroll` without `--geometry`, or with another capture tool. Building `fari-ui` requires a C11 compiler, `pkg-config`, `libmpv` (>= 2.0 headers; loaded at runtime via `dlopen`), [`umber`](https://github.com/11xx/umber), [`gishur`](https://github.com/11xx/gishur), and [`umber-shell`](https://github.com/11xx/umber-shell).
 
 ### Resident overlay
 

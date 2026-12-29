@@ -122,6 +122,37 @@ def test_a_picture_with_the_card_in_it_is_taken_again(tools, second_fails: bool)
     assert Path(events[-1]["picture_path"]).read_text() == used[used.index("-o") + 1]
 
 
+def test_the_places_of_lines_make_paragraphs_of_a_capture(tools) -> None:
+    env, log = tools
+    lines = ["Harbour news", "The harbour opens at dawn, when the boats", "come in.", "A keeper counts lamps."]
+    widths, tops = [120, 400, 80, 200], [0, 40, 60, 100]
+    spans, start = [], 0
+    for line, width, top in zip(lines, widths, tops):
+        corners = [[0, top], [width, top], [width, top + 15], [0, top + 15]]
+        spans.append({"kind": "line", "range": [start, start + len(line)], "polygon": corners})
+        start += len(line) + 1
+    env["FAKE_ROTULUS_TEXT"] = json.dumps({
+        "schema": "text-recognition/1", "image": {"sha256": "0" * 64, "width": 500, "height": 300},
+        "provider": {"id": "ppocr", "version": "1", "variant": "small"}, "requested": ["en"],
+        "text": "\n".join(lines), "warnings": [], "spans": spans,
+    })  # fmt: skip
+    whole = "Harbour news\n\nThe harbour opens at dawn, when the boats come in.\n\nA keeper counts lamps.\n"
+    code, events, stderr = _run("read", env, "--to-text")
+    assert code == 0, stderr
+    done = events[-1]
+    assert (done["reader"], done["languages"], done["warnings"]) == ("ppocr/small", ["en"], [])
+    assert Path(done["text_path"]).read_text() == whole
+    held = Path(done["text_path"]).parent
+    assert (held / "ocr.txt").read_text() == "\n".join(lines) + "\n"
+    assert json.loads((held / "recognition.json").read_text())["reader"] == "ppocr/small"
+    # A reading at once speaks the same paragraphs.
+    code, events, stderr = _run("read", env)
+    assert code == 0, stderr
+    reading = _root(env) / "readings" / next(event["reading_id"] for event in events if event["event"] == "ocr")
+    assert (reading / "source.txt").read_text() == whole
+    assert (reading / "attachments" / "recognition.json").is_file()
+
+
 def _held(env: dict[str, str]) -> list[Path]:
     return sorted((Path(env["XDG_RUNTIME_DIR"]) / "fari" / "captures").glob("*"))
 

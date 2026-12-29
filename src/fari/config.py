@@ -23,7 +23,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from . import language, prep
+from . import language, prep, recognize
 
 DEFAULT_IDLE_TIMEOUT = 120.0
 EXPRESSION_LEVELS: tuple[str, ...] = ("clean", "speakers", "directed")
@@ -153,7 +153,12 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "setup": "",
         "route": "local:kokoro",
         "prep": "",
-        "ocr": "tesseract",
+        # "auto" reads with rotulus if one of its readers on this machine is ready, else with Tesseract itself.
+        "ocr": "auto",
+        # A rotulus reader (id/variant) and BCP 47 language tags; empty leaves both to rotulus.
+        "reader": "",
+        "languages": [],
+        # Tesseract's own name for the language, for when it is called directly.
         "language": "eng",
         "psm": 6,
         "image_format": "jxl",
@@ -295,6 +300,11 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
             if isinstance(entry, (dict, list, bool)):
                 raise ValueError(f"{name} entries must be strings, not {entry!r}")
             text = str(entry).strip()
+            if section == "region" and key == "languages" and text:
+                try:
+                    text = recognize.language_tag(text)
+                except ValueError as err:
+                    raise ValueError(f"{name} {err}") from None
             if text and text not in items:
                 items.append(text)
         return items
@@ -364,6 +374,16 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
             raise ValueError(f"{name}: {err}") from err
     if section == "speech" and key == "accent":
         return text_val.strip().lower()
+    if section == "region" and key == "ocr":
+        norm = text_val.strip().lower()
+        if norm not in recognize.BACKENDS:
+            raise ValueError(f"{name} must be one of {', '.join(recognize.BACKENDS)}, not {value!r}")
+        return norm
+    if section == "region" and key == "reader":
+        try:
+            return recognize.check_reader(text_val)
+        except ValueError as err:
+            raise ValueError(f"{name} {err}") from None
     if section == "region" and key == "then":
         norm = text_val.strip().lower()
         if norm not in CAPTURE_THEN:

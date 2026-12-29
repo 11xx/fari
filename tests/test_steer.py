@@ -13,8 +13,8 @@ from copy import deepcopy
 import pytest
 
 from fari import (
-    adapters, cli, config, contract, dialects, errors, estimate, library, pipeline, policy, prep, provenance, region, script,
-    status, steer,
+    adapters, cli, config, contract, dialects, errors, estimate, library, pipeline, policy, prep, provenance, recognize, region,
+    script, status, steer,
 )  # fmt: skip
 
 ARTICLE = """Coastal cities face a familiar dilemma.
@@ -521,7 +521,8 @@ def test_a_captured_text_is_read_as_the_pending_instruction_asks(monkeypatch, tm
     strip = tmp_path / "strip.png"
     strip.write_bytes(b"x")
     monkeypatch.setattr(region, "notify", lambda *a, **k: None)
-    monkeypatch.setattr(region, "recognize_strips", lambda *a, **k: "Some text.")
+    page = recognize.Recognition.of_text("Some text.", "tesseract")
+    monkeypatch.setattr(region, "recognize_capture", lambda *a, **k: page)
     monkeypatch.setattr(region.pipeline, "speak", speak)
     cfg = deepcopy(config.DEFAULTS)
     cfg["region"]["steer"] = "slower, warm"

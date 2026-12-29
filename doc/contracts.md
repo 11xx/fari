@@ -682,8 +682,10 @@ or is not kept, both stay.
 speaks nor keeps a reading. The events are the same through `ocr`, which names
 no reading, and end with `recognized` and exit status 0. It carries `mode`,
 `capture` (the capture's identifier), `text_path`, `picture_path`, `geometry`,
-`width`, `height` and `chars`. The text has its paragraphs put together. The
-files are in `$XDG_RUNTIME_DIR/fari/captures/<capture>/`, which is private,
+`width`, `height` and `chars`, and how the text was read: `reader`, `languages`
+(the BCP 47 tags that were asked for, empty when the reader chose), `warnings`
+(sentences for people), and `layers` (`included` or `excluded`) if the capture
+record has it. The text has its paragraphs put together. The files are in `$XDG_RUNTIME_DIR/fari/captures/<capture>/`, which is private,
 lives in memory and holds the newest 20 captures. A picture without text ends
 with `failed` and `EmptyOCR`, and is not held. Without a status descriptor the
 text goes to standard output, and a scroll stays in the foreground until it is
@@ -695,6 +697,33 @@ reading: `kind` is `region`, and `attachments/` has the picture, strips,
 `attachments/capture-2/`, and so on. The words spoken are the submitted ones.
 Nothing is copied when the reading is not kept. A capture that is not held any
 more is reported as a notice.
+
+`region.ocr` chooses what recognizes the text. `auto` gives the whole page to
+`rotulus text`, which uses the first of its readers that is ready, and reads
+with Tesseract itself when rotulus cannot; a warning then says why. It never
+sends a picture off the machine, unless `region.reader` names a reader that
+does. `rotulus` fails instead of using Tesseract, `tesseract` calls it directly,
+and `luna` sends the picture through the Codex CLI. A reader that sends pictures
+away needs the permission that `luna` needs (`--allow-subscription-ocr`).
+`region.reader` (`ID/VARIANT`) and `region.languages` (BCP 47 tags) are passed to
+rotulus, and empty ones leave the choice to it. If only `region.language`,
+Tesseract's own code, is set, rotulus is asked for the same language.
+
+`reader` is `ID/VARIANT` for a reader of rotulus, and `tesseract` or `luna` when
+fari called that itself. Captures and region readings keep it with `languages`
+and `warnings` in `recognition.json` (`fari.recognition/1`) beside `ocr.txt`,
+which has the lines as they were recognized. Where the reader reports the places
+of lines, paragraphs come from them, and a region that is read at once is spoken
+in these paragraphs.
+
+`fari region reader [--json]` tells which reader the next capture gets. It reads
+no picture, downloads nothing and succeeds whatever is installed. The result has
+`ocr`, `rotulus` (installed), `settings` (whether `rotulus settings` exists),
+`reader`, `label` (a name for people), `state` (`ready`, `not-enabled`,
+`damaged`, `unavailable`, `unchecked`), `languages`, `suggested` (null, or a
+reader that rotulus prefers and that only misses its download: `reader`,
+`label`, `download_bytes`, `license`), and where they apply `reason` and
+`network` (where pictures are sent).
 
 The setting `region.then` tells the overlay what to do with captured text:
 `text` puts it in the text box, `read` reads it at once. It does not change the

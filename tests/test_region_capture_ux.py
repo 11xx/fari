@@ -72,6 +72,13 @@ with open({str(log_file)!r}, "a", encoding="utf-8") as fp:
 from pathlib import Path
 args = sys.argv[1:]
 sub = args[0]
+if sub in ("config", "text"):
+    with open({str(log_file)!r}, "a", encoding="utf-8") as fp:
+        fp.write("asked:" + json.dumps(args) + "\\n")
+    answer = os.environ.get("FAKE_ROTULUS_TEXT")
+    if sub == "text" and answer:
+        print(answer)
+    sys.exit(0 if sub == "config" or answer else 3)
 def opt(k):
     return args[args.index(k) + 1]
 out = Path(opt("-o"))
@@ -86,7 +93,11 @@ elif os.environ.get("FAKE_SELECT_CANCEL") == "1":
     sys.exit(130)
 else:
     geom = "100,200 500x300"
+layers = os.environ.get("FAKE_LAYERS") if "--layers" in args else "included"
 if sub == "shot":
+    if not layers:
+        sys.stderr.write("rotulus: unknown option --layers\\n")
+        sys.exit(2)
     if "--geometry" in args and os.environ.get("FAKE_RETAKE_FAIL") == "1":
         sys.exit(1)
     with log.open("a", encoding="utf-8") as fp:
@@ -103,6 +114,7 @@ if sub == "shot":
         "geometry": geom,
         "width": 500,
         "height": 300,
+        "layers": layers,
         "gaps": [],
         "strips": [{{"index": 1, "path": str(s1), "y_start": 0, "y_end": 300, "height": 300, "cut_kind": "end"}}],
     }}), encoding="utf-8")

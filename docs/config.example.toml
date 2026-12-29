@@ -259,8 +259,21 @@
 # prep = ""
 # prep_model = ""
 
-# OCR engine, Tesseract language and page segmentation mode.
-# ocr = "tesseract"
+# What recognizes the text of a capture. "auto" uses the readers of rotulus that
+# are ready on this machine, and Tesseract itself when there is none. "rotulus"
+# and "tesseract" insist on one of them. "luna" sends the picture to OpenAI
+# through the Codex CLI and has to be allowed. `fari region reader` tells which
+# reader is in use.
+# ocr = "auto"
+
+# One rotulus reader (`rotulus text --providers` lists them, like "ppocr/small")
+# and the languages to read, as tags like ["pt", "en"]. Empty leaves both to
+# rotulus. A reader that sends pictures away has to be allowed like "luna".
+# reader = ""
+# languages = []
+
+# Language and page segmentation mode for Tesseract when it is called directly.
+# With no languages above, a language set here is the one rotulus is asked for.
 # language = "eng"
 # psm = 6
 

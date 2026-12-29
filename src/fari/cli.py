@@ -60,6 +60,7 @@ from . import (
     project_flow,
     protocol,
     provenance as provenance_mod,
+    recognize,
     region,
     runtime,
     script,
@@ -2610,6 +2611,10 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         region_cfg["ocr"] = args.ocr
     if getattr(args, "language", None) is not None:
         region_cfg["language"] = args.language
+        region_cfg["languages"] = recognize.tags_of_packs(args.language)
+    for key in ("reader", "languages"):
+        if getattr(args, key, None) is not None:
+            region_cfg[key] = config.coerce("region", key, getattr(args, key), config.DEFAULTS["region"][key])
     if getattr(args, "psm", None) is not None:
         region_cfg["psm"] = args.psm
     if getattr(args, "image_format", None) is not None:
@@ -2690,20 +2695,30 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         return region.cmd_cancel()
     if action == "status":
         return region.cmd_status()
+    if action == "reader":
+        report = region.reader_status(region_cfg)
+        if args.json:
+            cli_output.emit_success(report)
+        else:
+            print(recognize.status_line(report))
+        return 0
     if action == "doctor":
         cap_bin = region.capture_binary()
         cap_ok = shutil.which(cap_bin) is not None or Path(cap_bin).is_file()
         print(f"capture: {cap_bin}")
         print(f"region route: {region_cfg.get('route', 'local:kokoro')}")
-        print(f"ocr: {region_cfg.get('ocr', 'tesseract')}")
+        reader = region.reader_status(region_cfg)
+        print(f"ocr: {region_cfg.get('ocr', 'auto')}")
+        print(f"text reader: {recognize.status_line(reader)}")
         print(f"{'ok' if cap_ok else 'missing':8} capture backend ({Path(cap_bin).name})")
         # rotulus selects a region itself, except where the overlay must hear of the place before the picture.
         slurp_ok = shutil.which("slurp") is not None
         slurp_needed = not region.is_rotulus(cap_bin)
         slurp_use = "" if slurp_needed else " (optional: scroll without --geometry)"
         print(f"{'ok' if slurp_ok else 'missing':8} slurp{slurp_use}")
-        print(f"{'ok' if shutil.which('tesseract') else 'missing':8} tesseract")
-        return 0 if (cap_ok and (slurp_ok or not slurp_needed) and shutil.which("tesseract")) else 1
+        reader_ok = reader["state"] == "ready"
+        print(f"{'ok' if reader_ok else 'missing':8} text reader")
+        return 0 if (cap_ok and (slurp_ok or not slurp_needed) and reader_ok) else 1
     raise ValueError(f"unknown region action: {action}")
 
 
@@ -5718,6 +5733,7 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         ("ingest", "ingest a rotulus/capture-1 JSON file or stdin (-) and speak its text"),
         ("status", "show active scrolling region capture"),
         ("cancel", "cancel active scrolling region capture"),
+        ("reader", "show which text reader captures are read with"),
         ("doctor", "check region capture and OCR dependencies"),
     ):
         rp = region_sub.add_parser(rname, help=rhelp, formatter_class=Help)
@@ -5727,6 +5743,8 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
                 metavar="CAPTURE_JSON",
                 help="path to a rotulus/capture-1 JSON file, or - for stdin",
             )
+            rp.add_argument("--json", action="store_true", help="emit one fari.result/1 JSON envelope")
+        elif rname == "reader":
             rp.add_argument("--json", action="store_true", help="emit one fari.result/1 JSON envelope")
         else:
             rp.add_argument("--geometry", help='logical Wayland region "X,Y WxH"')
@@ -5742,8 +5760,10 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
                 metavar="READING_ID",
                 help="earlier reading of the same region to set aside if the page still holds its text",
             )
-        rp.add_argument("--ocr", choices=("tesseract", "luna"), help="OCR backend")
-        rp.add_argument("--language", help="Tesseract language")
+        rp.add_argument("--ocr", choices=recognize.BACKENDS, help="what recognizes the text (default: region.ocr)")
+        rp.add_argument("--reader", metavar="ID/VARIANT", help="rotulus text reader, as `rotulus text --providers` lists")
+        rp.add_argument("--languages", metavar="TAGS", help="languages of the text, like en,pt")
+        rp.add_argument("--language", help="Tesseract language, like eng+por")
         rp.add_argument("--psm", type=int, help="Tesseract page segmentation mode")
         rp.add_argument("--image-format", choices=("png", "jxl"), help="captured image format")
         rp.add_argument("--overlay", action=argparse.BooleanOptionalAction, default=None)

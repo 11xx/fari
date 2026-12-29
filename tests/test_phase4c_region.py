@@ -28,25 +28,28 @@ def test_tesseract_tsv_overlap_deduplication_and_receipt():
             "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext",
             "5\t1\t1\t1\t1\t1\t10\t12\t40\t16\t95\tShared",
             "5\t1\t1\t1\t1\t2\t55\t12\t40\t16\t95\tline",
-            "5\t1\t1\t1\t2\t1\t10\t80\t40\t16\t95\tBrand",
+            '5\t1\t1\t1\t2\t1\t10\t80\t40\t16\t95\t"Brand',
             "5\t1\t1\t1\t2\t2\t55\t80\t40\t16\t95\tnew",
         ]
     )
-    lines = region.parse_tesseract_tsv_lines(tsv_strip2)
-    deduped = region.deduplicate_overlap_tsv("First line\nShared line\n", lines, overlap_px=48)
-    assert deduped == "Brand new\n"
+    lines = region.parse_tesseract_lines(tsv_strip2)
+    assert lines == [("Shared line", (10, 12, 95, 28)), ('"Brand new', (10, 80, 95, 96))]
+    # A quotation mark is a character of its word, and the rest of the strip is not lost to it.
+    assert region.without_overlap(["First line", "Shared line"], lines, 48) == lines[1:]
+    # The same words further down are another line.
+    assert region.without_overlap(["First line", "Shared line"], [lines[1], lines[0]], 200) == [lines[1], lines[0]]
 
 
 def test_luna_ocr_is_gated_by_unified_privacy_policy_and_records_subscription_receipt(tmp_path, monkeypatch):
     s1 = tmp_path / "strip-0001.png"
     s1.write_bytes(b"PNG")
-    strips = [{"index": 1, "path": str(s1), "y_start": 0, "y_end": 100, "cut_kind": "end"}]
+    record = {"strips": [{"index": 1, "path": str(s1), "y_start": 0, "y_end": 100, "cut_kind": "end"}]}
 
     # Refused by default (ZDR) and under --no-zdr without subscription opt-in.
     with pytest.raises(policy.PolicyError, match="subscription CLI"):
-        region.recognize_strips(strips, "luna", priv_policy=policy.PrivacyPolicy(zdr=True))
+        region.recognize_capture(record, {"ocr": "luna"}, priv_policy=policy.PrivacyPolicy(zdr=True))
     with pytest.raises(policy.PolicyError, match="subscription CLI"):
-        region.recognize_strips(strips, "luna", priv_policy=policy.PrivacyPolicy(zdr=False))
+        region.recognize_capture(record, {"ocr": "luna"}, priv_policy=policy.PrivacyPolicy(zdr=False))
 
     # Allowed when explicitly opted in, recording an OCR subscription receipt.
     def fake_run(cmd, check=True):
@@ -54,13 +57,13 @@ def test_luna_ocr_is_gated_by_unified_privacy_policy_and_records_subscription_re
         Path(cmd[out_idx]).write_text(json.dumps({"text": "Luna transcribed line.\n"}), encoding="utf-8")
 
     monkeypatch.setattr(region.subprocess, "run", fake_run)
-    text = region.recognize_strips(
-        strips,
-        "luna",
+    page = region.recognize_capture(
+        record,
+        {"ocr": "luna"},
         priv_policy=policy.PrivacyPolicy(zdr=True, allow_subscription_cli=True),
         run_id="r-luna",
     )
-    assert text == "Luna transcribed line.\n"
+    assert (page.text, page.reader) == ("Luna transcribed line.\n", "luna")
     ocr_receipts = [r for r in usage.read_all() if r["stage"] == "ocr"]
     assert ocr_receipts[-1]["route"] == "ocr:luna"
     assert ocr_receipts[-1]["cost_basis"] == "subscription"
