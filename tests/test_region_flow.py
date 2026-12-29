@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from fari import cli, config, deletion, library, region
+from fari import captures, cli, config, deletion, library, playback, region
 from test_region_capture_ux import (
     _isolated_env, _launch_supervised_region, _make_fake_tools, _read_events_until, _write_exe,
 )
@@ -24,16 +24,15 @@ SHORT = "The harbour opens at dawn.\nGulls argue over nets.\nA keeper counts lam
 PAGE = "Harbour news\n" + SHORT + "Boats leave for open water.\n"
 
 
-def _run(action: str, env: dict[str, str], *options: str, on_event: Any = None, ack: bool = True):
+def _run(action: str, env: dict[str, str], *options: str, on_event: Any = None, ack: str = "ok"):
     """Run one supervised capture, answering every event that asks the overlay to make room."""
     proc, status, pcm, ack_w = _launch_supervised_region(action, env, list(options))
-    waits_on = "capture_region" if action == "scroll" else "selecting"
 
     def handle(event: dict[str, Any]) -> None:
         if on_event is not None:
             on_event(proc, event)
-        if ack and event["event"] == waits_on:
-            os.write(ack_w, b"ok\n")
+        if ack and event["event"] == "capture_region":
+            os.write(ack_w, f"{ack}\n".encode())
 
     try:
         events, _ = _read_events_until(status, pcm, on_event=handle)
@@ -69,22 +68,24 @@ def tools(tmp_path: Path) -> tuple[dict[str, str], Path]:
     return _isolated_env(tmp_path, bin_dir), log
 
 
-def test_reading_clears_the_screen_before_rotulus_selects(tools) -> None:
+def test_reading_selects_at_once_and_reports_the_place_after_the_picture(tools) -> None:
     env, log = tools
-    calls_at_clear: list[int] = []
+    calls_at_place: list[int] = []
 
     def on_event(_proc: Any, event: dict[str, Any]) -> None:
-        if event["event"] == "selecting":
-            time.sleep(0.3)
-            calls_at_clear.append(len(_calls(log)))
+        if event["event"] == "capture_region":
+            calls_at_place.append(len(_calls(log)))
 
     code, events, stderr = _run("read", env, on_event=on_event)
     assert code == 0, stderr
-    assert calls_at_clear == [0]
-    assert [event["event"] for event in events][:4] == ["selecting", "capture_region", "ocr", "accepted"]
+    assert calls_at_place == [1]
+    assert [event["event"] for event in events][:5] == [
+        "selecting", "capture_region", "capturing", "ocr", "accepted",
+    ]
     assert events[-1]["event"] == "complete"
-    selecting, place, ocr = events[:3]
-    assert (selecting["mode"], selecting["clear"]) == ("single", True)
+    selecting, place, free, ocr = events[:4]
+    assert selecting["mode"] == "single" and "clear" not in selecting
+    assert (free["mode"], free["geometry"]) == ("single", PLACE)
     assert (place["mode"], place["geometry"], place["scroll"]) == ("single", PLACE, True)
     assert (ocr["mode"], ocr["geometry"]) == ("single", PLACE)
     assert _kept(env) == {ocr["reading_id"]}
@@ -96,11 +97,141 @@ def test_reading_clears_the_screen_before_rotulus_selects(tools) -> None:
     assert Path(record["strips"][0]["path"]).is_relative_to(attachments)
 
 
-def test_a_silent_overlay_holds_the_selection_only_briefly(tools) -> None:
+def test_a_silent_overlay_holds_the_picture_only_briefly(tools) -> None:
     env, log = tools
-    code, _, stderr = _run("read", env, ack=False)
+    seen: dict[str, float] = {}
+    code, _, stderr = _run(
+        "read", env, ack="", on_event=lambda _p, event: seen.setdefault(event["event"], time.monotonic())
+    )
     assert code == 0, stderr
+    assert 0.4 < seen["capturing"] - seen["capture_region"] < 2.0
     assert len(_calls(log)) == 1
+
+
+@pytest.mark.parametrize("second_fails", [False, True])
+def test_a_picture_with_the_card_in_it_is_taken_again(tools, second_fails: bool) -> None:
+    env, log = tools
+    if second_fails:
+        env["FAKE_RETAKE_FAIL"] = "1"
+    code, events, stderr = _run("read", env, "--to-text", ack="retake")
+    assert code == 0, stderr
+    first, second = _calls(log)
+    assert "--geometry" not in first and second[second.index("--geometry") + 1] == PLACE
+    assert [event["event"] for event in events] == ["selecting", "capture_region", "capturing", "ocr", "recognized"]
+    used = first if second_fails else second
+    assert Path(events[-1]["picture_path"]).read_text() == used[used.index("-o") + 1]
+
+
+def _held(env: dict[str, str]) -> list[Path]:
+    return sorted((Path(env["XDG_RUNTIME_DIR"]) / "fari" / "captures").glob("*"))
+
+
+@pytest.mark.parametrize("action", ["read", "scroll"])
+def test_text_is_handed_over_instead_of_read(tools, action: str) -> None:
+    env, _ = tools
+    env["FAKE_OCR_TEXT"] = SHORT
+    code, events, stderr = _run(action, env, "--geometry", PLACE, "--to-text", on_event=(
+        _finish_when_capturing if action == "scroll" else None
+    ))
+    assert code == 0, stderr
+    assert [event["event"] for event in events][-2:] == ["ocr", "recognized"]
+    done = events[-1]
+    (held,) = _held(env)
+    assert (done["capture"], done["geometry"], done["width"]) == (held.name, PLACE, 500)
+    assert done["mode"] == ("single" if action == "read" else "scroll")
+    text = Path(done["text_path"]).read_text()
+    assert Path(done["text_path"]).parent == held and text.split() == SHORT.split() and done["chars"] == len(text)
+    assert Path(done["picture_path"]).is_file() and Path(done["picture_path"]).parent == held
+    assert held.stat().st_mode & 0o777 == 0o700 and held.parent.stat().st_mode & 0o777 == 0o700
+    record = region.load_capture_record(held / "capture.json")
+    assert Path(record["strips"][0]["path"]).is_relative_to(held)
+    assert _kept(env) == set() and len(list(held.glob("*.jxl"))) == 1
+
+
+@pytest.mark.parametrize("action", ["read", "scroll"])
+def test_a_capture_without_text_is_not_held(tools, action: str) -> None:
+    env, _ = tools
+    env["FAKE_OCR_TEXT"] = " "
+    code, events, _ = _run(action, env, "--geometry", PLACE, "--to-text", on_event=(
+        _finish_when_capturing if action == "scroll" else None
+    ))
+    assert code == 1
+    assert (events[-1]["event"], events[-1]["error_class"]) == ("failed", "EmptyOCR")
+    assert _held(env) == []
+
+
+def test_only_the_newest_captures_are_held(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    made = [captures.create() for _ in range(captures.KEPT + 2)]
+    assert sorted(captures.root().iterdir()) == made[2:]
+
+
+def _speak(env: dict[str, str], *options: str) -> tuple[dict[str, Any], str]:
+    done = subprocess.run(
+        [sys.executable, "-m", "fari", "speak", "Words of my own.", "--json", "--no-play", "--no-window",
+         "--route", "fixture:tone", "--no-prep", *options],
+        env=env, capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)["result"], done.stderr
+
+
+def _capture(env: dict[str, str], text: str) -> str:
+    code, events, stderr = _run("read", {**env, "FAKE_OCR_TEXT": text}, "--to-text")
+    assert code == 0, stderr
+    return events[-1]["capture"]
+
+
+def test_spoken_text_keeps_the_captures_it_came_from(tools) -> None:
+    env, _ = tools
+    first, second = _capture(env, SHORT), _capture(env, PAGE)
+    result, _ = _speak(env, "--capture", first, "--capture", second)
+    reading = library.Reading.open(_root(env), result["reading_id"])
+    assert reading.manifest["kind"] == "region"
+    assert reading.source_path.read_text().strip() == "Words of my own."
+    for place, text in ((reading.attachments_dir, SHORT), (reading.attachments_dir / "capture-2", PAGE)):
+        assert (place / "ocr.txt").read_text() == text
+        record = region.load_capture_record(place / "capture.json")
+        assert Path(record["path"]).parent == place and Path(record["strips"][0]["path"]).parent == place / "strips"
+    assert len(_held(env)) == 2
+
+
+def test_captures_are_not_kept_with_a_reading_that_is_not(tools) -> None:
+    env, _ = tools
+    _speak(env, "--capture", _capture(env, SHORT), "--keep", "nothing")
+    assert _kept(env) == set()
+
+
+@pytest.mark.parametrize("gone", ["capture_01kdj7q3vre0rv0k4x4zjz2c2f", "../../etc"])
+def test_a_capture_that_is_gone_is_told_and_the_text_still_read(tools, gone: str) -> None:
+    env, _ = tools
+    result, stderr = _speak(env, "--capture", gone)
+    assert any(gone in notice for notice in result["notices"])
+    assert library.Reading.open(_root(env), result["reading_id"]).manifest["kind"] == "speak"
+
+
+def test_the_terminal_prints_the_text_of_a_region_or_a_page(tools) -> None:
+    env, log = tools
+    command = [sys.executable, "-m", "fari", "region"]
+    env["FAKE_OCR_TEXT"] = SHORT
+    short = subprocess.run([*command, "--to-text"], env=env, capture_output=True, text=True, timeout=20, check=True)
+    assert short.stdout.split() == SHORT.split()
+    page = subprocess.Popen([*command, "scroll", "--geometry", PLACE, "--to-text"], env=env, stdout=-1, text=True)
+    deadline = time.monotonic() + 10.0
+    while "scroll_start:" not in log.read_text():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    time.sleep(0.2)  # the capture installs its signal handlers right after it says it started
+    subprocess.run(command, env=env, capture_output=True, timeout=20, check=True)
+    assert page.communicate(timeout=10)[0].split() == SHORT.split() and page.returncode == 0
+    assert _kept(env) == set()
+
+
+def test_the_overlay_is_told_what_to_do_with_captured_text() -> None:
+    assert config.coerce("region", "then", " Read ", "text") == "read"
+    with pytest.raises(ValueError):
+        config.coerce("region", "then", "both", "text")
+    assert playback.build_ui_snapshot(config.DEFAULTS)["settings"]["region.then"]["value"] == "text"
 
 
 def test_a_cancelled_selection_leaves_nothing(tools) -> None:
@@ -127,7 +258,7 @@ def test_another_capture_tool_selects_with_slurp_and_reports_the_same_events(tmp
     env["FARI_REGION_CAPTURE_BIN"] = str(bin_dir / "othershot")
     code, events, stderr = _run("read", env)
     assert code == 0, stderr
-    assert [event["event"] for event in events][:3] == ["selecting", "capture_region", "ocr"]
+    assert [event["event"] for event in events][:4] == ["selecting", "capture_region", "capturing", "ocr"]
     (call,) = _calls(log)
     assert call[call.index("--geometry") + 1] == PLACE
 

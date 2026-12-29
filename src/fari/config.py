@@ -29,6 +29,7 @@ DEFAULT_IDLE_TIMEOUT = 120.0
 EXPRESSION_LEVELS: tuple[str, ...] = ("clean", "speakers", "directed")
 VOICE_VARIETY_MODES: tuple[str, ...] = ("off", "rotate", "random", "any")
 VOICE_GENDERS: tuple[str, ...] = ("female", "male")
+CAPTURE_THEN: tuple[str, ...] = ("text", "read")
 KEEP_LEVELS: tuple[str, ...] = ("everything", "text", "nothing")
 
 DEFAULTS: dict[str, dict[str, Any]] = {
@@ -165,6 +166,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "prep_model": "",
         # Spoken captures open the overlay player like any other reading.
         "window": True,
+        # What the overlay does with captured text: put it in the text box, or read it at once.
+        "then": "text",
     },
 }
 
@@ -354,6 +357,11 @@ def coerce(section: str, key: str, value: Any, default: Any) -> Any:
         return norm
     if section == "speech" and key == "accent":
         return text_val.strip().lower()
+    if section == "region" and key == "then":
+        norm = text_val.strip().lower()
+        if norm not in CAPTURE_THEN:
+            raise ValueError(f"{name} must be one of {', '.join(CAPTURE_THEN)}, not {value!r}")
+        return norm
     if section == "library" and key == "keep":
         norm = text_val.strip().lower()
         if norm not in KEEP_LEVELS:

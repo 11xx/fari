@@ -20,7 +20,7 @@ import sys
 import textwrap
 import traceback
 import wave
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from copy import deepcopy
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -30,6 +30,7 @@ from . import (
     audio,
     batch,
     cache,
+    captures,
     casting,
     catalog,
     cli_output,
@@ -274,6 +275,7 @@ def _request_conflicts(args: argparse.Namespace) -> list[str]:
         ("detach", "--detach", True),
         ("no_daemon", "--no-daemon", True),
         ("no_pack", "--no-pack", False),
+        ("captures", "--capture", True),
     )
     for attr, label, is_bool_flag in flag_checks:
         val = getattr(args, attr, None)
@@ -295,6 +297,19 @@ def _steer_plan(args: argparse.Namespace) -> steer.SteerPlan | None:
         pace=getattr(args, "speed", None) is not None,
         accent=getattr(args, "accent", None) is not None,
     )
+
+
+def _held_captures(wanted: Iterable[str]) -> tuple[list[Path], list[str]]:
+    """Find the named captures, and say which of them are gone."""
+    held: list[Path] = []
+    missing: list[str] = []
+    for capture_id in dict.fromkeys(wanted):
+        found = captures.find(capture_id)
+        if found is None:
+            missing.append(f"Capture {capture_id} is not held any more, so its picture is not kept.")
+        else:
+            held.append(found)
+    return held, missing
 
 
 def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> int:
@@ -343,11 +358,15 @@ def speak(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) -> in
         input_source = "-" if args.input is None else args.input
         source_label = "text" if args.source is None else args.source
         source_text = " ".join(args.words) if args.words else stream_input(input_source)
+        held, missing = _held_captures(getattr(args, "captures", None) or ())
         result = pipeline.speak(
             source_text,
             configured,
             source=source_label,
             interactive=True,
+            kind="region" if held else "speak",
+            attach=(lambda reading: region.attach_captures(reading, held)) if held else None,
+            notices=missing,
             status=emitter,
             surface=getattr(args, "surface", None),
             pcm_fd=getattr(args, "pcm_fd", None),
@@ -2594,7 +2613,7 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
             region_extra["surface"] = surface
     try:
         if action == "read":
-            return region.cmd_read(configured, geometry=args.geometry, **region_extra)
+            return region.cmd_read(configured, geometry=args.geometry, to_text=args.to_text, **region_extra)
         if action == "single":
             try:
                 run_dir = region.cmd_single(configured, geometry=args.geometry, **region_extra)
@@ -2615,6 +2634,7 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         if action == "scroll":
             if args.replaces is not None:
                 region_extra["replaces"] = args.replaces
+            region_extra["to_text"] = args.to_text
             return region.cmd_scroll_toggle(configured, geometry=args.geometry, **region_extra)
     finally:
         if owned_emitter and emitter is not None:
@@ -4107,6 +4127,14 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         help="JSON fari.speak-request/1 file, or - for stdin (exclusive with text and speech/prep flags)",
     )
     say.add_argument("--source", default=None, help="label recorded in the manifest [text]")
+    say.add_argument(
+        "--capture",
+        dest="captures",
+        action="append",
+        default=None,
+        metavar="ID",
+        help="keep this screen capture with the reading, as `fari region --to-text` reports it; may be repeated",
+    )
     say.add_argument(
         "--no-pack",
         dest="no_pack",
@@ -5643,6 +5671,12 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
             rp.add_argument("--json", action="store_true", help="emit one fari.result/1 JSON envelope")
         else:
             rp.add_argument("--geometry", help='logical Wayland region "X,Y WxH"')
+        if rname in {"read", "scroll"}:
+            rp.add_argument(
+                "--to-text",
+                action="store_true",
+                help="print the recognized text in paragraphs instead of reading it, and keep no reading",
+            )
         if rname == "scroll":
             rp.add_argument(
                 "--replaces",

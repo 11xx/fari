@@ -54,6 +54,7 @@ UI_SETTINGS_KEYS: tuple[str, ...] = (
     "library.keep",
     "logs.keep",
     "library.prune_audio_days",
+    "region.then",
 )
 OPUS_VALID_RATES = frozenset({8000, 12000, 16000, 24000, 48000})
 

@@ -649,13 +649,16 @@ instead. `fari region single|scroll|cancel|status` are the separate steps.
 
 Over a status descriptor, a `read` emits in order:
 
-1. `selecting` with `mode: "single"` and `clear: true`. The supervising process
-   takes its windows off the screen and writes one line to the acknowledgement
-   descriptor. The selection opens then, or after a short bounded wait.
-2. `capture_region` with `mode: "single"`, `geometry` and `scroll`. The picture
-   is already taken and no acknowledgement is awaited. `scroll: true` means a
-   scroll capture of this geometry may be offered.
-3. `ocr` with `mode`, `geometry` and `reading_id`, which is omitted when nothing
+1. `selecting` with `mode: "single"`. The selection opens at once.
+2. `capture_region` with `mode: "single"`, `geometry` and `scroll`, once the
+   picture is taken. `scroll: true` means a scroll capture of this geometry may
+   be offered. The supervising process writes one line to the acknowledgement
+   descriptor within half a second: `ok` keeps the picture, and so does silence.
+   `retake` says that its windows were in the picture and are out of the way
+   now, so the same geometry is taken again. If that fails, the first is used.
+3. `capturing` with `mode: "single"` and `geometry`: no more pictures are taken,
+   and the windows may come back.
+4. `ocr` with `mode`, `geometry` and `reading_id`, which is omitted when nothing
    is kept, followed by the events of any reading.
 
 A selection that is given up ends with `cancelled` and exit status 130. A `read`
@@ -667,6 +670,28 @@ aside once the page's text is recognized, as `fari library delete --set-aside`
 does. It must be a kept single-region reading of the same geometry with at least
 80 % of its lines on the page. Otherwise, or when the scroll is cancelled, fails
 or is not kept, both stay.
+
+`fari region read|scroll --to-text` hands over the recognized text and neither
+speaks nor keeps a reading. The events are the same through `ocr`, which names
+no reading, and end with `recognized` and exit status 0. It carries `mode`,
+`capture` (the capture's identifier), `text_path`, `picture_path`, `geometry`,
+`width`, `height` and `chars`. The text has its paragraphs put together. The
+files are in `$XDG_RUNTIME_DIR/fari/captures/<capture>/`, which is private,
+lives in memory and holds the newest 20 captures. A picture without text ends
+with `failed` and `EmptyOCR`, and is not held. Without a status descriptor the
+text goes to standard output, and a scroll stays in the foreground until it is
+finished.
+
+`fari speak --capture ID`, which may be repeated, keeps that capture with the
+reading: `kind` is `region`, and `attachments/` has the picture, strips,
+`capture.json` and `ocr.txt` of any region reading. A second capture goes to
+`attachments/capture-2/`, and so on. The words spoken are the submitted ones.
+Nothing is copied when the reading is not kept. A capture that is not held any
+more is reported as a notice.
+
+The setting `region.then` tells the overlay what to do with captured text:
+`text` puts it in the text box, `read` reads it at once. It does not change the
+command line, where `fari region` reads at once unless `--to-text` is given.
 
 ## Cost and Time Estimate (`fari.estimate/1`)
 

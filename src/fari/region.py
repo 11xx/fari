@@ -25,12 +25,12 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import catalog, config as configlib, deletion, errors, ids, library, pipeline, policy, status as status_mod, steer as steer_mod, telemetry, usage
+from . import captures, catalog, config as configlib, deletion, errors, ids, library, pipeline, policy, status as status_mod, steer as steer_mod, telemetry, text as textlib, usage
 
 CONTRACT_SCHEMA = "rotulus/capture-1"
 
-# An overlay asked to clear the screen plays its closing animation before it answers.
-CLEAR_ACK_SECONDS = 1.5
+# How long an overlay may take to say whether it was in the picture.
+PICTURE_ACK_SECONDS = 0.5
 # A stopped reading may take a moment to settle before it can be removed.
 REPLACE_PATIENCE_SECONDS = 3.0
 # Share of the earlier reading's lines that must be on the scrolled page for it to be the same page.
@@ -484,34 +484,34 @@ def _close_fd_quietly(fd: int | None) -> None:
         pass
 
 
-def _wait_capture_ack(ack_fd: int | None, timeout: float = 0.35) -> None:
-    """Wait briefly for the supervising overlay to acknowledge dodging before capture."""
+def _wait_capture_ack(ack_fd: int | None, timeout: float = 0.35) -> str:
+    """Wait briefly for one line from the supervising overlay, and return it or an empty string."""
     if ack_fd is None or ack_fd < 0:
-        return
+        return ""
     deadline = time.monotonic() + max(0.0, timeout)
     buf = bytearray()
     try:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
-                return
+                return ""
             try:
                 readable, _, _ = select.select([ack_fd], [], [], remaining)
             except (OSError, ValueError):
-                return
+                return ""
             if not readable:
-                return
+                return ""
             try:
                 chunk = os.read(ack_fd, 64)
             except OSError:
-                return
+                return ""
             if not chunk:
-                return
+                return ""
             buf.extend(chunk)
             if b"\n" in buf:
-                return
+                return buf.partition(b"\n")[0].decode("utf-8", errors="replace").strip()
     except Exception:
-        return
+        return ""
 
 
 def read_scroll_session() -> dict[str, Any] | None:
@@ -772,6 +772,115 @@ def _copy_capture_to_attachments(record: dict[str, Any], attachments_dir: Path) 
     return stored
 
 
+def _recognize_record(
+    record: dict[str, Any],
+    configured: dict[str, dict[str, Any]],
+    *,
+    run_id: str | None,
+    ephemeral: bool,
+    today: date | None = None,
+) -> str:
+    """Recognize the text of a captured record under the region settings."""
+    region_cfg = configured.get("region", configlib.DEFAULTS["region"])
+    gaps = list(record.get("gaps", []))
+    if gaps:
+        if bool(region_cfg.get("refuse_gaps", False)):
+            raise RuntimeError(f"refusing capture with {len(gaps)} unrecovered tracking gap(s)")
+        notify(
+            "Scroll capture had unrecovered tracking loss",
+            f"{len(gaps)} gap(s) detected; reading captured portion",
+            urgency="critical",
+        )
+
+    strips = list(record.get("strips", []))
+    if not strips and record.get("path"):
+        strips = [{"index": 1, "path": str(record["path"]), "cut_kind": "end"}]
+
+    routing = configured.get("routing", {})
+    priv_policy = policy.PrivacyPolicy(
+        zdr=bool(routing.get("zdr", False)),
+        allow_training=str(routing.get("training", "forbid")).strip().lower() == "allow",
+        allow_batch_retention=str(routing.get("batch_retention", "forbid")).strip().lower() == "allow",
+        allow_subscription_cli=bool(routing.get("allow_subscription_cli", False)),
+        public_preview=bool(routing.get("public_preview", False)),
+    )
+    ocr_backend = str(region_cfg.get("ocr", "tesseract"))
+    keep_logs = bool(configured.get("logs", {}).get("keep", True))
+    return recognize_strips(
+        strips,
+        ocr_backend,
+        language=str(region_cfg.get("language", "eng")),
+        psm=int(region_cfg.get("psm", 6)),
+        priv_policy=priv_policy,
+        run_id=run_id,
+        ephemeral=ephemeral,
+        keep_logs=keep_logs,
+        today=today,
+    )
+
+
+def _require_text(text: str, status: status_mod.StatusEmitter | None) -> None:
+    if text.strip():
+        return
+    if status is not None:
+        status.emit("failed", error_class="EmptyOCR", reason="No text found in captured region")
+    raise RuntimeError("No text found in captured region" if status is not None else "OCR found no text")
+
+
+def _hand_over_text(
+    record: dict[str, Any],
+    configured: dict[str, dict[str, Any]],
+    capture_dir: Path,
+    *,
+    geometry: str,
+    mode: str,
+    status: status_mod.StatusEmitter | None,
+) -> None:
+    """Recognize a capture held in ``capture_dir`` and report its text instead of reading it."""
+    try:
+        recognized = _recognize_record(record, configured, run_id=None, ephemeral=True)
+        _require_text(recognized, status)
+        text = recognized
+        (capture_dir / captures.RECOGNIZED).write_text(recognized, encoding="utf-8")
+        text_path = capture_dir / captures.TEXT
+        text_path.write_text(text, encoding="utf-8")
+    except BaseException as err:
+        if status is not None and not status.terminal_emitted:
+            status.emit("failed", error_class=type(err).__name__, reason=str(err))
+        raise
+    if status is None:
+        print(text, end="")
+        return
+    status.emit(
+        "recognized",
+        mode=mode,
+        capture=capture_dir.name,
+        text_path=str(text_path),
+        picture_path=record.get("path"),
+        geometry=geometry,
+        width=record.get("width"),
+        height=record.get("height"),
+        chars=len(text),
+    )
+
+
+def attach_captures(reading: library.Reading, held: Sequence[Path]) -> list[str]:
+    """Keep captures with the reading of their text, and return what could not be kept.
+
+    The first takes the place an ordinary region reading gives its own capture,
+    every further one a directory beside it.
+    """
+    notices: list[str] = []
+    for number, capture_dir in enumerate(held, start=1):
+        target = reading.attachments_dir if number == 1 else reading.attachments_dir / f"capture-{number}"
+        try:
+            _copy_capture_to_attachments(load_capture_record(capture_dir / captures.RECORD), target)
+            shutil.copy2(capture_dir / captures.RECOGNIZED, target / "ocr.txt")
+        except (OSError, errors.FariError) as err:
+            notices.append(f"The picture of capture {capture_dir.name} could not be kept with this reading: {err}")
+    return notices
+
+
 def speak_captured_record(
     record: dict[str, Any],
     configured: dict[str, dict[str, Any]],
@@ -799,43 +908,14 @@ def speak_captured_record(
 ) -> pipeline.Result:
     called_pipeline = False
     try:
-        region_cfg = configured.get("region", configlib.DEFAULTS["region"])
         if steer is None:
             # A one-reading instruction crosses to a detached scroll worker with its settings.
-            steer = steer_mod.as_plan(region_cfg.get("steer"))
-        gaps = list(record.get("gaps", []))
-        if gaps:
-            if bool(region_cfg.get("refuse_gaps", False)):
-                raise RuntimeError(f"refusing capture with {len(gaps)} unrecovered tracking gap(s)")
-            notify(
-                "Scroll capture had unrecovered tracking loss",
-                f"{len(gaps)} gap(s) detected; reading captured portion",
-                urgency="critical",
-            )
-
-        strips = list(record.get("strips", []))
-        if not strips and record.get("path"):
-            strips = [{"index": 1, "path": str(record["path"]), "cut_kind": "end"}]
-
-        routing = configured.get("routing", {})
-        priv_policy = policy.PrivacyPolicy(
-            zdr=bool(routing.get("zdr", False)),
-            allow_training=str(routing.get("training", "forbid")).strip().lower() == "allow",
-            allow_batch_retention=str(routing.get("batch_retention", "forbid")).strip().lower() == "allow",
-            allow_subscription_cli=bool(routing.get("allow_subscription_cli", False)),
-            public_preview=bool(routing.get("public_preview", False)),
-        )
-        ocr_backend = str(region_cfg.get("ocr", "tesseract"))
-        keep_logs = bool(configured.get("logs", {}).get("keep", True))
-        text = recognize_strips(
-            strips,
-            ocr_backend,
-            language=str(region_cfg.get("language", "eng")),
-            psm=int(region_cfg.get("psm", 6)),
-            priv_policy=priv_policy,
+            steer = steer_mod.as_plan(configured.get("region", configlib.DEFAULTS["region"]).get("steer"))
+        text = _recognize_record(
+            record,
+            configured,
             run_id=reading.id if reading is not None else (run_dir.name if run_dir is not None else None),
             ephemeral=(reading is None and run_dir is None) or keep == "nothing",
-            keep_logs=keep_logs,
             today=today,
         )
         if reading is not None:
@@ -843,16 +923,7 @@ def speak_captured_record(
             (reading.attachments_dir / "ocr.txt").write_text(text, encoding="utf-8")
         elif run_dir is not None:
             (run_dir / "ocr.txt").write_text(text, encoding="utf-8")
-        if not text.strip():
-            if status is not None:
-                status.emit(
-                    "failed",
-                    error_class="EmptyOCR",
-                    reason="No text found in captured region",
-                )
-            raise RuntimeError(
-                "No text found in captured region" if status is not None else "OCR found no text"
-            )
+        _require_text(text, status)
 
         if on_text is not None:
             on_text(text)
@@ -1188,7 +1259,19 @@ def _finish_scroll_session(active: dict[str, Any]) -> None:
         if active.get("source") != "rotulus":
             _session_path().unlink(missing_ok=True)
         return
-    notify("Finishing text capture", "Assembling, preparing, and speaking")
+    notify("Finishing text capture", "Assembling the page and recognizing its text")
+
+
+def _shoot_into(directory: Path, geometry: str | None, image_format: str, binary: str) -> dict[str, Any]:
+    directory.mkdir(mode=0o700)
+    return run_capture_shot(
+        geometry,
+        directory / f"capture.{image_format}",
+        image_format,
+        directory / "strips",
+        directory / "capture.json",
+        binary=binary,
+    )
 
 
 def _capture_and_read(
@@ -1202,20 +1285,20 @@ def _capture_and_read(
     pcm_fd: int | None = None,
     capture_ack_fd: int | None = None,
     surface: str | None = None,
+    to_text: bool = False,
 ) -> Path | None:
-    """Clear the screen, take a picture of one region, then report its place and read it.
+    """Take a picture of one region, report its place and read it, or hand over its text.
 
-    The library holds nothing of the capture until there is a picture.
+    An overlay that was in the picture answers ``retake`` once it has stepped
+    aside. The library holds nothing of the capture until there is a picture,
+    and never anything of a capture whose text is handed over.
     """
     ack_fd = capture_ack_fd
     pcm_handed_off = False
     work_dir: Path | None = None
     try:
         if status is not None:
-            status.emit("selecting", mode="single", surface=surface or "overlay", clear=True)
-        _wait_capture_ack(ack_fd, CLEAR_ACK_SECONDS)
-        _close_fd_quietly(ack_fd)
-        ack_fd = None
+            status.emit("selecting", mode="single", surface=surface or "overlay")
 
         exe = binary or capture_binary()
         img_fmt = str(configured.get("region", {}).get("image_format", configlib.DEFAULTS["region"]["image_format"]))
@@ -1230,14 +1313,18 @@ def _capture_and_read(
             selected = geometry
             if not selected and not is_rotulus(exe):
                 selected = resolve_geometry(None)
-            record = run_capture_shot(
-                selected,
-                work_dir / f"capture.{img_fmt}",
-                img_fmt,
-                work_dir / "strips",
-                work_dir / "capture.json",
-                binary=exe,
-            )
+            record = _shoot_into(work_dir / "first", selected, img_fmt, exe)
+            place = selected or str(record.get("geometry") or "")
+            placed = _parse_geometry(place) is not None
+            if status is not None:
+                status.emit("capture_region", geometry=place, mode="single", scroll=placed)
+            if _wait_capture_ack(ack_fd, PICTURE_ACK_SECONDS) == "retake" and placed:
+                try:
+                    record = _shoot_into(work_dir / "second", place, img_fmt, exe)
+                except (OSError, ValueError, RuntimeError) as err:
+                    print(f"fari: kept the first picture: {err}", file=sys.stderr)
+            if status is not None:
+                status.emit("capturing", geometry=place, mode="single")
         except (CaptureCancelled, KeyboardInterrupt) as err:
             if status is not None:
                 status.emit("cancelled", mode="single", reason=str(err) or "region capture cancelled")
@@ -1246,9 +1333,21 @@ def _capture_and_read(
             if status is not None:
                 status.emit("failed", error_class="CaptureError", reason=str(err))
             raise
-        place = selected or str(record.get("geometry") or "")
-        if status is not None:
-            status.emit("capture_region", geometry=place, mode="single", scroll=_parse_geometry(place) is not None)
+        _close_fd_quietly(ack_fd)
+        ack_fd = None
+
+        if to_text:
+            capture_dir = captures.create()
+            try:
+                record = _copy_capture_to_attachments(record, capture_dir)
+                shutil.rmtree(work_dir, ignore_errors=True)
+                if status is not None:
+                    status.emit("ocr", mode="single", geometry=place)
+                _hand_over_text(record, configured, capture_dir, geometry=place, mode="single", status=status)
+            except BaseException:
+                shutil.rmtree(capture_dir, ignore_errors=True)
+                raise
+            return None
 
         reading: library.Reading | None = None
         if resolved_keep != "nothing":
@@ -1294,8 +1393,11 @@ def cmd_read(
     pcm_fd: int | None = None,
     capture_ack_fd: int | None = None,
     surface: str | None = None,
+    to_text: bool = False,
 ) -> int:
     """Select a region and read it at once, or finish a live scroll capture.
+
+    ``to_text`` hands over the recognized text instead of reading it.
 
     An explicit ``geometry`` always takes a picture of its own.
     """
@@ -1321,6 +1423,7 @@ def cmd_read(
             pcm_fd=pcm_fd,
             capture_ack_fd=capture_ack_fd,
             surface=surface,
+            to_text=to_text,
         )
     except CaptureCancelled:
         if status is not None:
@@ -1463,6 +1566,7 @@ def _run_supervised_scroll(
     pcm_fd: int | None = None,
     capture_ack_fd: int | None = None,
     surface: str | None = None,
+    to_text: bool = False,
 ) -> int:
     ack_fd = capture_ack_fd
     pcm_handed_off = False
@@ -1508,7 +1612,11 @@ def _run_supervised_scroll(
             explicit_keep=keep,
         )
         reading: library.Reading | None = None
-        if resolved_keep == "nothing":
+        if to_text:
+            worker_dir = attachments = captures.create()
+            reading_id = worker_dir.name
+            is_ephemeral = True
+        elif resolved_keep == "nothing":
             work_id = ids.new_id("take")
             worker_dir = library.create_work_dir(work_id)
             reading_id = work_id
@@ -1608,11 +1716,19 @@ def _run_supervised_scroll(
                     error_class="CaptureError",
                     reason=stderr.strip() or f"{exe} scroll failed (exit {child.returncode})",
                 )
+            else:
+                print(f"fari: {stderr.strip() or 'scroll capture failed'}", file=sys.stderr)
             return 1
 
         record = json.loads(result_json.read_text(encoding="utf-8"))
         if status is not None:
             status.emit("ocr", mode="scroll", geometry=selected)
+        if to_text:
+            record = _copy_capture_to_attachments(record, attachments)
+            (attachments / f"scroll.{img_fmt}").unlink(missing_ok=True)
+            _hand_over_text(record, configured, attachments, geometry=selected, mode="scroll", status=status)
+            is_ephemeral = False  # the text is out, so its picture stays for whoever speaks it
+            return 0
         pcm_handed_off = True
         replacement = _Replacement(replaces, reading, selected, region_cfg)
         try:
@@ -1637,7 +1753,9 @@ def _run_supervised_scroll(
             replacement.settle()
         return 0
     except BaseException as err:
-        if status is not None and not status.terminal_emitted:
+        if status is None:
+            print(f"fari: {err or 'scroll capture cancelled'}", file=sys.stderr)
+        elif not status.terminal_emitted:
             status.emit("failed", error_class=type(err).__name__, reason=str(err))
         return 1
     finally:
@@ -1666,8 +1784,13 @@ def cmd_scroll_toggle(
     pcm_fd: int | None = None,
     capture_ack_fd: int | None = None,
     surface: str | None = None,
+    to_text: bool = False,
 ) -> int:
-    if status is not None or pcm_fd is not None:
+    supervised = status is not None or pcm_fd is not None
+    # Text is handed over by the process that was asked for it, so that capture stays in the foreground.
+    if supervised or (to_text and active_scroll_session() is None):
+        if not supervised:
+            print("fari: scroll the outlined text, then run `fari region` to finish", file=sys.stderr)
         return _run_supervised_scroll(
             configured,
             geometry=geometry,
@@ -1679,6 +1802,7 @@ def cmd_scroll_toggle(
             pcm_fd=pcm_fd,
             capture_ack_fd=capture_ack_fd,
             surface=surface,
+            to_text=to_text,
         )
     _close_fd_quietly(capture_ack_fd)
 

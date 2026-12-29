@@ -646,6 +646,7 @@ def test_snapshot_settings_object_reports_values_origins_and_config_values(tmp_p
         "library.keep",
         "logs.keep",
         "library.prune_audio_days",
+        "region.then",
     }
     assert set(settings) == expected_keys
 

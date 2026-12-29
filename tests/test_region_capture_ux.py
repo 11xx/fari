@@ -87,10 +87,12 @@ elif os.environ.get("FAKE_SELECT_CANCEL") == "1":
 else:
     geom = "100,200 500x300"
 if sub == "shot":
+    if "--geometry" in args and os.environ.get("FAKE_RETAKE_FAIL") == "1":
+        sys.exit(1)
     with log.open("a", encoding="utf-8") as fp:
         fp.write(f"shot:{{time.monotonic():.6f}}\\n")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(b"PNG")
+    out.write_text(str(out))
     sdir.mkdir(parents=True, exist_ok=True)
     s1 = sdir / "strip-0001.png"
     s1.write_bytes(b"STRIP")

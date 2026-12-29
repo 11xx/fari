@@ -278,6 +278,10 @@
 # Open the overlay player while a capture is read.
 # window = true
 
+# What the overlay does with captured text: "text" puts it in the text box to
+# edit and speak, "read" reads it at once. A terminal always reads at once.
+# then = "text"
+
 # ---------------------------------------------------------------------------
 # Named tables
 # ---------------------------------------------------------------------------

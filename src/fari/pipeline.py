@@ -1166,6 +1166,8 @@ def speak(
     interactive: bool = False,
     steer: str | steer_mod.SteerPlan | None = None,
     plan: ScriptPlan | None = None,
+    attach: Callable[[library.Reading], Sequence[str]] | None = None,
+    notices: Sequence[str] = (),
 ) -> Result:
     """Speak ``source_text`` (string or stream), returning once synthesis completes.
 
@@ -1179,6 +1181,9 @@ def speak(
 
     ``steer`` is one free-form instruction. Its delivery applies to this reading
     only, and a request to change the content runs once over the whole text first.
+
+    ``attach`` adds files to a newly kept reading and returns what to tell the
+    listener about it. ``notices`` are told with the reading's own.
     """
     timings = Timings(started=time.monotonic())
     resolved_surface = telemetry.infer_surface(source, surface)
@@ -1284,7 +1289,7 @@ def speak(
             if priv_policy.public_preview:
                 raise policy.PolicyError("--public-preview cannot be combined with an instruction that changes the text")
             opening = stream_source = steer_mod.collect(stream_source, prep_targets)
-        prep_preflight_notices: list[str] = []
+        prep_preflight_notices: list[str] = list(notices)
         if steer_plan is not None and steer_plan.notice:
             prep_preflight_notices.append(steer_plan.notice)
         if bool(resolved_cfg.get("prep", {}).get("enabled", False)):
@@ -1556,6 +1561,7 @@ def speak(
                 changed=changed,
                 change_calls=change_calls,
                 plan=plan,
+                attach=attach,
             )
     finally:
         preconnect_cancel.cancel()
@@ -2278,6 +2284,7 @@ def _speak(
     changed: steer_mod.Change | None = None,
     change_calls: Sequence[prep.Preparation] = (),
     plan: ScriptPlan | None = None,
+    attach: Callable[[library.Reading], Sequence[str]] | None = None,
 ) -> Result:
     change_summary = (
         changed.summary
@@ -2499,6 +2506,10 @@ def _speak(
                     caller=caller,
                     tags=tags,
                 )
+                for message in attach(active_reading) if attach is not None else ():
+                    preflight_notices.append(message)
+                    if status is not None:
+                        status.emit("notice", route=active.route, message=message)
             script_dir = active_reading.add_script(active_script_id, parent=None)
             audio_meta = _audio(audio_format, opus_bitrate) if audio_format is not None else None
             take = library.create_take(
