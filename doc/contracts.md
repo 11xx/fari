@@ -716,6 +716,11 @@ away needs the permission that `luna` needs (`--allow-subscription-ocr`).
 rotulus, and empty ones leave the choice to it. If only `region.language`,
 Tesseract's own code, is set, rotulus is asked for the same language.
 
+Tesseract drops the accents of languages it was not asked for. While no setting
+of fari names any, a page it read that is surely in another language is read
+once more in that one, and `languages` then starts with it. Warnings of a region
+that is read at once are among the reading's `notices`.
+
 `reader` is `ID/VARIANT` for a reader of rotulus, and `tesseract` or `luna` when
 fari called that itself. Captures and region readings keep it with `languages`
 and `warnings` in `recognition.json` (`fari.recognition/1`) beside `ocr.txt`,

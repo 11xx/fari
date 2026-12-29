@@ -25,7 +25,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import captures, catalog, config as configlib, deletion, errors, ids, layout, library, pipeline, policy, recognize, status as status_mod, steer as steer_mod, telemetry, usage
+from . import captures, catalog, config as configlib, deletion, errors, ids, language, layout, library, pipeline, policy, recognize, status as status_mod, steer as steer_mod, telemetry, usage
 
 CONTRACT_SCHEMA = "rotulus/capture-1"
 
@@ -445,6 +445,29 @@ def _read_with_rotulus(
 
 
 def recognize_capture(record: dict[str, Any], region_cfg: dict[str, Any], **recording: Any) -> recognize.Recognition:
+    """Read a captured page, and in its own language when that turns out to be another one.
+
+    Tesseract only knows the letters of the languages it is asked for, and drops
+    the accents of any other. Unless the settings name languages, a page that is
+    surely in one it was not asked for is read again.
+    """
+    page = _read_capture(record, region_cfg, **recording)
+    if page.reader.partition("/")[0] != "tesseract" or wanted_languages(region_cfg):
+        return page
+    found = language.detect(page.text)
+    # Readers know Norwegian by the tag of both its forms.
+    tag = {"nb": "no"}.get(found, found)
+    if tag in {"", "en"} or tag in {language.primary(asked) for asked in page.languages}:
+        return page
+    try:
+        again = _read_capture(record, {**region_cfg, "languages": [tag, *(page.languages or ("en",))]}, **recording)
+    except (recognize.ReaderError, policy.PolicyError):
+        return page
+    # A further warning says that this language could not be read after all.
+    return again if again.text.strip() and len(again.warnings) <= len(page.warnings) else page
+
+
+def _read_capture(record: dict[str, Any], region_cfg: dict[str, Any], **recording: Any) -> recognize.Recognition:
     """Read a captured page with the reader the region settings name.
 
     ``auto`` reads with Tesseract itself whenever rotulus cannot, and says so. It
@@ -1068,6 +1091,7 @@ def speak_captured_record(
             return pipeline.speak(
                 text,
                 effective_speech_cfg,
+                notices=page.warnings,
                 source=f"region-{mode}",
                 interactive=request_digest is None,
                 play=play,
@@ -1092,6 +1116,7 @@ def speak_captured_record(
         return pipeline.speak(
             text,
             effective_speech_cfg,
+            notices=page.warnings,
             source=f"region-{mode}",
             interactive=request_digest is None,
             play=play,

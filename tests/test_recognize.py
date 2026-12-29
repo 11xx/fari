@@ -302,3 +302,40 @@ def test_region_reading_keeps_the_saved_language_of_the_text() -> None:
     configured = deepcopy(config.DEFAULTS)
     configured["speech"]["language"] = "pt"
     assert region.build_region_speech_config(configured)["speech"]["language"] == "pt"
+
+
+PLAIN = "A manha chegou devagar, com nevoa sobre as aguas, e ninguem falou da noite anterior ate o barco sair do porto."
+RIGHT = "A manhã chegou devagar, com névoa sobre as águas, e ninguém falou da noite anterior até o barco sair do porto."
+
+
+def _by_language(tools: Tools, *, reader: tuple[str, str] = ("tesseract", "system"), covered: bool = True) -> None:
+    """Let the reader know Portuguese only when it is asked for it."""
+    provider = {"id": reader[0], "version": "1", "variant": reader[1]}
+    tools.answer(
+        read=[0, _result(PLAIN, provider=provider, warnings=[]), ""],
+        read_pt=[0, _result(RIGHT, provider=provider, requested=["pt", "en"], warnings=[]), ""]
+        if covered else [3, _refusal("unsupported-language"), ""],
+    )
+    script = tools.binary.read_text(encoding="utf-8")
+    tools.binary.write_text(
+        script.replace('else "read"\n', 'else "read_pt" if "pt,en" in args else "read"\n'), encoding="utf-8"
+    )
+
+
+def test_a_page_in_another_language_is_read_again_in_it(tools: Tools) -> None:
+    _by_language(tools)
+    page = tools.read()
+    assert (page.text.strip(), page.languages) == (RIGHT, ("pt", "en"))
+
+
+def test_a_language_nobody_covers_keeps_the_first_reading(tools: Tools) -> None:
+    _by_language(tools, covered=False)
+    page = tools.read()
+    assert (page.text.strip(), page.languages, page.warnings) == (PLAIN, ("en",), ())
+
+
+@pytest.mark.parametrize("settings, reader", [({"languages": ["en"]}, ("tesseract", "system")), ({}, ("ppocr", "small"))])
+def test_named_languages_and_readers_of_many_are_read_once(tools: Tools, settings, reader) -> None:
+    _by_language(tools, reader=reader)
+    page = tools.read(**settings)
+    assert page.text.strip() == PLAIN
