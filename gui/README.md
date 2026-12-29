@@ -101,8 +101,12 @@ variables (`SHOTS_OUT_DIR`, `SHOTS_SIZE`, `SHOTS_PICKER_SIZE`, `SHOTS_SCALE`,
 Liquid skin captured over a desktop inside `umber-gallery`'s nested Hyprland. It
 takes the two checkouts it needs from `UMBER_GALLERY` and `UMBER_GLASS_SO`.
 
-`capture` reads a region: the card leaves the screen while the user selects, and
-comes back beside the region when the picture is taken. During a scroll it ends
-that scroll instead. `capture_single` and `capture_scroll` run the older actions
-with the same names. Offscreen, `scroll_float` takes `over`, `away` or `click` for
-the Scroll button beside the region, and `dump` draws that button where it stands.
+`capture` captures a region the way the setting `region.then` says, and with
+`"arg": "other"` the other way for once. `text` puts the recognized text in the
+box, where the reading that is playing goes on undisturbed; `read` reads it at
+once. The card stays on the screen. Only when a region overlaps it does it step
+aside, or show nothing for a few frames where there is no room, and the picture
+is taken again. During a scroll `capture` ends that scroll instead.
+`capture_single` and `capture_scroll` read at once whatever the setting says.
+Offscreen, `scroll_float` takes `over`, `away` or `click` for the Scroll button
+beside the region, and `dump` draws that button where it stands.

@@ -161,6 +161,8 @@ const char *fari_setting_key_name(fari_setting_key_id key) {
         return "logs.keep";
     case FARI_SETKEY_LIBRARY_PRUNE_AUDIO_DAYS:
         return "library.prune_audio_days";
+    case FARI_SETKEY_REGION_THEN:
+        return "region.then";
     case FARI_SETKEY_NONE:
     case FARI_SETKEY_COUNT:
         break;
@@ -627,6 +629,21 @@ static float compose_field_pad_v(const fari_skin_metrics *m, const fari_text_act
     return m->field_pad_y + tm->lane_gap + tm->lane_h;
 }
 
+static float paste_label_em(const fari_skin *skin) {
+    bool console = ((fari_player_style)skin->metrics.player == FARI_PLAYER_CONSOLE);
+    return console ? 0.68f : ((skin->metrics.select == FARI_SELECT_TALLY) ? 0.49f : 0.56f);
+}
+
+/* The hint and its Undo take what the text actions leave of their lane. */
+static void layout_text_hint(const fari_skin *skin, const fari_text_action_metrics *tm, float s,
+                             fari_compose_layout *L) {
+    float x = L->text_action_lane.x + tm->hint_pad_l;
+    float w = fmaxf(0.0f, L->text_action_pill.x - tm->hint_gap_r - x);
+    L->text_action_hint = (fari_rect){x, L->text_action_lane.y, w, L->text_action_lane.h};
+    float undo_w = fminf(w, fmaxf(40.0f, ceilf(skin->type.pill_small.size * paste_label_em(skin) * 4.0f) + 18.0f) * s);
+    L->btn_undo = (fari_rect){x + w - undo_w, L->btn_text_steer.y, undo_w, L->btn_text_steer.h};
+}
+
 static void layout_compose_text_actions(const fari_skin *skin, const fari_text_action_metrics *tm, float s,
                                         fari_compose_layout *L) {
     float lane_h = tm->lane_h;
@@ -634,7 +651,7 @@ static void layout_compose_text_actions(const fari_skin *skin, const fari_text_a
     L->text_action_lane = (fari_rect){L->text_area.x, lane_y, L->text_area.w, lane_h};
 
     bool console = ((fari_player_style)skin->metrics.player == FARI_PLAYER_CONSOLE);
-    float paste_em = console ? 0.68f : ((skin->metrics.select == FARI_SELECT_TALLY) ? 0.49f : 0.56f);
+    float paste_em = paste_label_em(skin);
     float paste_extra = console ? 4.0f : 2.0f;
     float label_w = fmaxf(26.0f, ceilf(skin->type.pill_small.size * paste_em * 5.0f) + paste_extra) * s;
     float paste_w = tm->paste_pad_l + tm->paste_icon_sz + tm->icon_gap + label_w + tm->paste_pad_r;
@@ -660,11 +677,26 @@ static void layout_compose_text_actions(const fari_skin *skin, const fari_text_a
     L->btn_text_clear =
         (fari_rect){L->btn_text_select_all.x + tm->icon_btn_w + tm->icon_btn_gap, btn_y, tm->icon_btn_w, btn_h};
 
-    float hint_x = L->text_action_lane.x + tm->hint_pad_l;
-    float hint_w = fmaxf(0.0f, pill_x - tm->hint_gap_r - hint_x);
-    L->text_action_hint = (fari_rect){hint_x, lane_y, hint_w, lane_h};
-    float undo_w = fminf(hint_w, fmaxf(40.0f, ceilf(skin->type.pill_small.size * paste_em * 4.0f) + 18.0f) * s);
-    L->btn_undo = (fari_rect){hint_x + hint_w - undo_w, btn_y, undo_w, btn_h};
+    layout_text_hint(skin, tm, s, L);
+}
+
+void fari_compose_add_capture(const fari_skin *skin, float s, bool scroll, bool picture, fari_compose_layout *L) {
+    skin = skin_or_default(skin);
+    fari_text_action_metrics tm = fari_compose_text_action_metrics(&skin->metrics, s);
+    fari_rect *const slots[2] = {picture ? &L->btn_text_picture : NULL, scroll ? &L->btn_text_scroll : NULL};
+    float gap = tm.sep_space;
+    for (size_t i = 0U; i < 2U; ++i) {
+        fari_rect *pill = &L->text_action_pill;
+        float w = tm.icon_btn_w + gap;
+        if (slots[i] == NULL || pill->x - w < L->text_action_lane.x) {
+            continue;
+        }
+        pill->x -= w;
+        pill->w += w;
+        *slots[i] = (fari_rect){pill->x + tm.pad_out, L->btn_text_steer.y, tm.icon_btn_w, L->btn_text_steer.h};
+        gap = tm.icon_btn_gap;
+    }
+    layout_text_hint(skin, &tm, s, L);
 }
 
 bool fari_text_hint_step(float *alpha, uint64_t *last_ms, char *text_buf, size_t text_cap,
@@ -1919,6 +1951,18 @@ fari_nowplaying_layout fari_layout_nowplaying_offer(const fari_skin *skin, float
     return L;
 }
 
+void fari_nowplaying_add_picture(fari_nowplaying_layout *L, float s) {
+    float h = L->btn_speed.h;
+    float w = h + 8.0f * s;
+    L->btn_picture = (fari_rect){L->btn_speed.x + L->btn_speed.w - h, L->btn_speed.y, h, h};
+    L->btn_speed.x -= w;
+    L->btn_speed_dec.x -= w;
+    L->btn_speed_mid.x -= w;
+    L->btn_speed_inc.x -= w;
+    L->time_label.x -= w;
+    L->progress.w = fmaxf(20.0f * s, L->progress.w - w);
+}
+
 static int64_t clamp_i64(int64_t v, int64_t lo, int64_t hi) {
     if (v < lo) {
         return lo;
@@ -2178,6 +2222,28 @@ fari_sink_layout fari_layout_sinks(fari_rect body, float scale, size_t count, fl
     layout.max_scroll = fmaxf(0.0f, layout.row_h * (float)count - layout.list.h);
     layout.scroll = fminf(layout.max_scroll, fmaxf(0.0f, scroll));
     return layout;
+}
+
+fari_capture_choice_layout fari_layout_capture_choice(const fari_skin *skin, float s, fari_rect body,
+                                                      const fari_route_catalog *cat) {
+    skin = skin_or_default(skin);
+    bool sheet = settings_uses_sheet_header(skin);
+    fari_capture_choice_layout L = {0};
+    float reset = 20.0f * s;
+    L.group = (fari_rect){body.x, body.y, body.w, 24.0f * s};
+    if (cat != NULL && fari_setting_str_can_reset(&cat->settings.region_then)) {
+        L.reset = (fari_rect){body.x + body.w - reset, body.y + 2.0f * s, reset, reset};
+    }
+    float inset = sheet ? 2.0f * s : 0.0f;
+    float gap = sheet ? 2.0f * s : 6.0f * s;
+    float y = body.y + 30.0f * s;
+    float h = 27.0f * s;
+    float w = (fmaxf(60.0f, body.w - 2.0f * inset) - gap) * 0.5f;
+    L.segs[0] = (fari_rect){body.x + inset, y, w, h};
+    L.segs[1] = (fari_rect){body.x + inset + w + gap, y, w, h};
+    float used = 30.0f * s + h + 16.0f * s;
+    L.outputs = (fari_rect){body.x, body.y + used, body.w, fmaxf(0.0f, body.h - used)};
+    return L;
 }
 
 static float settings_tab_slot_w(const fari_skin *skin, float s, fari_settings_tab idx, bool active) {
@@ -3577,6 +3643,12 @@ static fari_hit_result hit_nowplaying(const fari_hit_ctx *c, float px, float py)
     fari_nowplaying_layout L =
         fari_layout_nowplaying_offer(c->skin, c->scale, c->width, c->height, c->footer_badge, c->facts,
                                      c->scroll_offered);
+    if (c->picture_shown) {
+        fari_nowplaying_add_picture(&L, c->scale);
+    }
+    if (fari_rect_contains(L.btn_picture, px, py)) {
+        return hit(FARI_HIT_BTN_PICTURE, -1);
+    }
     if (fari_rect_contains(L.btn_close, px, py)) {
         return hit(FARI_HIT_BTN_CLOSE, -1);
     }
@@ -3650,7 +3722,14 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
     if (c->mode == FARI_MODE_COMPOSE) {
         fari_compose_layout L = fari_layout_compose_steer(c->skin, c->scale, width, height, c->has_audio,
                                                           c->recent_count, c->recent_expanded, c->steer);
+        fari_compose_add_capture(c->skin, c->scale, c->scroll_offered, c->picture_shown, &L);
         if (!c->picker_open) {
+            if (fari_rect_contains(L.btn_text_scroll, px, py)) {
+                return hit(FARI_HIT_BTN_SCROLL, -1);
+            }
+            if (fari_rect_contains(L.btn_text_picture, px, py)) {
+                return hit(FARI_HIT_BTN_PICTURE, -1);
+            }
             if (c->undo_visible && fari_rect_contains(L.btn_undo, px, py)) {
                 return hit(FARI_HIT_BTN_UNDO, -1);
             }
@@ -3782,7 +3861,16 @@ fari_hit_result fari_hit_test(const fari_hit_ctx *c, float px, float py) {
         }
 
         if (c->settings_tab == FARI_SETTINGS_TAB_OUTPUT) {
-            fari_sink_layout layout = fari_layout_sinks(H.body, c->scale, c->output_rows, c->settings_scroll);
+            fari_capture_choice_layout C = fari_layout_capture_choice(c->skin, c->scale, H.body, c->catalog);
+            if (fari_rect_contains(C.reset, px, py)) {
+                return hit(FARI_HIT_SETTINGS_RESET, (int32_t)FARI_SETKEY_REGION_THEN);
+            }
+            for (int32_t i = 0; i < 2; ++i) {
+                if (fari_rect_contains(C.segs[i], px, py)) {
+                    return hit(FARI_HIT_SETTINGS_CAPTURE_THEN, i);
+                }
+            }
+            fari_sink_layout layout = fari_layout_sinks(C.outputs, c->scale, c->output_rows, c->settings_scroll);
             if (fari_rect_contains(layout.list, px, py)) {
                 int32_t i = (int32_t)((py - layout.list.y + layout.scroll) / layout.row_h);
                 if (i >= 0 && (size_t)i < c->output_rows) {
@@ -5084,6 +5172,8 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
         parsed.kind = FARI_STATUS_CAPTURING;
     } else if (strcmp(ev_name, "ocr") == 0) {
         parsed.kind = FARI_STATUS_OCR;
+    } else if (strcmp(ev_name, "recognized") == 0) {
+        parsed.kind = FARI_STATUS_RECOGNIZED;
     } else if (strcmp(ev_name, "prepping") == 0) {
         parsed.kind = FARI_STATUS_PREPPING;
     } else if (strcmp(ev_name, "synthesizing") == 0) {
@@ -5124,8 +5214,15 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
         parsed.chunk_index = (int32_t)chunk_idx;
     }
     (void)extract_obj_bool(start, end, "stopped", &parsed.stopped);
-    (void)extract_obj_bool(start, end, "clear", &parsed.clear);
     (void)extract_obj_bool(start, end, "scroll", &parsed.scroll);
+    if (parsed.kind == FARI_STATUS_RECOGNIZED) {
+        (void)extract_obj_string(start, end, "capture", parsed.capture, sizeof parsed.capture);
+        (void)extract_obj_string(start, end, "text_path", parsed.text_path, sizeof parsed.text_path);
+        (void)extract_obj_string(start, end, "picture_path", parsed.picture_path, sizeof parsed.picture_path);
+        if (parsed.capture[0] == '\0' || parsed.text_path[0] == '\0') {
+            return false;
+        }
+    }
     char keep[16] = "";
     (void)extract_obj_string(start, end, "reading_id", parsed.reading_id, sizeof parsed.reading_id);
     (void)extract_obj_string(start, end, "keep", keep, sizeof keep);
@@ -5509,6 +5606,9 @@ void fari_settings_init_defaults(fari_settings_snapshot *out) {
     out->library_prune_audio_days.value = 0;
     out->library_prune_audio_days.config_value = 0;
     out->library_prune_audio_days.origin = FARI_ORIGIN_DEFAULT;
+    snprintf(out->region_then.value, sizeof out->region_then.value, "text");
+    snprintf(out->region_then.config_value, sizeof out->region_then.config_value, "text");
+    out->region_then.origin = FARI_ORIGIN_DEFAULT;
 }
 
 bool fari_setting_origin_readonly(fari_setting_origin origin) {
@@ -6036,6 +6136,7 @@ static void parse_settings_snapshot(const char *root, const char *root_end, fari
     parse_setting_str_entry(sval, send, "library.keep", &out->library_keep);
     parse_setting_bool_entry(sval, send, "logs.keep", &out->logs_keep);
     parse_setting_int_entry(sval, send, "library.prune_audio_days", &out->library_prune_audio_days);
+    parse_setting_str_entry(sval, send, "region.then", &out->region_then);
 }
 
 static bool extract_direct_string(const char *obj, const char *obj_end, const char *key, char *out, size_t cap) {
@@ -6044,6 +6145,25 @@ static bool extract_direct_string(const char *obj, const char *obj_end, const ch
         return false;
     }
     return parse_json_str(&v, out, cap);
+}
+
+bool fari_capture_record_picture(const char *json, const char *dir, char *out, size_t cap) {
+    if (json == NULL || dir == NULL || out == NULL || cap == 0U) {
+        return false;
+    }
+    out[0] = '\0';
+    char path[512] = "";
+    const char *start = skip_ws(json);
+    const char *end = (*start == '{') ? find_matching_brace(start) : NULL;
+    if (end == NULL || !extract_direct_string(start, end, "path", path, sizeof path) || path[0] == '\0') {
+        return false;
+    }
+    int n = (path[0] == '/') ? snprintf(out, cap, "%s", path) : snprintf(out, cap, "%s/%s", dir, path);
+    if (n < 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
 }
 
 static bool extract_direct_bool(const char *obj, const char *obj_end, const char *key, bool *out) {

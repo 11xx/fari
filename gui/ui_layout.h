@@ -115,7 +115,8 @@ typedef enum fari_setting_key_id {
     FARI_SETKEY_LIBRARY_KEEP = 12,
     FARI_SETKEY_LOGS_KEEP = 13,
     FARI_SETKEY_LIBRARY_PRUNE_AUDIO_DAYS = 14,
-    FARI_SETKEY_COUNT = 15,
+    FARI_SETKEY_REGION_THEN = 15,
+    FARI_SETKEY_COUNT = 16,
 } fari_setting_key_id;
 
 typedef enum fari_job_state {
@@ -135,6 +136,7 @@ typedef enum fari_status_event_kind {
     FARI_STATUS_CAPTURE_REGION,
     FARI_STATUS_CAPTURING,
     FARI_STATUS_OCR,
+    FARI_STATUS_RECOGNIZED,
     FARI_STATUS_PREPPING,
     FARI_STATUS_SYNTHESIZING,
     FARI_STATUS_FIRST_AUDIO,
@@ -175,8 +177,11 @@ typedef struct fari_status_event {
     char capture_mode[16];
     int32_t chunk_index; /* -1 when omitted */
     bool stopped;
-    bool clear;  /* selecting: the card must leave the screen before the acknowledgement */
-    bool scroll; /* capture_region: scrolling on from this geometry may be offered */
+    bool scroll; /* capture_region: scrolling on from this geometry may be offered, and its picture is taken */
+    /* FARI_STATUS_RECOGNIZED: a capture whose text goes to the compose box. */
+    char capture[64];
+    char text_path[512];
+    char picture_path[512];
     fari_cost_refusal_info cost;
     /* FARI_STATUS_TEXT: one spoken chunk (post-prep) and where its audio starts. */
     char title[128];
@@ -208,6 +213,7 @@ typedef enum fari_hit_kind {
     FARI_HIT_BTN_TEXT_PASTE,
     FARI_HIT_BTN_TEXT_SELECT_ALL,
     FARI_HIT_BTN_TEXT_CLEAR,
+    FARI_HIT_BTN_PICTURE, /* shows the picture the text was read from */
     FARI_HIT_BTN_UNDO,
     FARI_HIT_STEER_TEXT,
     FARI_HIT_STEER_VOICE,  /* the voice of this reading: opens and closes its choice */
@@ -317,6 +323,7 @@ typedef enum fari_hit_kind {
     FARI_HIT_SETTINGS_KEY_STORE_ENTRY,
     FARI_HIT_SETTINGS_KEY_UNBIND,
     FARI_HIT_SETTINGS_KEEP,
+    FARI_HIT_SETTINGS_CAPTURE_THEN,
     FARI_HIT_SETTINGS_LOGS_KEEP,
     FARI_HIT_SETTINGS_CLEAR_AUDIO,
     FARI_HIT_SETTINGS_CLEAR_PREP,
@@ -428,6 +435,8 @@ typedef struct fari_compose_layout {
     fari_rect btn_text_paste;
     fari_rect btn_text_select_all;
     fari_rect btn_text_clear;
+    fari_rect btn_text_scroll;  /* left of the others, empty unless scrolling on is offered */
+    fari_rect btn_text_picture; /* left of the others, empty unless the box holds a capture */
     fari_rect route_picker;
     fari_rect prep_toggle; /* whole prep chip */
     fari_rect prep_switch; /* switch hit region inside the prep chip */
@@ -544,6 +553,7 @@ typedef struct fari_nowplaying_layout {
     fari_rect btn_speed_mid;
     fari_rect btn_speed_inc;
     fari_rect btn_forget;
+    fari_rect btn_picture; /* empty unless the reading has a picture */
 } fari_nowplaying_layout;
 
 typedef struct fari_job_layout {
@@ -914,6 +924,7 @@ typedef struct fari_hit_ctx {
     bool footer_badge; /* the expanded player's footer ends in Forget or the ghost */
     bool forget_visible;
     bool scroll_offered;
+    bool picture_shown;
     /* Settings view state */
     fari_settings_tab settings_tab;
     fari_settings_sub settings_sub;
@@ -1036,6 +1047,7 @@ typedef struct fari_settings_snapshot {
     fari_setting_str library_keep;
     fari_setting_bool logs_keep;
     fari_setting_int library_prune_audio_days;
+    fari_setting_str region_then; /* "text" or "read" */
 } fari_settings_snapshot;
 
 typedef struct fari_prep_pin {
@@ -1295,6 +1307,8 @@ fari_compose_layout fari_layout_compose_steer_morph(const fari_skin *skin, float
                                                     bool from_expanded, float to_h, bool to_expanded,
                                                     float expanded_h, float progress, fari_rect *out_recent_clip,
                                                     bool *out_draw_expanded, fari_steer_slot steer);
+/* Adds what a capture brings to the text actions. The row grows to the left, so what stands there keeps its place. */
+void fari_compose_add_capture(const fari_skin *skin, float s, bool scroll, bool picture, fari_compose_layout *L);
 /* Full height of the instruction line at rest, with the gap below it. */
 float fari_steer_height(const fari_skin *skin, float s, fari_steer_slot steer);
 /* Places the offered accents side by side in STRIP, scrolled by SCROLL, and returns their whole width. */
@@ -1320,6 +1334,9 @@ fari_nowplaying_layout fari_layout_nowplaying_facts(const fari_skin *skin, float
 /* The same, with a Scroll control beside New when SCROLL is offered. */
 fari_nowplaying_layout fari_layout_nowplaying_offer(const fari_skin *skin, float s, float width, float height,
                                                     bool badge, const fari_reading_facts *facts, bool scroll);
+
+/* Adds a way to the reading's picture left of the pace, which with the seek row gives it its room. */
+void fari_nowplaying_add_picture(fari_nowplaying_layout *L, float s);
 /* Logical size of the widget for SKIN: wide for light bands, square for the others. */
 void fari_widget_size(const fari_skin *skin, float s, float *w, float *h);
 bool fari_job_error_shows_privacy(fari_job_state state, const char *error_class);
@@ -1377,6 +1394,17 @@ typedef struct fari_sink_layout {
 } fari_sink_layout;
 
 fari_sink_layout fari_layout_sinks(fari_rect body, float scale, size_t count, float scroll);
+
+/* What follows a capture, above the list of playback outputs. */
+typedef struct fari_capture_choice_layout {
+    fari_rect group;
+    fari_rect reset;
+    fari_rect segs[2]; /* into the box, read at once */
+    fari_rect outputs; /* what is left for the outputs */
+} fari_capture_choice_layout;
+
+fari_capture_choice_layout fari_layout_capture_choice(const fari_skin *skin, float s, fari_rect body,
+                                                      const struct fari_route_catalog *cat);
 fari_settings_header_layout fari_layout_settings_header(const fari_skin *skin, float s, float width, float height,
                                                         fari_settings_tab active_tab, bool has_back, bool in_drill);
 fari_settings_prep_layout fari_layout_settings_prep(const fari_skin *skin, float s, fari_rect body,
@@ -1537,6 +1565,9 @@ fari_drag_transfer fari_drag_check_output_transfer(const fari_output_rect *outpu
 
 /* Status channel NDJSON line parser */
 bool fari_status_parse_line(const char *line, fari_status_event *out);
+
+/* The archived picture a capture record names, which may be relative to the record's own directory DIR. */
+bool fari_capture_record_picture(const char *json, const char *dir, char *out, size_t cap);
 
 /* Run notices: formatting against the catalog and 6-second active banner state */
 const char *fari_catalog_route_display_name(const fari_route_catalog *cat, const char *route_id);

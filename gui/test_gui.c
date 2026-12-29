@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "capture_box.h"
 #include "forget.h"
 #include "light.h"
 #include "pcm_stream.h"
@@ -1895,8 +1896,19 @@ static void test_truncation_sweep_all_skins(void) {
             } else {
                 check_slot_fits(g, sk, s, "compose.title", sk->title, sk->type.wordmark, cl.title.w, &failures);
             }
-            check_slot_fits(g, sk, s, "compose.btn_region", sk->metrics.lowercase ? "region" : "Region",
-                            sk->type.button, cl.btn_region.w - 10.0f * s, &failures);
+            /* The button keeps its place and width through a whole capture. */
+            static const char *const steps[] = {"Region", "Selecting", "Reading", "Starting", "Finish"};
+            for (size_t k = 0U; k < sizeof steps / sizeof steps[0]; ++k) {
+                float icon = sk->metrics.icons ? 22.0f * s : 0.0f;
+                check_slot_fits(g, sk, s, "compose.btn_region", steps[k], sk->type.button,
+                                cl.btn_region.w - 10.0f * s - icon, &failures);
+            }
+            {
+                fari_rect body = {0.0f, 0.0f, 400.0f * s, 300.0f * s};
+                fari_capture_choice_layout ch = fari_layout_capture_choice(sk, s, body, NULL);
+                check_slot_fits(g, sk, s, "output.then_text", "Put the text in the box", sk->type.button,
+                                ch.segs[0].w - 8.0f * s, &failures);
+            }
             assert(cl.btn_speak.w > cl.btn_region.w * 1.4f);
             {
                 const char *on = sk->metrics.lowercase ? "scroll" : "Scroll";
@@ -4613,7 +4625,13 @@ static void test_settings_view_layouts_and_hit_testing(void) {
 
         ctx.settings_tab = FARI_SETTINGS_TAB_OUTPUT;
         ctx.output_rows = 22U;
-        fari_sink_layout sinks = fari_layout_sinks(H.body, 1.0f, ctx.output_rows, 0.0f);
+        fari_capture_choice_layout ch = fari_layout_capture_choice(sk, 1.0f, H.body, &cat);
+        for (int32_t t = 0; t < 2; ++t) {
+            fari_hit_result then = fari_hit_test(&ctx, ch.segs[t].x + 9.0f, ch.segs[t].y + 9.0f);
+            assert(then.kind == FARI_HIT_SETTINGS_CAPTURE_THEN && then.item_index == t);
+        }
+        assert(ch.outputs.y >= ch.segs[0].y + ch.segs[0].h && ch.outputs.y + ch.outputs.h <= H.body.y + H.body.h + 0.1f);
+        fari_sink_layout sinks = fari_layout_sinks(ch.outputs, 1.0f, ctx.output_rows, 0.0f);
         float sx = sinks.list.x + 30.0f;
         float sy = sinks.list.y + 5.0f;
         assert(fari_hit_test(&ctx, sx, sy).kind == FARI_HIT_SETTINGS_OUTPUT);
@@ -7610,10 +7628,17 @@ static void test_scroll_offer_on_cards(void) {
     }
 
     fari_status_event ev;
-    assert(fari_status_parse_line("{\"event\":\"selecting\",\"mode\":\"single\",\"clear\":true}", &ev));
-    assert(ev.clear && !ev.scroll);
+    assert(fari_status_parse_line("{\"event\":\"recognized\",\"capture\":\"cap-1\",\"text_path\":\"/run/t.txt\","
+                                  "\"picture_path\":\"/run/p.jxl\",\"geometry\":\"1,2 3x4\",\"chars\":9}", &ev));
+    assert(ev.kind == FARI_STATUS_RECOGNIZED && strcmp(ev.capture, "cap-1") == 0);
+    assert(strcmp(ev.text_path, "/run/t.txt") == 0 && strcmp(ev.picture_path, "/run/p.jxl") == 0);
+    assert(!fari_status_parse_line("{\"event\":\"recognized\",\"capture\":\"cap-1\"}", &ev));
+    char at[64];
+    assert(fari_capture_record_picture("{\"path\":\"/a/b.png\"}", "/d", at, sizeof at) && strcmp(at, "/a/b.png") == 0);
+    assert(fari_capture_record_picture("{\"path\":\"b.png\"}", "/d", at, sizeof at) && strcmp(at, "/d/b.png") == 0);
+    assert(!fari_capture_record_picture("{\"strips\":[{\"path\":\"s.png\"}]}", "/d", at, sizeof at) && at[0] == '\0');
     assert(fari_status_parse_line("{\"event\":\"capture_region\",\"mode\":\"scroll\",\"geometry\":\"1,2 3x4\"}", &ev));
-    assert(!ev.scroll && !ev.clear);
+    assert(!ev.scroll);
     assert(fari_status_parse_line(
         "{\"event\":\"capture_region\",\"mode\":\"single\",\"geometry\":\"1,2 3x4\",\"scroll\":true}", &ev));
     assert(ev.scroll);
@@ -9456,20 +9481,27 @@ static void rig_start(one_reading_rig *r, const char *bin) {
           "  speak*|region*) ;;\n"
           "  *) exit;;\n"
           "esac\n"
-          "verb=$1; action=$2; known=; fin=; while [ $# -gt 0 ]; do case \"$1\" in\n"
-          "  --geometry) known=$2;; --status-fd) S=$2;; --pcm-fd) P=$2;; --capture-ack-fd) A=$2;; esac; shift; done\n"
+          "verb=$1; action=$2; known=; fin=; text=; while [ $# -gt 0 ]; do case \"$1\" in\n"
+          "  --to-text) text=1;; --geometry) known=$2;; --status-fd) S=$2;; --pcm-fd) P=$2;; --capture-ack-fd) A=$2;; esac; shift; done\n"
           "say() { printf '%s\\n' \"$1\" >&\"$S\"; }\n"
           "mode=$(cat \"$D/mode\")\n"
+          "hand_over() { hold; [ \"$mode\" = empty ] && {\n"
+          "    say '{\"event\":\"failed\",\"error_class\":\"EmptyOCR\",\"reason\":\"No text\"}'; exit 1; }\n"
+          "  N=$(cat \"$D/capture\"); cp \"$D/text\" \"$D/$N.txt\"; : > \"$D/$N.png\"\n"
+          "  say \"{\\\"event\\\":\\\"recognized\\\",\\\"capture\\\":\\\"$N\\\",\\\"text_path\\\":\\\"$D/$N.txt\\\","
+          "\\\"picture_path\\\":\\\"$D/$N.png\\\"}\"; exit 0; }\n"
           "hold() { while [ ! -e \"$D/go\" ]; do sleep 0.02; done; rm \"$D/go\"; }\n"
           "G=5,5 ; [ -e \"$D/geometry\" ] && G=$(cat \"$D/geometry\")\n"
           "if [ $verb = region ] && [ $action = read ]; then\n"
           "  [ \"$mode\" = refuse ] && { say '{\"event\":\"refused\",\"error_class\":\"PolicyError\"}'; exit 3; }\n"
-          "  say '{\"event\":\"selecting\",\"mode\":\"single\",\"clear\":true}'\n"
-          "  read -r ok <&\"$A\"; echo \"ACK:$ok\" >> \"$D/argv.log\"; hold\n"
+          "  say '{\"event\":\"selecting\",\"mode\":\"single\"}'; hold\n"
           "  [ \"$mode\" = cancel ] && { say '{\"event\":\"cancelled\"}'; exit 130; }\n"
           "  [ \"$mode\" = quiet ] && exit 130\n"
           "  [ \"$mode\" = die ] && kill -9 $$\n"
           "  say \"{\\\"event\\\":\\\"capture_region\\\",\\\"mode\\\":\\\"single\\\",\\\"geometry\\\":\\\"$G\\\",\\\"scroll\\\":true}\"\n"
+          "  read -r ok <&\"$A\"; echo \"ACK:$ok\" >> \"$D/argv.log\"\n"
+          "  say '{\"event\":\"capturing\",\"mode\":\"single\"}'\n"
+          "  [ -n \"$text\" ] && { say '{\"event\":\"ocr\",\"mode\":\"single\"}'; hand_over; }\n"
           "  say '{\"event\":\"ocr\",\"mode\":\"single\",\"reading_id\":\"read-1\"}'; hold\n"
           "elif [ $verb = region ] && [ -n \"$known\" ]; then\n"
           "  trap 'fin=1' USR1\n"
@@ -9477,6 +9509,7 @@ static void rig_start(one_reading_rig *r, const char *bin) {
           "  read -r ok <&\"$A\"; echo \"ACK:$ok\" >> \"$D/argv.log\"\n"
           "  say '{\"event\":\"capturing\",\"mode\":\"scroll\"}'\n"
           "  while [ -z \"$fin\" ]; do sleep 0.02; done; say '{\"event\":\"ocr\",\"mode\":\"scroll\"}'\n"
+          "  [ -n \"$text\" ] && hand_over\n"
           "fi\n"
           "if [ \"$mode\" = plain ]; then say '{\"event\":\"accepted\"}'; else\n"
           "  say '{\"event\":\"accepted\",\"speed\":0.8}'; fi\n"
@@ -9504,6 +9537,13 @@ static void rig_start(one_reading_rig *r, const char *bin) {
           sh);
     fclose(sh);
     assert(chmod(shim, 0700) == 0);
+    char open_shim[128];
+    rig_path(r, "xdg-open", open_shim, sizeof open_shim);
+    sh = fopen(open_shim, "w");
+    assert(sh != NULL);
+    fprintf(sh, "#!/bin/bash\necho \"OPEN:$1\" >> '%s'\n", r->log);
+    fclose(sh);
+    assert(chmod(open_shim, 0700) == 0);
 
     r->pid = fork();
     assert(r->pid >= 0);
@@ -9519,6 +9559,9 @@ static void rig_start(one_reading_rig *r, const char *bin) {
         rig_path(r, "cat.json", cat, sizeof cat);
         setenv("FARI_UI_CATALOG_JSON", cat, 1);
         setenv("FARI_BIN", shim, 1);
+        char path[4096];
+        snprintf(path, sizeof path, "%s:%s", r->dir, getenv("PATH"));
+        setenv("PATH", path, 1);
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) {
             dup2(dn, STDIN_FILENO);
@@ -9693,14 +9736,13 @@ static void rig_read_region(one_reading_rig *r, const char *verb) {
     char go[96];
     rig_path(r, "go", go, sizeof go);
     unlink(go);
-    size_t acks = rig_count(r, "ACK:ok");
+    size_t acks = rig_count(r, "ACK:");
     rig_send(r, verb);
-    assert(strstr(r->resp, "\"capture_hidden\": true") != NULL);
-    rig_wait_log(r, "ACK:ok", acks + 1U);
-    rig_send(r, "{\"verb\":\"open\"}");
-    assert(strstr(r->resp, "\"capture_hidden\": true") != NULL && strstr(r->resp, "\"mode\": \"playback\"") != NULL);
+    assert(strstr(r->resp, "\"capture_hidden\": false") != NULL && strstr(r->resp, "\"card_blank\": false") != NULL);
+    assert(strstr(r->resp, "\"mode\": \"playback\"") != NULL);
     rig_file(r, "go", "");
-    assert(rig_status(r, "\"scroll_offered\": true"));
+    rig_wait_log(r, "ACK:", acks + 1U);
+    assert(rig_status(r, "\"scroll_offered\": true") && rig_status(r, "\"card_blank\": false"));
     assert(strstr(r->resp, "\"capture_hidden\": false") != NULL);
     assert(rig_status(r, "\"reading_id\": \"read-1\""));
 }
@@ -9710,7 +9752,7 @@ static void rig_scroll_hides_replaced(one_reading_rig *r) {
     rig_send(r, "{\"verb\":\"open\"}");
     assert(rig_status(r, "\"recent_count\": 2"));
     rig_file(r, "mode", "wait");
-    rig_read_region(r, "{\"verb\":\"capture\"}");
+    rig_read_region(r, "{\"verb\":\"capture\",\"arg\":\"other\"}");
     rig_send(r, "{\"verb\":\"scroll_float\",\"arg\":\"click\"}");
     assert(rig_status(r, "\"job_state\": \"capturing\"") && strstr(r->resp, "\"recent_count\": 2") != NULL);
     rig_send(r, "{\"verb\":\"finish_capture\"}");
@@ -9739,13 +9781,12 @@ static void test_offscreen_region_goes_on_to_scroll(void) {
     for (size_t i = 0U; i < sizeof endings / sizeof endings[0]; ++i) {
         unlink(go);
         rig_file(&r, "mode", endings[i]);
-        rig_send(&r, "{\"verb\":\"capture\"}");
-        assert(strstr(r.resp, "\"capture_hidden\": true") != NULL);
+        rig_send(&r, "{\"verb\":\"capture\",\"arg\":\"other\"}");
         if (i < 3U) {
-            rig_wait_log(&r, "ACK:ok", i + 1U);
+            rig_wait_log(&r, "ARGV:<region><read><--surface>", i + 1U);
+            assert(strstr(r.resp, "\"capture_hidden\": false") != NULL);
             rig_file(&r, "go", "");
         }
-        assert(rig_status(&r, "\"capture_hidden\": false"));
         assert(rig_status(&r, (i < 2U) ? "\"mode\": \"compose\"" : "\"mode\": \"playback\""));
         assert(strstr(r.resp, "\"scroll_offered\": false") != NULL && strstr(r.resp, "\"steer_len\": 12") != NULL);
         rig_send(&r, "{\"verb\":\"open\"}");
@@ -9758,7 +9799,7 @@ static void test_offscreen_region_goes_on_to_scroll(void) {
     rig_file(&r, "mode", "play");
     rig_file(&r, "geometry", "100,60 400x200");
     rig_send(&r, "{\"verb\":\"reading_voice\",\"arg\":\"female\"}");
-    rig_read_region(&r, "{\"verb\":\"capture\"}");
+    rig_read_region(&r, "{\"verb\":\"capture\",\"arg\":\"other\"}");
     assert(rig_count(&r, "ARGV:<region><read><--surface>") == 5U);
     assert(strstr(r.resp, "\"scroll_float\": true") != NULL && strstr(r.resp, "\"steer_len\": 0") != NULL);
     fari_area button = {rig_int(&r, "scroll_float_x"), rig_int(&r, "scroll_float_y"), 90, 36};
@@ -9780,7 +9821,7 @@ static void test_offscreen_region_goes_on_to_scroll(void) {
              "{\"ok\":true,\"result\":[{\"id\":\"read-1\",\"title\":\"Short\"},{\"id\":\"old-1\",\"title\":\"Old\"}]}\n");
 
     /* A failed scroll is tried again on the same region, and the same key that starts a capture ends it. */
-    rig_send(&r, "{\"verb\":\"capture\"}");
+    rig_send(&r, "{\"verb\":\"capture\",\"arg\":\"other\"}");
     assert(rig_status(&r, "\"job_state\": \"failed\""));
     rig_file(&r, "mode", "play");
     rig_send(&r, "{\"verb\":\"retry\"}");
@@ -9796,7 +9837,7 @@ static void test_offscreen_region_goes_on_to_scroll(void) {
 
     /* The card offers it while loading, and the expanded player while it reads. */
     rig_send(&r, "{\"verb\":\"open\"}");
-    rig_read_region(&r, "{\"verb\":\"capture\"}");
+    rig_read_region(&r, "{\"verb\":\"capture\",\"arg\":\"other\"}");
     const fari_skin *sk = NULL;
     for (int i = 0; i < (int)FARI_SKIN_COUNT; ++i) {
         char pat[64];
@@ -9811,7 +9852,7 @@ static void test_offscreen_region_goes_on_to_scroll(void) {
     assert(rig_status(&r, "\"mode\": \"compose\""));
 
     rig_file(&r, "mode", "plain");
-    rig_read_region(&r, "{\"verb\":\"capture\"}");
+    rig_read_region(&r, "{\"verb\":\"capture\",\"arg\":\"other\"}");
     rig_file(&r, "go", "");
     assert(rig_status(&r, "\"has_audio\": true") && rig_status(&r, "\"job_running\": false"));
     assert(strstr(r.resp, "\"scroll_offered\": true") != NULL);
@@ -9822,7 +9863,7 @@ static void test_offscreen_region_goes_on_to_scroll(void) {
 
     /* Another reading ends the offer, and `s` does nothing for it. */
     rig_send(&r, "{\"verb\":\"back\"}");
-    rig_read_region(&r, "{\"verb\":\"capture\"}");
+    rig_read_region(&r, "{\"verb\":\"capture\",\"arg\":\"other\"}");
     rig_send(&r, "{\"verb\":\"open\"}");
     rig_send(&r, "{\"verb\":\"set_text\",\"text\":\"Plain.\"}");
     rig_send(&r, "{\"verb\":\"speak\"}");
@@ -9844,7 +9885,7 @@ static void test_offscreen_scroll_button_leaves(void) {
     rig_start(&r, bin);
     rig_file(&r, "geometry", "100,60 400x200");
     rig_send(&r, "{\"verb\":\"open\"}");
-    rig_read_region(&r, "{\"verb\":\"capture\"}");
+    rig_read_region(&r, "{\"verb\":\"capture\",\"arg\":\"other\"}");
     assert(strstr(r.resp, "\"scroll_float\": true") != NULL);
 
     /* The pointer stops the clock. */
@@ -9868,9 +9909,305 @@ static void test_offscreen_scroll_button_leaves(void) {
     /* The whole output leaves no place for it, and the card still comes back. */
     rig_send(&r, "{\"verb\":\"back\"}");
     rig_file(&r, "geometry", "0,0 640x560");
-    rig_read_region(&r, "{\"verb\":\"capture\"}");
+    rig_read_region(&r, "{\"verb\":\"capture\",\"arg\":\"other\"}");
     assert(strstr(r.resp, "\"scroll_float\": false") != NULL && strstr(r.resp, "\"scroll_offered\": true") != NULL);
     rig_stop(&r);
+}
+
+/* Runs a capture for its text up to the end, and returns when the box has taken it. */
+static void rig_capture_text(one_reading_rig *r, const char *id, const char *text) {
+    char go[96];
+    rig_path(r, "go", go, sizeof go);
+    unlink(go);
+    rig_file(r, "capture", id);
+    rig_file(r, "text", text);
+    size_t acks = rig_count(r, "ACK:");
+    rig_send(r, "{\"verb\":\"capture\"}");
+    assert(strstr(r->resp, "\"mode\": \"compose\"") != NULL);
+    assert(rig_status(r, "\"capture_step\": \"selecting\""));
+    rig_file(r, "go", "");
+    rig_wait_log(r, "ACK:", acks + 1U);
+    assert(rig_status(r, "\"capture_step\": \"reading\"") && strstr(r->resp, "\"mode\": \"compose\"") != NULL);
+    for (int i = 0; i < 250 && access(go, F_OK) == 0; ++i) {
+        sleep_ms(20);
+    }
+    rig_file(r, "go", "");
+    assert(rig_status(r, "\"capture_step\": \"none\""));
+}
+
+static bool rig_len(one_reading_rig *r, int32_t len) {
+    char want[48];
+    snprintf(want, sizeof want, "\"compose_len\": %d,", (int)len);
+    return rig_status(r, want);
+}
+
+static void rig_scroll_text(one_reading_rig *r, const char *id, const char *text) {
+    size_t scrolls = rig_count(r, "ARGV:<region><scroll>");
+    rig_send(r, "{\"verb\":\"scroll_float\",\"arg\":\"click\"}");
+    rig_wait_log(r, "ARGV:<region><scroll><--geometry><20,20 60x40><--to-text>", scrolls + 1U);
+    assert(rig_status(r, "\"capture_step\": \"scrolling\"") && strstr(r->resp, "\"mode\": \"compose\"") != NULL);
+    rig_file(r, "capture", id);
+    rig_file(r, "text", text);
+    rig_send(r, "{\"verb\":\"capture\"}"); /* the key that starts a capture also finishes it */
+    rig_file(r, "go", "");
+    assert(rig_status(r, "\"capture_step\": \"none\""));
+}
+
+static void test_offscreen_capture_goes_to_the_box(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    static const char first[] = "The harbour was quiet before the light came.";
+    static const char page[] = "The harbour was quiet before the light came.\n\nLater the market opened along the quay.";
+    static const char other[] = "Snow lay on every roof of the small town.";
+    one_reading_rig r = {0};
+    rig_start(&r, bin);
+    rig_file(&r, "geometry", "20,20 60x40");
+    rig_send(&r, "{\"verb\":\"open\"}");
+    rig_send(&r, "{\"verb\":\"steer\",\"arg\":\"open\",\"text\":\"Three points\"}");
+
+    /* The text waits in the box with what was wished for it, and nothing is read. */
+    rig_capture_text(&r, "cap-1", first);
+    assert(rig_len(&r, (int32_t)strlen(first)) && rig_int(&r, "compose_caret") == (int32_t)strlen(first));
+    assert(strstr(r.resp, "\"picture\": true") != NULL && strstr(r.resp, "\"steer_len\": 12") != NULL);
+    assert(strstr(r.resp, "\"scroll_offered\": true") != NULL && strstr(r.resp, "\"job_running\": false") != NULL);
+    assert(rig_count(&r, "ARGV:<region><read><--to-text><--surface><overlay>") == 1U);
+    assert(rig_count(&r, "ARGV:<speak>") == 0U && rig_count(&r, "<region><read><--to-text>") == 1U);
+
+    /* As it came, it makes room for the next capture, and one undo brings it back with its picture. */
+    rig_capture_text(&r, "cap-2", other);
+    assert(rig_len(&r, (int32_t)strlen(other)) && strstr(r.resp, "\"box_captures\": 1") != NULL);
+    rig_key(&r, "ctrl+z");
+    assert(rig_len(&r, (int32_t)strlen(first)) && strstr(r.resp, "\"box_captures\": 1") != NULL);
+
+    /* An edited one stays, and the next follows as its own paragraph. */
+    rig_key(&r, "right");
+    rig_key(&r, "!");
+    rig_capture_text(&r, "cap-3", other);
+    int32_t both = (int32_t)(strlen(first) + 1U + 2U + strlen(other));
+    assert(rig_len(&r, both) && rig_int(&r, "compose_caret") == both);
+    assert(strstr(r.resp, "\"box_captures\": 2") != NULL);
+    rig_key(&r, "ctrl+z");
+    assert(rig_len(&r, (int32_t)strlen(first) + 1) && strstr(r.resp, "\"box_captures\": 1") != NULL);
+    rig_capture_text(&r, "cap-3b", other);
+    assert(rig_len(&r, both));
+
+    /* Going on replaces what the short capture put in and nothing before it. */
+    rig_scroll_text(&r, "cap-4", page);
+    assert(rig_len(&r, (int32_t)(strlen(first) + 1U + 2U + strlen(page))));
+    assert(strstr(r.resp, "\"scroll_offered\": false") != NULL);
+
+    /* Speaking names what the text still comes from. */
+    rig_send(&r, "{\"verb\":\"speak\"}");
+    rig_wait_log(&r, "ARGV:<speak>", 1U);
+    assert(rig_count(&r, "<--capture><cap-4>") == 1U && rig_count(&r, "<--capture><cap-3") == 0U);
+    assert(rig_status(&r, "\"has_audio\": true") && strstr(r.resp, "\"picture\": true") != NULL);
+
+    /* What was heard makes room as well. */
+    rig_capture_text(&r, "cap-5", other);
+    assert(rig_len(&r, (int32_t)strlen(other)));
+
+    /* Other words come without a picture. */
+    rig_send(&r, "{\"verb\":\"set_text\",\"text\":\"Something else entirely.\"}");
+    rig_send(&r, "{\"verb\":\"status\"}");
+    assert(strstr(r.resp, "\"picture\": false") != NULL);
+    rig_send(&r, "{\"verb\":\"speak\"}");
+    rig_wait_log(&r, "ARGV:<speak>", 2U);
+    assert(rig_count(&r, "<--capture>") == 1U);
+    rig_stop(&r);
+}
+
+static void test_offscreen_capture_leaves_the_reading_alone(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    one_reading_rig r = {0};
+    rig_start(&r, bin);
+    rig_file(&r, "text", "Words.");
+    rig_file(&r, "capture", "cap-1");
+    char go[96];
+    rig_path(&r, "go", go, sizeof go);
+    rig_send(&r, "{\"verb\":\"open\"}");
+    rig_send(&r, "{\"verb\":\"set_text\",\"text\":\"Hello there.\"}");
+    rig_send(&r, "{\"verb\":\"speak\"}");
+    assert(rig_status(&r, "\"has_audio\": true") && rig_status(&r, "\"job_running\": false"));
+    rig_send(&r, "{\"verb\":\"dump\",\"arg\":\"/dev/null\"}");
+    rig_send(&r, "{\"verb\":\"status\"}");
+    int32_t top = rig_int(&r, "margin_top");
+
+    /* However a capture ends without text, the reading, the draft and the card are what they were. */
+    static const char *const endings[] = {"cancel", "quiet", "die"};
+    for (size_t i = 0U; i < sizeof endings / sizeof endings[0]; ++i) {
+        unlink(go);
+        rig_file(&r, "mode", endings[i]);
+        rig_send(&r, "{\"verb\":\"capture\"}");
+        rig_wait_log(&r, "<--to-text>", i + 1U);
+        rig_file(&r, "go", "");
+        assert(rig_status(&r, "\"capture_step\": \"none\"") && rig_status(&r, "\"mode\": \"playback\""));
+        assert(strstr(r.resp, "\"has_audio\": true") != NULL && strstr(r.resp, "\"compose_len\": 12,") != NULL);
+        assert((strstr(r.resp, "\"capture_note\": \"\"") == NULL) == (i == 2U));
+        rig_send(&r, "{\"verb\":\"dump\",\"arg\":\"/dev/null\"}");
+        rig_send(&r, "{\"verb\":\"status\"}");
+        assert(rig_int(&r, "margin_top") == top);
+    }
+
+    /* Escape gives a capture up, and a page without text says so. */
+    unlink(go);
+    rig_file(&r, "mode", "play");
+    rig_send(&r, "{\"verb\":\"capture\"}");
+    assert(rig_status(&r, "\"capture_step\": \"selecting\""));
+    rig_key(&r, "escape");
+    assert(rig_status(&r, "\"capture_step\": \"none\"") && strstr(r.resp, "\"capture_note\": \"\"") != NULL);
+    rig_file(&r, "mode", "empty");
+    rig_file(&r, "geometry", "0,0 640x560");
+    rig_send(&r, "{\"verb\":\"capture\"}");
+    rig_file(&r, "go", "");
+    /* The card is in this picture and has nowhere to go, so it is taken again without it. */
+    rig_wait_log(&r, "ACK:retake", 1U);
+    assert(rig_status(&r, "\"card_blank\": false") && strstr(r.resp, "\"capture_hidden\": false") != NULL);
+    for (int i = 0; i < 250 && access(go, F_OK) == 0; ++i) {
+        sleep_ms(20);
+    }
+    rig_file(&r, "go", "");
+    assert(rig_status(&r, "\"capture_note\": \"No text found there\""));
+    assert(strstr(r.resp, "\"compose_len\": 12,") != NULL && strstr(r.resp, "\"has_audio\": true") != NULL);
+    rig_stop(&r);
+}
+
+static void test_offscreen_region_picture(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    one_reading_rig r = {0};
+    rig_start(&r, bin);
+    char cmd[256];
+    snprintf(cmd, sizeof cmd, "mkdir -p '%s/fari/library/readings/read-1/attachments'", r.dir);
+    assert(system(cmd) == 0);
+    rig_file(&r, "geometry", "20,20 60x40");
+    rig_file(&r, "fari/library/readings/read-1/attachments/capture.jxl", "x");
+    rig_file(&r, "fari/library/readings/read-1/attachments/capture.json",
+             "{\"strips\":[{\"path\":\"strips/1.png\"}],\"path\":\"capture.jxl\"}");
+    rig_file(&r, "mode", "plain");
+    rig_send(&r, "{\"verb\":\"open\"}");
+    rig_read_region(&r, "{\"verb\":\"capture\",\"arg\":\"other\"}");
+    rig_file(&r, "go", "");
+    assert(rig_status(&r, "\"has_audio\": true"));
+    rig_send(&r, "{\"verb\":\"expand\"}");
+    assert(rig_status(&r, "\"picture\": true"));
+    rig_send(&r, "{\"verb\":\"dump\",\"arg\":\"/dev/null\"}");
+    rig_send(&r, "{\"verb\":\"status\"}");
+    fari_nowplaying_layout np = fari_layout_nowplaying_offer(fari_skin_get(FARI_SKIN_LIQUID), 1.0f,
+                                                             (float)rig_int(&r, "width"), (float)rig_int(&r, "height"),
+                                                             true, NULL, true);
+    fari_nowplaying_add_picture(&np, 1.0f);
+    rig_click(&r, np.btn_picture);
+    rig_wait_log(&r, "/attachments/capture.jxl", 1U);
+    assert(rig_count(&r, "OPEN:") == 1U);
+    rig_stop(&r);
+}
+
+static void test_capture_offers_keep_controls_in_place(void) {
+    for (int i = 0; i < (int)FARI_SKIN_COUNT; ++i) {
+        const fari_skin *sk = fari_skin_get((fari_skin_id)i);
+        fari_compose_layout was = fari_layout_compose(sk, 1.0f, 460.0f, 260.0f, true);
+        fari_compose_layout L = was;
+        fari_compose_add_capture(sk, 1.0f, true, true, &L);
+        assert(memcmp(&was.btn_text_steer, &L.btn_text_steer, sizeof L.btn_text_steer) == 0);
+        assert(memcmp(&was.btn_text_clear, &L.btn_text_clear, sizeof L.btn_text_clear) == 0);
+        assert(memcmp(&was.btn_region, &L.btn_region, sizeof L.btn_region) == 0);
+        assert(L.btn_text_scroll.w > 0.0f && L.btn_text_scroll.x >= L.text_action_pill.x);
+        assert(L.btn_text_scroll.x + L.btn_text_scroll.w <= L.btn_text_picture.x);
+        assert(L.btn_text_picture.x + L.btn_text_picture.w <= L.btn_text_steer.x);
+        assert(L.text_action_hint.x + L.text_action_hint.w <= L.text_action_pill.x && L.text_action_hint.w > 40.0f);
+        fari_compose_layout one = was;
+        fari_compose_add_capture(sk, 1.0f, false, true, &one);
+        assert(one.btn_text_scroll.w <= 0.0f &&
+               memcmp(&one.btn_text_picture, &L.btn_text_picture, sizeof L.btn_text_picture) == 0);
+
+        fari_nowplaying_layout np = fari_layout_nowplaying_offer(sk, 1.0f, 470.0f, 300.0f, true, NULL, false);
+        fari_rect forget = np.btn_forget;
+        fari_nowplaying_add_picture(&np, 1.0f);
+        assert(np.btn_forget.x == forget.x && np.btn_picture.x + np.btn_picture.w < forget.x);
+        assert(np.btn_speed.x + np.btn_speed.w < np.btn_picture.x);
+        assert(np.progress.x + np.progress.w < np.time_label.x && np.time_label.x + np.time_label.w < np.btn_speed.x);
+        fari_hit_ctx c = {.mode = FARI_MODE_COMPOSE, .skin = sk, .scale = 1.0f, .width = 460.0f, .height = 260.0f,
+                          .has_audio = true, .scroll_offered = true, .picture_shown = true};
+        assert(fari_hit_test(&c, L.btn_text_picture.x + 4.0f, L.btn_text_picture.y + 4.0f).kind == FARI_HIT_BTN_PICTURE);
+        assert(fari_hit_test(&c, L.btn_text_scroll.x + 4.0f, L.btn_text_scroll.y + 4.0f).kind == FARI_HIT_BTN_SCROLL);
+        c.scroll_offered = false;
+        assert(fari_hit_test(&c, L.btn_text_scroll.x + 4.0f, L.btn_text_scroll.y + 4.0f).kind != FARI_HIT_BTN_SCROLL);
+    }
+}
+
+/* Takes TEXT into the box BOX holds, which is replaced by the result. */
+static size_t take_text(fari_capture_box *cb, char *box, size_t cap, const char *id, const char *text,
+                        const char *continues) {
+    fari_box_text now = {0};
+    assert(fari_capture_box_take(cb, box, strlen(box), id, "/p", text, strlen(text), continues, &now));
+    assert(now.len < cap && strlen(now.text) == now.len);
+    memcpy(box, now.text, now.len + 1U);
+    free(now.text);
+    return now.caret;
+}
+
+static void test_capture_box_places_text(void) {
+    fari_capture_box cb = {0};
+    char box[512] = " \n";
+    assert(take_text(&cb, box, sizeof box, "a", "\n One two three four five. \r\n", NULL) == 24U);
+    assert(strcmp(box, "One two three four five.") == 0);
+    (void)take_text(&cb, box, sizeof box, "b", "Six seven eight nine ten.", NULL);
+    assert(strcmp(box, "Six seven eight nine ten.") == 0);
+
+    /* A draft before or after the capture is never lost, and the caret stands behind the new words. */
+    snprintf(box, sizeof box, "My note.\n\nSix seven eight nine ten.\n\nMore of mine.");
+    size_t caret = take_text(&cb, box, sizeof box, "c", "Six seven eight nine ten.\n\nAnd the rest.", "b");
+    assert(strcmp(box, "My note.\n\nSix seven eight nine ten.\n\nAnd the rest.\n\nMore of mine.") == 0);
+    assert(strcmp(box + caret, "\n\nMore of mine.") == 0);
+    (void)take_text(&cb, box, sizeof box, "d", "New.", NULL);
+    assert(strstr(box, "My note.") == box && strcmp(box + strlen(box) - 21U, "\n\nMore of mine.\n\nNew.") == 0);
+
+    /* The scroll of an edited capture is added, and heard text makes room. */
+    snprintf(box, sizeof box, "Six seven, eight nine ten.");
+    (void)take_text(&cb, box, sizeof box, "e", "Whole page.", "b");
+    assert(strcmp(box, "Six seven, eight nine ten.\n\nWhole page.") == 0);
+    fari_capture_box_heard(&cb, box, strlen(box));
+    (void)take_text(&cb, box, sizeof box, "f", "Fresh.", NULL);
+    assert(strcmp(box, "Fresh.") == 0);
+
+    fari_box_text none = {0};
+    assert(!fari_capture_box_take(&cb, box, strlen(box), "g", "", " \n", 2U, NULL, &none) && none.text == NULL);
+    for (int i = 0; i < 2 * (int)FARI_BOX_CAPTURES; ++i) {
+        char id[16];
+        snprintf(id, sizeof id, "n%d", i);
+        (void)take_text(&cb, box, sizeof box, id, "Again and again.", NULL);
+    }
+    assert(cb.count == (size_t)FARI_BOX_CAPTURES);
+    fari_capture_box_clear(&cb);
+}
+
+static void test_capture_box_knows_what_it_holds(void) {
+    static const char shorter[] = "The harbour was quiet before the light came.";
+    static const char longer[] = "The harbour was quiet before the light came. Later the market opened along the quay.";
+    fari_capture_box cb = {0};
+    const fari_box_capture *held[FARI_BOX_CAPTURES];
+    char box[512] = "";
+    (void)take_text(&cb, box, sizeof box, "short", shorter, NULL);
+    (void)take_text(&cb, box, sizeof box, "page", longer, "short");
+    assert(fari_capture_box_held(&cb, box, strlen(box), held) == 1U && strcmp(held[0]->id, "page") == 0);
+    /* Undoing the scroll leaves the short capture. */
+    assert(fari_capture_box_held(&cb, shorter, strlen(shorter), held) == 1U && strcmp(held[0]->id, "short") == 0);
+    static const char edited[] = "Well! Later the market opened along the old quay.";
+    assert(fari_capture_box_held(&cb, edited, strlen(edited), held) == 1U && strcmp(held[0]->id, "page") == 0);
+    assert(fari_capture_box_held(&cb, "", 0U, held) == 0U);
+    static const char pasted[] = "Nothing in here was ever on the screen.";
+    assert(fari_capture_box_held(&cb, pasted, strlen(pasted), held) == 0U);
+    /* A capture of a word or two counts as well. */
+    (void)take_text(&cb, box, sizeof box, "tiny", "Two words", NULL);
+    assert(fari_capture_box_held(&cb, "Two words, more", 9U, held) == 1U && strcmp(held[0]->id, "tiny") == 0);
+    fari_capture_box_clear(&cb);
 }
 
 /* Clicks the middle of a control in the scrolled Speech settings, found in the layout for CAT and VIEW. */
@@ -10096,6 +10433,9 @@ int main(void) {
     test_offscreen_region_keeps_instruction_until_captured();
     test_offscreen_region_goes_on_to_scroll();
     test_offscreen_scroll_button_leaves();
+    test_offscreen_capture_goes_to_the_box();
+    test_offscreen_capture_leaves_the_reading_alone();
+    test_offscreen_region_picture();
     test_offscreen_voice_preferences_write_settings();
     test_offscreen_voice_of_one_reading();
     test_offscreen_drawn_voice_is_kept_or_refused();
@@ -10105,6 +10445,9 @@ int main(void) {
     test_capture_region_dodge();
     test_scroll_button_place();
     test_scroll_offer_on_cards();
+    test_capture_offers_keep_controls_in_place();
+    test_capture_box_places_text();
+    test_capture_box_knows_what_it_holds();
     test_offscreen_capture_ux_lifecycle();
     test_live_libmpv_fari_ui_ipc_roundtrip();
     test_live_fast_scroll_seek_burst_highlight();
