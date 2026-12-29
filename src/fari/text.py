@@ -6,12 +6,9 @@ import re
 from collections.abc import Iterable, Iterator, Sequence
 from urllib.parse import urlsplit
 
-from . import layout
+from . import breaks, layout
+from .breaks import SENTENCE, SENTENCE_BOUNDARY
 
-# Sentence-shaped runs: everything up to terminal punctuation with its trailing
-# quotes or brackets, or the remaining tail when a paragraph ends unpunctuated.
-SENTENCE = re.compile(r".+?(?:[.!?]+[\"')\]]*(?=\s|$)|$)", re.DOTALL)
-SENTENCE_BOUNDARY = re.compile(r"[.!?]+[\"')\]]*(?=[ \t\r\n])")
 SPEAKER_LABEL_LINE = re.compile(
     r"^\s*([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ0-9 .'-]{0,35}):(?:\s+|$)"
 )
@@ -34,7 +31,7 @@ _HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 _HTML_BR = re.compile(r"<br\s*/?>", re.IGNORECASE)
 _INLINE_CODE = re.compile(r"(`+)(.+?)\1")
 _AUTOLINK = re.compile(r"<(https?://[^>\s]+)>")
-_BARE_URL = re.compile(r"(?<![(\w])https?://[^\s<>]+")
+_BARE_URL = re.compile(rf"(?:(?<![(\w])|(?<={breaks.WIDE}))https?://(?:(?!{breaks.WIDE})[^\s<>])+")
 _REF_LINK = re.compile(r"\[([^\]]+)\]\[[^\]]*\]")
 
 _BOLD_ITALIC_STAR = re.compile(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*")
@@ -221,7 +218,7 @@ def _format_table(header_line: str, data_lines: list[str]) -> list[str]:
         if not pairs:
             continue
         sentence = ", ".join(pairs)
-        if sentence[-1] not in ".!?":
+        if sentence[-1] not in breaks.ENDS:
             sentence += "."
         spoken_rows.append(sentence)
     return spoken_rows
@@ -390,10 +387,12 @@ def unwrap(text: str) -> str:
                 if labeled or not turns:
                     turns.append(line)
                 elif line:
-                    turns[-1] += " " + line
+                    turns[-1] += breaks.glue(turns[-1], line) + line
             paragraphs.extend(turns)
             continue
-        joined = " ".join(line for line in lines if line)
+        joined = ""
+        for line in filter(None, lines):
+            joined += (breaks.glue(joined, line) if joined else "") + line
         if joined:
             paragraphs.append(joined)
     return "\n\n".join(paragraphs) + ("\n" if paragraphs else "")
@@ -630,10 +629,13 @@ class Heading(str):
     """A chunking unit that the source marked as a heading."""
 
 
+_RUNS_ON_OR_ENDS = frozenset(".!?…,;\"'”’»)" + breaks.ENDS + breaks.CLAUSE_ENDS + breaks.WIDE_CLOSERS).difference("：")
+
+
 def _is_heading_unit(unit: str) -> bool:
     """Whether a unit introduces what follows: a marked heading, or a short unpunctuated line."""
     return isinstance(unit, Heading) or (
-        0 < len(unit) <= 80 and "\n" not in unit and unit.rstrip()[-1:] not in tuple(".!?…,;\"'”’»)")
+        0 < len(unit) <= 80 and "\n" not in unit and unit.rstrip()[-1:] not in _RUNS_ON_OR_ENDS
     )
 
 
@@ -646,7 +648,7 @@ def _heading_texts(source: str) -> frozenset[str]:
 
 
 def sentences(paragraph: str) -> list[str]:
-    return [match.group().strip() for match in SENTENCE.finditer(paragraph.strip()) if match.group().strip()]
+    return [paragraph[start:end] for start, end in breaks.sentence_spans(paragraph)]
 
 
 def _split_paragraph(paragraph: str, limit: int) -> Iterator[str]:
@@ -655,15 +657,19 @@ def _split_paragraph(paragraph: str, limit: int) -> Iterator[str]:
     if len(paragraph) <= limit:
         yield paragraph
         return
-    current = ""
-    for sentence in sentences(paragraph):
-        if current and len(current) + 1 + len(sentence) > limit:
-            yield current
-            current = sentence
-        else:
-            current = f"{current} {sentence}" if current else sentence
-    if current:
-        yield current
+    first = last = 0
+    for start, end in breaks.sentence_spans(paragraph, limit):
+        if last > first and end - first > limit:
+            yield paragraph[first:last]
+            first = start
+        elif last == first:
+            first = start
+        last = end
+    if last > first:
+        yield paragraph[first:last]
+
+
+_MAY_END = frozenset(breaks.ENDS + breaks.CLOSERS + "…")
 
 
 def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
@@ -689,18 +695,25 @@ def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
     scan_pos = 0
     para_scan = 0
 
-    def push_sentence(sentence: str) -> Iterator[str]:
+    def push_sentences(raw: str, cleaned: str) -> Iterator[str]:
+        """Add the sentences of ``cleaned``, which ``raw`` holds as it came."""
         nonlocal current_chunk
-        if not sentence:
-            return
-        if current_chunk and len(current_chunk) + 1 + len(sentence) > limit:
-            yield current_chunk
-            current_chunk = sentence
-        else:
-            current_chunk = f"{current_chunk} {sentence}" if current_chunk else sentence
-        if len(current_chunk) >= limit:
-            yield current_chunk
-            current_chunk = ""
+        space = raw[: len(raw) - len(raw.lstrip())]
+        joint = breaks.glue(current_chunk, cleaned) if "\n" in space else " " if space else ""
+        behind = 0
+        for start, end in breaks.sentence_spans(cleaned, limit):
+            sentence = cleaned[start:end]
+            if behind:
+                joint = cleaned[behind:start]
+            behind = end
+            if current_chunk and len(current_chunk) + len(joint) + len(sentence) > limit:
+                yield current_chunk
+                current_chunk = sentence
+            else:
+                current_chunk = f"{current_chunk}{joint}{sentence}" if current_chunk else sentence
+            if len(current_chunk) >= limit:
+                yield current_chunk
+                current_chunk = ""
 
     def flush_paragraph(raw: str) -> Iterator[str]:
         nonlocal current_chunk
@@ -717,8 +730,7 @@ def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
                         current_chunk = ""
                     yield Heading(sub)
                     continue
-                for sentence in sentences(sub):
-                    yield from push_sentence(sentence)
+                yield from push_sentences(raw, sub)
                 if current_chunk:
                     yield current_chunk
                     current_chunk = ""
@@ -783,8 +795,7 @@ def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
                 raw_sentence = tail[consumed:end]
                 cleaned = unwrap(raw_sentence).strip()
                 if cleaned:
-                    for sentence in sentences(cleaned):
-                        yield from push_sentence(sentence)
+                    yield from push_sentences(raw_sentence, cleaned)
                 consumed = end
             if consumed:
                 tail = tail[consumed:]
@@ -793,7 +804,7 @@ def iter_chunks(source: str | Iterable[str], limit: int) -> Iterator[str]:
             # Keep trailing punctuation/quotes in the next scan window in case
             # whitespace arrives on the next piece.
             scan_pos = len(tail)
-            while scan_pos > 0 and tail[scan_pos - 1] in ".!?\"')]":
+            while scan_pos > 0 and tail[scan_pos - 1] in _MAY_END:
                 scan_pos -= 1
 
     if tail.strip() or current_chunk:
@@ -827,9 +838,10 @@ def chunks(text: str, limit: int) -> list[str]:
 
     Paragraphs are the preferred boundary because both preparation and speech
     keep their meaning intact. A paragraph longer than the limit is divided at
-    sentence ends, and a sentence longer still is emitted whole rather than cut
-    mid-clause. Chunk size is a latency control: the first chunk determines when
-    audio can start, so it bounds how long a listener waits.
+    sentence ends, and a sentence longer still at its commas, or between words
+    where it has none. Only a single longer word exceeds the limit. Chunk size
+    is a latency control: the first chunk determines when audio can start, so it
+    bounds how long a listener waits.
     """
     return list(iter_chunks(text, limit))
 
@@ -938,8 +950,7 @@ def clip_chars(units: Iterable[str], max_chars: int) -> Iterator[str]:
             yield unit
             remaining -= len(unit)
             continue
-        cut = unit.rfind(" ", 0, remaining + 1)
-        trimmed = unit[: cut if cut > 0 else remaining].rstrip()
+        trimmed = unit[: breaks.word_cut(unit, remaining) or remaining].rstrip()
         if trimmed:
             yield trimmed
         break

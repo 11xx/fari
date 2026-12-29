@@ -191,8 +191,8 @@ def test_playhead_horizon_pauses_cloud_synthesis_until_playhead_advances(monkeyp
         price_unit="per_char",
         standard_price=0.00001,
         price_observed_on=date(2026, 12, 18),
-        chunk_chars=60,
-        first_chunk_chars=60,
+        chunk_chars=90,
+        first_chunk_chars=90,
         chars_per_second=15.0,
         privacy=catalog.PrivacyClaims("none", "zero", date(2026, 12, 18)),
     )

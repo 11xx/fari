@@ -28,6 +28,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+from . import breaks
 from .download import acquire, matches
 
 MANIFEST = json.loads((Path(__file__).parent / "assets/kokoro.json").read_text())
@@ -458,17 +459,22 @@ def english_pieces(tokens: list[Any], lead: bool = False) -> Iterator[str]:
 
 def sentence_groups(text: str, size: int = 400) -> list[str]:
     """Sentences gathered into pieces of about ``size`` characters."""
-    parts = re.split(r"([.!?]+)", text)
+    parts = re.split(r"([.!?।॥]+)", text)
     groups: list[str] = []
     current = ""
     for index in range(0, len(parts), 2):
         sentence = parts[index] + (parts[index + 1] if index + 1 < len(parts) else "")
         if len(current) + len(sentence) <= size:
             current += sentence
-        else:
-            if current:
-                groups.append(current.strip())
-            current = sentence
+            continue
+        if current:
+            groups.append(current.strip())
+        # Phonemes past the model's limit are dropped, so a longer sentence is cut too.
+        while len(sentence := sentence.strip()) > size:
+            cut = breaks.clause_cut(sentence, size)
+            groups.append(sentence[:cut].strip())
+            sentence = sentence[cut:]
+        current = sentence
     if current:
         groups.append(current.strip())
     return groups or [text[i : i + size] for i in range(0, len(text), size)]

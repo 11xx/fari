@@ -835,6 +835,9 @@ def test_lookahead_ceiling_and_fast_cancel_on_plausibility_error(monkeypatch):
 
             yield _gen()
 
+    # One paragraph below fills a chunk by itself.
+    spec = catalog.RouteSpec(**{**orig.__dict__, "chunk_chars": 80, "first_chunk_chars": 80})
+    routes["openrouter:kokoro-82m"] = spec
     slow = SlowPlausibilityAdapter(spec)
     monkeypatch.setattr(adapters, "resolve", lambda *a, **k: slow)
     cfg2 = api.default_config()

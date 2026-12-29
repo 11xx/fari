@@ -22,7 +22,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import ids, telemetry
+from . import breaks, ids, telemetry
 
 PROJECT_SCHEMA = "fari.project/1"
 READING_SCHEMA = "fari.reading/1"
@@ -157,8 +157,7 @@ def title(text: str, limit: int = 60) -> str:
     words = " ".join(text.split())
     if len(words) <= limit:
         return words
-    cut = words.rfind(" ", 0, limit)
-    return words[: cut if cut > 0 else limit].rstrip(" ,;:") + "…"
+    return words[: breaks.word_cut(words, limit - 1) or limit].rstrip(" ,;:、，；：。") + "…"
 
 
 def process_alive(pid: object) -> bool:

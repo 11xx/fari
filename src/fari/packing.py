@@ -6,7 +6,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from . import config as configlib
+from . import breaks, config as configlib
 
 if TYPE_CHECKING:
     from .catalog import RouteSpec
@@ -235,4 +235,4 @@ def within_horizon(ahead: float, audio: float, horizon: float) -> bool:
 
 def asks(text: str) -> bool:
     """Whether ``text`` ends on a question."""
-    return text.rstrip(" \t\r\n\"')]\u201d\u2019").endswith("?")
+    return text.rstrip(" \t\r\n" + breaks.CLOSERS).endswith(("?", "？", "؟"))

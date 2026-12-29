@@ -17,14 +17,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import ids
+from . import breaks, ids
 
 SCRIPT_SCHEMA = "fari/script-2"
 BRIEF_SCHEMA = "fari/brief-1"
 TIMELINE_SCHEMA = "fari/timeline-1"
 KEY_VERSION = "fari/render-key-2"
 
-_SENTENCE_BOUNDARY = re.compile(r"[.!?]+[\"')\]]*(?=[ \t\r\n])")
 _ALIAS_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$")
 
 DEFAULT_KIND = "prose"
@@ -203,7 +202,8 @@ def split_text_with_cues(
 ) -> list[tuple[str, tuple[PointCue, ...]]]:
     """Split ``text`` into pieces no longer than ``max_chars`` and rebase ``cues``.
 
-    Splits at sentence boundaries first, then word boundaries, falling back to
+    Splits at sentence boundaries first, then word boundaries (commas first in
+    scripts without spaces), falling back to
     a hard character cut only for a single unspaced token longer than
     ``max_chars``. Every cue is preserved on the piece containing its anchor
     offset, with its ``at`` offset rebased to the piece's local coordinates.
@@ -231,7 +231,7 @@ def split_text_with_cues(
         cut: int | None = None
 
         # Prefer the last sentence boundary fitting within max_chars.
-        for match in _SENTENCE_BOUNDARY.finditer(window):
+        for match in breaks.SENTENCE_BOUNDARY.finditer(window):
             candidate = pos + match.end()
             if candidate > pos and candidate <= pos + max_chars:
                 cut = candidate
@@ -244,7 +244,10 @@ def split_text_with_cues(
 
         # Next prefer a word boundary (whitespace).
         if cut is None:
-            if pos + max_chars < n and text[pos + max_chars].isspace():
+            if breaks.has_wide(window):
+                cut = pos + breaks.clause_cut(text[pos:window_end], max_chars)
+                cut = cut if cut <= pos + max_chars else None
+            elif pos + max_chars < n and text[pos + max_chars].isspace():
                 cut = pos + max_chars
             else:
                 for idx in range(pos + max_chars - 1, pos, -1):

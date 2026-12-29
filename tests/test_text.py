@@ -29,10 +29,11 @@ def test_chunks_split_oversized_paragraphs_at_sentence_ends():
     assert all(part.endswith(".") for part in parts)
 
 
-def test_chunks_keep_a_sentence_longer_than_the_limit_whole():
+def test_chunks_cut_a_sentence_longer_than_the_limit_between_words():
     long_sentence = "word " * 60
     parts = text.chunks(long_sentence, 40)
-    assert parts == [long_sentence.strip()]
+    assert max(map(len, parts)) <= 40
+    assert " ".join(parts) == long_sentence.strip()
 
 
 def test_ramp_opens_small_then_fills_to_the_limit():

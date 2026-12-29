@@ -44,8 +44,8 @@ def _make_cloud_spec(
     sample_rate: int = 24000,
     price_unit: str = "per_char",
     standard_price: float = 0.00001,
-    chunk_chars: int = 35,
-    first_chunk_chars: int = 35,
+    chunk_chars: int = 40,
+    first_chunk_chars: int = 40,
     zdr: bool = True,
     default_voice: str = "Kore",
     voices: tuple[str, ...] = ("Kore", "Puck"),
@@ -621,7 +621,7 @@ def test_primary_missing_key_or_quota_at_preflight_starts_directly_on_fallback(m
 
 
 def test_cost_ceiling_mid_reading_continues_on_kokoro_with_notice_and_stops_when_disabled(monkeypatch):
-    primary_spec = _make_cloud_spec("openrouter:costly", standard_price=0.00001, chunk_chars=35, first_chunk_chars=35)
+    primary_spec = _make_cloud_spec("openrouter:costly", standard_price=0.00001, chunk_chars=60, first_chunk_chars=60)
     cloud_fb_spec = _make_cloud_spec("openrouter:unused-cloud-fb")
     local_spec = _local_spec()
     routes = {

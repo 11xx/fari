@@ -161,7 +161,7 @@ def archive(tmp_path, monkeypatch, runtime):
     root = tmp_path / "src"
     package = root / "fari"
     (package / "assets").mkdir(parents=True)
-    for module in ("engine", "download", "__init__"):
+    for module in ("engine", "download", "breaks", "__init__"):
         shutil.copyfile(synth.package_root() / "fari" / f"{module}.py", package / f"{module}.py")
     monkeypatch.setattr(synth, "package_root", lambda: root)
     hashes = {}
