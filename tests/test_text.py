@@ -169,3 +169,87 @@ def test_opening_heading_takes_only_the_sentences_that_fit():
     chunks = text.ramp(text.chunks(f"# Title\n\n{paragraph}", 2400), 100, 2400)
     assert chunks[0].startswith("Title\n\nOne two") and len(chunks[0]) <= 100
     assert len(chunks) == 2
+
+
+WRAPPED = """The harbour was quiet before the light came, and the small
+boats turned slowly against the rope. Nobody spoke of
+Lisbon, where the market opened along the stone quay. Peo-
+ple carried baskets through the narrow streets, as in
+1999. It was cold.
+"""
+WHOLE = (
+    "The harbour was quiet before the light came, and the small boats turned slowly against the rope. "
+    "Nobody spoke of Lisbon, where the market opened along the stone quay. People carried baskets "
+    "through the narrow streets, as in 1999. It was cold."
+)
+
+
+def test_reflow_puts_wrapped_lines_and_divided_words_together() -> None:
+    assert text.reflow(WRAPPED) == WHOLE + "\n"
+
+
+def test_reflow_keeps_headings_and_paragraphs_apart_without_blank_lines() -> None:
+    page = "Harbour news\n" + WRAPPED + "Later the wind rose, and the keeper closed his door as\nhe did every evening.\n"
+    assert text.reflow(page).split("\n\n") == [
+        "Harbour news", WHOLE, "Later the wind rose, and the keeper closed his door as he did every evening.\n",
+    ]
+
+
+def test_reflow_joins_inside_list_items_and_never_between_them() -> None:
+    page = "Take with you:\n• a rope that is long enough to reach the\nboat, and a lamp\n• bread\n2) water\n"
+    assert text.reflow(page).splitlines() == [
+        "Take with you:", "", "• a rope that is long enough to reach the boat, and a lamp", "• bread", "2) water",
+    ]
+
+
+@pytest.mark.parametrize(
+    "before, after, joined",
+    [
+        ("the keeper was a well-", "known man", "a well-known man"),
+        ("it was a state-of-the-", "art lamp", "a state-of-the-art lamp"),
+        ("a sea-green boat and a sea-", "green lamp", "a sea-green lamp"),
+        ("the storm of the Anglo-", "Saxon coast", "the Anglo-Saxon coast"),
+        ("they went to the light-", "house at dawn", "the lighthouse at dawn"),
+    ],
+)
+def test_reflow_keeps_the_hyphen_of_a_compound(before: str, after: str, joined: str) -> None:
+    second = f"{after}, and all of those who heard of it went on"
+    page = f"{before.rjust(len(second), '.')}\n{second}\ntheir way home.\n"
+    assert joined.split(" ", 1)[1] in text.reflow(page) and "\n" not in text.reflow(page).strip()
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "def main(argv):\n    total = 0\n    for item in argv:\n        total += item\n    return total\n",
+        "const lamp = lamps[0];\nif (lamp) {\n  light(lamp, harbour, evening);\n}\n",
+        "$ git status\nOn branch master, nothing to commit\n$ ls --all\n",
+        "12:01:22 starting the server on the port\n12:01:23 listening for connections, all is well\n",
+        "```\nany words that are fenced off here, and\nmore of them\n```\n",
+        "Name Age City Country\nAnna Smith 23 Oslo Norway\nBert Jones 41 Rome Italy\nCarl Young 19 Lima Peru\n",
+        "The left column runs      while the right one\nalong with its own,       says something else\n",
+        "| lamp | the north quay, | 4.50 |\n| rope | the south quay, | 3.20 |\n",
+        "Home\nProducts\nAbout us\nContact\n",
+        "The sea is calm tonight,\nThe tide is full, the moon lies fair\nUpon the straits; on the French coast\n",
+        "The harbour opens at dawn.\nGulls argue over nets.\nA keeper counts lamps.\n",
+    ],
+    ids=["python", "braces", "shell", "log", "fence", "table", "columns", "pipes", "menu", "verse", "sentences"],
+)
+def test_reflow_leaves_lines_alone_whose_breaks_may_matter(page: str) -> None:
+    assert text.reflow(page) == page
+
+
+def test_reflow_adds_no_paragraph_where_the_words_may_go_on() -> None:
+    page = "The keeper of the north light went down to the\nharbour, where he saw\nboats.\n"
+    assert text.reflow(page) == page.replace("the\nharbour", "the harbour")
+
+
+def test_reflow_joins_prose_that_mentions_code() -> None:
+    page = "To start it, call the function main() and then wait for\nthe server. The value x = 1 is the default, but it can be\nchanged later.\n"
+    assert text.reflow(page).count("\n") == 1
+
+
+@pytest.mark.parametrize("page", ["", " \n\n", WRAPPED, "a\n\n\n\nb\n"])
+def test_reflow_is_settled_after_one_pass(page: str) -> None:
+    once = text.reflow(page)
+    assert text.reflow(once) == once and "\n\n\n" not in once

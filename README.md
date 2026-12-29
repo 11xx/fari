@@ -63,6 +63,7 @@ fari speak -i chapter.txt                # speak a file locally with Kokoro
 pandoc -t plain paper.md | fari speak    # speak piped text
 fari region                              # select a screen region and read it aloud
 fari region scroll                       # read a whole page as you scroll, `fari region` finishes
+fari region --to-text                    # print the text of a region instead of reading it
 fari replay --speed 1.5                  # replay the latest take faster with pitch correction
 ```
 

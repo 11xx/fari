@@ -840,7 +840,7 @@ def _hand_over_text(
     try:
         recognized = _recognize_record(record, configured, run_id=None, ephemeral=True)
         _require_text(recognized, status)
-        text = recognized
+        text = textlib.reflow(recognized)
         (capture_dir / captures.RECOGNIZED).write_text(recognized, encoding="utf-8")
         text_path = capture_dir / captures.TEXT
         text_path.write_text(text, encoding="utf-8")

@@ -397,6 +397,159 @@ def unwrap(text: str) -> str:
     return "\n\n".join(paragraphs) + ("\n" if paragraphs else "")
 
 
+# What a wrapped line of prose may fall short of the widest line around it.
+_WRAP_FILL = 0.85
+# Lines narrower than this wrap too irregularly to tell a wrap from a short entry.
+_WRAP_MIN_CHARS = 24
+# How many lines on either side show how wide the text runs.
+_WRAP_REACH = 4
+_MARKED_ITEM = re.compile(r"^\s*(?:[•◦▪‣●○■□–—«]|\[[ xX]\]|\(?[a-z]\)|\(\d{1,3}\))\s+\S")
+_COLUMN_GAP = re.compile(r"\S(?:\t| {3,})\s*\S")
+_CODE_LINE = re.compile(
+    r"[{};]\s*$|^\s*(?:[})\]]+[,;]?\s*$|//|/\*|#!|#include|[$>%]\s+\S|>>>|@\w+\b[^,.]*$|</?\w[^>]*>)"
+    r"|^\s*(?:def|class|fn|func|function|if|for|while|with|elif|else|try|except)\b.*:\s*$"
+    r"|^\s*(?:import\s+[\w.]+|from\s+[\w.]+\s+import\b.*|return\s+[\w.()\[\]'\"]+)\s*$"
+    r"|==|!=|=>|->|&&|\|\||::|:=|[+\-*/|]=|\w\s*=\s*[\w\"'\[({]|\w\([^)\s]*\)\s*[.:;{]?\s*$|\s--\w"
+    r"|^\s*[\w./-]+:\d+(?::|\b)|^\s*\[?\d{1,2}:\d{2}(?::\d{2})?\b|^\s*[\"']?[\w.-]+[\"']?:\s*[\"'\[{]"
+)
+_HYPHEN_WRAP = re.compile(r"([^\W\d_]+)[-\u2010\u00ad]$")
+# A break after these falls at the compound's own hyphen.
+_HYPHEN_KEEPERS = frozenset({"self", "well"})
+
+
+def _literal_lines(lines: list[str]) -> list[bool]:
+    """Mark lines whose breaks carry meaning: fenced text, code, logs and columns."""
+    fenced = [False] * len(lines)
+    marker = ""
+    for idx, line in enumerate(lines):
+        fence = _FENCE_OPEN.match(line)
+        fenced[idx] = bool(marker or fence)
+        if fence and not marker:
+            marker = fence.group(1)
+        elif fence and fence.group(1).startswith(marker) and not fence.group(2).strip():
+            marker = ""
+    if marker:  # recognized text may lose the closing fence, or read one into a rule
+        fenced = [bool(_FENCE_OPEN.match(line)) for line in lines]
+    hits = [bool(_CODE_LINE.search(line) or _COLUMN_GAP.search(line) or line.count("|") >= 2) for line in lines]
+    # One such line inside prose is a quoted snippet. Two within reach of each other hold what is between them.
+    literal = list(fenced)
+    found = [idx for idx, hit in enumerate(hits) if hit]
+    for one, other in zip(found, found[1:]):
+        if other - one <= 3 and all(line.strip() for line in lines[one:other]):
+            literal[one : other + 1] = [True] * (other + 1 - one)
+    return literal
+
+
+def _joined(before: str, after: str, whole: str) -> str:
+    """Join two parts of one paragraph, mending a word that was divided between them."""
+    before, after = before.rstrip(), after.strip()
+    divided = _HYPHEN_WRAP.search(before)
+    if divided and after[:1].isalpha():
+        head = divided.group(1)
+        found = re.match(r"[^\W\d_]+", after)
+        tail = found.group() if found else ""
+        written_together = re.search(rf"\b{re.escape(head + tail)}\b", whole, re.IGNORECASE)
+        written_apart = re.search(rf"\b{re.escape(head)}-{re.escape(tail)}\b", whole, re.IGNORECASE)
+        compound = before[: divided.start()].endswith("-") or head.lower() in _HYPHEN_KEEPERS
+        if after[0].isupper() or (not written_together and (written_apart or compound)):
+            return before + after
+        return before[:-1] + after
+    if re.search(r"\d-$", before) or (divided and after[:1].isdigit()) or re.search(r"\S—$", before):
+        return before + after
+    return f"{before} {after}"
+
+
+def reflow(text: str) -> str:
+    """Put recognized or hard-wrapped text back into paragraphs that can be edited.
+
+    A line is joined to the next only when it ran as wide as the lines around it
+    and the words go on. Blank lines, headings, list items, speaker turns, code,
+    tables and short entries keep their breaks, and so does whatever could be
+    either. Words are never changed, except that one divided at the end of a line
+    is mended.
+    """
+    lines = [line.rstrip() for line in text.replace("\r\n", "\n").splitlines()]
+    literal = _literal_lines(lines)
+    count = len(lines)
+    labels = [bool(SPEAKER_LABEL_LINE.match(line)) for line in lines]
+    turns = sum(labels) >= 2
+
+    def is_item(line: str) -> bool:
+        return bool(_is_list_item(line) or _MARKED_ITEM.match(line))
+
+    def may_join(idx: int) -> bool:
+        """Whether nothing in the shape of line ``idx`` or the next forbids joining them."""
+        after = idx + 1
+        return not (
+            literal[idx]
+            or literal[after]
+            or not lines[idx].strip()
+            or _is_block_start(lines[after])
+            or _ATX_HEADING.match(lines[idx])
+            or _HR_LINE.match(lines[idx])
+            or _SETEXT_UNDERLINE.match(lines[after])
+            or is_item(lines[after])
+            or (turns and labels[after])
+        )
+
+    def is_full(idx: int) -> bool:
+        """Whether the next line's first word would not have fitted on line ``idx``."""
+        around = []
+        for step in (-1, 1):
+            for near in range(idx if step < 0 else idx + 1, idx + step * (_WRAP_REACH + 1), step):
+                if not 0 <= near < count or not lines[near].strip() or literal[near]:
+                    break
+                around.append(len(lines[near].strip()))
+        widest = max(around)
+        first_word = lines[idx + 1].split()[0]
+        return widest >= _WRAP_MIN_CHARS and len(lines[idx].strip()) + 1 + len(first_word) >= _WRAP_FILL * widest
+
+    def goes_on(idx: int) -> bool:
+        """Whether the words themselves run over the end of line ``idx``."""
+        before, after = lines[idx].rstrip(), lines[idx + 1].lstrip()
+        return after[0].islower() and before[-1] not in ".!?:…"
+
+    full = [idx + 1 < count and may_join(idx) and is_full(idx) for idx in range(count)]
+    divided = [
+        idx + 1 < count and may_join(idx) and bool(_HYPHEN_WRAP.search(lines[idx])) and lines[idx + 1].lstrip()[0].islower()
+        for idx in range(count)
+    ]
+    sure = [divided[idx] or (full[idx] and goes_on(idx)) for idx in range(count)]
+    joins = [
+        # A capital or a number may open a sentence or an entry, so prose has to be on one side of it.
+        sure[idx] or (full[idx] and ((idx > 0 and sure[idx - 1]) or (idx + 1 < count and sure[idx + 1])))
+        for idx in range(count)
+    ]
+
+    out: list[str] = []
+    idx = 0
+    after_paragraph = False
+    while idx < count:
+        start = idx
+        while joins[idx]:
+            idx += 1
+        block = lines[start : idx + 1]
+        # Prose of more than one line has some punctuation; a run without any may be a list of names.
+        if len(block) > 1 and (any(divided[start:idx]) or re.search(r"[.,;:!?…]", " ".join(block))):
+            unit = block[0]
+            for line in block[1:]:
+                unit = _joined(unit, line, text)
+            lead = unit[: len(unit) - len(unit.lstrip())]
+            block = [lead + " ".join(unit.split())]
+            paragraph = True
+        else:
+            paragraph = False
+        tight = bool(out) and is_item(lines[start]) and is_item(out[-1])
+        between = bool(out) and bool(out[-1].strip()) and bool(lines[start].strip())
+        if between and (paragraph or after_paragraph) and not tight and not goes_on(start - 1):
+            out.append("")
+        out.extend(block)
+        after_paragraph = paragraph
+        idx += 1
+    shaped = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip("\n")
+    return shaped + "\n" if shaped else ""
+
+
 class Heading(str):
     """A chunking unit that the source marked as a heading."""
 
