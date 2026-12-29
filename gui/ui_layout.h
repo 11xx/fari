@@ -177,6 +177,7 @@ typedef struct fari_status_event {
     char capture_mode[16];
     int32_t chunk_index; /* -1 when omitted */
     bool stopped;
+    bool clear;  /* capture_region: the picture cannot be taken without what covers it */
     bool scroll; /* capture_region: scrolling on from this geometry may be offered, and its picture is taken */
     /* FARI_STATUS_RECOGNIZED: a capture whose text goes to the compose box. */
     char capture[64];

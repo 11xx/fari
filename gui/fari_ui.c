@@ -6921,14 +6921,18 @@ static void morph_pill_preferred(player_app *app) {
     morph_pill_size(app, pw, ph);
 }
 
-/* Answers a capture that waits for the card: "ok" keeps or allows the picture, "retake" takes it once more. */
-static void ack_capture_region(supervised_job *job, bool retake) {
+/* Answers a capture that waits for the card. "ok" keeps or allows the picture, "retake" takes it once more, and
+ * "covered" leaves the card where it is and may be followed by another question. */
+static void ack_capture_region(supervised_job *job, const char *answer) {
     if (job->capture_ack_fd < 0) {
         return;
     }
-    const char *msg = retake ? "retake\n" : "ok\n";
-    (void)write_all_fd(job->capture_ack_fd, msg, strlen(msg));
-    close_fd_slot(&job->capture_ack_fd);
+    char line[16];
+    int n = snprintf(line, sizeof line, "%s\n", answer);
+    (void)write_all_fd(job->capture_ack_fd, line, (size_t)n);
+    if (strcmp(answer, "covered") != 0) {
+        close_fd_slot(&job->capture_ack_fd);
+    }
 }
 
 static bool parse_slurp_geometry(const char *s, int32_t *rx, int32_t *ry, uint32_t *rw, uint32_t *rh) {
@@ -7065,9 +7069,10 @@ static void capture_settled(player_app *app) {
     }
 }
 
-/* Clears the region of the card, whose shadow reaches less far than the distance kept. True when a picture of the
- * region that is already taken shows the card and has to be taken again. */
-static bool capture_make_way(player_app *app, const fari_status_event *ev) {
+/* Clears the region of the card, whose shadow reaches less far than the distance kept, and returns the answer to the
+ * capture. A picture that is already taken and shows the card is first left to a capture without overlays, for which
+ * the card stays. Only when that cannot be done does the card make way for another picture. */
+static const char *capture_make_way(player_app *app, const fari_status_event *ev) {
     enum { DISTANCE = 16 };
     _Static_assert((int)DISTANCE >= (int)FARI_SHADOW_GUTTER, "the shadow must stay out of the picture");
     int32_t rx = 0;
@@ -7075,7 +7080,7 @@ static bool capture_make_way(player_app *app, const fari_status_event *ev) {
     uint32_t rw = 0U;
     uint32_t rh = 0U;
     if (!parse_slurp_geometry(ev->geometry, &rx, &ry, &rw, &rh)) {
-        return false;
+        return "ok";
     }
     finish_morph(app);
     refresh_output_metrics(app);
@@ -7087,7 +7092,10 @@ static bool capture_make_way(player_app *app, const fari_status_event *ev) {
     fari_capture_dodge_result res =
         fari_dodge_capture_region(app->geom, out_x, out_y, out_w, out_h, rx, ry, rw, rh, DISTANCE);
     bool in_the_way = res.moved || res.hide_needed;
-    if (res.moved || (in_the_way && ev->scroll)) {
+    bool covered = in_the_way && ev->scroll && !ev->clear;
+    if (covered) {
+        res.moved = false;
+    } else if (res.moved || (in_the_way && ev->scroll)) {
         /* A compositor may slide a surface to its new place, so the card shows nothing before it moves. */
         app->card_blank_until_ms = mono_ms() + (uint64_t)CAPTURE_BLANK_MS;
         menu_close(app);
@@ -7112,7 +7120,7 @@ static bool capture_make_way(player_app *app, const fari_status_event *ev) {
         app->scroll.region = (fari_area){rx, ry, (int32_t)rw, (int32_t)rh};
         app->scroll.float_due = true;
     }
-    return ev->scroll && in_the_way;
+    return covered ? "covered" : ((ev->scroll && in_the_way) ? "retake" : "ok");
 }
 
 static void capture_back_to_compose(player_app *app) {

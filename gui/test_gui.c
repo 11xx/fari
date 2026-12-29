@@ -9499,7 +9499,10 @@ static void rig_start(one_reading_rig *r, const char *bin) {
           "  [ \"$mode\" = quiet ] && exit 130\n"
           "  [ \"$mode\" = die ] && kill -9 $$\n"
           "  say \"{\\\"event\\\":\\\"capture_region\\\",\\\"mode\\\":\\\"single\\\",\\\"geometry\\\":\\\"$G\\\",\\\"scroll\\\":true}\"\n"
-          "  read -r ok <&\"$A\"; echo \"ACK:$ok\" >> \"$D/argv.log\"\n"
+          "  read -r ok <&\"$A\"; [ \"$ok\" = covered ] && echo COVERED >> \"$D/argv.log\" || echo \"ACK:$ok\" >> \"$D/argv.log\"\n"
+          "  [ \"$ok\" = covered ] && [ ! -e \"$D/excluded\" ] && {\n"
+          "    say \"{\\\"event\\\":\\\"capture_region\\\",\\\"mode\\\":\\\"single\\\",\\\"geometry\\\":\\\"$G\\\",\\\"scroll\\\":true,\\\"clear\\\":true}\"\n"
+          "    read -r ok <&\"$A\"; echo \"ACK:$ok\" >> \"$D/argv.log\"; }\n"
           "  say '{\"event\":\"capturing\",\"mode\":\"single\"}'\n"
           "  [ -n \"$text\" ] && { say '{\"event\":\"ocr\",\"mode\":\"single\"}'; hand_over; }\n"
           "  say '{\"event\":\"ocr\",\"mode\":\"single\",\"reading_id\":\"read-1\"}'; hold\n"
@@ -10064,6 +10067,7 @@ static void test_offscreen_capture_leaves_the_reading_alone(void) {
     rig_file(&r, "geometry", "0,0 640x560");
     rig_send(&r, "{\"verb\":\"capture\"}");
     rig_file(&r, "go", "");
+    rig_wait_log(&r, "COVERED", 1U);
     /* The card is in this picture and has nowhere to go, so it is taken again without it. */
     rig_wait_log(&r, "ACK:retake", 1U);
     assert(rig_status(&r, "\"card_blank\": false") && strstr(r.resp, "\"capture_hidden\": false") != NULL);

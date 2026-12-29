@@ -5215,6 +5215,7 @@ bool fari_status_parse_line(const char *line, fari_status_event *out) {
     }
     (void)extract_obj_bool(start, end, "stopped", &parsed.stopped);
     (void)extract_obj_bool(start, end, "scroll", &parsed.scroll);
+    (void)extract_obj_bool(start, end, "clear", &parsed.clear);
     if (parsed.kind == FARI_STATUS_RECOGNIZED) {
         (void)extract_obj_string(start, end, "capture", parsed.capture, sizeof parsed.capture);
         (void)extract_obj_string(start, end, "text_path", parsed.text_path, sizeof parsed.text_path);
