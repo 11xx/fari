@@ -1910,7 +1910,7 @@ static void test_truncation_sweep_all_skins(void) {
                                 ch.segs[0].w - 8.0f * s, &failures);
                 check_slot_fits(g, sk, s, "output.reader_btn", "Change", sk->type.tag, ch.reader_btn.w - 8.0f * s,
                                 &failures);
-                check_slot_fits(g, sk, s, "output.reader_note", "Tesseract. PP-OCR small reads better, 39 MB",
+                check_slot_fits(g, sk, s, "output.reader_note", "Tesseract. PP-OCR small can be added, 39 MB",
                                 sk->type.row_sub, ch.reader_note.w, &failures);
             }
             assert(cl.btn_speak.w > cl.btn_region.w * 1.4f);
@@ -7676,9 +7676,9 @@ static void test_text_reader_line(void) {
          "\"suggested\":null", "PP-OCR small", true},
         {"\"rotulus\":true,\"settings\":true,\"reader\":\"tesseract/system\",\"label\":\"Tesseract\",\"state\":\"ready\","
          "\"suggested\":{\"reader\":\"ppocr/small\",\"label\":\"PP-OCR small\",\"download_bytes\":39100000}",
-         "Tesseract. PP-OCR small reads better, 39 MB", true},
+         "Tesseract. PP-OCR small can be added, 39 MB", true},
         {"\"rotulus\":true,\"settings\":false,\"reader\":\"tesseract\",\"label\":\"Tesseract\",\"state\":\"ready\","
-         "\"suggested\":{\"reader\":\"a/b\",\"label\":\"B\",\"download_bytes\":null}", "Tesseract. B reads better", false},
+         "\"suggested\":{\"reader\":\"a/b\",\"label\":\"B\",\"download_bytes\":null}", "Tesseract. B can be added", false},
         {"\"rotulus\":false,\"settings\":false,\"reader\":\"tesseract\",\"label\":\"Tesseract\",\"state\":\"ready\"",
          "Tesseract. Rotulus is not installed", false},
         {"\"rotulus\":false,\"settings\":false,\"reader\":\"tesseract\",\"label\":\"Tesseract\","

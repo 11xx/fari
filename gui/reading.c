@@ -255,7 +255,7 @@ void fari_text_reader_line(const fari_text_reader *r, char *out, size_t cap) {
     if (r->network[0] != '\0') {
         snprintf(out + at, cap - at, ", sends pictures to %s", r->network);
     } else if (r->suggested[0] != '\0') {
-        n = snprintf(out + at, cap - at, ". %s reads better", r->suggested);
+        n = snprintf(out + at, cap - at, ". %s can be added", r->suggested);
         at += (n > 0) ? (size_t)n : 0U;
         if (r->suggested_bytes > 0.0 && at < cap) {
             snprintf(out + at, cap - at, ", %.0f MB", fmax(1.0, round(r->suggested_bytes / 1e6)));

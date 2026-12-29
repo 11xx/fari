@@ -106,13 +106,13 @@ typedef struct fari_text_reader {
     char label[64];
     char state[24]; /* ready, not-enabled, damaged, unavailable, unchecked */
     char network[64]; /* where pictures are sent, empty when they stay here */
-    char suggested[64]; /* name of a better reader that only misses its download */
+    char suggested[64]; /* name of a preferred reader that only misses its download */
     double suggested_bytes;
 } fari_text_reader;
 
 /* Reads a `fari region reader --json` envelope. OUT is untouched when it returns false. */
 bool fari_text_reader_parse_json(const char *json, fari_text_reader *out);
-/* One line for a settings row: "Tesseract. PP-OCR small reads better, 39 MB". */
+/* One line for a settings row: "Tesseract. PP-OCR small can be added, 39 MB". */
 void fari_text_reader_line(const fari_text_reader *r, char *out, size_t cap);
 
 /* The first sentence of TEXT without its full stop, for a line that is short. */
