@@ -44,7 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import cache, dialects, errors, export as export_mod, library, playback, script
+from . import breaks, cache, dialects, errors, export as export_mod, library, playback, script
 from .protocol import CHANNELS, SAMPLE_RATE, SAMPLE_WIDTH
 
 TIMING_SCHEMA = "fari.timing/1"
@@ -94,7 +94,7 @@ _DTW_COARSE_LIMIT = 320
 _DTW_FAST_RADIUS = 36
 _DTW_DIST_SCALE = 5.5
 _DTW_SILENCE_PENALTY = 3.5
-_CLAUSE_PUNCT_CHARS = frozenset(",.;:!?\u2026")
+_CLAUSE_PUNCT_CHARS = frozenset(",.;:!?\u2026" + breaks.ENDS + breaks.CLAUSE_ENDS)
 
 # Envelope pause parameters mirroring gui/ui_layout.c.
 _ENV_BIN_SECONDS = 0.020
@@ -351,8 +351,12 @@ def tokenize_display_words(
         return []
     lex = _normalize_lexicon(lexicon)
     tokens: list[_WordToken] = []
-    for match in _WORD_RE.finditer(text):
-        raw = match.group(0)
+    pieces = (
+        (match.start() + start, match.group(0)[start:end])
+        for match in _WORD_RE.finditer(text)
+        for start, end in breaks.units(match.group(0))
+    )
+    for at, raw in pieces:
         if not _HAS_WORD_CHAR_RE.search(raw):
             continue
         bare = _strip_outer_punct(raw)
@@ -361,7 +365,7 @@ def tokenize_display_words(
             _WordToken(
                 display=raw,
                 spoken=spoken,
-                source_span=(match.start(), match.end()),
+                source_span=(at, at + len(raw)),
             )
         )
     return tokens
@@ -457,6 +461,24 @@ def _clamp_monotonic_spans(
     return out
 
 
+def join_words(cues: Sequence[TimingCue]) -> str:
+    """Return the words of ``cues`` as a line, without a space where the source has none."""
+    line = ""
+    for before, cue in zip([None, *cues], cues):
+        line += ("" if before is None or adjoins(before, cue) else " ") + cue.display
+    return line
+
+
+def adjoins(before: TimingCue, after: TimingCue) -> bool:
+    """Whether ``after`` follows ``before`` directly in the text of one segment."""
+    return (
+        before.segment_id == after.segment_id
+        and before.source_span is not None
+        and after.source_span is not None
+        and before.source_span[1] == after.source_span[0]
+    )
+
+
 # ---------------------------------------------------------------------------
 # Language mapping
 # ---------------------------------------------------------------------------
@@ -520,10 +542,12 @@ def _extract_track_words_and_tags(
             tok_chars.append(characters[idx])
             idx += 1
         token = "".join(tok_chars)
-        if _HAS_WORD_CHAR_RE.search(token):
-            t0 = float(starts[tok_start_idx])
-            t1 = max(t0, float(ends[idx - 1]))
-            words.append((token, t0, t1))
+        for first, last in breaks.units(token) if len(token) == idx - tok_start_idx else [(0, len(token))]:
+            if not _HAS_WORD_CHAR_RE.search(token[first:last]):
+                continue
+            t0 = float(starts[tok_start_idx + first])
+            t1 = max(t0, float(ends[idx - 1 if last == len(token) else tok_start_idx + last - 1]))
+            words.append((token[first:last], t0, t1))
     return words, tags
 
 
@@ -1741,7 +1765,7 @@ def _project_ref_spans_via_dtw(
 
 def _trailing_clause_punct(display: str) -> str:
     idx = len(display) - 1
-    while idx >= 0 and display[idx] in "\"')]}":
+    while idx >= 0 and display[idx] in "\"')]}" + breaks.CJK_CLOSERS:
         idx -= 1
     if idx >= 0 and display[idx] in _CLAUSE_PUNCT_CHARS:
         return display[idx]

@@ -1030,7 +1030,7 @@ def build_lipsync(
         if segment_texts and sid in segment_texts:
             line_text = segment_texts[sid]
         else:
-            line_text = " ".join(wc.display for wc in word_cues)
+            line_text = timing.join_words(word_cues)
 
         lines.append(
             {

@@ -19,7 +19,9 @@ from fari import (
     script,
     script_text,
     steer,
+    subtitles,
     text,
+    timing,
     validate,
 )
 from fari.prep import PreparedSegment
@@ -135,6 +137,72 @@ def test_titles_and_clips_end_between_words():
     assert len(library.title(JAPANESE, 30)) <= 30
     assert library.title("one two three four", 10) == "one two…"
     assert "".join(text.clip_chars([JAPANESE], 30)) == JAPANESE[:30]
+
+
+@pytest.mark.parametrize("sample", [JAPANESE, CHINESE, KOREAN, HINDI, ENGLISH])
+def test_words_for_timing_cover_the_text_once(sample):
+    words = timing.tokenize_display_words(sample)
+    assert len(words) >= 13
+    assert "".join(word.display for word in words) == "".join(sample.split())
+    assert all(sample[slice(*word.source_span)] == word.display for word in words)
+
+
+def test_provider_character_times_reach_each_japanese_word():
+    line = "店の人が箱を並べた。"
+    words, _ = timing._extract_track_words_and_tags(
+        list(line), [float(n) for n in range(len(line))], [n + 1.0 for n in range(len(line))]
+    )
+    assert "".join(word for word, _, _ in words) == line
+    assert len(words) > 2
+    assert all(start == line.index(word) and end == start + len(word) for word, start, end in words)
+
+
+def _subtitles(line: str, **options):
+    cues = [
+        timing.TimingCue(
+            kind="word",
+            display=word.display,
+            spoken=word.display,
+            start_sample=index * 6000,
+            end_sample=index * 6000 + 6000,
+            sample_rate=24000,
+            segment_id="seg-0001",
+            speaker="narrator",
+            source_span=word.source_span,
+            source="provider",
+            estimated=False,
+            confidence=1.0,
+            language="ja",
+        )
+        for index, word in enumerate(timing.tokenize_display_words(line))
+    ]
+    assert timing.join_words(cues) == line
+    return subtitles.build_subtitles(cues, **options)
+
+
+@pytest.mark.parametrize("sample", [JAPANESE, CHINESE, KOREAN])
+def test_subtitles_show_the_text_without_invented_spaces(sample):
+    doc = _subtitles(sample, style="phrase", max_chars=24, max_lines=2)
+    lines = [line for cue in doc["cues"] for line in cue["lines"]]
+    assert "".join(lines).replace(" ", "") == sample.replace(" ", "")
+    assert all(line in sample for line in lines)
+    assert max(sum(1 + breaks.is_wide(char) for char in line) for line in lines) <= 24
+
+
+def test_karaoke_joins_words_as_the_text_does():
+    for sample in (JAPANESE, KOREAN):
+        doc = _subtitles(sample, style="karaoke", max_chars=24, max_lines=2)
+        vtt = re.sub(r"<[^>]*>", "", subtitles.format_vtt(doc)).split("\n")
+        ass = [
+            re.sub(r"\{[^}]*\}", "", part)
+            for row in subtitles.format_ass(doc).splitlines()
+            if row.startswith("Dialogue:")
+            for part in row.split(",", 9)[9].split("\\N")
+        ]
+        spoken = [line for line in vtt if line and line != "WEBVTT" and "-->" not in line and not line.isdigit()]
+        for shown in (spoken, ass):
+            assert "".join(shown).replace(" ", "") == sample.replace(" ", "")
+            assert all(line.strip() in sample for line in shown)
 
 
 def test_content_accounting_counts_characters_where_words_have_no_spaces():

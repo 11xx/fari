@@ -28,7 +28,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from . import errors, export as export_mod, library, timing as timing_mod
+from . import breaks, errors, export as export_mod, library, timing as timing_mod
 
 SUBTITLES_SCHEMA = "fari.subtitles/1"
 
@@ -54,9 +54,9 @@ _NAMED_FPS: dict[str, Fraction] = {
     "59.94": Fraction(60000, 1001),
 }
 
-_TRAILING_CLOSERS = "\"'\u201d\u2019)]}"
-_STRONG_PUNCT = frozenset(".!?\u2026;:")
-_SOFT_PUNCT = frozenset(",")
+_TRAILING_CLOSERS = "\"'\u201d\u2019)]}" + breaks.CJK_CLOSERS
+_STRONG_PUNCT = frozenset(".!?\u2026;:；：؛" + breaks.ENDS)
+_SOFT_PUNCT = frozenset(",、，،")
 _PAUSE_SPLIT_SECONDS = 0.5
 _STANDALONE_CUE_MIN_ROOM_SECONDS = 0.15
 _MIN_COMMA_SPLIT_CHARS = 12
@@ -114,8 +114,27 @@ def _is_narrator(speaker: str) -> bool:
     return speaker.strip().lower() in {"", "narrator"}
 
 
+class _Joined(str):
+    """A word that follows the one before it without a space."""
+
+    __slots__ = ()
+
+
 def _clean_token(text: str) -> str:
-    return " ".join(text.split())
+    cleaned = " ".join(text.split())
+    return _Joined(cleaned) if isinstance(text, _Joined) else cleaned
+
+
+def _line(words: Sequence[str]) -> str:
+    line = "".join(
+        word if idx == 0 or isinstance(word, _Joined) else f" {word}" for idx, word in enumerate(words)
+    )
+    return _Joined(line) if words and isinstance(words[0], _Joined) else line
+
+
+def _width(text: str) -> int:
+    """Return the columns ``text`` takes, where a wide character takes two."""
+    return len(text) + sum(map(breaks.is_wide, text))
 
 
 def _cue_label_name(cue: timing_mod.TimingCue) -> str:
@@ -275,8 +294,8 @@ def _greedy_wrap(words: Sequence[str], max_chars: int) -> list[str]:
     lines: list[str] = []
     cur = words[0]
     for word in words[1:]:
-        candidate = f"{cur} {word}"
-        if len(candidate) <= max_chars:
+        candidate = _line((cur, word))
+        if _width(candidate) <= max_chars:
             cur = candidate
         else:
             lines.append(cur)
@@ -303,7 +322,7 @@ def _fits_budget(
     # Allow a single overlong token to sit on its own cue rather than looping.
     if len(words) == 1:
         return True
-    return all(len(line) <= max_chars for line in wrapped)
+    return all(_width(line) <= max_chars for line in wrapped)
 
 
 def wrap_lines(
@@ -320,18 +339,18 @@ def wrap_lines(
     if prefix:
         cleaned[0] = f"{prefix}{cleaned[0]}"
 
-    joined = " ".join(cleaned)
-    if len(joined) <= max_chars or max_lines <= 1 or len(cleaned) == 1:
+    joined = _line(cleaned)
+    if _width(joined) <= max_chars or max_lines <= 1 or len(cleaned) == 1:
         return [joined]
 
     if max_lines == 2:
         best_score: tuple[int, int] | None = None
         best_pair: tuple[str, str] | None = None
         for idx in range(1, len(cleaned)):
-            l1 = " ".join(cleaned[:idx])
-            l2 = " ".join(cleaned[idx:])
-            if len(l1) <= max_chars and len(l2) <= max_chars:
-                diff = abs(len(l1) - len(l2))
+            l1 = _line(cleaned[:idx])
+            l2 = _line(cleaned[idx:])
+            if _width(l1) <= max_chars and _width(l2) <= max_chars:
+                diff = abs(_width(l1) - _width(l2))
                 punct = _trailing_punct(cleaned[idx - 1])
                 bonus = -6 if punct in _STRONG_PUNCT else (-4 if punct in _SOFT_PUNCT else 0)
                 score = (diff + bonus, diff)
@@ -345,7 +364,8 @@ def wrap_lines(
     if len(wrapped) <= max_lines:
         return wrapped
     head = wrapped[: max_lines - 1]
-    tail = " ".join(wrapped[max_lines - 1 :])
+    # A wrapped line starts with its first word, joined or not.
+    tail = _line(wrapped[max_lines - 1 :])
     head.append(tail)
     return head
 
@@ -451,6 +471,8 @@ def _prepare_stream(
             disp = _clean_token(cue.display)
             if not disp:
                 continue
+            if idx and timing_mod.adjoins(items[idx - 1], cue):
+                disp = _Joined(disp)
             tokens.append(
                 _CueToken(
                     display=disp,
@@ -551,8 +573,8 @@ def _group_phrases(
 
         if prev_punct in _SOFT_PUNCT:
             cur_dur = cur[-1].end_sample - cur[0].start_sample
-            cur_len = len(prefix) + len(" ".join(cur_words))
-            cand_len = len(prefix) + len(" ".join(cand_words))
+            cur_len = _width(prefix) + _width(_line(cur_words))
+            cand_len = _width(prefix) + _width(_line(cand_words))
             comma_thresh = max(_MIN_COMMA_SPLIT_CHARS, max_chars // 3)
             if cur_dur >= min_dur_samples and (
                 cur_len >= comma_thresh
@@ -882,6 +904,7 @@ def build_subtitles(
                     "end_seconds": _seconds(we, eff_sr),
                     "source": tok.source,
                     "estimated": tok.estimated,
+                    **({"joined": True} if isinstance(tok.display, _Joined) and word_entries else {}),
                 }
             )
         cue_dicts.append(
@@ -954,11 +977,14 @@ def _cue_word_lines(
         line_text = str(raw_line)
         if line_idx == 0 and prefix and line_text.startswith(prefix):
             line_text = line_text[len(prefix) :]
-        count = len(line_text.split())
         if line_idx == len(lines) - 1:
             groups.append(list(words[cursor:]))
             break
-        end = min(len(words), cursor + count)
+        length = len("".join(line_text.split()))
+        end = cursor
+        while end < len(words) and length > 0:
+            length -= len("".join(str(words[end]["display"]).split()))
+            end += 1
         groups.append(list(words[cursor:end]))
         cursor = end
     return [g for g in groups if g]
@@ -1006,6 +1032,8 @@ def format_vtt(doc: Mapping[str, Any], *, speakers: bool = False) -> str:
                 parts: list[str] = []
                 for w in wline:
                     w_text = _escape_vtt(str(w["display"]))
+                    if parts and not w.get("joined"):
+                        parts.append(" ")
                     if first_word:
                         parts.append(w_text)
                         first_word = False
@@ -1020,7 +1048,7 @@ def format_vtt(doc: Mapping[str, Any], *, speakers: bool = False) -> str:
                             prev_ms = next_ms
                         else:
                             parts.append(w_text)
-                rendered_lines.append(" ".join(parts))
+                rendered_lines.append("".join(parts))
             body = "\n".join(rendered_lines)
         else:
             body_lines = [_escape_vtt(line) for line in clean_lines]
@@ -1086,7 +1114,7 @@ def format_ass(doc: Mapping[str, Any], *, speakers: bool = False) -> str:
                         cursor_cs = ws_cs
                     dur_cs = we_cs - ws_cs
                     escaped_word = _ass_escape(str(w["display"]))
-                    sep = " " if w_idx + 1 < len(wline) else ""
+                    sep = " " if w_idx + 1 < len(wline) and not wline[w_idx + 1].get("joined") else ""
                     parts.append(f"{{\\kf{dur_cs}}}{escaped_word}{sep}")
                     cursor_cs = we_cs
                 rendered_lines.append("".join(parts))

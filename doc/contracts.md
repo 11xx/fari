@@ -434,7 +434,9 @@ ASS, and JSON text/lines, and wrapped as `<v Speaker>...</v>` in WebVTT. ASS
 With `--style karaoke`, ASS uses `{\kf<cs>}` / `{\k<cs>}` centisecond tags,
 WebVTT uses monotonic inline `<HH:MM:SS.mmm>` word timestamps, JSON carries
 both cue bounds and per-word bounds in `words[]`, and SRT renders clean phrase
-cues alongside a notice explaining that SRT lacks inline karaoke tags.
+cues alongside a notice explaining that SRT lacks inline karaoke tags. A
+`words[]` entry that follows the one before it without a space, as Japanese and
+Chinese words do, has the optional field `joined: true`.
 
 With `--fps FPS` (positive integer, float, or `N/D` fraction; `23.976`,
 `29.97`, and `59.94` map to exact NTSC rationals `24000/1001`, `30000/1001`,
