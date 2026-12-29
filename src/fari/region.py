@@ -546,12 +546,18 @@ def run_capture_shot(
     result_json: Path,
     *,
     binary: str | None = None,
+    layers: str | None = None,
 ) -> dict[str, Any]:
-    """Take one picture. Without ``geometry`` rotulus selects the region and the record names it."""
+    """Take one picture. Without ``geometry`` rotulus selects the region and the record names it.
+
+    ``layers="exclude"`` asks for one without panels and overlays, and the record
+    says whether it is.
+    """
     exe = binary or capture_binary()
     cmd = [
         exe, "shot",
         *(("--geometry", geometry) if geometry else ()),
+        *(("--layers", layers) if layers else ()),
         "-o", str(output_path),
         "--format", image_format,
         "--strips-dir", str(strips_dir),
@@ -1377,7 +1383,7 @@ def _finish_scroll_session(active: dict[str, Any]) -> None:
 
 
 def _shoot_into(
-    directory: Path, geometry: str | None, image_format: str, binary: str
+    directory: Path, geometry: str | None, image_format: str, binary: str, *, layers: str | None = None
 ) -> dict[str, Any]:
     directory.mkdir(mode=0o700)
     return run_capture_shot(
@@ -1387,6 +1393,7 @@ def _shoot_into(
         directory / "strips",
         directory / "capture.json",
         binary=binary,
+        layers=layers,
     )
 
 
@@ -1406,7 +1413,8 @@ def _capture_and_read(
     """Take a picture of one region, report its place and read it, or hand over its text.
 
     An overlay that was in the picture answers ``retake`` once it has stepped
-    aside. The library holds nothing of the
+    aside, or ``covered`` to have it taken again without overlays, and is asked to
+    step aside only when that cannot be done. The library holds nothing of the
     capture until there is a picture, and never anything of a capture whose text
     is handed over.
     """
@@ -1435,7 +1443,18 @@ def _capture_and_read(
             placed = _parse_geometry(place) is not None
             if status is not None:
                 status.emit("capture_region", geometry=place, mode="single", scroll=placed)
-            if _wait_capture_ack(ack_fd, PICTURE_ACK_SECONDS) == "retake" and placed:
+            answer = _wait_capture_ack(ack_fd, PICTURE_ACK_SECONDS)
+            if answer == "covered" and placed:
+                try:
+                    bare = _shoot_into(work_dir / "bare", place, img_fmt, exe, layers="exclude")
+                except (OSError, ValueError, RuntimeError):  # a rotulus without the option
+                    bare = {}
+                if bare.get("layers") == "excluded":
+                    record = bare
+                elif status is not None:
+                    status.emit("capture_region", geometry=place, mode="single", scroll=placed, clear=True)
+                    answer = _wait_capture_ack(ack_fd, PICTURE_ACK_SECONDS)
+            if answer == "retake" and placed:
                 try:
                     record = _shoot_into(work_dir / "second", place, img_fmt, exe)
                 except (OSError, ValueError, RuntimeError) as err:

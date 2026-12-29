@@ -122,6 +122,39 @@ def test_a_picture_with_the_card_in_it_is_taken_again(tools, second_fails: bool)
     assert Path(events[-1]["picture_path"]).read_text() == used[used.index("-o") + 1]
 
 
+@pytest.mark.parametrize("layers", ["excluded", "included", ""], ids=["left out", "not left out", "no such option"])
+def test_a_card_over_the_region_moves_only_when_it_cannot_be_left_out(tools, layers: str) -> None:
+    env, log = tools
+    env["FAKE_LAYERS"] = layers
+    asked: list[bool] = []
+
+    proc, status, pcm, ack_w = _launch_supervised_region("read", env, ["--to-text"])
+
+    def answer(event: dict[str, Any]) -> None:
+        if event["event"] == "capture_region":
+            asked.append(event.get("clear", False))
+            os.write(ack_w, b"retake\n" if event.get("clear") else b"covered\n")
+
+    try:
+        events, _ = _read_events_until(status, pcm, on_event=answer)
+    finally:
+        for fd in (status, pcm, ack_w):
+            os.close(fd)
+    _, stderr = proc.communicate(timeout=10)
+    assert proc.returncode == 0, stderr
+    first, bare, *last = _calls(log)
+    assert "--layers" not in first
+    assert (bare[bare.index("--layers") + 1], bare[bare.index("--geometry") + 1]) == ("exclude", PLACE)
+    if layers == "excluded":
+        assert asked == [False] and not last
+    else:
+        assert asked == [False, True] and "--layers" not in last[0] and last[0][last[0].index("--geometry") + 1] == PLACE
+    done = events[-1]
+    used = last[0] if last else bare
+    assert Path(done["picture_path"]).read_text() == used[used.index("-o") + 1]
+    assert done["layers"] == ("excluded" if layers == "excluded" else "included")
+
+
 def test_the_places_of_lines_make_paragraphs_of_a_capture(tools) -> None:
     env, log = tools
     lines = ["Harbour news", "The harbour opens at dawn, when the boats", "come in.", "A keeper counts lamps."]

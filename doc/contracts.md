@@ -663,6 +663,11 @@ Over a status descriptor, a `read` emits in order:
    descriptor within half a second: `ok` keeps the picture, and so does silence.
    `retake` says that its windows were in the picture and are out of the way
    now, so the same geometry is taken again. If that fails, the first is used.
+   `covered` says that they were in the picture and still are. The geometry is
+   then taken again without overlays (`rotulus shot --layers exclude`), and if
+   the capture record says `excluded`, that is the picture and nothing has to
+   move. Otherwise `capture_region` follows once more with `clear: true`, and
+   waits for `ok` or `retake` as before.
 3. `capturing` with `mode: "single"` and `geometry`: no more pictures are taken,
    and the windows may come back.
 4. `ocr` with `mode`, `geometry` and `reading_id`, which is omitted when nothing
