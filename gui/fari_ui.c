@@ -7132,7 +7132,6 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
         }
         break;
     case FARI_STATUS_CAPTURE_REGION: {
-
         int32_t rx = 0;
         int32_t ry = 0;
         uint32_t rw = 0U;
