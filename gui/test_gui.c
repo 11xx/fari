@@ -1898,9 +1898,9 @@ static void test_truncation_sweep_all_skins(void) {
             }
             /* The button keeps its place and width through a whole capture. */
             static const char *const steps[] = {"Region", "Selecting", "Reading", "Starting", "Finish"};
-            for (size_t k = 0U; k < sizeof steps / sizeof steps[0]; ++k) {
+            for (size_t step = 0U; step < sizeof steps / sizeof steps[0]; ++step) {
                 float icon = sk->metrics.icons ? 22.0f * s : 0.0f;
-                check_slot_fits(g, sk, s, "compose.btn_region", steps[k], sk->type.button,
+                check_slot_fits(g, sk, s, "compose.btn_region", steps[step], sk->type.button,
                                 cl.btn_region.w - 10.0f * s - icon, &failures);
             }
             {
