@@ -21,7 +21,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import casting, catalog, credentials, dialects, library, policy, prep, script, telemetry
+from . import casting, catalog, credentials, dialects, errors, library, policy, prep, script, telemetry
 from . import config as configlib
 from .protocol import CHANNELS, SAMPLE_RATE, SAMPLE_WIDTH
 
@@ -1657,6 +1657,21 @@ def stop_resident_ui(*, timeout: float = 2.0) -> dict[str, Any]:
     }
 
 
+def _ui_sockets() -> list[tuple[Path, dict[str, Any]]]:
+    """Where an overlay may listen, with its session: the active player first, then the resident one."""
+    candidates: list[tuple[Path, dict[str, Any]]] = []
+    sess = read_session()
+    if sess is not None and str(sess.get("player_kind", "")) == "fari-ui":
+        sock_raw = str(sess.get("control_socket", "")).strip()
+        if sock_raw:
+            candidates.append((Path(sock_raw), sess))
+
+    resident_sock = ui_socket_path()
+    if not any(sock == resident_sock for sock, _ in candidates):
+        candidates.append((resident_sock, {"player_kind": "fari-ui", "control_socket": str(resident_sock)}))
+    return candidates
+
+
 def send_ui_verb(
     verb: str,
     *,
@@ -1676,18 +1691,7 @@ def send_ui_verb(
     if prep_backend:
         req["prep"] = prep_backend
 
-    candidates: list[tuple[Path, dict[str, Any]]] = []
-    sess = read_session()
-    if sess is not None and str(sess.get("player_kind", "")) == "fari-ui":
-        sock_raw = str(sess.get("control_socket", "")).strip()
-        if sock_raw:
-            candidates.append((Path(sock_raw), sess))
-
-    resident_sock = ui_socket_path()
-    if not any(sock == resident_sock for sock, _ in candidates):
-        candidates.append((resident_sock, {"player_kind": "fari-ui", "control_socket": str(resident_sock)}))
-
-    for sock, meta in candidates:
+    for sock, meta in _ui_sockets():
         if not sock.exists():
             continue
         try:
@@ -1698,6 +1702,40 @@ def send_ui_verb(
             resp["session"] = meta
             return resp
     return None
+
+
+def open_picture_in_ui(configured: dict[str, Any], capture_id: str, *, ready_timeout: float = 5.0) -> str:
+    """Have the overlay read a held picture, and start it when it is away: ``running`` or ``started``."""
+    request = {"verb": "open_picture", "arg": capture_id}
+    how = "running"
+    deadline = time.monotonic() + ready_timeout
+    answer: dict[str, Any] | None = None
+    while answer is None:
+        for sock, _ in _ui_sockets():
+            try:
+                answer = _ipc_exchange(sock, request, timeout=2.0)
+                break
+            except TimeoutError:
+                raise errors.FariError(errors.DEPENDENCY, "the overlay does not answer") from None
+            except OSError:
+                continue
+        if answer is not None:
+            break
+        if how == "running":
+            if not fari_ui_binary():
+                raise errors.FariError(
+                    errors.DEPENDENCY, "the overlay is not installed, install it with `make install-gui`"
+                )
+            launch_ui("open", configured)
+            how = "started"
+        elif time.monotonic() >= deadline:
+            raise errors.FariError(errors.DEPENDENCY, "the overlay did not start")
+        time.sleep(0.03)
+    # An overlay that does not know the verb answers with its status.
+    if answer.get("capture") != capture_id:
+        reason = str(answer.get("error") or "it is older than this fari, restart it")
+        raise errors.FariError(errors.DEPENDENCY, f"the overlay did not take the picture: {reason}")
+    return how
 
 
 def launch_ui(

@@ -111,6 +111,10 @@ no room, and the picture is taken again. During a scroll `capture` ends that
 scroll instead.
 Where the capture can leave overlays out, the card stays where it is, over a
 picture as over a scroll.
+`open_picture` with `"arg": "CAPTURE_ID"` reads a picture that `fari region open`
+holds, the way `region.then` says. It is answered with that `capture`, or with an
+`error`, and not with the status. Up to eight pictures wait for the capture that
+is under way.
 `capture_single` and `capture_scroll` read at once whatever the setting says.
 Offscreen, `scroll_float` takes `over`, `away` or `click` for the Scroll button
 beside the region, and `dump` draws that button where it stands.

@@ -49,6 +49,7 @@ synth-rollback: ## Validate and restore the previous synthesis runtime
 uninstall: ## Stop resident services, remove the command and its environment
 	-$(TOOL) stop --force
 	$(UV) tool uninstall $(TOOL)
+	$(MAKE) -C gui unregister
 	rm -rf -- "$(SYNTH_ENV)" "$(SYNTH_ENV).previous"
 
 test: ## Run the test suite
@@ -66,7 +67,7 @@ gui: ## Build optional C11 desktop UI binary (fari-ui)
 test-gui: ## Build and verify optional C11 desktop UI binary
 	$(MAKE) -C gui test
 
-install-gui: ## Install the overlay, user unit and Hyprland Lua file
+install-gui: ## Install the overlay, user unit, Hyprland Lua file and Rotulus button
 	$(MAKE) -C gui install
 
 install-service: install-gui ## Register the installed overlay with the user service manager

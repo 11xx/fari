@@ -1,4 +1,4 @@
-"""Recognized screen captures waiting to be read, held in the runtime directory.
+"""Screen captures waiting to be read, held in the runtime directory.
 
 A capture lives in ``$XDG_RUNTIME_DIR/fari/captures/<capture id>/``: the
 picture, its strips, ``capture.json``, the text as recognized (``ocr.txt``) and
@@ -47,9 +47,15 @@ def create() -> Path:
     return path
 
 
-def find(capture_id: str) -> Path | None:
-    """The directory of a capture whose text was recognized, or ``None`` when it is not held."""
+def held(capture_id: str) -> Path | None:
+    """The directory of a capture whose picture is held, or ``None``."""
     if not _is_id(capture_id):
         return None
     path = root() / capture_id
-    return path if (path / TEXT).is_file() and (path / RECORD).is_file() else None
+    return path if (path / RECORD).is_file() else None
+
+
+def find(capture_id: str) -> Path | None:
+    """The directory of a capture whose text was recognized, or ``None`` when it is not held."""
+    path = held(capture_id)
+    return path if path is not None and (path / TEXT).is_file() else None

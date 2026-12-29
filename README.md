@@ -64,6 +64,7 @@ pandoc -t plain paper.md | fari speak    # speak piped text
 fari region                              # select a screen region and read it aloud
 fari region scroll                       # read a whole page as you scroll, `fari region` finishes
 fari region --to-text                    # print the text of a region instead of reading it
+fari region open page.png                # read a picture file in the overlay, like a capture
 fari replay --speed 1.5                  # replay the latest take faster with pitch correction
 ```
 

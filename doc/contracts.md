@@ -714,6 +714,29 @@ reading: `kind` is `region`, and `attachments/` has the picture, strips,
 Nothing is copied when the reading is not kept. A capture that is not held any
 more is reported as a notice.
 
+`fari region open FILE [--json]` hands a picture file to the overlay, for other
+programs that have one. The file is copied into a held capture at once and may be
+gone when the command returns. It has to be a regular file with a PNG or JPEG XL
+picture of at most 128 MB, and a PNG of at most 400 million pixels. The command
+starts the overlay if it is away, and exits 0 once the overlay has the picture.
+It exits 2 for a file that is not taken, and 6 when there is no overlay, when it
+does not answer, or when there is no room for the copy. No message repeats the
+path. It needs no terminal, working directory or open standard stream. The result
+has `capture`, `overlay` (`running` or `started`), `format` (`png` or `jxl`),
+`width` and `height` (null for JPEG XL). What goes wrong later, like a picture
+without text, is shown by the overlay, which reads pictures in the order they
+came, each after the capture that is under way.
+
+`fari region read --capture ID` reads such a held picture in place of a new one,
+with or without `--to-text`. Its events start with `ocr` and carry no geometry.
+A reading that was made has the picture and lets go of the held one. After a
+failure it stays among the newest 20 captures for another try.
+
+`make install-gui` writes `share/rotulus/actions/fari-read-aloud.json`
+(`rotulus/action-1`) below its prefix, with which rotulus can offer "Read aloud"
+for its pictures. It is up to the person to switch that on in rotulus.
+`fari region doctor` says whether it is on.
+
 `region.ocr` chooses what recognizes the text. `auto` gives the whole page to
 `rotulus text`, which uses the first of its readers that is ready, and reads
 with Tesseract itself when rotulus cannot; a warning then says why. It never

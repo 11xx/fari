@@ -1,6 +1,9 @@
 CC ?= gcc
 CLANG ?= clang
 PREFIX ?= $(HOME)/.local
+# The command that `make install` puts in place, for programs that start it by its path.
+FARI_CLI ?= $(or $(shell uv tool dir --bin 2>/dev/null),$(HOME)/.local/bin)/fari
+ROTULUS_ACTIONS = share/rotulus/actions
 CFLAGS_BASE = -std=c11 -O2 -g -I. -I$(PREFIX)/include \
     -Wall -Wextra -Wpedantic -Wshadow -Wconversion \
     -Wstrict-prototypes -Wmissing-prototypes -Wmissing-variable-declarations \
@@ -11,7 +14,7 @@ PKG_MPV_CFLAGS := $(shell pkg-config --cflags mpv)
 PKG_USH_CFLAGS := $(shell PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig:$(HOME)/.local/lib/pkgconfig pkg-config --cflags umber-shell-host umber)
 PKG_USH_LIBS := $(shell PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig:$(HOME)/.local/lib/pkgconfig pkg-config --static --libs umber-shell-host umber)
 
-.PHONY: all test shots install clean
+.PHONY: all test shots install unregister clean
 
 all: build/fari-ui
 
@@ -45,15 +48,26 @@ shots: all
 build/fari-ui.service: desktop/fari-ui.service.in FORCE | build
 	sed 's|@PREFIX@|$(abspath $(PREFIX))|g' $< > $@
 
+build/fari-read-aloud.json: desktop/fari-read-aloud.json.in FORCE | build
+	sed 's|@FARI@|$(abspath $(FARI_CLI))|g' $< > $@
+
 .PHONY: FORCE
 FORCE:
 
-install: all build/fari-ui.service
+# rotulus takes a button only from folders that nobody else can write to, whatever the umask is.
+install: all build/fari-ui.service build/fari-read-aloud.json
+	for d in "$(PREFIX)" "$(PREFIX)/share" "$(PREFIX)/share/rotulus" "$(PREFIX)/$(ROTULUS_ACTIONS)"; do \
+		test -d "$$d" || install -d -m 0755 "$$d" || exit 1; \
+	done
+	install -m 0644 build/fari-read-aloud.json $(PREFIX)/$(ROTULUS_ACTIONS)/fari-read-aloud.json
 	mkdir -p $(PREFIX)/libexec/fari $(PREFIX)/share/fari/fonts
 	install -m 0755 build/fari-ui $(PREFIX)/libexec/fari/fari-ui
 	install -m 0644 fonts/*.ttf fonts/*-OFL.txt $(PREFIX)/share/fari/fonts/
 	install -Dm644 build/fari-ui.service $(PREFIX)/share/systemd/user/fari-ui.service
 	install -Dm644 desktop/hyprland.lua $(PREFIX)/share/fari/hyprland.lua
+
+unregister:
+	rm -f -- "$(PREFIX)/$(ROTULUS_ACTIONS)/fari-read-aloud.json"
 
 clean:
 	rm -rf build

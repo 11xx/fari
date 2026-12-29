@@ -1,0 +1,8 @@
+{
+  "schema": "rotulus/action-1",
+  "id": "fari-read-aloud",
+  "name": "Read aloud",
+  "program": "fari",
+  "icon": "sound",
+  "argv": ["@FARI@", "region", "open"]
+}

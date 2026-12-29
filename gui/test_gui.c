@@ -9584,8 +9584,8 @@ static void rig_start(one_reading_rig *r, const char *bin) {
           "  speak*|region*) ;;\n"
           "  *) exit;;\n"
           "esac\n"
-          "verb=$1; action=$2; known=; fin=; text=; while [ $# -gt 0 ]; do case \"$1\" in\n"
-          "  --to-text) text=1;; --geometry) known=$2;; --status-fd) S=$2;; --pcm-fd) P=$2;; --capture-ack-fd) A=$2;; esac; shift; done\n"
+          "verb=$1; action=$2; known=; fin=; text=; held=; while [ $# -gt 0 ]; do case \"$1\" in\n"
+          "  --to-text) text=1;; --capture) held=$2;; --geometry) known=$2;; --status-fd) S=$2;; --pcm-fd) P=$2;; --capture-ack-fd) A=$2;; esac; shift; done\n"
           "say() { printf '%s\\n' \"$1\" >&\"$S\"; }\n"
           "mode=$(cat \"$D/mode\")\n"
           "hand_over() { hold; [ \"$mode\" = empty ] && {\n"
@@ -9595,7 +9595,10 @@ static void rig_start(one_reading_rig *r, const char *bin) {
           "\\\"picture_path\\\":\\\"$D/$N.png\\\"$(cat \"$D/extra\" 2>/dev/null)}\"; exit 0; }\n"
           "hold() { while [ ! -e \"$D/go\" ]; do sleep 0.02; done; rm \"$D/go\"; }\n"
           "G=5,5 ; [ -e \"$D/geometry\" ] && G=$(cat \"$D/geometry\")\n"
-          "if [ $verb = region ] && [ $action = read ]; then\n"
+          "if [ $verb = region ] && [ -n \"$held\" ]; then echo \"$held\" > \"$D/capture\"\n"
+          "  [ -n \"$text\" ] && { say '{\"event\":\"ocr\",\"mode\":\"single\"}'; hand_over; }\n"
+          "  say '{\"event\":\"ocr\",\"mode\":\"single\",\"reading_id\":\"read-1\"}'; hold\n"
+          "elif [ $verb = region ] && [ $action = read ]; then\n"
           "  [ \"$mode\" = refuse ] && { say '{\"event\":\"refused\",\"error_class\":\"PolicyError\"}'; exit 3; }\n"
           "  say '{\"event\":\"selecting\",\"mode\":\"single\"}'; hold\n"
           "  [ \"$mode\" = cancel ] && { say '{\"event\":\"cancelled\"}'; exit 130; }\n"
@@ -9619,8 +9622,9 @@ static void rig_start(one_reading_rig *r, const char *bin) {
           "  say '{\"event\":\"capturing\",\"mode\":\"scroll\"}'\n"
           "  while [ -z \"$fin\" ]; do sleep 0.02; done; say '{\"event\":\"ocr\",\"mode\":\"scroll\"}'\n"
           "  [ -n \"$text\" ] && hand_over\n"
-          "fi\n"
-          "if [ \"$mode\" = plain ]; then say '{\"event\":\"accepted\"}'; else\n"
+          "fi\n",
+          sh);
+    fputs("if [ \"$mode\" = plain ]; then say '{\"event\":\"accepted\"}'; else\n"
           "  say '{\"event\":\"accepted\",\"speed\":0.8}'; fi\n"
           "if [ $verb = region ] && [ $action != read ] && [ -z \"$known\" ]; then\n"
           "  say '{\"event\":\"selecting\",\"mode\":\"single\"}'\n"
@@ -10206,6 +10210,99 @@ static void test_offscreen_added_capture_leaves_the_first_in_sight(void) {
     rig_file(&r, "mode", "play");
     rig_capture_text(&r, "cap-3", first);
     assert(rig_len(&r, (int32_t)strlen(first)) && strstr(r.resp, "\"box_captures\": 1") != NULL);
+    rig_stop(&r);
+}
+
+/* Waits until the stand-in has taken the last `go`, and lets it on once more. */
+static void rig_go(one_reading_rig *r) {
+    char go[96];
+    rig_path(r, "go", go, sizeof go);
+    for (int i = 0; i < 250 && access(go, F_OK) == 0; ++i) {
+        sleep_ms(20);
+    }
+    rig_file(r, "go", "");
+}
+
+static void test_offscreen_opened_picture_reads_like_a_capture(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    one_reading_rig r = {0};
+    rig_start(&r, bin);
+    rig_file(&r, "geometry", "20,20 60x40");
+    rig_send(&r, "{\"verb\":\"open\"}");
+    rig_capture_text(&r, "cap-1", "A region.");
+    assert(strstr(r.resp, "\"scroll_offered\": true") != NULL);
+
+    /* The button says at once how far it is, and there is no region to scroll. */
+    rig_file(&r, "text", "A picture.");
+    rig_send(&r, "{\"verb\":\"open_picture\",\"arg\":\"pic-1\"}");
+    assert(strcmp(r.resp, "{\"ok\": true, \"capture\": \"pic-1\"}\n") == 0);
+    rig_send(&r, "{\"verb\":\"status\"}");
+    assert(strstr(r.resp, "\"capture_step\": \"reading\"") != NULL && strstr(r.resp, "\"mode\": \"compose\"") != NULL);
+    assert(strstr(r.resp, "\"scroll_offered\": false") != NULL);
+    /* One that comes meanwhile waits for its turn. */
+    rig_send(&r, "{\"verb\":\"open_picture\",\"arg\":\"pic-2\"}");
+    assert(strstr(r.resp, "\"ok\": true") != NULL);
+    sleep_ms(100);
+    assert(rig_count(&r, "<--capture><pic-2>") == 0U);
+    rig_go(&r);
+    rig_wait_log(&r, "ARGV:<region><read><--capture><pic-2><--to-text><--surface><overlay>", 1U);
+    rig_go(&r);
+    assert(rig_status(&r, "\"capture_step\": \"none\"") && rig_len(&r, 9 + 2 + 10 + 2 + 10));
+    assert(strstr(r.resp, "\"box_captures\": 3") != NULL && strstr(r.resp, "\"scroll_offered\": false") != NULL);
+    assert(strstr(r.resp, "\"picture\": true") != NULL);
+    rig_send(&r, "{\"verb\":\"speak\"}");
+    rig_wait_log(&r, "<--capture><cap-1><--capture><pic-1><--capture><pic-2>", 1U);
+
+    /* A selection that is going on is finished first, and giving it up does not lose the picture. */
+    char go[96];
+    rig_path(&r, "go", go, sizeof go);
+    unlink(go);
+    rig_send(&r, "{\"verb\":\"capture\"}");
+    assert(rig_status(&r, "\"capture_step\": \"selecting\""));
+    rig_send(&r, "{\"verb\":\"open_picture\",\"arg\":\"pic-3\"}");
+    rig_send(&r, "{\"verb\":\"status\"}");
+    assert(strstr(r.resp, "\"capture_step\": \"selecting\"") != NULL);
+    rig_key(&r, "escape");
+    rig_wait_log(&r, "<region><read><--capture><pic-3><--to-text>", 1U);
+    rig_go(&r);
+    assert(rig_status(&r, "\"capture_step\": \"none\"") && rig_len(&r, 10));
+
+    static const char *const wrong[] = {"", "../x", "a b", "x\\\"y"};
+    for (size_t i = 0U; i < sizeof wrong / sizeof wrong[0]; ++i) {
+        char req[96];
+        snprintf(req, sizeof req, "{\"verb\":\"open_picture\",\"arg\":\"%s\"}", wrong[i]);
+        rig_send(&r, req);
+        assert(strstr(r.resp, "\"ok\": false") != NULL);
+    }
+    rig_stop(&r);
+}
+
+static void test_offscreen_opened_picture_can_be_read_at_once(void) {
+    const char *bin = getenv("FARI_UI_BIN");
+    if (bin == NULL || access(bin, X_OK) != 0) {
+        return;
+    }
+    one_reading_rig r = {0};
+    rig_start(&r, bin);
+    rig_send(&r, "{\"verb\":\"settings_tab\",\"arg\":\"speech\"}");
+    assert(rig_status(&r, "\"accents_known\": 2"));
+    rig_file(&r, "cat.json", "not json");
+    rig_send(&r, "{\"verb\":\"settings_set\",\"arg\":\"region.then\",\"value\":\"read\"}");
+    rig_send(&r, "{\"verb\":\"open_picture\",\"arg\":\"pic-1\"}");
+    rig_send(&r, "{\"verb\":\"open_picture\",\"arg\":\"pic-2\"}");
+    assert(rig_status(&r, "\"mode\": \"playback\"") && strstr(r.resp, "\"scroll_offered\": false") != NULL);
+    rig_wait_log(&r, "ARGV:<region><read><--capture><pic-1><--surface><overlay>", 1U);
+    rig_go(&r);
+    assert(rig_status(&r, "\"has_audio\": true"));
+    /* The first is heard before the second starts. */
+    sleep_ms(200);
+    assert(rig_count(&r, "<--capture><pic-2>") == 0U);
+    rig_send(&r, "{\"verb\":\"stop_playback\"}");
+    rig_wait_log(&r, "ARGV:<region><read><--capture><pic-2><--surface><overlay>", 1U);
+    assert(rig_count(&r, "<--to-text>") == 0U);
     rig_stop(&r);
 }
 
@@ -10798,6 +10895,8 @@ int main(void) {
     test_offscreen_capture_goes_to_the_box();
     test_offscreen_next_capture_can_replace();
     test_offscreen_added_capture_leaves_the_first_in_sight();
+    test_offscreen_opened_picture_reads_like_a_capture();
+    test_offscreen_opened_picture_can_be_read_at_once();
     test_offscreen_capture_leaves_the_reading_alone();
     test_offscreen_covered_region_keeps_the_card();
     test_offscreen_text_reader_row();

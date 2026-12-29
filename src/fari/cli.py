@@ -2666,7 +2666,7 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
             region_extra["to_text"] = True
     try:
         if action == "read":
-            return region.cmd_read(configured, geometry=args.geometry, **region_extra)
+            return region.cmd_read(configured, geometry=args.geometry, capture=args.held_capture, **region_extra)
         if action == "single":
             try:
                 run_dir = region.cmd_single(configured, geometry=args.geometry, **region_extra)
@@ -2695,6 +2695,11 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         return region.cmd_cancel()
     if action == "status":
         return region.cmd_status()
+    if action == "open":
+        opened = region.cmd_open(configured, args.picture)
+        if args.json:
+            cli_output.emit_success(opened)
+        return 0
     if action == "reader":
         report = region.reader_status(region_cfg)
         if args.json:
@@ -2718,6 +2723,9 @@ def region_cmd(args: argparse.Namespace, configured: dict[str, dict[str, Any]]) 
         print(f"{'ok' if slurp_ok else 'missing':8} slurp{slurp_use}")
         reader_ok = reader["state"] == "ready"
         print(f"{'ok' if reader_ok else 'missing':8} text reader")
+        offered = region.read_aloud_in_rotulus()
+        if offered:
+            print(f"read aloud in Rotulus: {offered}")
         return 0 if (cap_ok and (slurp_ok or not slurp_needed) and reader_ok) else 1
     raise ValueError(f"unknown region action: {action}")
 
@@ -5731,6 +5739,7 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
         ("single", "capture one selected region and speak its text"),
         ("scroll", "start a scrolling region capture, or finish the active one"),
         ("ingest", "ingest a rotulus/capture-1 JSON file or stdin (-) and speak its text"),
+        ("open", "read a picture file (PNG or JPEG XL) in the overlay, like a capture"),
         ("status", "show active scrolling region capture"),
         ("cancel", "cancel active scrolling region capture"),
         ("reader", "show which text reader captures are read with"),
@@ -5744,6 +5753,9 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
                 help="path to a rotulus/capture-1 JSON file, or - for stdin",
             )
             rp.add_argument("--json", action="store_true", help="emit one fari.result/1 JSON envelope")
+        elif rname == "open":
+            rp.add_argument("picture", metavar="FILE", help="path to the picture, which is copied at once")
+            rp.add_argument("--json", action="store_true", help="emit one fari.result/1 JSON envelope")
         elif rname == "reader":
             rp.add_argument("--json", action="store_true", help="emit one fari.result/1 JSON envelope")
         else:
@@ -5754,6 +5766,8 @@ def build_parser(config_path: Path, configured: Settings | None = None) -> argpa
                 action="store_true",
                 help="print the recognized text in paragraphs instead of reading it, and keep no reading",
             )
+        if rname == "read":
+            rp.add_argument("--capture", metavar="ID", dest="held_capture", default=None, help=argparse.SUPPRESS)
         if rname == "scroll":
             rp.add_argument(
                 "--replaces",
@@ -6179,7 +6193,22 @@ def _emit_cli_failure(
         )
 
 
+def _hold_standard_streams() -> None:
+    """Fill closed standard descriptors, so that no file or socket opened later gets the number of one."""
+    for fd, flags in ((0, os.O_RDONLY), (1, os.O_WRONLY), (2, os.O_WRONLY)):
+        try:
+            os.fstat(fd)
+        except OSError:
+            os.open(os.devnull, flags)  # takes the lowest number that is free, which is this one
+            os.set_inheritable(fd, True)
+    if sys.stdout is None:
+        sys.stdout = open(1, "w", encoding="utf-8", closefd=False)
+    if sys.stderr is None:
+        sys.stderr = open(2, "w", encoding="utf-8", closefd=False)
+
+
 def main() -> None:
+    _hold_standard_streams()
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGHUP, interrupt)
     raw_argv = list(sys.argv[1:])
@@ -6205,7 +6234,8 @@ def main() -> None:
         want_json = want_json or bool(getattr(arguments, "json", False))
         debug = debug or bool(getattr(arguments, "debug", False))
         if (
-            getattr(arguments, "command", None)
+            getattr(arguments, "region_action", None) != "open"
+            and getattr(arguments, "command", None)
             not in {
                 None,
                 "gui",

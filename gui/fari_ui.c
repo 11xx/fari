@@ -566,7 +566,11 @@ typedef struct region_request {
     char replaces[64]; /* the short reading of the same region, empty without one */
     bool to_text;      /* the text goes to the compose box and nothing is read */
     char continues[FARI_CAPTURE_ID_BYTES]; /* the short capture of the same region, for its text */
+    char held[FARI_CAPTURE_ID_BYTES];      /* a picture that is there already, empty to take one */
 } region_request;
+
+/* The most pictures that wait for the one being read. */
+enum { FARI_OPENED_PICTURES = 8 };
 
 typedef enum capture_step {
     CAPTURE_NONE = 0,
@@ -648,6 +652,9 @@ typedef struct player_app {
     region_request region_due; /* asked for inside an input callback, started by the main loop */
     double region_due_cost;
     bool region_is_due;
+    char opened[FARI_OPENED_PICTURES][FARI_CAPTURE_ID_BYTES]; /* handed over by other programs, oldest first */
+    size_t opened_count;
+    bool opened_waits; /* for the reading that was being made when a picture came in */
     char replaced_id[64]; /* the reading a running scroll takes the place of, empty without one */
     scroll_offer scroll;
     text_capture capture;
@@ -8214,6 +8221,7 @@ static pid_t spawn_supervised_region_child(const region_request *rq, int status_
                                                                   : "read");
     fari_args_option(&args, "--geometry", rq->geometry);
     fari_args_option(&args, "--replaces", rq->replaces);
+    fari_args_option(&args, "--capture", rq->held);
     if (rq->to_text) {
         fari_args_add(&args, "--to-text");
     }
@@ -8357,7 +8365,9 @@ static void submit_region(player_app *app, region_request rq, double max_cost_ov
         .started_ms = mono_ms(),
     };
     snprintf(app->job.stage, sizeof app->job.stage, "%s",
-             known ? "Starting scroll..." : (scroll_mode ? "Select scroll region..." : "Select region..."));
+             rq.held[0] != '\0' ? "Reading text..."
+             : known           ? "Starting scroll..."
+                               : (scroll_mode ? "Select scroll region..." : "Select region..."));
     snprintf(app->job.route_label, sizeof app->job.route_label, "%s",
              scroll_mode ? "Scroll capture" : "Region capture");
     app->last_job_reading_id[0] = '\0';
@@ -8397,7 +8407,7 @@ static void text_capture_undone(player_app *app) {
     }
     fari_ui_mode was = app->capture.was_mode;
     bool player = was == FARI_MODE_PLAYBACK || was == FARI_MODE_NOWPLAYING;
-    if (app->capture.was_hidden) {
+    if (app->capture.was_hidden && app->opened_count == 0U) {
         dismiss_overlay(app);
     } else if (was == FARI_MODE_SETTINGS || (player && (app->has_audio || app->job.pid > 0))) {
         morph_to_mode(app, was);
@@ -8623,6 +8633,8 @@ static void submit_text_capture(player_app *app, region_request rq) {
     tc->note_until_ms = 0U;
     if (rq.geometry[0] != '\0') {
         scroll_offer_end(app); /* the card already stands clear of this region */
+    } else if (rq.held[0] != '\0') {
+        scroll_offer_end(app); /* it has no region to scroll */
     } else {
         scroll_float_close(app, true);
     }
@@ -8660,7 +8672,9 @@ static void submit_text_capture(player_app *app, region_request rq) {
             .stderr_fd = stderr_pipe[0],
             .capture_ack_fd = ack_pipe[1],
         };
-        tc->step = (rq.geometry[0] != '\0') ? CAPTURE_STARTING : CAPTURE_SELECTING;
+        tc->step = (rq.held[0] != '\0')       ? CAPTURE_READING
+                   : (rq.geometry[0] != '\0') ? CAPTURE_STARTING
+                                              : CAPTURE_SELECTING;
     }
     if (app->layer != NULL && !app->mapped) {
         app->mode = FARI_MODE_COMPOSE;
@@ -8694,6 +8708,57 @@ static void start_due_region(player_app *app) {
     } else {
         submit_region(app, app->region_due, app->region_due_cost);
     }
+}
+
+static bool region_job_pending(const player_app *app) {
+    return job_is_region(app) && app->job.pid > 0 &&
+           (app->job.state == FARI_JOB_LOADING || app->job.state == FARI_JOB_CAPTURING);
+}
+
+/* True while a picture that was handed over would take the place of another capture. */
+static bool capture_is_busy(const player_app *app) {
+    return app->region_is_due || app->capture.step != CAPTURE_NONE || app->external_capture_pid > 0 ||
+           region_job_pending(app);
+}
+
+/* Reads the pictures that other programs handed over, one after the other and as the setting says. */
+static void start_opened_picture(player_app *app) {
+    if (app->opened_count == 0U || capture_is_busy(app)) {
+        return;
+    }
+    if (app->layer != NULL && !app->mapped) {
+        load_app_catalog(app); /* the setting may have changed while the card was away */
+    }
+    bool read = strcmp(app->catalog.settings.region_then.value, "read") == 0;
+    if (read && app->opened_waits && app->has_audio && !playback_at_end(app)) {
+        return; /* two pictures that came together are both heard */
+    }
+    region_request rq = {.kind = JOB_LAUNCH_REGION_READ, .to_text = !read};
+    snprintf(rq.held, sizeof rq.held, "%s", app->opened[0]);
+    app->opened_count -= 1U;
+    memmove(&app->opened[0], &app->opened[1], app->opened_count * sizeof app->opened[0]);
+    app->opened_waits = app->opened_count > 0U;
+    if (read) {
+        submit_region(app, rq, 0.0);
+    } else {
+        submit_text_capture(app, rq);
+    }
+}
+
+/* Takes the held picture ID, and returns what is wrong when it cannot. */
+static const char *open_picture(player_app *app, const char *id) {
+    size_t len = strlen(id);
+    if (len == 0U || len >= sizeof app->opened[0] ||
+        strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != len) {
+        return "that is no capture";
+    }
+    if (app->opened_count == (size_t)FARI_OPENED_PICTURES) {
+        return "too many pictures are waiting";
+    }
+    app->opened_waits = app->opened_waits || capture_is_busy(app);
+    snprintf(app->opened[app->opened_count++], sizeof app->opened[0], "%s", id);
+    start_opened_picture(app);
+    return NULL;
 }
 
 /* Finds the picture that goes with the text in the box, whenever either changed. */
@@ -9188,6 +9253,14 @@ static void handle_ipc_client(player_app *app, int fd) {
 
     drain_job_status(app, &app->job, handle_job_status_event);
     refresh_mpv_state(app);
+    if (strcmp(verb, "open_picture") == 0) {
+        const char *wrong = open_picture(app, has_arg ? arg : "");
+        char said[160];
+        int len = (wrong == NULL) ? snprintf(said, sizeof said, "{\"ok\": true, \"capture\": \"%s\"}\n", arg)
+                                  : snprintf(said, sizeof said, "{\"ok\": false, \"error\": \"%s\"}\n", wrong);
+        (void)write(fd, said, (size_t)len);
+        return;
+    }
     if (strcmp(verb, "pause") == 0) {
         if (app->mpv != NULL && app->mpv_lib.set_property != NULL) {
             int f = 1;
@@ -19596,6 +19669,8 @@ static void hide_overlay_surface(player_app *app) {
     scroll_offer_end(app);
     forget_submitted(app);
     app->region_is_due = false;
+    app->opened_count = 0U;
+    app->opened_waits = false;
     app->card_blank_until_ms = 0U;
     app->external_capture_pid = 0;
     app->capture_hidden_for_shot = false;
@@ -21579,7 +21654,7 @@ int main(int argc, char **argv) {
         } else if (app.scroll.floating && (timeout_ms < 0 || timeout_ms > SCROLL_FLOAT_TICK_MS)) {
             timeout_ms = SCROLL_FLOAT_TICK_MS;
         }
-        if (app.external_capture_pid > 0 && (timeout_ms < 0 || timeout_ms > 250)) {
+        if ((app.external_capture_pid > 0 || app.opened_count > 0U) && (timeout_ms < 0 || timeout_ms > 250)) {
             timeout_ms = 250;
         }
         if (app.capture.note_until_ms != 0U && (timeout_ms < 0 || timeout_ms > 250)) {
@@ -21664,6 +21739,7 @@ int main(int argc, char **argv) {
         }
 
         start_due_region(&app);
+        start_opened_picture(&app);
         poll_supervised_job(&app);
         poll_text_capture(&app);
         poll_reading_picture(&app);

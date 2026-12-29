@@ -25,9 +25,11 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import captures, catalog, config as configlib, deletion, errors, ids, language, layout, library, pipeline, policy, recognize, status as status_mod, steer as steer_mod, telemetry, usage
+from . import captures, catalog, config as configlib, deletion, errors, ids, language, layout, library, pictures, pipeline, playback, policy, recognize, status as status_mod, steer as steer_mod, telemetry, usage
 
 CONTRACT_SCHEMA = "rotulus/capture-1"
+# The button that `make install-gui` registers with rotulus.
+ROTULUS_ACTION = "fari-read-aloud"
 
 # How long an overlay may take to say whether it was in the picture.
 PICTURE_ACK_SECONDS = 0.5
@@ -377,6 +379,29 @@ def text_binary() -> str | None:
     """The rotulus that reads text, which is the one that takes the pictures if there is a choice."""
     binary = capture_binary()
     return shutil.which(binary if is_rotulus(binary) else "rotulus")
+
+
+def read_aloud_in_rotulus() -> str:
+    """Whether rotulus offers its pictures to fari, in words, or nothing when it cannot offer any."""
+    binary = text_binary()
+    if binary is None:
+        return ""
+    try:
+        shown = subprocess.run(
+            [binary, "actions", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10.0
+        )
+        listed = json.loads(shown.stdout)
+        actions = {str(item["id"]): item for item in listed["actions"]}
+        refused = {Path(path).name: str(reason) for path, reason in listed["refused"].items()}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+    action = actions.get(ROTULUS_ACTION)
+    if action is None:
+        reason = refused.get(f"{ROTULUS_ACTION}.json")
+        return f"refused, {reason}" if reason else "not registered, `make install-gui` does it"
+    if not action.get("enabled"):
+        return "off, switch it on in its settings"
+    return "on" if action.get("shown", True) else "on, but others come before it"
 
 
 def wanted_languages(region_cfg: dict[str, Any]) -> list[str]:
@@ -971,7 +996,7 @@ def _hand_over_text(
     configured: dict[str, dict[str, Any]],
     capture_dir: Path,
     *,
-    geometry: str,
+    geometry: str | None,
     mode: str,
     status: status_mod.StatusEmitter | None,
 ) -> None:
@@ -1462,6 +1487,100 @@ def _shoot_into(
     )
 
 
+def _keep_and_speak(
+    record: dict[str, Any],
+    configured: dict[str, dict[str, Any]],
+    *,
+    lib_root: Path,
+    keep: str,
+    geometry: str | None,
+    status: status_mod.StatusEmitter | None,
+    surface: str | None,
+    pcm_fd: int | None,
+    taken_from: Path | None = None,
+) -> Path | None:
+    """Read a picture at once, and keep it with its reading unless nothing is kept.
+
+    The directory ``taken_from`` is removed as soon as the library has the
+    picture. The PCM descriptor is closed whatever happens.
+    """
+    reading: library.Reading | None = None
+    try:
+        if keep != "nothing":
+            reading = library.create_reading(
+                lib_root, kind="region", source="region-single", title_text="Region capture"
+            )
+            record = _copy_capture_to_attachments(record, reading.attachments_dir)
+            if taken_from is not None:
+                shutil.rmtree(taken_from, ignore_errors=True)
+        if status is not None:
+            status.emit(
+                "ocr", mode="single", geometry=geometry, reading_id=reading.id if reading is not None else None
+            )
+    except BaseException:
+        _close_fd_quietly(pcm_fd)
+        raise
+    speak_captured_record(
+        record,
+        configured,
+        run_dir=None,
+        mode="single",
+        reading=reading,
+        root=lib_root,
+        keep=keep,
+        status=status,
+        surface=surface,
+        pcm_fd=pcm_fd,
+    )
+    return reading.path if reading is not None else None
+
+
+def _read_held(
+    capture_id: str,
+    configured: dict[str, dict[str, Any]],
+    *,
+    root: Path | str | None = None,
+    keep: str | None = None,
+    status: status_mod.StatusEmitter | None = None,
+    pcm_fd: int | None = None,
+    surface: str | None = None,
+    to_text: bool = False,
+) -> Path | None:
+    """Read a picture that is held already, or hand over its text. It has no place on the screen."""
+    held = captures.held(capture_id)
+    if held is None:
+        _close_fd_quietly(pcm_fd)
+        if status is not None:
+            status.emit("failed", error_class="CaptureError", reason="That picture is not held any more")
+        raise errors.FariError(errors.INVALID_REQUEST, "that picture is not held any more")
+    if to_text:
+        _close_fd_quietly(pcm_fd)
+        try:
+            if status is not None:
+                status.emit("ocr", mode="single")
+            _hand_over_text(pictures.load(held), configured, held, geometry=None, mode="single", status=status)
+        except BaseException:
+            shutil.rmtree(held, ignore_errors=True)
+            raise
+        return None
+    lib_root = library.resolve_root(root).path
+    path = _keep_and_speak(
+        pictures.load(held),
+        configured,
+        lib_root=lib_root,
+        keep=library.effective_keep(
+            lib_root, str(configured.get("library", {}).get("keep", "everything")), explicit_keep=keep
+        ),
+        geometry=None,
+        status=status,
+        surface=surface,
+        pcm_fd=pcm_fd,
+    )
+    # A reading that failed can be tried again, so only one that was made lets go of the picture.
+    shutil.rmtree(held, ignore_errors=True)
+    return path
+
+
 def _capture_and_read(
     configured: dict[str, dict[str, Any]],
     *,
@@ -1550,31 +1669,18 @@ def _capture_and_read(
                 raise
             return None
 
-        reading: library.Reading | None = None
-        if resolved_keep != "nothing":
-            reading = library.create_reading(
-                lib_root, kind="region", source="region-single", title_text="Region capture"
-            )
-            record = _copy_capture_to_attachments(record, reading.attachments_dir)
-            shutil.rmtree(work_dir, ignore_errors=True)
-        if status is not None:
-            status.emit(
-                "ocr", mode="single", geometry=place, reading_id=reading.id if reading is not None else None
-            )
         pcm_handed_off = True
-        speak_captured_record(
+        return _keep_and_speak(
             record,
             configured,
-            run_dir=None,
-            mode="single",
-            reading=reading,
-            root=lib_root,
+            lib_root=lib_root,
             keep=resolved_keep,
+            geometry=place,
             status=status,
             surface=surface,
             pcm_fd=pcm_fd,
+            taken_from=work_dir,
         )
-        return reading.path if reading is not None else None
     finally:
         if work_dir is not None:
             shutil.rmtree(work_dir, ignore_errors=True)
@@ -1595,13 +1701,30 @@ def cmd_read(
     capture_ack_fd: int | None = None,
     surface: str | None = None,
     to_text: bool = False,
+    capture: str | None = None,
 ) -> int:
     """Select a region and read it at once, or finish a live scroll capture.
 
-    ``to_text`` hands over the recognized text instead of reading it.
+    ``to_text`` hands over the recognized text instead of reading it. ``capture``
+    names a held picture that is read in place of a new one.
 
     An explicit ``geometry`` always takes a picture of its own.
     """
+    if capture is not None:
+        _close_fd_quietly(capture_ack_fd)
+        path = _read_held(
+            capture,
+            configured,
+            root=root,
+            keep=keep,
+            status=status,
+            pcm_fd=pcm_fd,
+            surface=surface,
+            to_text=to_text,
+        )
+        if path is not None:
+            print(path)
+        return 0
     geometry = (geometry or "").strip() or None
     active = active_scroll_session() if geometry is None else None
     if active is not None:
@@ -1633,6 +1756,23 @@ def cmd_read(
     if path is not None:
         print(path)
     return 0
+
+
+def cmd_open(configured: dict[str, dict[str, Any]], path: str) -> dict[str, Any]:
+    """Hand a picture file to the overlay, which reads it like a capture."""
+    held, record = pictures.take_in(path)
+    try:
+        overlay = playback.open_picture_in_ui(configured, held.name)
+    except BaseException:
+        shutil.rmtree(held, ignore_errors=True)
+        raise
+    return {
+        "capture": held.name,
+        "overlay": overlay,
+        "format": record["format"],
+        "width": record["width"],
+        "height": record["height"],
+    }
 
 
 def cmd_single(
