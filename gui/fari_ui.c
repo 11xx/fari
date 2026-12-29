@@ -578,7 +578,7 @@ typedef struct text_capture {
     uint64_t note_until_ms;
 } text_capture;
 
-enum { CAPTURE_NOTE_MS = 6000, CAPTURE_BLANK_MS = 3000 };
+enum { CAPTURE_NOTE_MS = 6000, CAPTURE_BLANK_MS = 3000, CAPTURE_SLIDE_MS = 600 };
 
 /* The lens of a control this small, as a part of the card's. */
 static const float SCROLL_FLOAT_LENS = 0.55f;
@@ -645,6 +645,7 @@ typedef struct player_app {
     uint64_t box_seen; /* the text BOX_PICTURE was found for */
     char *submitted; /* the text of the reading being made, until it is heard */
     uint64_t card_blank_until_ms; /* the card shows nothing while a picture is taken, 0 otherwise */
+    uint64_t card_arrives_ms; /* when a card that made way stands still, even where surfaces slide */
     pid_t external_capture_pid;
     uint64_t last_external_poll_ms;
     bool prev_playback_eof;
@@ -5330,9 +5331,9 @@ static const char *region_hint(const player_app *app, bool lower) {
         return lower ? "cancel" : "Cancel";
     }
     if (strcmp(app->catalog.settings.region_then.value, "read") == 0) {
-        return lower ? "speak from the screen (shift: to text)" : "Speak from the screen (Shift: to text)";
+        return lower ? "shift: to text" : "Shift: to text";
     }
-    return lower ? "text from the screen (shift: speak)" : "Text from the screen (Shift: speak)";
+    return lower ? "shift: speak it" : "Shift: speak it";
 }
 
 static uint8_t compose_text_hint_target(const player_app *app, char *out, size_t cap, bool *out_warning) {
@@ -5376,7 +5377,7 @@ static uint8_t compose_text_hint_target(const player_app *app, char *out, size_t
         hover = lower ? "show the picture" : "Show the picture";
         break;
     case FARI_HIT_BTN_SCROLL:
-        hover = lower ? "scroll for the whole page" : "Scroll for the whole page";
+        hover = lower ? "whole page" : "Whole page";
         break;
     case FARI_HIT_BTN_TEXT_SELECT_ALL:
         if (has_text) {
@@ -6697,7 +6698,6 @@ static bool show_overlay_surface(player_app *app, bool reload_state);
 static void hide_overlay_surface(player_app *app);
 static void unmap_surface_for_capture(player_app *app);
 static void show_nothing(player_app *app, ush_layer_surface *surface, ush_layer_cpu_target *target);
-static void present_card_now(player_app *app);
 static void menu_close(player_app *app);
 static void dismiss_overlay(player_app *app);
 static bool compositor_draws_glass(const player_app *app);
@@ -6980,6 +6980,14 @@ static void card_show_again(player_app *app) {
     }
 }
 
+/* A scroll takes pictures from here on, so a card that made way for it shows itself where it arrived. */
+static void card_show_on_arrival(player_app *app) {
+    if (app->card_blank_until_ms != 0U) {
+        uint64_t now = mono_ms();
+        app->card_blank_until_ms = (app->card_arrives_ms > now) ? app->card_arrives_ms : now;
+    }
+}
+
 /* Puts a card that was hidden for a capture back where it stood. */
 static void capture_come_back(player_app *app) {
     card_show_again(app);
@@ -7079,6 +7087,14 @@ static bool capture_make_way(player_app *app, const fari_status_event *ev) {
     fari_capture_dodge_result res =
         fari_dodge_capture_region(app->geom, out_x, out_y, out_w, out_h, rx, ry, rw, rh, DISTANCE);
     bool in_the_way = res.moved || res.hide_needed;
+    if (res.moved || (in_the_way && ev->scroll)) {
+        /* A compositor may slide a surface to its new place, so the card shows nothing before it moves. */
+        app->card_blank_until_ms = mono_ms() + (uint64_t)CAPTURE_BLANK_MS;
+        menu_close(app);
+        show_nothing(app, app->surface, app->cpu_target);
+    } else if (in_the_way) {
+        capture_leave_screen(app);
+    }
     if (res.moved) {
         if (!app->capture_has_saved_geom) {
             app->capture_saved_geom = app->geom;
@@ -7087,14 +7103,7 @@ static bool capture_make_way(player_app *app, const fari_status_event *ev) {
         clear_morph(app);
         app->geom = res.geom;
         apply_surface_geometry(app, true);
-        app->needs_redraw = true;
-        present_card_now(app);
-    } else if (in_the_way && ev->scroll) {
-        app->card_blank_until_ms = mono_ms() + (uint64_t)CAPTURE_BLANK_MS;
-        menu_close(app);
-        show_nothing(app, app->surface, app->cpu_target);
-    } else if (in_the_way) {
-        capture_leave_screen(app);
+        app->card_arrives_ms = mono_ms() + (uint64_t)CAPTURE_SLIDE_MS;
     }
     if (ev->scroll) {
         app->scroll.offered = true;
@@ -7319,6 +7328,7 @@ static void handle_job_status_event(player_app *app, const fari_status_event *ev
             snprintf(app->job.stage, sizeof app->job.stage, "Reading text...");
             break;
         }
+        card_show_on_arrival(app);
         app->job.state = FARI_JOB_CAPTURING;
         snprintf(app->job.stage, sizeof app->job.stage, "Capturing scroll");
         snprintf(app->job.route_label, sizeof app->job.route_label, "Scroll capture");
@@ -8468,6 +8478,7 @@ static void handle_text_capture_event(player_app *app, const fari_status_event *
         break;
     case FARI_STATUS_CAPTURING:
         if (scroll) {
+            card_show_on_arrival(app);
             tc->step = CAPTURE_SCROLLING;
         } else {
             capture_settled(app);
@@ -20055,20 +20066,6 @@ static void draw_overlay_frame(player_app *app) {
     app->last_drawn_notice_active = fari_notice_is_active(&app->notice, now_ms);
 }
 
-/* Draws the card and waits until the compositor has shown it. */
-static void present_card_now(player_app *app) {
-    if (app->surface == NULL || !ush_layer_surface_is_configured(app->surface)) {
-        return;
-    }
-    draw_overlay_frame(app);
-    ush_layer_surface_cancel_frame(app->surface);
-    app->frame_req_ms = 0U;
-    if (ush_layer_surface_request_frame(app->surface) == USH_OK) {
-        (void)ush_layer_surface_commit(app->surface);
-        wait_for_frame(app, app->surface);
-    }
-}
-
 static void close_overlay_ui(player_app *app) {
     scroll_offer_end(app);
     ush_portal_close(app->portal);
@@ -21501,7 +21498,7 @@ int main(int argc, char **argv) {
         poll_reading_picture(&app);
         find_box_picture(&app);
         if (app.card_blank_until_ms != 0U && mono_ms() >= app.card_blank_until_ms) {
-            card_show_again(&app); /* the capture hangs */
+            card_show_again(&app); /* it stands still, or the capture hangs */
         }
         if (app.capture.note_until_ms != 0U && mono_ms() >= app.capture.note_until_ms) {
             app.capture.note_until_ms = 0U;
