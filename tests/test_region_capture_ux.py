@@ -270,6 +270,7 @@ def test_supervised_region_single_waits_for_ack_and_streams_pcm(tmp_path):
         "capture_region",
         "ocr",
         "accepted",
+        "notice",  # the stand-in reads no text, so Tesseract does
         "synthesizing",
         "first_audio",
         "playing",
@@ -354,6 +355,7 @@ def test_supervised_region_scroll_finish_cancel_and_conflict(tmp_path):
         "capturing",
         "ocr",
         "accepted",
+        "notice",  # the stand-in reads no text, so Tesseract does
         "synthesizing",
         "first_audio",
         "playing",
